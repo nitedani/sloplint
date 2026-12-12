@@ -1,4 +1,4 @@
-use super::Cx;
+use super::{Cx, has_phrase};
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -29,11 +29,27 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             _ => continue,
         };
         let Some(exit) = statements.iter().position(always_exits) else { continue };
+        if exit == 0 && matches!(node.kind(), AstKind::FunctionBody(_)) && disabled_on_purpose(cx, &statements[0]) {
+            continue;
+        }
         let Some(dead) = statements[exit + 1..].iter().find(|s| runs(s)) else { continue };
         let span = dead.span();
         let message = "this never runs: the statement before it always leaves".to_string();
         out.push(cx.text_finding(&RULE, span.start, span.end, span.source_text(cx.text()), message));
     }
+}
+
+/// A `return` or `throw` opening a function with a `TODO` or `FIXME` above it or on its line: the
+/// rest of the body is switched off until that is done.
+fn disabled_on_purpose(cx: &Cx, first: &Statement) -> bool {
+    if !matches!(first, Statement::ReturnStatement(_) | Statement::ThrowStatement(_)) {
+        return false;
+    }
+    let span = first.span();
+    cx.comments().any(|(comment, body)| {
+        let body = body.to_uppercase();
+        [span.start, span.end].contains(&comment.attached_to) && ["TODO", "TO-DO", "FIXME"].iter().any(|m| has_phrase(&body, m))
+    })
 }
 
 /// Every path through `statement` leaves the enclosing block.
