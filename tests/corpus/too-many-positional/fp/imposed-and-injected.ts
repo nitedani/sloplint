@@ -13,3 +13,7 @@ export class Service {
     return [this.a, this.b, this.c, this.d]
   }
 }
+
+export function area(x: number, y: number, width: number, height: number) {
+  return x * y * width * height
+}

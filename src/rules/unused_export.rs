@@ -1,5 +1,6 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
+use crate::front::typecheck::exposed_types;
 use crate::model::{Export, ExportSource, FileKind, Liveness, Program};
 
 pub static RULE: Rule = Rule {
@@ -23,8 +24,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         if facts.kind != FileKind::Source || !live || program.roots.contains(&file) || program.templated[file] {
             continue;
         }
+        let exposed = exposed_types(program, file, facts);
         for (index, export) in facts.exports.iter().enumerate() {
-            if program.referrers.contains_key(&(file, index)) {
+            if program.referrers.contains_key(&(file, index)) || exposed.contains(&index) {
                 continue;
             }
             let name = &export.name;

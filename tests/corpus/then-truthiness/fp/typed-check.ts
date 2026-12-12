@@ -5,7 +5,7 @@ export function isThenable(x: any): x is PromiseLike<unknown> {
 }
 export function chain(p: Promise<number>, done: (n: number) => void) {
   p.then(done)
-  // ^ floating-promise then-chain
+  // ^ floating-promise
   const then = p.then ?? null
   // ^ unbound-method unnecessary-condition single-use-alias
   return then

@@ -5,8 +5,8 @@ use oxc_ast::AstKind;
 
 pub static RULE: Rule = Rule {
     id: "rethrow-only-catch",
-    summary: "`catch (e) { throw e }` and nothing else: a `try` that changes nothing",
-    help: "remove the `try`/`catch`, or add the context the error lacks with `{ cause }`",
+    summary: "`catch (e) { throw e }` and nothing else: a handler that adds no context",
+    help: "drop the `catch`, keep any `try`/`finally`, or add context with `{ cause }`",
     profile: None,
     priority: Priority::P4,
     category: Category::Errors,
@@ -25,7 +25,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let Some(handler) = &t.handler else { continue };
         let Some(param) = handler.param.as_ref().and_then(|p| p.pattern.get_binding_identifier()) else { continue };
         let rethrows = matches!(handler.body.body.as_slice(), [Statement::ThrowStatement(s)] if matches!(s.argument.get_inner_expression(), Expression::Identifier(id) if id.name == param.name));
-        if rethrows && t.finalizer.is_none() {
+        if rethrows {
             let span = handler.span;
             out.push(cx.text_finding(&RULE, span.start, span.end, &param.name, "this `catch` only throws the error again".to_string()));
         }

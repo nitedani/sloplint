@@ -18,8 +18,13 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    let mut previous = None;
     for (comment, body) in cx.comments() {
+        let above = previous.replace((comment, body));
         let directive = body.trim_start_matches(|c: char| c == '*' || c.is_whitespace());
+        if format_directive(directive) {
+            continue;
+        }
         let reasoned = if directive.starts_with("eslint-disable") || directive.starts_with("oxlint-disable") {
             directive.split_once("--").is_some_and(|(_, why)| !why.trim().trim_end_matches('*').trim().is_empty())
         } else if directive.starts_with("biome-ignore") {
@@ -27,9 +32,27 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         } else {
             continue;
         };
-        if !reasoned {
+        let explained_above = above.is_some_and(|(previous, body)| {
+            let between = &cx.text()[previous.span.end as usize..comment.span.start as usize];
+            let body = body.trim_start_matches(|c: char| c == '*' || c.is_whitespace());
+            cx.stands_alone(previous)
+                && between.trim().is_empty()
+                && between.bytes().filter(|b| *b == b'\n').count() == 1
+                && body.chars().any(char::is_alphabetic)
+                && !["eslint-", "oxlint-", "biome-", "prettier-", "slopzero-"].iter().any(|p| body.starts_with(p))
+        });
+        if !reasoned && !explained_above {
             let tool = directive.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or(directive);
             out.push(cx.comment_finding(&RULE, comment, format!("`{tool}` gives no reason")));
         }
+    }
+}
+
+fn format_directive(directive: &str) -> bool {
+    let mut words = directive.split(|c: char| c.is_whitespace() || c == ':').filter(|w| !w.is_empty());
+    match words.next() {
+        Some("prettier-ignore") => true,
+        Some("biome-ignore") => words.next() == Some("format"),
+        _ => false,
     }
 }

@@ -1,11 +1,11 @@
 //! A caught error that never surfaces: an empty `catch`, a `catch` path that leaves without using
-//! the error, or a promise rejection handler that returns a constant.
+//! the error, or a promise rejection handler which does nothing.
 
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CatchClause, Expression, Statement};
+use oxc_ast::ast::{Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CatchClause, Expression, ObjectPropertyKind, Statement};
 use oxc_cfg::graph::Direction;
 use oxc_cfg::graph::visit::EdgeRef;
 use oxc_cfg::{BlockNodeId, EdgeType, InstructionKind};
@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
     id: "swallowed-error",
-    summary: "A caught error is dropped: an empty `catch`, a `catch` path that never uses the error, or a rejection handler returning a constant",
+    summary: "A caught error is dropped: an empty `catch`, a `catch` path that never uses the error, or a discarded rejection handler that does nothing",
     help: "rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// slopzero-ignore swallowed-error: <why>`",
     profile: None,
     priority: Priority::P3,
@@ -42,7 +42,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                     ("catch", [handler]) | ("then", [_, handler]) => handler,
                     _ => continue,
                 };
-                is_constant_handler(handler).then(|| format!("this `.{}` handler drops the rejection", callee.property.name))
+                (discarded(cx, node.id()) && is_empty_handler(handler))
+                    .then(|| format!("this `.{}` handler drops the rejection", callee.property.name))
             }
             _ => None,
         };
@@ -61,6 +62,9 @@ fn catch_message(cx: &Cx, clause: &CatchClause) -> Option<String> {
         Some(BindingPattern::BindingIdentifier(id)) => Some(id),
         Some(_) => return None,
     };
+    if rethrows(cx, clause) || binding.is_none() && expected_failure(clause, cx) {
+        return None;
+    }
     if !leaves_without_using(cx, clause, binding.and_then(|b| b.symbol_id.get())) {
         return None;
     }
@@ -159,40 +163,80 @@ fn statement_in_function(cx: &Cx, reference: NodeId, clause: NodeId) -> NodeId {
     site
 }
 
-/// `() => {}`, `() => null`, `function () { return false }`, `noop`.
-fn is_constant_handler(handler: &Argument) -> bool {
-    match handler {
-        Argument::ArrowFunctionExpression(f) => match &f.body {
-            ArrowFunctionBody::FunctionBody(body) => returns_constant(&body.statements),
-            body => body.as_expression().is_some_and(is_constant),
+fn discarded(cx: &Cx, call: NodeId) -> bool {
+    cx.ancestors(call)
+        .map(|(_, kind)| kind)
+        .find(|kind| !matches!(kind, AstKind::ParenthesizedExpression(_) | AstKind::ChainExpression(_)))
+        .is_some_and(|kind| match kind {
+            AstKind::ExpressionStatement(_) => true,
+            AstKind::UnaryExpression(e) => e.operator == UnaryOperator::Void,
+            _ => false,
+        })
+}
+
+fn is_empty_handler(handler: &Argument) -> bool {
+    match handler.as_expression().map(Expression::get_inner_expression) {
+        Some(Expression::ArrowFunctionExpression(f)) => {
+            matches!(&f.body, ArrowFunctionBody::FunctionBody(b) if b.statements.is_empty())
+        }
+        Some(Expression::FunctionExpression(f)) => f.body.as_ref().is_some_and(|b| b.statements.is_empty()),
+        Some(Expression::Identifier(id)) => id.name.eq_ignore_ascii_case("noop"),
+        Some(Expression::StaticMemberExpression(m)) => m.property.name.eq_ignore_ascii_case("noop"),
+        _ => false,
+    }
+}
+
+fn rethrows(cx: &Cx, clause: &CatchClause) -> bool {
+    let Some(cfg) = cx.semantic.cfg() else { return false };
+    let nodes = cx.semantic.nodes();
+    let owner = cx.enclosing_function(clause.node_id.get());
+    cx.nodes().any(|node| {
+        matches!(node.kind(), AstKind::ThrowStatement(s) if clause.body.span.contains_inclusive(s.span))
+            && cx.enclosing_function(node.id()) == owner
+            && !cfg.basic_block(nodes.cfg_id(node.id())).is_unreachable()
+    })
+}
+
+fn expected_failure(clause: &CatchClause, cx: &Cx) -> bool {
+    clause.body.body.last().is_some_and(returns_error)
+        || matches!(cx.parent(clause.node_id.get()).1, AstKind::TryStatement(t)
+            if matches!(t.block.body.as_slice(), [statement] if parses(statement)))
+}
+
+fn returns_error(statement: &Statement) -> bool {
+    let Statement::ReturnStatement(r) = statement else { return false };
+    let Some(Expression::ObjectExpression(o)) = r.argument.as_ref().map(Expression::get_inner_expression) else { return false };
+    o.properties.iter().any(|p| {
+        let ObjectPropertyKind::ObjectProperty(p) = p else { return false };
+        match super::key_name(&p.key) {
+            Some("error") => true,
+            Some("ok" | "available" | "success") => {
+                matches!(p.value.get_inner_expression(), Expression::BooleanLiteral(b) if !b.value)
+            }
+            _ => false,
+        }
+    })
+}
+
+fn parses(statement: &Statement) -> bool {
+    let expression = match statement {
+        Statement::ExpressionStatement(s) => Some(&s.expression),
+        Statement::ReturnStatement(s) => s.argument.as_ref(),
+        Statement::VariableDeclaration(d) => match d.declarations.as_slice() {
+            [d] => d.init.as_ref(),
+            _ => None,
         },
-        Argument::FunctionExpression(f) => f.body.as_ref().is_some_and(|b| returns_constant(&b.statements)),
-        Argument::Identifier(id) => id.name.eq_ignore_ascii_case("noop"),
-        Argument::StaticMemberExpression(m) => m.property.name.eq_ignore_ascii_case("noop"),
-        _ => false,
-    }
-}
-
-fn returns_constant(statements: &[Statement]) -> bool {
-    match statements {
-        [] => true,
-        [Statement::ReturnStatement(r)] => r.argument.as_ref().is_none_or(is_constant),
-        _ => false,
-    }
-}
-
-fn is_constant(e: &Expression) -> bool {
-    match e.get_inner_expression() {
-        Expression::BooleanLiteral(_)
-        | Expression::NullLiteral(_)
-        | Expression::NumericLiteral(_)
-        | Expression::StringLiteral(_)
-        | Expression::BigIntLiteral(_) => true,
-        Expression::TemplateLiteral(t) => t.expressions.is_empty(),
-        Expression::Identifier(id) => id.name == "undefined",
-        Expression::ArrayExpression(a) => a.elements.is_empty(),
-        Expression::ObjectExpression(o) => o.properties.is_empty(),
-        Expression::UnaryExpression(u) => u.operator == UnaryOperator::Void && is_constant(&u.argument),
+        _ => None,
+    };
+    match expression.map(Expression::get_inner_expression) {
+        Some(Expression::NewExpression(n)) => matches!(n.callee.get_inner_expression(), Expression::Identifier(id) if id.name == "URL"),
+        Some(Expression::CallExpression(c)) => match c.callee.get_inner_expression() {
+            Expression::Identifier(id) => matches!(id.name.as_str(), "decodeURI" | "decodeURIComponent" | "atob"),
+            Expression::StaticMemberExpression(m) => {
+                m.property.name == "parse" && matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name == "JSON")
+            }
+            _ => false,
+        },
         _ => false,
     }
 }

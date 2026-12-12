@@ -10,7 +10,6 @@ export function relay(source: Promise<number>): Promise<number> {
   return new Promise((resolve, reject) => {
     // ^ promise-constructor-antipattern
     source.then(resolve, reject)
-    // ^ then-chain
   })
 }
 

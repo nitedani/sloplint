@@ -6,7 +6,7 @@ use super::{Cx, is_function};
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{BindingPattern, Expression, TSType};
+use oxc_ast::ast::{BindingPattern, Expression, Statement, TSType};
 use oxc_cfg::graph::Direction;
 use oxc_cfg::graph::visit::EdgeRef;
 use oxc_cfg::{BlockNodeId, EdgeType, InstructionKind};
@@ -34,6 +34,9 @@ const RELEASES: &[&str] =
     &["releaseLock", "cancel", "json", "text", "arrayBuffer", "blob", "formData", "bytes", "pipeTo", "pipeThrough", "getReader"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     for node in cx.nodes() {
         let AstKind::VariableDeclarator(d) = node.kind() else { continue };
         let Some(Expression::CallExpression(call)) = d.init.as_ref().map(|e| e.get_inner_expression()) else { continue };
@@ -115,9 +118,48 @@ fn release_sites(cx: &Cx, symbol: SymbolId) -> BTreeSet<BlockNodeId> {
     cx.semantic
         .scoping()
         .get_resolved_references(symbol)
-        .filter(|r| matches!(cx.parent(r.node_id()).1, AstKind::StaticMemberExpression(m) if RELEASES.contains(&m.property.name.as_str())))
-        .map(|r| nodes.cfg_id(r.node_id()))
+        .filter_map(|r| {
+            let (member, AstKind::StaticMemberExpression(m)) = cx.parent(r.node_id()) else { return None };
+            if RELEASES.contains(&m.property.name.as_str()) {
+                return Some(nodes.cfg_id(r.node_id()));
+            }
+            let exit = (m.property.name == "read").then(|| drained_exit(cx, member)).flatten()?;
+            Some(nodes.cfg_id(exit))
+        })
         .collect()
+}
+
+/// Only the branch where a read says `done` counts as consumption.
+fn drained_exit(cx: &Cx, member: NodeId) -> Option<NodeId> {
+    let (call, AstKind::CallExpression(_)) = cx.parent(member) else { return None };
+    let (awaited, AstKind::AwaitExpression(_)) = cx.parent(call) else { return None };
+    let (declaration, AstKind::VariableDeclarator(d)) = cx.parent(awaited) else { return None };
+    let BindingPattern::ObjectPattern(pattern) = &d.id else { return None };
+    let done = pattern
+        .properties
+        .iter()
+        .find_map(|p| (super::key_name(&p.key) == Some("done")).then(|| p.value.get_binding_identifier()?.symbol_id.get()).flatten())?;
+    let (declaration, AstKind::VariableDeclaration(_)) = cx.parent(declaration) else { return None };
+    let (block, AstKind::BlockStatement(block_stmt)) = cx.parent(declaration) else { return None };
+    let AstKind::WhileStatement(_) = cx.parent(block).1 else { return None };
+    let index = block_stmt.body.iter().position(|s| s.node_id() == declaration)?;
+    let Statement::IfStatement(test) = block_stmt.body.get(index + 1)? else { return None };
+    let Expression::Identifier(id) = test.test.get_inner_expression() else { return None };
+    let scoping = cx.semantic.scoping();
+    if scoping.get_reference(id.reference_id.get()?).symbol_id() != Some(done) {
+        return None;
+    }
+    let body = match &test.consequent {
+        Statement::BlockStatement(b) => match b.body.as_slice() {
+            [only] => only,
+            _ => return None,
+        },
+        body => body,
+    };
+    match body {
+        Statement::BreakStatement(b) if b.label.is_none() => Some(b.node_id.get()),
+        _ => None,
+    }
 }
 
 /// Bodies of `try` statements whose `finally` releases the binding: a `return` inside one
@@ -169,10 +211,22 @@ fn leaks(cx: &Cx, declarator: NodeId, symbol: SymbolId) -> bool {
         if settled {
             continue;
         }
+        // `while (true)` leaves only through a `break`, never by its test.
+        let endless = block.instructions().iter().any(|i| {
+            matches!(i.kind, InstructionKind::Condition)
+                && i.node_id.is_some_and(|id| {
+                    matches!(cx.semantic.nodes().kind(id), AstKind::BooleanLiteral(b) if b.value)
+                        && matches!(cx.parent(id).1, AstKind::WhileStatement(_))
+                })
+        });
         let successors = cfg
             .graph()
             .edges_directed(block_id, Direction::Outgoing)
-            .filter(|e| matches!(e.weight(), EdgeType::Jump | EdgeType::Normal | EdgeType::Backedge | EdgeType::Finalize | EdgeType::Join))
+            .filter(|e| match e.weight() {
+                EdgeType::Normal => !endless,
+                EdgeType::Jump | EdgeType::Backedge | EdgeType::Finalize | EdgeType::Join => true,
+                _ => false,
+            })
             .map(|e| e.target());
         for next in successors {
             if seen.insert(next) {

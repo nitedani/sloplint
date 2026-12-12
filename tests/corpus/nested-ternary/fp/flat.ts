@@ -1,6 +1,5 @@
 export function size(n: number) {
-  if (n > 100) return 'large'
-  return n > 10 ? 'medium' : 'small'
+  return n > 1000 ? 'huge' : n > 100 ? 'large' : n > 10 ? 'medium' : 'small'
 }
 export function label(name: string | undefined, fallback: string) {
   return name ?? fallback

@@ -1,5 +1,5 @@
 //! Code kept for an old form: named or commented `legacy`/`compat`/`shim`, an export kept under a
-//! second name, `@deprecated` before 1.0, or one function accepting two argument orders.
+//! second name, `@deprecated` before 0.1.0, or one function accepting two argument orders.
 
 use super::{Cx, words};
 use crate::finding::Finding;
@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 pub static RULE: Rule = Rule {
     id: "compat-shim",
-    summary: "Compatibility code for an old form: a `legacy`/`compat`/`shim` name or comment, an export alias, `@deprecated` before 1.0, or two argument orders",
+    summary: "Compatibility code for an old form: a `legacy`/`compat`/`shim` name or comment, an export alias, `@deprecated` before 0.1.0, or two argument orders",
     help: "remove the old form and document the migration; unreleased code carries no shims",
     profile: None,
     priority: Priority::P2,
@@ -28,7 +28,7 @@ pub static RULE: Rule = Rule {
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let stem = cx.path().file_name().split('.').next().unwrap_or("");
-    if let Some(word) = compat_word(&words(stem)) {
+    if let Some(word) = compat_word(&identifier_words(stem)) {
         out.push(Finding::at_file(&RULE, cx.path(), format!("this file is named for compatibility (`{word}`)")));
     }
     for node in cx.nodes() {
@@ -41,7 +41,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             AstKind::TSTypeAliasDeclaration(d) => Some(d.id.name.as_str()),
             _ => None,
         };
-        if let Some(word) = name.and_then(|n| compat_word(&words(n))) {
+        if let Some(word) = name.and_then(|n| compat_word(&identifier_words(n))) {
             out.push(cx.finding(&RULE, node.id(), format!("`{}` is named for compatibility (`{word}`)", name.unwrap_or_default())));
         }
         if super::is_function(&node.kind()) && accepts_two_orders(cx, node.id()) {
@@ -49,17 +49,23 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
     }
     for (comment, body) in cx.prose() {
-        let lower: Vec<String> = body.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect();
+        let lower: Vec<String> = body.split(|c: char| !c.is_alphanumeric() && c != '_').map(str::to_lowercase).collect();
         let message = if let Some(word) = compat_word(&lower) {
             format!("this comment keeps code for compatibility (`{word}`)")
         } else if comment.is_jsdoc() && body.contains("@deprecated") && !cx.released() {
-            "`@deprecated` in a package that has not reached 1.0: remove the old form instead".to_string()
+            "`@deprecated` in a package that has not reached 0.1.0: remove the old form instead".to_string()
         } else {
             continue;
         };
         out.push(cx.comment_finding(&RULE, comment, message));
     }
     aliases(cx, out);
+}
+
+fn identifier_words(name: &str) -> Vec<String> {
+    name.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .flat_map(|part| if part.contains('_') { vec![part.to_lowercase()] } else { words(part) })
+        .collect()
 }
 
 /// `legacy`, `compat`, `shim`, or `backward(s)` followed by `compat…`.

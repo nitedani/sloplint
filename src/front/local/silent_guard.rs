@@ -3,15 +3,16 @@
 
 use super::Cx;
 use crate::finding::Finding;
+use crate::rules::lexicon;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Expression, IfStatement, Statement, TSType};
+use oxc_ast::ast::{Expression, IfStatement, Statement, TSSignature, TSType, TSTypeName};
 use oxc_semantic::NodeId;
 use oxc_syntax::operator::{LogicalOperator, UnaryOperator};
 
 pub static RULE: Rule = Rule {
     id: "silent-guard",
-    summary: "A bare `return`, `return null` or `continue` under a nullish or `typeof` test, with no comment saying why the case happens",
+    summary: "An unexplained return when an explicitly nullable value is missing",
     help: "assert the invariant, or say in a comment which caller reaches this case",
     profile: None,
     priority: Priority::P3,
@@ -32,7 +33,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if statement.alternate.is_some() || !is_silent_exit(&statement.consequent) || !tests_presence(cx, &statement.test) {
             continue;
         }
-        if commented(cx, statement) || in_boundary(cx, node.id()) {
+        if commented(cx, statement) || in_boundary(cx, node.id()) || in_event_handler(cx, node.id()) {
             continue;
         }
         let message = "this guard leaves silently when the value is missing".to_string();
@@ -43,20 +44,19 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 fn is_silent_exit(statement: &Statement) -> bool {
     match statement {
         Statement::BlockStatement(block) => matches!(block.body.as_slice(), [only] if is_silent_exit(only)),
-        Statement::ContinueStatement(c) => c.label.is_none(),
         Statement::ReturnStatement(r) => r.argument.as_ref().is_none_or(|a| a.get_inner_expression().is_null_or_undefined()),
         _ => false,
     }
 }
 
 /// `!x`, `x == null`, `x === undefined`, `typeof x !== 'string'`, or an `||` of them, on a value
-/// not typed `unknown`.
+/// annotated as nullable or optional.
 fn tests_presence(cx: &Cx, test: &Expression) -> bool {
     match test.get_inner_expression() {
         Expression::LogicalExpression(e) if e.operator == LogicalOperator::Or => {
             tests_presence(cx, &e.left) && tests_presence(cx, &e.right)
         }
-        Expression::UnaryExpression(e) if e.operator == UnaryOperator::LogicalNot => is_known(cx, &e.argument),
+        Expression::UnaryExpression(e) if e.operator == UnaryOperator::LogicalNot => is_nullable(cx, &e.argument),
         Expression::BinaryExpression(e) if e.operator.is_equality() => {
             let subject = if e.right.get_inner_expression().is_null_or_undefined() {
                 &e.left
@@ -67,7 +67,7 @@ fn tests_presence(cx: &Cx, test: &Expression) -> bool {
             } else {
                 return false;
             };
-            is_known(cx, subject)
+            is_nullable(cx, subject)
         }
         _ => false,
     }
@@ -81,17 +81,85 @@ fn typeof_operand<'b, 'a>(test: &'b Expression<'a>, other: &Expression) -> Optio
     }
 }
 
-/// A value whose type is not `unknown`: an `unknown` input is what a guard is for.
-fn is_known(cx: &Cx, subject: &Expression) -> bool {
-    let Expression::Identifier(id) = subject.get_inner_expression() else { return true };
+fn is_nullable(cx: &Cx, subject: &Expression) -> bool {
+    match subject.get_inner_expression() {
+        Expression::Identifier(id) => {
+            let (ty, optional) = annotation(cx, id);
+            (optional || ty.is_some_and(admits_missing)) && !ty.is_some_and(boolean_type)
+        }
+        Expression::StaticMemberExpression(m) => {
+            let Expression::Identifier(id) = m.object.get_inner_expression() else { return false };
+            let (ty, _) = annotation(cx, id);
+            members(cx, ty).into_iter().flatten().any(|member| {
+                let TSSignature::TSPropertySignature(p) = member else { return false };
+                let ty = p.type_annotation.as_ref().map(|a| &a.type_annotation);
+                super::key_name(&p.key) == Some(m.property.name.as_str())
+                    && (p.optional || ty.is_some_and(admits_missing))
+                    && !ty.is_some_and(boolean_type)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn annotation<'a>(cx: &Cx<'_, 'a>, id: &oxc_ast::ast::IdentifierReference) -> (Option<&'a TSType<'a>>, bool) {
+    match declaration(cx, id) {
+        Some(AstKind::FormalParameter(p)) => (p.type_annotation.as_ref().map(|a| &a.type_annotation), p.optional),
+        Some(AstKind::VariableDeclarator(d)) => (d.type_annotation.as_ref().map(|a| &a.type_annotation), false),
+        _ => (None, false),
+    }
+}
+
+fn declaration<'a>(cx: &Cx<'_, 'a>, id: &oxc_ast::ast::IdentifierReference) -> Option<AstKind<'a>> {
     let scoping = cx.semantic.scoping();
-    let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return true };
-    let annotation = match cx.semantic.nodes().kind(scoping.symbol_declaration(symbol)) {
-        AstKind::FormalParameter(p) => p.type_annotation.as_ref(),
-        AstKind::VariableDeclarator(d) => d.type_annotation.as_ref(),
+    let symbol = scoping.get_reference(id.reference_id.get()?).symbol_id()?;
+    Some(cx.semantic.nodes().kind(scoping.symbol_declaration(symbol)))
+}
+
+fn members<'a>(cx: &Cx<'_, 'a>, ty: Option<&'a TSType<'a>>) -> Option<&'a [TSSignature<'a>]> {
+    match ty? {
+        TSType::TSTypeLiteral(t) => Some(&t.members),
+        TSType::TSTypeReference(t) => {
+            let TSTypeName::IdentifierReference(id) = &t.type_name else { return None };
+            match declaration(cx, id) {
+                Some(AstKind::TSInterfaceDeclaration(d)) => Some(&d.body.body),
+                Some(AstKind::TSTypeAliasDeclaration(d)) => match &d.type_annotation {
+                    TSType::TSTypeLiteral(t) => Some(&t.members),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
         _ => None,
-    };
-    !annotation.is_some_and(|a| matches!(a.type_annotation, TSType::TSUnknownKeyword(_)))
+    }
+}
+
+fn admits_missing(ty: &TSType) -> bool {
+    match ty {
+        TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_) => true,
+        TSType::TSUnionType(t) => t.types.iter().any(admits_missing),
+        _ => false,
+    }
+}
+
+fn boolean_type(ty: &TSType) -> bool {
+    match ty {
+        TSType::TSBooleanKeyword(_) => true,
+        TSType::TSUnionType(t) => t.types.iter().any(boolean_type) && t.types.iter().all(|ty| admits_missing(ty) || boolean_type(ty)),
+        _ => false,
+    }
+}
+
+fn in_event_handler(cx: &Cx, node: NodeId) -> bool {
+    let Some(function) = cx.enclosing_function(node).filter(|id| cx.is_callback(*id)) else { return false };
+    match cx.parent(function).1 {
+        AstKind::CallExpression(call) => super::callee_name(&call.callee).is_some_and(|name| {
+            lexicon::LISTENS.contains(&name) || matches!(name, "once" | "addListener" | "prependListener" | "prependOnceListener")
+        }),
+        AstKind::JSXExpressionContainer(_) => matches!(cx.parent(cx.parent(function).0).1, AstKind::JSXAttribute(attr)
+            if matches!(&attr.name, oxc_ast::ast::JSXAttributeName::Identifier(id) if id.name.starts_with("on"))),
+        _ => false,
+    }
 }
 
 /// A comment inside the guard, or ending on the line just above it.

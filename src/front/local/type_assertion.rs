@@ -21,11 +21,14 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     for node in cx.nodes() {
         let Some((expression, ty)) = cast(&node.kind()) else { continue };
         let is_const =
             matches!(ty, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(n) if n.name == "const"));
-        let double = matches!(ty, TSType::TSAnyKeyword(_))
+        let double = matches!(ty, TSType::TSAnyKeyword(_) | TSType::TSNeverKeyword(_))
             || inner_cast(expression).is_some_and(|t| matches!(t, TSType::TSUnknownKeyword(_) | TSType::TSAnyKeyword(_)))
             || (matches!(ty, TSType::TSUnknownKeyword(_))
                 && matches!(cx.parent(node.id()).1, AstKind::TSAsExpression(_) | AstKind::TSTypeAssertion(_)));

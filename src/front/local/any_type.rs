@@ -2,7 +2,6 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{TSType, TSTypeName};
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
 
@@ -35,20 +34,12 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
-/// A `catch` parameter, the constraint idioms `T extends (...args: any[]) => any` and
-/// `T extends Record<string, any>`, and the signature of an overload implementation.
+/// Type-level matching, a catch parameter, or an overload implementation's signature.
 fn exempt(cx: &Cx, any: NodeId, overloaded: &std::collections::BTreeSet<&str>) -> bool {
     let span = cx.semantic.nodes().kind(any).span();
     cx.ancestors(any).any(|(id, kind)| match kind {
-        AstKind::CatchParameter(_) => true,
-        AstKind::TSTypeParameter(p) => p.constraint.as_ref().is_some_and(|c| {
-            let idiom = match c {
-                TSType::TSFunctionType(_) => true,
-                TSType::TSTypeReference(r) => matches!(&r.type_name, TSTypeName::IdentifierReference(n) if n.name == "Record"),
-                _ => false,
-            };
-            idiom && c.span().contains_inclusive(span)
-        }),
+        AstKind::CatchParameter(_) | AstKind::TSConditionalType(_) | AstKind::TSMappedType(_) => true,
+        AstKind::TSTypeParameter(p) => p.constraint.as_ref().is_some_and(|c| c.span().contains_inclusive(span)),
         AstKind::Function(f) if f.body.is_some() => {
             let in_signature =
                 f.params.span.contains_inclusive(span) || f.return_type.as_ref().is_some_and(|r| r.span.contains_inclusive(span));

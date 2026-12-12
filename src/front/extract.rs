@@ -2,16 +2,17 @@
 
 use super::fingerprint;
 use super::local::Cx;
-use crate::model::{Export, ExportSource, Glob, Import, ImportKind, Mention, NameUse, RepoPath, Uses};
+use crate::model::{Export, ExportSource, FileFacts, FileId, Glob, Import, ImportKind, Mention, NameUse, Program, RepoPath, Uses};
 use crate::workspace;
+use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, BindingIdentifier, BindingPattern, CallExpression, Class, Declaration, ExportDefaultDeclarationKind, Expression,
-    ImportDeclarationSpecifier, ImportOrExportKind, ModuleDeclaration, Statement, StringLiteral, TSModuleReference,
+    ImportDeclarationSpecifier, ImportOrExportKind, ModuleDeclaration, ModuleExportName, Statement, StringLiteral, TSModuleReference,
 };
-use oxc_semantic::{NodeId, Semantic, SymbolId};
+use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::GetSpan;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub struct ModuleFacts {
@@ -403,6 +404,111 @@ fn is_read(cx: &Cx, id: Option<&BindingIdentifier>) -> bool {
 /// Whether a symbol is referenced anywhere other than in `export { … }`.
 fn symbol_is_read(cx: &Cx, symbol: SymbolId) -> bool {
     cx.semantic.scoping().get_resolved_references(symbol).any(|r| !matches!(cx.parent(r.node_id()).1, AstKind::ExportSpecifier(_)))
+}
+
+/// A type used in a live export's signature is part of that export's interface.
+pub fn exposed_types(program: &Program, file: FileId, facts: &FileFacts) -> BTreeSet<usize> {
+    let exported_type = |e: &Export| e.type_only && matches!(e.source, ExportSource::Local { used_locally: true });
+    if !facts.exports.iter().any(exported_type)
+        || !facts.exports.iter().enumerate().any(|(i, _)| program.referrers.contains_key(&(file, i)))
+    {
+        return BTreeSet::new();
+    }
+    let Some(text) = program.snapshot.text(&facts.path) else { return BTreeSet::new() };
+    let allocator = Allocator::default();
+    let parsed = super::parse(&allocator, &facts.path, text);
+    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+    let nodes = semantic.nodes();
+    let scoping = semantic.scoping();
+    let mut by_span = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
+    for node in nodes.iter() {
+        let span = node.kind().span();
+        match node.kind() {
+            AstKind::BindingIdentifier(b) => by_span.extend(b.symbol_id.get().map(|s| ((span.start, span.end), s))),
+            AstKind::ExportSpecifier(s) => {
+                if let ModuleExportName::IdentifierReference(local) = &s.local
+                    && let Some(symbol) = local.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id())
+                {
+                    let span = s.exported.span();
+                    by_span.insert((span.start, span.end), symbol);
+                }
+            }
+            AstKind::ExportDefaultDeclaration(d) => {
+                let (symbol, declaration) = match &d.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        (f.id.as_ref().and_then(|id| id.symbol_id.get()), f.node_id.get())
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => (c.id.as_ref().and_then(|id| id.symbol_id.get()), c.node_id.get()),
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => (i.id.symbol_id.get(), i.node_id.get()),
+                    e => match e.as_expression().map(Expression::get_inner_expression) {
+                        Some(Expression::Identifier(id)) => {
+                            (id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()), node.id())
+                        }
+                        _ => (None, node.id()),
+                    },
+                };
+                by_span.extend(symbol.map(|s| ((span.start, span.end), s)));
+                defaults.insert((span.start, span.end), declaration);
+            }
+            _ => {}
+        }
+    }
+    let mut owners = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for (index, export) in facts.exports.iter().enumerate() {
+        let span = (export.span.start, export.span.end);
+        let symbol = by_span.get(&span).copied();
+        if program.referrers.contains_key(&(file, index)) {
+            owners.extend(symbol.map(|s| scoping.symbol_declaration(s)).or_else(|| defaults.get(&span).copied()));
+        } else if exported_type(export) {
+            candidates.extend(symbol.map(|s| (index, s)));
+        }
+    }
+    let mut exposed = BTreeSet::new();
+    loop {
+        let before = exposed.len();
+        candidates.retain(|(index, symbol)| {
+            if is_exposed(&semantic, *symbol, &owners) {
+                exposed.insert(*index);
+                owners.insert(scoping.symbol_declaration(*symbol));
+                false
+            } else {
+                true
+            }
+        });
+        if exposed.len() == before {
+            return exposed;
+        }
+    }
+}
+
+fn is_exposed(semantic: &Semantic, symbol: SymbolId, owners: &BTreeSet<NodeId>) -> bool {
+    let nodes = semantic.nodes();
+    semantic.scoping().get_resolved_references(symbol).filter(|r| r.flags().is_type()).any(|reference| {
+        let span = nodes.kind(reference.node_id()).span();
+        for id in nodes.ancestor_ids(reference.node_id()) {
+            match nodes.kind(id) {
+                AstKind::FunctionBody(_) | AstKind::StaticBlock(_) => return false,
+                AstKind::ArrowFunctionExpression(f) if f.body.span().contains_inclusive(span) => return false,
+                AstKind::VariableDeclarator(d)
+                    if d.init.as_ref().is_some_and(|e| e.span().contains_inclusive(span) && !e.get_inner_expression().is_function()) =>
+                {
+                    return false;
+                }
+                AstKind::PropertyDefinition(d)
+                    if d.value.as_ref().is_some_and(|e| e.span().contains_inclusive(span) && !e.get_inner_expression().is_function()) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            if owners.contains(&id) {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// A `describe`, `it` or `test` call at the top level, as test files have.

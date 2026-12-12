@@ -17,41 +17,69 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-const PHRASES: &[&str] = &[
-    "previously",
-    "no longer",
-    "was renamed",
-    "was moved",
-    "was changed",
-    "this pr",
-    "in this pr",
-    "in this commit",
-    "we now",
-    "we changed",
-];
-/// `is used to` describes a purpose, not a past.
-const PURPOSE: &[&str] = &["is", "are", "be", "been", "being", "get", "gets", "got", "was", "were"];
+const PHRASES: &[&str] =
+    &["previously", "was renamed", "was moved", "was changed", "this pr", "in this pr", "in this commit", "we now", "we changed"];
+const NARRATIVE: &[&str] = &["was wrong", "was too narrow", "was too wide", "stopped being", "used to"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for (comment, body) in cx.prose() {
-        if comment.is_legal() || super::has_url(&body) {
+    let mut comments = cx.prose().peekable();
+    while let Some((first, body)) = comments.next() {
+        if first.is_legal() || super::has_url(&body) {
             continue;
         }
-        let lower = body.to_lowercase();
-        let found = PHRASES.iter().copied().find(|p| has_phrase(&lower, p)).or_else(|| used_to(&lower));
-        if let Some(found) = found {
-            let message = format!("this comment tells history (`{found}`); say what the code does now");
-            out.push(cx.comment_finding(&RULE, comment, message));
+        let mut group = vec![(first, body)];
+        while let Some((next, body)) = comments.peek() {
+            let last = group.last().expect("a comment group has a first comment").0;
+            let between = &cx.text()[last.span.end as usize..next.span.start as usize];
+            if next.is_legal()
+                || super::has_url(body)
+                || !cx.stands_alone(last)
+                || !between.trim().is_empty()
+                || between.bytes().filter(|b| *b == b'\n').count() != 1
+            {
+                break;
+            }
+            group.extend(comments.next());
+        }
+        let lines = group.iter().flat_map(|(_, text)| text.lines()).map(str::to_lowercase);
+        let mut line_count = 0;
+        let mut markers = 0;
+        for line in lines {
+            line_count += usize::from(!line.trim_matches(|c: char| c == '*' || c.is_whitespace()).is_empty());
+            markers += NARRATIVE.iter().filter(|p| has_phrase(&line, p)).count()
+                + line.match_indices('#').filter(|(i, _)| line.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit)).count();
+        }
+        if line_count >= 5 && markers >= 2 {
+            out.push(cx.comment_finding(&RULE, first, "this comment recounts several past changes; describe the current behavior".into()));
+            continue;
+        }
+        for (comment, body) in group {
+            let lower = body.to_lowercase();
+            let found = PHRASES
+                .iter()
+                .copied()
+                .find(|p| has_phrase(&lower, p))
+                .or_else(|| ["no longer", "used to"].into_iter().find(|p| with_subject(&lower, p)));
+            if let Some(found) = found {
+                let message = format!("this comment tells history (`{found}`); describe the current behavior");
+                out.push(cx.comment_finding(&RULE, comment, message));
+            }
         }
     }
 }
 
-fn used_to(lower: &str) -> Option<&'static str> {
-    lower
-        .match_indices("used to")
-        .any(|(i, _)| {
-            let previous = lower[..i].split_whitespace().next_back();
-            has_phrase(&lower[i..], "used to") && !previous.is_some_and(|w| PURPOSE.contains(&w))
-        })
-        .then_some("used to")
+fn with_subject(text: &str, phrase: &str) -> bool {
+    text.match_indices(phrase).any(|(i, _)| {
+        let before = &text[..i];
+        if !before.ends_with(char::is_whitespace) || text[i + phrase.len()..].starts_with(char::is_alphanumeric) {
+            return false;
+        }
+        let mut words = before.split_whitespace().rev();
+        match words.next() {
+            Some("this" | "it" | "we") => true,
+            Some(word) if word.starts_with('`') && word.ends_with('`') => true,
+            Some("code" | "function" | "class" | "method" | "module" | "handler" | "component") => words.next() == Some("this"),
+            _ => false,
+        }
+    })
 }

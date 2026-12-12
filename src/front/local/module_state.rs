@@ -22,7 +22,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    if cx.kind != FileKind::Source {
+    if cx.kind != FileKind::Source || external_store(cx) {
         return;
     }
     for statement in &cx.semantic.nodes().program().body {
@@ -51,6 +51,52 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             }
         }
     }
+}
+
+/// A small external store exposes both sides of the subscription contract.
+fn external_store(cx: &Cx) -> bool {
+    const MAX_STATEMENTS: usize = 12;
+    let body = &cx.semantic.nodes().program().body;
+    if body.len() > MAX_STATEMENTS {
+        return false;
+    }
+    let mut subscribe = false;
+    let mut snapshot = false;
+    for statement in body {
+        match statement {
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        store_member(&id.name, &mut subscribe, &mut snapshot);
+                    }
+                }
+                Declaration::VariableDeclaration(v) => {
+                    for d in &v.declarations {
+                        if let Some(id) = d.id.get_binding_identifier()
+                            && d.init.as_ref().is_some_and(|e| e.get_inner_expression().is_function())
+                        {
+                            store_member(&id.name, &mut subscribe, &mut snapshot);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportNamedDeclaration(e) => {
+                for s in &e.specifiers {
+                    if s.export_kind.is_value() && e.export_kind.is_value() {
+                        store_member(s.exported.name().as_str(), &mut subscribe, &mut snapshot);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    subscribe && snapshot
+}
+
+fn store_member(name: &str, subscribe: &mut bool, snapshot: &mut bool) {
+    *subscribe |= name == "subscribe";
+    *snapshot |= matches!(name, "getSnapshot" | "getServerSnapshot");
 }
 
 /// `new Map()`, `new Set()`, `[]` or `{}`.

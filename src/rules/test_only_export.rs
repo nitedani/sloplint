@@ -23,7 +23,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         if facts.kind != FileKind::Source || program.liveness[file] != Liveness::Production || program.roots.contains(&file) {
             continue;
         }
-        for (index, export) in facts.exports.iter().enumerate() {
+        for (index, export) in facts.exports.iter().enumerate().filter(|(_, export)| !export.type_only) {
             let Some(referrers) = program.referrers.get(&(file, index)) else { continue };
             if !referrers.iter().all(|r| is_test(r.file)) {
                 continue;

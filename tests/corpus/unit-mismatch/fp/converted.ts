@@ -7,7 +7,7 @@ function upload(maxBytes: number, timeoutMs: number) {
 }
 
 export function poll(retry: () => void, delayMs: number, sizeBytes: number, retries: number) {
-// ^ too-many-positional stringly-typed-params
+// ^ stringly-typed-params
   setTimeout(retry, delayMs)
   return [wait(delayMs * retries), upload(sizeBytes, delayMs)]
 }

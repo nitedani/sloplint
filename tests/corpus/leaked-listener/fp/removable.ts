@@ -17,3 +17,11 @@ export function open(url: string, log: (type: string) => void) {
   socket.addEventListener('message', () => log('message'))
   return socket
 }
+
+export function start(spawn: () => { stdout?: { on(e: string, h: (data: string) => void): void } }, log: (data: string) => void) {
+  const child = spawn()
+  child.stdout?.on('data', (data) => log(data))
+}
+export function receive(stream: { on(e: string, h: (data: string) => void): void }, log: (data: string) => void) {
+  stream.on('data', (data) => log(data))
+}

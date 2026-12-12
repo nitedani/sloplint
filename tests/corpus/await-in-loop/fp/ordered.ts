@@ -10,3 +10,7 @@ export async function chain(steps: Array<(input: string) => Promise<string>>) {
   for (const step of steps) value = await step(value)
   return value
 }
+
+export async function record(path: string, lines: string[], appendLine: (file: string, line: string) => Promise<void>) {
+  for (const line of lines) await appendLine(path, line)
+}

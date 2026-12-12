@@ -1,9 +1,11 @@
-export function report(kind: string, count: number, log: (a: string, b: boolean, c: boolean) => void) {
-// ^ hotspot-function
-  if (kind == 'a') log(kind, true, false)
-  // ^ loose-equality boolean-positional-args
-  if (count != 3) log(kind, false, true)
-  // ^ loose-equality boolean-positional-args
+export function report(kind: string, count: number, job: Promise<void>) {
+  // ^ hotspot-function
+  job.catch(() => {})
+  // ^ swallowed-error
+  if (kind == 'a') job.catch(() => {})
+  // ^ loose-equality swallowed-error
+  if (count != 3) job.catch(() => {})
+  // ^ loose-equality swallowed-error
   return count > 1 ? (count > 2 ? 'many' : 'two') : 'one'
   // ^ nested-ternary
 }

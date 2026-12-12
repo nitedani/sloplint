@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
+const TEST_PREFIXES: &[&str] = &["test-host.", "test-support.", "testing.", "fixtures.", "fake."];
 const TEST_INFIXES: &[&str] = &[".test.", ".spec.", ".bench.", ".testRun."];
 /// Directories of test code; any directory whose name starts with `e2e` too.
 const TEST_DIRS: &[&str] = &["__tests__", "__mocks__", "test", "tests"];
@@ -118,6 +119,7 @@ impl Workspace {
         } else if DECLARATION_SUFFIXES.iter().any(|s| name.ends_with(s)) {
             FileKind::Declaration
         } else if TEST_INFIXES.iter().any(|i| name.contains(i))
+            || TEST_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
             || path.as_str().split('/').rev().skip(1).any(|dir| TEST_DIRS.contains(&dir) || dir.starts_with("e2e"))
         {
             FileKind::Test
@@ -153,16 +155,29 @@ fn read_json(snapshot: &Snapshot, path: &str, errors: &mut Vec<(RepoPath, String
 }
 
 impl Package {
-    /// Published, at version 1.0 or later.
+    /// Published at version 0.1.0 or later.
     pub fn released(&self) -> bool {
-        let major = self.manifest["version"].as_str().and_then(|v| v.split('.').next()?.parse::<u32>().ok());
-        self.manifest["private"].as_bool() != Some(true) && major.is_some_and(|m| m >= 1)
+        self.manifest["private"].as_bool() != Some(true)
+            && self.manifest["version"].as_str().and_then(release_version).is_some_and(|v| v >= (0, 1, 0, true))
     }
 
     /// The version range this package's manifest asks for `name`, if it lists it.
     pub fn dependency(&self, name: &str) -> Option<&str> {
         DEPENDENCY_FIELDS.iter().find_map(|field| self.manifest[*field][name].as_str())
     }
+}
+
+fn release_version(version: &str) -> Option<(u32, u32, u32, bool)> {
+    let version = version.split('+').next()?;
+    let (version, stable) = version.split_once('-').map_or((version, true), |(version, _)| (version, false));
+    let mut parts = version.split('.');
+    let (major, minor, patch) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    parts.next().is_none().then_some((major, minor, patch, stable))
+}
+
+pub fn cli_path(path: &RepoPath) -> bool {
+    let stem = path.file_name().split('.').next();
+    matches!(stem, Some("cli" | "bin")) || path.as_str().split('/').rev().skip(1).any(|dir| dir == "bin")
 }
 
 pub fn is_source(path: &RepoPath) -> bool {

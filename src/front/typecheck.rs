@@ -6,12 +6,13 @@
 //! ours, so a path a snapshot lacks but the disk has, such as a file only the worktree adds, can
 //! still join that snapshot's program through a tsconfig `include` glob or an import.
 
+pub use super::extract::exposed_types;
 use super::local::LineIndex;
 use super::{fingerprint, narrowing};
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR, RuleId, Witness};
 use crate::markdown;
-use crate::model::{FileId, FileKind, Program, RepoPath, Resolution};
+use crate::model::{ExportSource, FileId, FileKind, Program, RepoPath, Resolution};
 use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
@@ -845,6 +846,12 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
             {
                 continue;
             }
+            if std::ptr::eq(rule, &ASYNC_WITHOUT_AWAIT) && node.is_some_and(|n| async_in_context(&semantic, n)) {
+                continue;
+            }
+            if std::ptr::eq(rule, &DEPRECATED_USE) && node.is_some_and(|n| own_reexport(program, &path, &semantic, n)) {
+                continue;
+            }
             let (anchor, content) = match node {
                 Some(node) => (fingerprint::anchor(&semantic, node), fingerprint::content(&semantic, node)),
                 None => (MODULE_ANCHOR.to_string(), 0),
@@ -866,6 +873,66 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
         }
     }
     Ok(findings)
+}
+
+fn async_in_context(semantic: &Semantic, node: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let mut ancestors = std::iter::once(node).chain(nodes.ancestor_ids(node));
+    let context = ancestors.find(|id| {
+        matches!(
+            nodes.kind(*id),
+            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::MethodDefinition(_) | AstKind::ObjectMethodProperty(_)
+        )
+    });
+    let Some(function) = context else { return false };
+    let parent = match nodes.kind(function) {
+        kind @ (AstKind::MethodDefinition(_) | AstKind::ObjectMethodProperty(_)) => kind,
+        _ => match ancestors.by_ref().map(|id| nodes.kind(id)).find(|kind| !matches!(kind, AstKind::ParenthesizedExpression(_))) {
+            Some(kind) => kind,
+            None => return false,
+        },
+    };
+    match parent {
+        AstKind::ObjectMethodProperty(_) | AstKind::ObjectProperty(_) => true,
+        AstKind::MethodDefinition(_) => {
+            ancestors.find_map(|id| match nodes.kind(id) {
+                AstKind::Class(class) => Some(!class.implements.is_empty()),
+                _ => None,
+            }) == Some(true)
+        }
+        AstKind::CallExpression(call) => {
+            let span = nodes.kind(function).span();
+            call.arguments.iter().any(|arg| arg.as_expression().is_some_and(|e| e.get_inner_expression().span() == span))
+        }
+        AstKind::NewExpression(call) => {
+            let span = nodes.kind(function).span();
+            call.arguments.iter().any(|arg| arg.as_expression().is_some_and(|e| e.get_inner_expression().span() == span))
+        }
+        _ => false,
+    }
+}
+
+fn own_reexport(program: &Program, path: &RepoPath, semantic: &Semantic, node: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let Some(specifier) = std::iter::once(node).chain(nodes.ancestor_ids(node)).find_map(|id| match nodes.kind(id) {
+        AstKind::ExportSpecifier(s) => Some(s),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(file) = program.file(path) else { return false };
+    let span = specifier.exported.span();
+    let Some(export) = program.files[file].exports.iter().find(|e| e.span.start == span.start && e.span.end == span.end) else {
+        return false;
+    };
+    match export.source {
+        ExportSource::Local { .. } => true,
+        ExportSource::Reexport { import, .. } | ExportSource::Namespace { import } => {
+            let Resolution::File(target) = &program.resolutions[file][import] else { return false };
+            let package = |p| program.workspace.package_of(p).map(|p| &p.dir);
+            package(path) == package(target)
+        }
+    }
 }
 
 /// The files that read a type the checker could not find, in themselves or through their imports.

@@ -7,7 +7,6 @@ function move(x: number, y: number) {
 }
 
 export function report(width: number, height: number, x: number, y: number) {
-// ^ too-many-positional
   return [area(width, height), area(height, height), move(y, x)]
 }
 

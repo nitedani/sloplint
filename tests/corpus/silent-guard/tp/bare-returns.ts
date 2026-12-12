@@ -7,7 +7,6 @@ export function sizes(items: Array<string | null>) {
   const out: number[] = []
   for (const item of items) {
     if (item === null) continue
-    // ^ silent-guard
     out.push(item.length)
   }
   return out

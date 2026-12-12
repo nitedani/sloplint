@@ -1,9 +1,13 @@
-use super::Cx;
+use super::{Cx, LineIndex};
+use crate::config::{Filters, Policy};
 use crate::finding::Finding;
+use crate::front::{FilePolicy, Resolver};
+use crate::model::{FileKind, Program};
 use crate::rules::{Category, Lane, Priority, Rule, Run, lexicon};
+use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression, ObjectPropertyKind};
-use oxc_semantic::NodeId;
+use oxc_semantic::{NodeId, SemanticBuilder};
 use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
@@ -17,14 +21,43 @@ pub static RULE: Rule = Rule {
     shadows: &[],
     suppressible: true,
     max: None,
-    run: Run::Local(check),
+    run: Run::Program(run),
     rewitness: None,
 };
 
-fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    if cx.is_test() {
-        return;
+fn run(program: &Program, out: &mut Vec<Finding>) {
+    let filters = Filters { strict: false, only: &[], ignore: &[], allow: None };
+    let Ok(policy) = Policy::load(&program.snapshot, &filters) else { return };
+    let mut resolver = None;
+    for facts in &program.files {
+        if matches!(facts.kind, FileKind::Test | FileKind::Generated)
+            || !facts.functions.iter().flat_map(|f| &f.calls).any(|c| lexicon::LISTENS.contains(&c.name.as_str()))
+        {
+            continue;
+        }
+        let Some(text) = program.snapshot.text(&facts.path) else { continue };
+        let package = program.workspace.package_of(&facts.path);
+        let bin = crate::workspace::cli_path(&facts.path)
+            || package.is_some_and(|p| {
+                let bin = &p.manifest["bin"];
+                bin.as_str().into_iter().chain(bin.as_object().into_iter().flat_map(|m| m.values().filter_map(|v| v.as_str()))).any(
+                    |target| {
+                        resolver.get_or_insert_with(|| Resolver::new(&program.snapshot, &program.workspace)).source_of(p, target).as_ref()
+                            == Some(&facts.path)
+                    },
+                )
+            });
+        let allocator = Allocator::default();
+        let parsed = super::super::parse(&allocator, &facts.path, text);
+        let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+        let lines = LineIndex::new(text);
+        let policy = FilePolicy { policy: &policy, kind: facts.kind, jsx: crate::model::JsxRuntime::Unknown, released: false };
+        let cx = Cx::new(&semantic, &facts.path, &lines, facts.kind, &policy);
+        check(&cx, bin || parsed.program.hashbang.is_some(), out);
     }
+}
+
+fn check(cx: &Cx, bin: bool, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(callee) = &call.callee else { continue };
@@ -33,7 +66,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         let inline = matches!(call.arguments.get(1), Some(Argument::ArrowFunctionExpression(_) | Argument::FunctionExpression(_)));
         let Some(function) = cx.enclosing_function(node.id()) else { continue };
-        if !inline || bounded(call.arguments.get(2)) || returns_disposer(cx, function) || is_local(cx, &callee.object, function) {
+        if !inline || bounded(call.arguments.get(2)) || is_local(cx, &callee.object, function, bin) || returns_disposer(cx, function) {
             continue;
         }
         out.push(cx.finding(&RULE, node.id(), "this listener can never be removed".to_string()));
@@ -76,14 +109,33 @@ fn returns_disposer(cx: &Cx, function: NodeId) -> bool {
 
 /// A target created in the same function lives and dies with it, and so does one an emitter
 /// hands to a callback, such as a request's `req` and `res`.
-fn is_local(cx: &Cx, target: &Expression, function: NodeId) -> bool {
-    let Expression::Identifier(id) = target.get_inner_expression() else { return false };
+fn is_local(cx: &Cx, target: &Expression, function: NodeId, bin: bool) -> bool {
+    let id = match target.get_inner_expression() {
+        Expression::StaticMemberExpression(m) => return is_local(cx, &m.object, function, bin),
+        Expression::ComputedMemberExpression(m) => return is_local(cx, &m.object, function, bin),
+        Expression::ChainExpression(c) => match &c.expression {
+            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => return is_local(cx, &m.object, function, bin),
+            oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => return is_local(cx, &m.object, function, bin),
+            _ => return false,
+        },
+        Expression::Identifier(id) => id,
+        _ => return false,
+    };
     let scoping = cx.semantic.scoping();
-    let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+    let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else {
+        return id.name == "process" && bin;
+    };
     let declaration = scoping.symbol_declaration(symbol);
     match cx.semantic.nodes().kind(declaration) {
         AstKind::VariableDeclarator(_) => cx.enclosing_function(declaration) == Some(function),
-        AstKind::FormalParameter(_) => cx.enclosing_function(declaration) == Some(function) && cx.is_callback(function),
+        AstKind::FormalParameter(_) => {
+            cx.enclosing_function(declaration) == Some(function)
+                && (cx.is_callback(function) || matches!(id.name.as_str(), "req" | "res" | "socket" | "stream" | "child" | "page" | "proc"))
+        }
+        AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_) => {
+            matches!(cx.parent(declaration).1, AstKind::ImportDeclaration(d) if matches!(d.source.value.as_str(), Some("node:process" | "process")))
+                && bin
+        }
         _ => false,
     }
 }

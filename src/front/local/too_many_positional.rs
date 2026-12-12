@@ -5,7 +5,7 @@ use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "too-many-positional",
-    summary: "A function with more than three positional parameters",
+    summary: "A function with more than four positional parameters, or three or more optional ones",
     help: "take an options object for everything past the essential inputs",
     profile: None,
     priority: Priority::P3,
@@ -18,17 +18,27 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-const MAX: usize = 3;
+const MAX: usize = 4;
+const MIN_OPTIONAL: usize = 3;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let overloaded = cx.overloaded_names();
     for node in cx.nodes() {
         let Some(params) = own_params(&node.kind()) else { continue };
         // Constructor parameter properties are injected fields, not call-site arguments.
-        let positional =
-            params.items.iter().filter(|p| p.accessibility.is_none() && !p.readonly).count() + usize::from(params.rest.is_some());
-        if positional > MAX && !cx.signature_is_imposed(node.id(), &overloaded) {
-            out.push(cx.finding(&RULE, node.id(), format!("this function takes {positional} positional parameters")));
+        let positional = params.items.iter().filter(|p| p.accessibility.is_none() && !p.readonly);
+        let total = positional.clone().count() + usize::from(params.rest.is_some());
+        let optional = positional.filter(|p| p.optional || p.initializer.is_some()).count();
+        if cx.signature_is_imposed(node.id(), &overloaded) {
+            continue;
         }
+        let message = if total > MAX {
+            format!("this function takes {total} positional parameters")
+        } else if optional >= MIN_OPTIONAL {
+            format!("this function takes {optional} optional positional parameters")
+        } else {
+            continue;
+        };
+        out.push(cx.finding(&RULE, node.id(), message));
     }
 }
