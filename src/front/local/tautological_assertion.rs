@@ -8,7 +8,7 @@ use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
     id: "tautological-assertion",
-    summary: "An assertion that cannot fail or cannot pass: `expect(x).toBe(x)`, or a literal against a literal",
+    summary: "An assertion that cannot fail: `expect(x).toBe(x)`, or a literal against an equal literal",
     help: "assert the value the code under test produces",
     profile: None,
     priority: Priority::P1,
@@ -27,23 +27,53 @@ const ASSERT_EQUALITY: &[&str] = &["equal", "strictEqual", "deepEqual", "deepStr
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
         let AstKind::CallExpression(call) = node.kind() else { continue };
-        let (subject, expected) = match assertion(call) {
-            Some(a) if EQUALITY.contains(&a.matcher) => (a.subject, a.arguments.first().and_then(Argument::as_expression)),
-            Some(a) if a.arguments.is_empty() => (a.subject.filter(|s| is_literal(s)), a.subject),
+        let passes = match assertion(call) {
+            Some(a) if EQUALITY.contains(&a.matcher) => {
+                always_passes(cx, a.subject, a.arguments.first().and_then(Argument::as_expression), a.negated)
+            }
+            Some(a) if a.arguments.is_empty() => a.subject.and_then(|s| passes_alone(a.matcher, s)) == Some(!a.negated),
             Some(_) => continue,
             None => {
                 let chain = super::callee_chain(&call.callee);
-                if chain.first() != Some(&"assert") || !chain.last().is_some_and(|m| ASSERT_EQUALITY.contains(m)) {
+                let Some(matcher) = chain.last().filter(|m| ASSERT_EQUALITY.contains(m)) else { continue };
+                if chain.first() != Some(&"assert") {
                     continue;
                 }
-                (call.arguments.first().and_then(Argument::as_expression), call.arguments.get(1).and_then(Argument::as_expression))
+                let argument = |i: usize| call.arguments.get(i).and_then(Argument::as_expression);
+                always_passes(cx, argument(0), argument(1), matcher.starts_with("not"))
             }
         };
-        let (Some(subject), Some(expected)) = (subject, expected) else { continue };
-        let same = is_literal(subject) && is_literal(expected) || same_expression(cx, subject, expected);
-        if same {
+        if passes {
             out.push(cx.finding(&RULE, node.id(), "this assertion compares a value with itself or a constant".to_string()));
         }
+    }
+}
+
+/// Two different constants always fail, as a deliberate `expect('reached').toBe(false)` does.
+fn always_passes(cx: &Cx, subject: Option<&Expression>, expected: Option<&Expression>, negated: bool) -> bool {
+    let (Some(subject), Some(expected)) = (subject, expected) else { return false };
+    let same = same_expression(cx, subject, expected);
+    if is_literal(subject) && is_literal(expected) { same != negated } else { same && !negated }
+}
+
+/// Whether `expect(literal).matcher()` passes, for the matchers that read nothing but the subject.
+fn passes_alone(matcher: &str, literal: &Expression) -> Option<bool> {
+    let literal = literal.get_inner_expression();
+    let truthy = match literal {
+        Expression::BooleanLiteral(b) => b.value,
+        Expression::NumericLiteral(n) => n.value != 0.0 && !n.value.is_nan(),
+        Expression::StringLiteral(s) => s.value.as_str() != Some(""),
+        Expression::NullLiteral(_) => false,
+        e if e.is_undefined() => false,
+        _ => return None,
+    };
+    match matcher {
+        "toBeTruthy" => Some(truthy),
+        "toBeFalsy" => Some(!truthy),
+        "toBeNull" => Some(literal.is_null()),
+        "toBeUndefined" => Some(literal.is_undefined()),
+        "toBeDefined" => Some(!literal.is_undefined()),
+        _ => None,
     }
 }
 
