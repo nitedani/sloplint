@@ -10,7 +10,7 @@ keywords = ["linter", "static-analysis", "anti-slop", "typescript", "oxc"]
 categories = ["development-tools", "command-line-utilities"]
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "wrap_help"] }
 globset = "0.4"
 ignore = "0.4"
 oxc_allocator = "=0.162.0"
@@ -24,9 +24,11 @@ oxc_syntax = "=0.162.0"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+terminal_size = "0.4"
 toml = "0.8"
 tsrs_core = "=7.1.0-rc.3"
 tsrs_lint = "=7.1.0-rc.3"
+unicode-width = "0.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 yaml-rust2 = "0.13"
 

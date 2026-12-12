@@ -82,8 +82,16 @@ fn json_schema_4_carries_lanes_targets_history_health_and_the_plan() {
     assert_eq!(report["summary"]["by_rule"]["finally-overrides-error"], 1);
     assert_eq!(report["history"], serde_json::json!({ "commits": 0, "state": "not_git", "blobs_read": 0, "blobs_skipped": 0 }));
     for f in report["findings"].as_array().unwrap() {
-        assert!(f["lane"].is_string() && f.get("target").is_some() && f["links"] == serde_json::json!([]), "{f}");
+        assert!(f["lane"].is_string() && f.get("target").is_some() && f["links"].is_array(), "{f}");
     }
+    let cc = report["findings"].as_array().unwrap().iter().find(|f| f["rule"] == "cognitive-complexity").unwrap();
+    assert!(
+        cc["links"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({ "relation": "on", "root": { "path": "src/big.ts", "name": "route" } })),
+        "{cc}"
+    );
     assert!(text(td.path(), &[]).contains("\nhealth: 53 (47% of production lines are inside a refactor target)\n"));
 
     let sarif: serde_json::Value = serde_json::from_slice(&slopzero(td.path(), &["--format", "sarif"]).stdout).unwrap();

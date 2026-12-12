@@ -8,6 +8,7 @@ use crate::finding::{RuleId, Status};
 use crate::front::PARSE_ERROR;
 use crate::history;
 use crate::model::{FileKind, Program, RepoPath};
+use crate::output::terminal::Terminal;
 use crate::output::{self, FileCounts, Format, Report, Sort};
 use crate::plan;
 use crate::program;
@@ -17,96 +18,100 @@ use crate::targets::{self, Extents};
 use crate::update;
 use crate::view::{self, LaneFilter};
 use clap::Parser;
+use clap::builder::styling::{AnsiColor, Styles};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const RECIPES: &str = concat!(
-    "  slopzero                          everything the default set finds, shape first\n",
-    "  slopzero --lane shape --summary   an architecture review in one screen\n",
-    "  slopzero --diff origin/main       what this change adds (the PR gate)\n",
-    "  slopzero --diff <start> --lane shape --top 1\n",
-    "                                    an agent loop's next step; <start> is the commit the loop began at,\n",
-    "                                    so a finding masked or split in any step still fails",
+    "  slopzero                          Review moves and findings\n",
+    "  slopzero --lane shape --summary   See refactor targets\n",
+    "  slopzero --diff origin/main       Check a pull request\n",
+    "  slopzero --format html > report.html\n",
+    "  slopzero --explain module-cycle",
 );
 
 #[derive(Parser)]
 #[command(
     name = "slopzero",
     version,
-    about = "TypeScript anti-slop linter that gates what a change adds",
-    after_help = format!("Recipes:\n{RECIPES}")
+    about = "Find bugs and plan refactors across TypeScript and JavaScript files.",
+    max_term_width = 100,
+    styles = Styles::styled()
+        .header(AnsiColor::Cyan.on_default().bold())
+        .usage(AnsiColor::Cyan.on_default().bold())
+        .literal(AnsiColor::Yellow.on_default().bold())
+        .placeholder(clap::builder::styling::Style::new()),
+    after_help = format!("Examples\n{RECIPES}\n\nExit codes\n  0  Below threshold\n  1  At or above threshold\n  2  Invalid input")
 )]
 struct Cli {
-    /// Directory to lint. The whole repository is analyzed; findings under this path are shown
+    /// Analyze the repository and show findings under PATH
     #[arg(default_value = ".")]
     path: PathBuf,
 
-    /// Report only what a change adds: `<base>` (its merge-base with HEAD, against the worktree),
-    /// `<base>..<head>` or `<base>...<head>`
-    #[arg(long, alias = "base")]
+    /// Show changes since the merge base with REV, or compare A..B or A...B
+    #[arg(help_heading = "Report", value_name = "REV", long, alias = "base")]
     diff: Option<String>,
 
-    #[arg(long, value_enum, default_value_t = Format::Text)]
+    /// Write a terminal report, structured data or a standalone HTML page
+    #[arg(help_heading = "Report", value_name = "FORMAT", long, value_enum, default_value_t = Format::Text)]
     format: Format,
 
-    /// Lowest priority that makes the exit code 1 [default: `fail_on` in .slopzero.toml, else p1]
-    #[arg(long, value_enum)]
+    /// Exit 1 at this priority or higher (default from .slopzero.toml, otherwise p1)
+    #[arg(help_heading = "Rules and thresholds", value_name = "LEVEL", long, value_enum)]
     fail_on: Option<FailOn>,
 
-    /// Shorthand for `--fail-on p4`, with one-line comments only
-    #[arg(long)]
+    /// Fail at p4 and allow only single-line comments
+    #[arg(help_heading = "Rules and thresholds", long)]
     strict: bool,
 
     /// Comma-separated rule ids to skip
-    #[arg(long, value_delimiter = ',')]
+    #[arg(help_heading = "Rules and thresholds", value_name = "RULES", long, value_delimiter = ',')]
     ignore: Vec<String>,
 
     /// Comma-separated rule ids to run alone
-    #[arg(long, value_delimiter = ',')]
+    #[arg(help_heading = "Rules and thresholds", value_name = "RULES", long, value_delimiter = ',')]
     only: Vec<String>,
 
     /// Allowlist of finding keys to mute [default: .slopzero.allow at the root]
-    #[arg(long)]
+    #[arg(help_heading = "Rules and thresholds", value_name = "PATH", long)]
     allow: Option<PathBuf>,
 
     /// Write the key of every current finding to this allowlist and exit
-    #[arg(long, conflicts_with = "diff")]
+    #[arg(help_heading = "Rules and thresholds", value_name = "PATH", long, conflicts_with = "diff")]
     update_allow: Option<PathBuf>,
 
-    /// Order of the findings: by priority, then rule; or by file
-    #[arg(long, value_enum, default_value_t = Sort::Priority)]
+    /// Order findings by priority and rule or by file
+    #[arg(help_heading = "Report", value_name = "ORDER", long, value_enum, default_value_t = Sort::Priority)]
     sort: Sort,
 
-    /// Print only the first N refactor targets and findings in text output, 60% of them refactor
-    /// targets; the exit code, counts, JSON and SARIF keep all
-    #[arg(long)]
+    /// Limit text to N items, reserving 60% for targets. Counts and exit status stay unchanged
+    #[arg(help_heading = "Report", value_name = "N", long)]
     top: Option<usize>,
 
-    /// Show one lane's findings, in every format; the exit code and counts keep both
-    #[arg(long, value_enum, default_value_t = LaneFilter::All)]
+    /// Filter findings by lane. Both lanes count toward the exit status
+    #[arg(help_heading = "Report", value_name = "LANE", long, value_enum, default_value_t = LaneFilter::All)]
     lane: LaneFilter,
 
-    /// Print only the overview in text output: a line per refactor target and Plan line, every
-    /// rule's count, history and health
-    #[arg(long)]
+    /// Summarize the plan, targets, rule counts, history and health in text output
+    #[arg(help_heading = "Report", long)]
     summary: bool,
 
     /// Print every rule and exit
-    #[arg(long)]
+    #[arg(help_heading = "Reference and setup", long)]
     list_rules: bool,
 
-    /// Print what a rule checks, its settings and how to suppress or configure it, and exit
-    #[arg(long, value_name = "RULE")]
+    /// Show a rule, its fix, settings and suppression syntax
+    #[arg(help_heading = "Reference and setup", long, value_name = "RULE")]
     explain: Option<String>,
 
-    /// Write a commented .slopzero.toml at the repository root, print how to run slopzero, and exit
-    #[arg(long)]
+    /// Write a starter .slopzero.toml at the repository root
+    #[arg(help_heading = "Reference and setup", long)]
     init: bool,
 
     /// Update slopzero to the latest GitHub release and exit
-    #[arg(long)]
+    #[arg(help_heading = "Reference and setup", long)]
     update: bool,
 
     /// Print nothing while updating; the background check passes it
@@ -117,7 +122,12 @@ struct Cli {
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
     if cli.list_rules {
+        let terminal = Terminal::stdout();
         for rule in RULES {
+            if let Some(screen) = &terminal {
+                print!("{}", screen.rule_line(rule));
+                continue;
+            }
             println!(
                 "{:<32} {:<3} {:<5} {:<13} {}",
                 rule.id,
@@ -261,7 +271,11 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         blobs_read,
         blobs_skipped,
     };
-    print!("{}", output::render(cli.format, &report));
+    let output = match cli.format {
+        Format::Text if let Some(terminal) = Terminal::stdout() => terminal.report(&report),
+        format => output::render(format, &report),
+    };
+    print!("{output}");
 
     let fail_on = match (cli.fail_on, policy.strict) {
         (Some(FailOn::None), _) => FailOn::None,
@@ -283,6 +297,27 @@ fn head_commit(location: &snapshot::Location, head: &Snapshot) -> Option<String>
 
 /// The rule's card: what it checks, its settings, and the lines that suppress or configure it.
 fn explain(rule: &Rule) -> String {
+    let id = rule.id;
+    let mut directives = Vec::new();
+    if rule.suppressible {
+        if !matches!(rule.run, Run::Markdown(_)) {
+            directives.push(format!("// slopzero-ignore {id}: <reason>"));
+        }
+        if matches!(rule.run, Run::Markdown(_) | Run::LocalAndMarkdown(..)) {
+            directives.push(format!("<!-- slopzero-ignore {id}: <reason> -->"));
+        }
+    }
+    let choices = match std::ptr::eq(rule, &PARSE_ERROR) {
+        true => "or \"p1\" … \"p4\"; it cannot be turned off",
+        false => "or \"off\", \"on\", \"p1\" … \"p4\"",
+    };
+    let setting = match rule.max {
+        Some(max) => format!("\"{id}\" = {{ priority = \"p3\", max = {max} }}"),
+        None => format!("\"{id}\" = \"p3\""),
+    };
+    if let Some(terminal) = Terminal::stdout() {
+        return terminal.rule(rule, &directives, &setting, choices);
+    }
     let mut out = format!("{}\n\n{}\n\n", rule.id, rule.summary);
     let mut field = |name: &str, value: &str| out.push_str(&format!("  {name:<9} {value}\n"));
     field("priority", &format!("{} ({})", rule.priority.as_str(), rule.priority.label()));
@@ -292,27 +327,15 @@ fn explain(rule: &Rule) -> String {
         field("limit", &format!("max = {max}"));
     }
     field("help", rule.help);
-    let id = rule.id;
     if rule.suppressible {
         out.push_str("\nSuppress one finding, with a reason of two or more words:\n");
-        if !matches!(rule.run, Run::Markdown(_)) {
-            out.push_str(&format!("  // slopzero-ignore {id}: <reason>\n"));
-        }
-        if matches!(rule.run, Run::Markdown(_) | Run::LocalAndMarkdown(..)) {
-            out.push_str(&format!("  <!-- slopzero-ignore {id}: <reason> -->\n"));
+        for directive in directives {
+            out.push_str(&format!("  {directive}\n"));
         }
     } else {
         out.push_str("\nNo directive can suppress it.\n");
     }
-    out.push_str(&format!("\nChange it in {}:\n  [rules]\n", config::CONFIG_FILE));
-    let choices = match std::ptr::eq(rule, &PARSE_ERROR) {
-        true => "or \"p1\" … \"p4\"; it cannot be turned off",
-        false => "or \"off\", \"on\", \"p1\" … \"p4\"",
-    };
-    match rule.max {
-        Some(max) => out.push_str(&format!("  \"{id}\" = {{ priority = \"p3\", max = {max} }}   # {choices}\n")),
-        None => out.push_str(&format!("  \"{id}\" = \"p3\"   # {choices}\n")),
-    }
+    out.push_str(&format!("\nChange it in {}:\n  [rules]\n  {setting}   # {choices}\n", config::CONFIG_FILE));
     out
 }
 

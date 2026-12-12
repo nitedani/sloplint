@@ -1,6 +1,9 @@
 //! Renders a run for a person (`text`, or `html` as one self-contained page), an agent loop
 //! (`json`) or code scanning (`sarif`).
 
+#[path = "output/terminal.rs"]
+pub mod terminal;
+
 use crate::closure::{Closure, Mass, Verdict};
 use crate::config::Policy;
 use crate::diff::Reported;
@@ -161,8 +164,16 @@ fn blockers(out: &mut String, report: &Report) {
     let _ = writeln!(out, "P1 blockers: {total} ({}); slopzero --only {}\n", counts.join(", "), ids.join(","));
 }
 
-/// Shape first, as refactor targets, then the local findings outside them.
-fn by_lane(out: &mut String, report: &Report) {
+/// The same page of results in a terminal and a redirected text report.
+struct Listing {
+    listed: Vec<usize>,
+    targets: usize,
+    page: view::Page,
+    shape_shown: usize,
+    local_shown: usize,
+}
+
+fn listing(report: &Report) -> Listing {
     let listed = local_listed(report);
     let targets = if report.lane.admits(Lane::Shape) { report.targets.list.len() } else { 0 };
     let page = view::page(report.reported, listed.iter().copied(), report.rule_cap);
@@ -170,6 +181,12 @@ fn by_lane(out: &mut String, report: &Report) {
         Some(n) => view::split_top(n, targets, page.shown.len()),
         None => (targets, page.shown.len()),
     };
+    Listing { listed, targets, page, shape_shown, local_shown }
+}
+
+/// Shape first, as refactor targets, then the local findings outside them.
+fn by_lane(out: &mut String, report: &Report) {
+    let Listing { listed, targets, page, shape_shown, local_shown } = listing(report);
     if shape_shown > 0 {
         shape_header(out, report);
         for (t, target) in report.targets.list[..shape_shown].iter().enumerate() {
@@ -366,6 +383,32 @@ fn payoff_text(p: &Payoff) -> String {
     }
 }
 
+/// A short reading of a line or move, with the same measures as the plain log.
+fn payoff_summary(p: &Payoff) -> String {
+    let mut parts = Vec::new();
+    let cleared: u32 = p.cleared.iter().sum();
+    if cleared > 0 {
+        parts.push(format!("{} cleared ({})", count(cleared, "finding"), nonzero(p.cleared.map(|n| n as usize))));
+    }
+    if p.cyclic_files != 0 {
+        let direction = if p.cyclic_files < 0 { "out of" } else { "into" };
+        parts.push(format!("{} {direction} a cycle", count(p.cyclic_files.unsigned_abs(), "file")));
+    }
+    if p.states_cut > 0 {
+        parts.push(format!("{} removed", count(p.states_cut, "impossible state")));
+    }
+    if p.carried > 0 {
+        parts.push(format!("{} carried", count(p.carried, "finding")));
+    }
+    if parts.is_empty() { "No finding cleared".to_owned() } else { parts.join(", ") }
+}
+
+fn count(n: impl Into<u64>, noun: &str) -> String {
+    let n = n.into();
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{n} {noun}{plural}")
+}
+
 /// What a move's proof shows: `cycle 2 → 0 files`, `states 256 → 96`.
 fn proof_text(proof: &Proof) -> String {
     match proof {
@@ -435,10 +478,15 @@ fn target_move(out: &mut String, report: &Report, t: usize) {
             let _ = writeln!(out, "      carries {} finding(s) with the code", scored.carries.len());
         }
     } else if let Some(Some(blunder)) = plan.blocked.get(t) {
-        let line = plan.lines.iter().position(|l| l.moves.iter().any(|&m| targets_of(report, &plan.moves[m].mv).contains(&t)));
-        let see = line.map_or(String::new(), |n| format!("; see Plan line {}", n + 1));
-        let _ = writeln!(out, "   move: none yet: {}{see}", blunder.reason());
+        let _ = writeln!(out, "   move: none yet: {}", blocked_reason(report, t, blunder));
     }
+}
+
+fn blocked_reason(report: &Report, target: usize, blunder: &Blunder) -> String {
+    let plan = report.plan;
+    let line = plan.lines.iter().position(|l| l.moves.iter().any(|&m| targets_of(report, &plan.moves[m].mv).contains(&target)));
+    let see = line.map_or(String::new(), |n| format!("; see Plan line {}", n + 1));
+    format!("{}{see}", blunder.reason())
 }
 
 /// The rules of the given findings, each once, in order.
@@ -605,18 +653,18 @@ fn footer(out: &mut String, report: &Report) {
         }
         None => out.push('\n'),
     }
+    measures(report, |label, detail| {
+        let _ = writeln!(out, "{label}: {detail}");
+    });
+}
+
+fn measures(report: &Report, mut line: impl FnMut(&str, String)) {
     if let Some(base) = report.base {
-        let _ = writeln!(
-            out,
-            "diff: {} against {}; {} inherited finding(s) not shown",
-            rev_name(base),
-            rev_name(report.head),
-            report.inherited
-        );
+        line("diff", format!("{} against {}; {} inherited finding(s) not shown", rev_name(base), rev_name(report.head), report.inherited));
     }
     if let Some([cured, rewrite, masked, relocated]) = report.closed() {
         let rewrite = if rewrite > 0 { format!(" ({rewrite} by rewrite)") } else { String::new() };
-        let _ = writeln!(out, "closed: {cured} cured{rewrite}, {masked} masked, {relocated} relocated");
+        line("closed", format!("{cured} cured{rewrite}, {masked} masked, {relocated} relocated"));
     }
     if let Some(mass) = report.mass {
         let rows: Vec<String> = mass_rows(mass)
@@ -626,7 +674,7 @@ fn footer(out: &mut String, report: &Report) {
                 delta => format!("{name} {base} → {head} ({delta:+})"),
             })
             .collect();
-        let _ = writeln!(out, "mass: {}", rows.join(" · "));
+        line("mass", rows.join(" · "));
     }
     let coverage = &report.coverage;
     if coverage.functions > 0 || coverage.types > 0 {
@@ -634,48 +682,111 @@ fn footer(out: &mut String, report: &Report) {
             0 => String::new(),
             calls => format!("; {}% of calls resolved", 100 * u64::from(coverage.resolved_calls) / u64::from(calls)),
         };
-        let _ = writeln!(
-            out,
-            "coverage: {} of {} functions and {} of {} types are closed (every use visible){resolved}",
-            coverage.closed_functions, coverage.functions, coverage.closed_types, coverage.types
+        line(
+            "coverage",
+            format!(
+                "{} of {} functions and {} of {} types are closed (every use visible){resolved}",
+                coverage.closed_functions, coverage.functions, coverage.closed_types, coverage.types
+            ),
         );
     }
     let history = &report.head.history;
-    let _ = match history.state {
-        HistoryState::NotGit => writeln!(out, "history: none (not a git repository); history rules did not run"),
-        HistoryState::Shallow => {
-            writeln!(out, "history: {} commits read (shallow clone — run `git fetch --unshallow` for full history)", history.commits.len())
-        }
-        HistoryState::Complete => writeln!(out, "history: {} commits read", history.commits.len()),
-    };
-    let _ = match report.targets.health {
-        Some(health) => writeln!(out, "health: {health} ({}% of production lines are inside a refactor target)", 100 - health),
-        None => writeln!(out, "health: none (no production source lines)"),
-    };
+    line(
+        "history",
+        match history.state {
+            HistoryState::NotGit => "none (not a git repository); history rules did not run".into(),
+            HistoryState::Shallow => {
+                format!("{} commits read (shallow clone — run `git fetch --unshallow` for full history)", history.commits.len())
+            }
+            HistoryState::Complete => format!("{} commits read", history.commits.len()),
+        },
+    );
+    line(
+        "health",
+        match report.targets.health {
+            Some(health) => format!("{health} ({}% of production lines are inside a refactor target)", 100 - health),
+            None => "none (no production source lines)".into(),
+        },
+    );
     if report.policy_changed {
-        out.push_str("note: this change edits .slopzero.toml or .slopzero.allow; the base's copy applies until it merges\n");
+        line("note", "this change edits .slopzero.toml or .slopzero.allow; the base's copy applies until it merges".into());
     }
 }
 
-/// The report as one page that loads nothing from elsewhere: summary cards, meters, the Plan, the
-/// clusters, the refactor targets and a filterable table of the local findings.
+/// A self-contained report, including the styles and the local finding filters.
 fn html(report: &Report) -> String {
     let mut out = String::from("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>slopzero report</title>\n");
-    let _ = writeln!(out, "<style>{HTML_STYLE}</style>\n</head>\n<body>\n<header>\n<h1>slopzero</h1>");
-    let head = report.head.rev.as_deref().or(report.commit.as_deref()).unwrap_or("worktree");
-    let base = report.base.map_or(String::new(), |b| format!(" against {}", esc(rev_name(b))));
-    let _ = writeln!(out, "<p class=\"meta\">{}{base} · slopzero {}</p>\n</header>\n<main>", esc(head), env!("CARGO_PKG_VERSION"));
-    html_summary(&mut out, report);
+    let _ = writeln!(out, "<style>{HTML_STYLE}</style>\n</head>\n<body>\n<aside><header>");
+    let head = rev_name(report.head);
+    let base = report.base.map_or(String::new(), |b| format!(" against {}", revision(rev_name(b))));
+    let local = local_listed(report);
+    let _ = writeln!(
+        out,
+        r#"<h1><svg aria-hidden="true" viewBox="-54 -54 108 108"><g transform="rotate(37)">
+<path d="M-13 -47.24A49 49 0 0 0-13 47.24V24.37A27.6 27.6 0 0 1-13-24.37Z
+M13 -47.24A49 49 0 0 1 13 47.24V24.37A27.6 27.6 0 0 0 13-24.37ZM-6.5-57H6.5V57H-6.5Z"/>
+</g></svg>slopzero</h1><span>v{}</span></header>"#,
+        env!("CARGO_PKG_VERSION")
+    );
+    html_summary(&mut out, report, local.len());
+    let commit = report
+        .commit
+        .as_deref()
+        .filter(|&sha| report.base.and_then(|b| b.rev.as_deref()) != Some(sha))
+        .map_or(String::new(), |sha| format!(" at {}", revision(sha)));
+    let mut blockers_text = String::new();
+    blockers(&mut blockers_text, report);
+    if !blockers_text.is_empty() {
+        let _ = writeln!(out, "<details class=\"blockers\"><summary>P1 blockers</summary>{}</details>", esc(blockers_text.trim_end()));
+    }
+    let _ = writeln!(out, "<code class=\"revision\">{}{base}{commit}</code></aside>\n<main>", revision(head));
+    if report.reported.is_empty() && report.base.is_none() {
+        out.push_str("<h2>No findings</h2>\n");
+    } else if report.listed().next().is_none() && report.closures.is_none() && report.plan.lines.is_empty() {
+        out.push_str("<h2>No findings in this lane</h2>\n");
+    }
     html_plan(&mut out, report);
     if report.lane.admits(Lane::Shape) {
         html_clusters(&mut out, report);
         html_targets(&mut out, report);
     }
-    html_local(&mut out, report);
+    if let Some([cured, rewrite, masked, relocated]) = report.closed() {
+        let _ = writeln!(
+            out,
+            r#"<section id="audit"><h2>Closure audit</h2>
+<p class="audit"><span>{cured} cured</span><span>{masked} masked</span><span>{relocated} relocated</span></p>
+<p>{rewrite} cured by a rewrite. {} left out of the diff.</p>"#,
+            count(report.inherited as u32, "inherited finding")
+        );
+        if let Some(mass) = report.mass {
+            out.push_str("<dl class=\"mass\">");
+            for (name, before, after) in mass_rows(mass) {
+                let _ = write!(out, "<div><dt>{name}</dt><dd>{before} → {after}</dd></div>");
+            }
+            out.push_str("</dl>");
+        }
+        for closure in report.closures.into_iter().flatten() {
+            let key = closure.key.as_str();
+            let subject = key.rsplit_once(':').map_or(key, |(name, _)| name);
+            let _ = writeln!(
+                out,
+                "<p class=\"closure\"><b>{}</b> <code title=\"{}\">{}</code></p>",
+                closure.verdict.as_str(),
+                esc(key),
+                esc(subject)
+            );
+        }
+        out.push_str("</section>\n");
+    }
+    html_local(&mut out, report, &local);
     let mut footer_text = String::new();
     footer(&mut footer_text, report);
-    let _ = writeln!(out, "<footer><pre>{}</pre></footer>\n</main>\n<script>{HTML_SCRIPT}</script>\n</body>\n</html>", esc(&footer_text));
+    let _ = writeln!(
+        out,
+        "<footer><details><summary>Run details</summary><pre>{}</pre></details></footer>\n</main>\n<script>{HTML_SCRIPT}</script>\n</body>\n</html>",
+        esc(&footer_text)
+    );
     out
 }
 
@@ -695,53 +806,80 @@ fn esc(text: &str) -> String {
     out
 }
 
+fn revision(value: &str) -> String {
+    if value.len() == 40 && value.bytes().all(|c| c.is_ascii_hexdigit()) {
+        format!("<span title=\"{value}\">{}</span>", &value[..10])
+    } else {
+        esc(value)
+    }
+}
+
 fn badge(priority: Priority) -> String {
     format!("<span class=\"badge {}\">{}</span>", priority.as_str().to_ascii_lowercase(), priority.as_str())
 }
 
-fn html_summary(out: &mut String, report: &Report) {
-    let [p1, p2, p3, p4] = report.by_priority();
+fn html_summary(out: &mut String, report: &Report, local_shown: usize) {
+    let total = report.reported.len();
     let [shape, local] = report.by_lane();
-    out.push_str("<section id=\"summary\">\n<h2>Summary</h2>\n<div class=\"cards\">\n");
-    let cards = [
-        ("findings", report.reported.len(), ""),
-        ("P1 critical", p1, " p1"),
-        ("P2 high", p2, " p2"),
-        ("P3 medium", p3, " p3"),
-        ("P4 low", p4, " p4"),
-        ("shape", shape, ""),
-        ("local", local, ""),
-        ("refactor targets", report.targets.list.len(), ""),
-        ("clusters", report.plan.clusters.len(), ""),
-        ("files analyzed", report.files.analyzed, ""),
-        ("suppressions", report.suppressions, ""),
-    ];
-    for (label, n, class) in cards {
-        let _ = writeln!(out, "<div class=\"card{class}\"><b>{n}</b><span>{label}</span></div>");
+    let noun = if total == 1 { "finding" } else { "findings" };
+    let _ = writeln!(
+        out,
+        r#"<section id="summary">
+<div class="overview"><h2><strong>{total}</strong> {noun}</h2>
+<p>{shape} shape, {local} local</p></div>
+<dl class="priorities">"#
+    );
+    for (p, n) in Priority::ALL.into_iter().zip(report.by_priority()) {
+        let _ = writeln!(out, "<div><dt>{} {}</dt><dd>{n}</dd></div>", badge(p), p.label());
     }
-    out.push_str("</div>\n<div class=\"meters\">\n");
+    let plan = report.plan;
+    let shape_shown = report.lane.admits(Lane::Shape);
+    out.push_str("</dl><nav aria-label=\"Report sections\">\n");
+    for (id, label, n, visible) in [
+        ("plan", "Move plan", plan.lines.len(), !plan.lines.is_empty() || !plan.stats.blunders.is_empty()),
+        ("clusters", "Clusters", plan.clusters.len(), shape_shown && !plan.clusters.is_empty()),
+        ("targets", "Refactor targets", report.targets.list.len(), shape_shown && !report.targets.list.is_empty()),
+        ("audit", "Closure audit", report.closures.map_or(0, <[_]>::len), report.closures.is_some()),
+        ("local", "Local findings", local_shown, local_shown > 0),
+    ] {
+        if visible {
+            let _ = writeln!(out, "<a href=\"#{id}\">{label}<span>{n}</span></a>");
+        }
+    }
+    let _ = writeln!(
+        out,
+        r#"</nav><details class="scope" open><summary>Analysis</summary>
+<p>Files analyzed <b>{}</b></p><p>Suppressions <b>{}</b></p>"#,
+        report.files.analyzed, report.suppressions
+    );
     let coverage = &report.coverage;
     let mut meters: Vec<(&str, u64, u64)> = Vec::new();
     if let Some(health) = report.targets.health {
-        meters.push(("health: production lines outside a refactor target", health.into(), 100));
+        meters.push(("Health", health.into(), 100));
     }
-    meters.push(("closed functions (every use visible)", coverage.closed_functions.into(), coverage.functions.into()));
-    meters.push(("closed types", coverage.closed_types.into(), coverage.types.into()));
-    meters.push(("calls resolved", coverage.resolved_calls.into(), coverage.calls.into()));
+    meters.push(("Closed functions", coverage.closed_functions.into(), coverage.functions.into()));
+    meters.push(("Closed types", coverage.closed_types.into(), coverage.types.into()));
+    meters.push(("Calls resolved", coverage.resolved_calls.into(), coverage.calls.into()));
     for (label, part, whole) in meters.into_iter().filter(|(_, _, whole)| *whole > 0) {
         let percent = 100 * part / whole;
-        let _ = writeln!(
-            out,
-            "<div class=\"meter\"><span>{label}</span><meter min=\"0\" max=\"{whole}\" value=\"{part}\"></meter><b>{percent}%</b></div>"
-        );
+        let _ =
+            writeln!(out, r#"<label><span>{label}</span> <meter min="0" max="{whole}" value="{part}"></meter><b>{percent}%</b></label>"#);
     }
-    out.push_str("</div>\n");
-    let mut blockers_text = String::new();
-    blockers(&mut blockers_text, report);
-    if !blockers_text.is_empty() {
-        let _ = writeln!(out, "<p class=\"blockers\">{}</p>", esc(blockers_text.trim_end()));
+    out.push_str("</details></section>\n");
+}
+
+/// A rule's backtick-delimited identifiers, escaped like the rest of the message.
+fn prose(text: &str) -> String {
+    let mut rest = text;
+    let mut html = String::new();
+    while let Some((before, code)) = rest.split_once('`')
+        && let Some((code, after)) = code.split_once('`')
+    {
+        let _ = write!(html, "{}<code>{}</code>", esc(before), esc(code));
+        rest = after;
     }
-    out.push_str("</section>\n");
+    html.push_str(&esc(rest));
+    html
 }
 
 fn html_plan(out: &mut String, report: &Report) {
@@ -749,46 +887,85 @@ fn html_plan(out: &mut String, report: &Report) {
     if plan.lines.is_empty() && plan.stats.blunders.is_empty() {
         return;
     }
-    let _ = writeln!(out, "<section id=\"plan\">\n<h2>Plan</h2>\n<p>{}</p>\n<ol class=\"lines\">", esc(&plan_headline(plan)));
+    let stats = &plan.stats;
+    let cap = if stats.capped { " (budget reached)" } else { "" };
+    let _ = writeln!(
+        out,
+        r#"<section id="plan">
+<h2>Move plan</h2><p class="search">{} searched{cap} <span>{} rejected</span></p>"#,
+        count(stats.positions, "position"),
+        count(stats.blunders.len() as u32, "move")
+    );
+    for (why, count) in rejected(plan, Blunder::would) {
+        let _ = writeln!(out, "<p class=\"blocked\">{count} {why}</p>");
+    }
     for (n, line) in plan.lines.iter().enumerate() {
         let first = &plan.moves[line.moves[0]].mv;
         let _ = writeln!(
             out,
-            "<li><p><code>{}</code>: {}</p>\n<ol type=\"a\">",
+            r#"<article><h3>Line {} <code>{}</code></h3><p class="result">{}</p><ol>"#,
+            n + 1,
             esc(move_path(report, first)),
-            esc(&payoff_text(&line.payoff))
+            esc(&payoff_summary(&line.payoff))
         );
         for &m in &line.moves {
             out.push_str("<li>");
-            html_move(out, &plan.moves[m]);
+            html_move(out, report, &plan.moves[m]);
             out.push_str("</li>\n");
         }
         out.push_str("</ol>\n");
         if let (Some(dimension), Some(next)) = (line.beats_next_on, plan.lines.get(n + 1)) {
             let (ours, theirs) = beat_values(dimension, &line.payoff, &next.payoff);
-            let _ = writeln!(out, "<p class=\"beats\">beats line {} on: {} ({ours} against {theirs})</p>", n + 2, esc(dimension));
+            let _ = writeln!(out, "<p class=\"beats\">Beats line {} on {} ({ours} against {theirs})</p>", n + 2, esc(dimension));
         }
-        out.push_str("</li>\n");
+        out.push_str("</article>\n");
     }
-    out.push_str("</ol>\n</section>\n");
+    out.push_str("</section>\n");
 }
 
 /// A move's kind, proof, steps and synthesized text.
-fn html_move(out: &mut String, scored: &Scored) {
+fn html_move(out: &mut String, report: &Report, scored: &Scored) {
     let mv = &scored.mv;
     let _ =
-        write!(out, "<div class=\"move\"><p><b>{}</b> <span class=\"proof\">{}</span></p>", mv.kind.as_str(), esc(&proof_text(&mv.proof)));
-    if !mv.steps.is_empty() {
-        out.push_str("<ul>");
-        for step in &mv.steps {
-            let _ = write!(out, "<li>{}</li>", esc(&step.text));
+        write!(out, r#"<div class="move"><p><b>{}</b><span class="proof">{}</span></p>"#, mv.kind.as_str(), esc(&proof_text(&mv.proof)));
+    if let Some((step, conditions)) = mv.steps.split_first() {
+        let _ = write!(out, "<p>{}</p>", prose(&step.text));
+        for condition in conditions {
+            let _ = write!(out, "<p class=\"condition\">{}</p>", prose(&condition.text));
         }
-        out.push_str("</ul>");
+    }
+    out.push_str("<div class=\"code\">");
+    if let Some((file, span)) = mv.steps.iter().find_map(|s| s.at) {
+        let path = &report.program.files[file].path;
+        if let Some(source) = report.head.text(path) {
+            let _ = write!(out, "<figure><figcaption><code>{}:{}</code></figcaption><pre>", esc(path.as_str()), span.line);
+            let start = span.line.saturating_sub(2) as usize;
+            let mut context: Vec<_> = source.lines().enumerate().skip(start).take(if mv.text.is_some() { 5 } else { 3 }).collect();
+            while context.last().is_some_and(|(_, line)| line.is_empty()) {
+                context.pop();
+            }
+            for (index, line) in context.into_iter().skip_while(|(_, line)| line.is_empty()) {
+                let tag = if index + 1 == span.line as usize { "mark" } else { "span" };
+                let _ = write!(out, "<{tag}><i>{}</i>{}</{tag}>", index + 1, esc(line));
+            }
+            out.push_str("</pre></figure>");
+        }
     }
     if let Some(text) = &mv.text {
-        let _ = write!(out, "<pre>{}</pre>", esc(text));
+        let _ = write!(
+            out,
+            r#"<figure><figcaption>Replacement <button type="button" class="copy" aria-live="polite">Copy</button></figcaption><pre>{}</pre></figure>"#,
+            esc(text)
+        );
     }
-    let _ = write!(out, "<p class=\"payoff\">{}</p></div>", esc(&payoff_text(&scored.payoff)));
+    let names = rules_of(report, &scored.clears);
+    out.push_str("</div></div>");
+    if names.is_empty() || scored.payoff.carried != 0 {
+        let _ = write!(out, "<p class=\"payoff\">{}</p>", esc(&payoff_summary(&scored.payoff)));
+    }
+    if !names.is_empty() {
+        let _ = write!(out, "<p class=\"cleared\">Clears <code>{}</code></p>", esc(&names.join(", ")));
+    }
 }
 
 fn html_clusters(out: &mut String, report: &Report) {
@@ -797,13 +974,19 @@ fn html_clusters(out: &mut String, report: &Report) {
         return;
     }
     let _ = writeln!(out, "<section id=\"clusters\">\n<h2>Clusters ({})</h2>", clusters.len());
-    for cluster in clusters {
+    for (index, cluster) in clusters.iter().enumerate() {
         let rules = rule_counts(cluster.findings.iter().map(|&i| &report.reported[i]));
-        let counts: Vec<String> = rules.iter().map(|(rule, n)| format!("{rule} {n}")).collect();
+        let counts: Vec<String> = rules.iter().map(|(rule, n)| format!("{rule} ×{n}")).collect();
+        let (path, name) = declaration_name(report.program, cluster.root);
+        let open = if index == 0 { " open" } else { "" };
         let _ = write!(
             out,
-            "<details class=\"cluster\"><summary>{}</summary><p>{}: {}</p><ul>",
-            esc(&cluster_headline(report, cluster)),
+            r#"<details class="cluster"{open}><summary><code>{}</code> <code>{}</code> <span>{} in {}</span></summary>
+<p><code class="proof">{}</code> <code>{}</code></p><ul>"#,
+            esc(name),
+            esc(path),
+            count(cluster.findings.len() as u32, "finding"),
+            count(cluster.files, "file"),
             cluster.relation.as_str(),
             esc(&counts.join(", "))
         );
@@ -811,12 +994,17 @@ fn html_clusters(out: &mut String, report: &Report) {
             let f = &report.reported[i].finding;
             let _ = write!(
                 out,
-                "<li><code>{}:{}</code> <code>{}</code> {}</li>",
+                "<li><p>{} <code>{}:{}</code> <code>{}</code></p><p>{}</p>",
+                badge(report.reported[i].priority),
                 esc(f.path.as_str()),
                 f.span.line,
                 f.rule.name(),
-                esc(&f.message)
+                prose(&f.message)
             );
+            if let Some(line) = report.head.text(&f.path).and_then(|source| source.lines().nth(f.span.line.saturating_sub(1) as usize)) {
+                let _ = write!(out, "<pre>{}</pre>", esc(line.trim()));
+            }
+            out.push_str("</li>");
         }
         out.push_str("</ul></details>\n");
     }
@@ -829,19 +1017,29 @@ fn html_targets(out: &mut String, report: &Report) {
         return;
     }
     let _ = writeln!(out, "<section id=\"targets\">\n<h2>Refactor targets ({})</h2>", list.len());
+    let mut folded = vec![Vec::new(); list.len()];
+    if report.lane.admits(Lane::Local) {
+        for (i, r) in report.reported.iter().enumerate() {
+            if let Some(t) = report.targets.of[i]
+                && view::lane(r) == Lane::Local
+            {
+                folded[t].push(i);
+            }
+        }
+    }
     for (t, target) in list.iter().enumerate() {
         let _ = write!(
             out,
-            "<details class=\"target\"><summary>{} <code>{}</code> <code>{}</code> {} line(s)</summary><ul class=\"causes\">",
+            "<details class=\"target\"><summary>{} <code>{}</code> <code>{}</code> {}</summary><ul class=\"causes\">",
             badge(target.priority),
             esc(target.path.as_str()),
             esc(&target.subject),
-            target.lines
+            count(target.lines, "line")
         );
         for &i in &target.causes {
             let r = &report.reported[i];
             let f = &r.finding;
-            let _ = write!(out, "<li><code>{}</code> :{} {}{}", f.rule.name(), f.span.line, esc(&f.message), esc(&worsened(r)));
+            let _ = write!(out, "<li><code>{}</code> :{} {}{}", f.rule.name(), f.span.line, prose(&f.message), esc(&worsened(r)));
             html_witness(out, f);
             out.push_str("</li>");
         }
@@ -849,23 +1047,19 @@ fn html_targets(out: &mut String, report: &Report) {
         let plan = report.plan;
         if let Some(m) = plan.best.get(t).copied().flatten() {
             out.push_str("<h3>Move</h3>");
-            html_move(out, &plan.moves[m]);
+            html_move(out, report, &plan.moves[m]);
         } else if let Some(Some(blunder)) = plan.blocked.get(t) {
-            let _ = write!(out, "<p class=\"blocked\">move: none yet: {}</p>", esc(&blunder.reason()));
+            let _ = write!(out, "<p class=\"blocked\">move: none yet: {}</p>", esc(&blocked_reason(report, t, blunder)));
         }
-        let inside: Vec<usize> = (0..report.reported.len())
-            .filter(|&i| {
-                report.targets.of[i] == Some(t) && view::lane(&report.reported[i]) == Lane::Local && report.lane.admits(Lane::Local)
-            })
-            .collect();
+        let inside = &folded[t];
         if !inside.is_empty() {
             let _ = write!(out, "<details class=\"inside\"><summary>{} local finding(s) inside</summary>", inside.len());
-            html_table(out, report, &inside, "");
+            html_table(out, report, inside, "");
             out.push_str("</details>");
         }
         out.push_str("<ul class=\"help\">");
         for help in &target.help {
-            let _ = write!(out, "<li>{}</li>", esc(help));
+            let _ = write!(out, "<li>{}</li>", prose(help));
         }
         out.push_str("</ul></details>\n");
     }
@@ -878,32 +1072,35 @@ fn html_witness(out: &mut String, f: &crate::finding::Finding) {
     }
     out.push_str("<ul class=\"notes\">");
     for w in &f.witness {
-        let _ = write!(out, "<li><code>{}:{}:{}</code> {}</li>", esc(w.path.as_str()), w.span.line, w.span.column, esc(&w.note));
+        let _ = write!(out, "<li><code>{}:{}:{}</code> {}</li>", esc(w.path.as_str()), w.span.line, w.span.column, prose(&w.note));
     }
     out.push_str("</ul>");
 }
 
 /// The local findings outside the targets, with a search box and priority and rule filters.
-fn html_local(out: &mut String, report: &Report) {
-    let listed = local_listed(report);
+fn html_local(out: &mut String, report: &Report, listed: &[usize]) {
     if listed.is_empty() {
         return;
     }
-    let _ = writeln!(out, "<section id=\"local\">\n<h2>Local findings ({})</h2>\n<div class=\"filters\">", listed.len());
-    out.push_str("<input type=\"search\" id=\"q\" placeholder=\"Filter by rule, path or message\" aria-label=\"Filter\">\n");
-    out.push_str("<select id=\"priority\" aria-label=\"Priority\"><option value=\"\">every priority</option>");
+    let _ = writeln!(
+        out,
+        "<section id=\"local\">\n<h2>Local findings <span id=\"count\" aria-live=\"polite\">{}</span></h2>\n<div class=\"filters\">",
+        listed.len()
+    );
+    out.push_str("<input type=\"search\" id=\"q\" placeholder=\"Search rules, paths and messages\" aria-label=\"Filter\">\n");
+    out.push_str("<select id=\"priority\" aria-label=\"Priority\"><option value=\"\">All priorities</option>");
     for p in Priority::ALL.iter().filter(|p| listed.iter().any(|&i| report.reported[i].priority == **p)) {
         let _ = write!(out, "<option>{}</option>", p.as_str());
     }
-    out.push_str("</select>\n<select id=\"rule\" aria-label=\"Rule\"><option value=\"\">every rule</option>");
+    out.push_str("</select>\n<select id=\"rule\" aria-label=\"Rule\"><option value=\"\">All rules</option>");
     let mut rules: Vec<&str> = listed.iter().map(|&i| report.reported[i].finding.rule.name()).collect();
     rules.sort_unstable();
     rules.dedup();
     for rule in rules {
         let _ = write!(out, "<option>{rule}</option>");
     }
-    out.push_str("</select>\n<span id=\"count\"></span>\n</div>\n");
-    html_table(out, report, &listed, " id=\"findings\"");
+    out.push_str("</select>\n<button type=\"button\" id=\"reset\" disabled>Reset</button>\n</div>\n<p id=\"empty\" hidden>No findings match these filters.</p>\n");
+    html_table(out, report, listed, " id=\"findings\"");
     out.push_str("</section>\n");
 }
 
@@ -922,40 +1119,79 @@ fn html_table(out: &mut String, report: &Report, findings: &[usize], id: &str) {
             esc(f.path.as_str()),
             f.span.line,
             f.span.column,
-            esc(&f.message),
+            prose(&f.message),
             esc(&worsened(r))
         );
         html_witness(out, f);
-        let _ = writeln!(out, "<div class=\"help\">{}</div></td></tr>", esc(f.rule.rule().help));
+        let _ = writeln!(out, "<div class=\"help\">{}</div></td></tr>", prose(f.rule.rule().help));
     }
     out.push_str("</tbody></table>\n");
 }
 
-const HTML_STYLE: &str = "
-:root{color-scheme:light dark;--bg:#fff;--fg:#1d2026;--muted:#5d6470;--line:#dde1e6;--card:#f5f6f8;--p1:#c62828;--p2:#e8710a;--p3:#a68b00;--p4:#4a7ab0}
-@media (prefers-color-scheme:dark){:root{--bg:#15171b;--fg:#e4e6ea;--muted:#9aa1ad;--line:#2c3038;--card:#1e2127}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif}
-header,main{max-width:1100px;margin:0 auto;padding:0 16px}header{padding-top:24px}h1{margin:0}h2{margin:32px 0 12px;font-size:1.25rem}h3{font-size:1rem;margin:12px 0 4px}
-.meta,.payoff,.proof,.help,.beats{color:var(--muted)}.meta,.blockers,li,p{overflow-wrap:anywhere}code,pre{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}pre{background:var(--card);padding:8px;overflow-x:auto;border-radius:6px}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}.card{background:var(--card);border-radius:8px;padding:10px 12px;border-top:3px solid var(--line)}
-.card b{display:block;font-size:1.5rem}.card span{color:var(--muted);font-size:.85rem}.card.p1{border-color:var(--p1)}.card.p2{border-color:var(--p2)}.card.p3{border-color:var(--p3)}.card.p4{border-color:var(--p4)}
-.meters{margin-top:12px;display:grid;gap:6px}.meter{display:grid;grid-template-columns:minmax(0,1fr) 160px 48px;gap:8px;align-items:center}meter{width:100%}
-.blockers{color:var(--p1);font-weight:600}.badge{display:inline-block;min-width:2.2em;text-align:center;border-radius:4px;color:#fff;font-size:.75rem;font-weight:700;padding:1px 4px}
-.badge.p1{background:var(--p1)}.badge.p2{background:var(--p2)}.badge.p3{background:var(--p3)}.badge.p4{background:var(--p4)}
-details{border:1px solid var(--line);border-radius:8px;padding:6px 12px;margin:6px 0}summary{cursor:pointer;overflow-wrap:anywhere}.move{border-left:3px solid var(--p4);padding-left:10px}
-.blocked{color:var(--p2)}.filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}.filters input{flex:1 1 220px}input,select{font:inherit;padding:4px 6px}
-table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:6px 4px;overflow-wrap:anywhere}
-th:nth-child(1){width:86px}th:nth-child(2){width:22%}th:nth-child(3){width:28%}ul{padding-left:20px}footer{margin:32px 0}
-@media (max-width:640px){th:nth-child(2),td:nth-child(2){display:none}.meter{grid-template-columns:1fr 80px 40px}}
-";
+const HTML_STYLE: &str = include_str!("output/report.css");
 
-const HTML_SCRIPT: &str = "
-(() => {
+const HTML_SCRIPT: &str = r"
+const words = /(\b(?:interface|type|export|const|let|function|return|true|false|number|boolean|string|null|undefined)\b)/;
+
+function showCopyResult(button, label) {
+  button.textContent = label;
+  setTimeout(() => { button.textContent = 'Copy'; }, 1800);
+}
+
+function copyReplacement(button) {
+  const code = button.closest('figure').querySelector('pre');
+  const select = () => {
+    window.getSelection().selectAllChildren(code);
+    showCopyResult(button, 'Selected');
+  };
+  if (!navigator.clipboard) {
+    select();
+    return;
+  }
+  navigator.clipboard.writeText(code.textContent).then(() => showCopyResult(button, 'Copied'), select);
+}
+
+function openReport() {
+  if (matchMedia('(max-width: 760px)').matches) document.querySelector('.scope').open = false;
+  const target = document.querySelector('.target');
+  if (target) target.open = true;
+  const links = Array.from(document.querySelectorAll('nav a'));
+  const show = () => {
+    const active = links.find(link => link.hash === location.hash) ?? links[0];
+    for (const link of links) {
+      document.getElementById(link.hash.slice(1)).hidden = link !== active;
+      if (link === active) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
+    }
+  };
+  window.onhashchange = () => {
+    show();
+    document.querySelector('main').scrollIntoView();
+  };
+  show();
+  for (const node of document.querySelectorAll('figure pre, figure pre > span, figure pre > mark')) {
+    if (node.firstElementChild && node.firstElementChild.tagName !== 'I') continue;
+    const text = node.lastChild;
+    if (!text || text.nodeType !== Node.TEXT_NODE) continue;
+    const parts = text.data.split(words);
+    if (parts.length === 1) continue;
+    text.replaceWith(...parts.map((word, i) => {
+      if (i % 2 === 0) return word;
+      const keyword = document.createElement('strong');
+      keyword.textContent = word;
+      return keyword;
+    }));
+  }
+  for (const button of document.querySelectorAll('.copy')) {
+    button.onclick = () => copyReplacement(button);
+  }
   const q = document.getElementById('q');
   if (!q) return;
   const priority = document.getElementById('priority');
   const rule = document.getElementById('rule');
   const count = document.getElementById('count');
+  const reset = document.getElementById('reset');
+  const empty = document.getElementById('empty');
   const rows = Array.from(document.querySelectorAll('#findings tbody tr'));
   const apply = () => {
     const text = q.value.trim().toLowerCase();
@@ -967,11 +1203,19 @@ const HTML_SCRIPT: &str = "
       row.hidden = !ok;
       if (ok) shown++;
     }
-    count.textContent = shown + ' of ' + rows.length;
+    reset.disabled = !q.value && !priority.value && !rule.value;
+    empty.hidden = shown !== 0;
+    count.textContent = reset.disabled ? rows.length : shown + ' of ' + rows.length;
   };
+  reset.addEventListener('click', () => {
+    q.value = priority.value = rule.value = '';
+    apply();
+    q.focus();
+  });
   for (const el of [q, priority, rule]) el.addEventListener('input', apply);
   apply();
-})();
+}
+openReport();
 ";
 
 fn position(span: Span) -> Value {
