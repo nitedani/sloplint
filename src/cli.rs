@@ -114,6 +114,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     }
     let (head, base) =
         rayon::join(|| program::analyze(&head_snapshot, &policy), || base_snapshot.as_ref().map(|s| program::analyze(s, &policy)));
+    let (head, base) = (head?, base.transpose()?);
 
     let shown = |path: &RepoPath| path.is_under(&location.prefix);
     let files = file_counts(&head.program, &head_snapshot, &shown);

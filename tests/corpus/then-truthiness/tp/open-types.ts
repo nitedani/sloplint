@@ -6,5 +6,5 @@ export function settle<T>(value: T | Promise<T>, raw: unknown, plain: object) {
   if (r.then) return 2
   // ^ then-truthiness
   return plain && plain.then ? 3 : 4
-  // ^ then-truthiness
+  // ^ then-truthiness unnecessary-condition
 }

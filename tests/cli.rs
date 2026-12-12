@@ -167,8 +167,11 @@ fn a_clean_worktree_holds_what_head_holds() {
     let dir = td.path();
     write(dir, "src/gen/api.ts", "export const api = 1\n");
     git(dir, &["add", "-f", "src/gen/api.ts"]);
-    std::os::unix::fs::symlink("main.ts", dir.join("src/link.ts")).unwrap();
-    git(dir, &["add", "src/link.ts"]);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("main.ts", dir.join("src/link.ts")).unwrap();
+        git(dir, &["add", "src/link.ts"]);
+    }
     let vendor = dir.join("vendor");
     write(&vendor, "vendor.ts", SWALLOW);
     git(&vendor, &["init", "-q"]);
@@ -180,6 +183,52 @@ fn a_clean_worktree_holds_what_head_holds() {
         let (status, report) = json(dir, args);
         assert_eq!((status, rules(&report)), (0, vec![]), "{args:?}: {report}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_name_that_is_not_utf8_is_skipped_and_the_rest_linted() {
+    use std::os::unix::ffi::OsStrExt;
+    let td = repo(&[("src/ok.ts", CLEAN)]);
+    let dir = td.path();
+    write(dir, "src/load.ts", SWALLOW);
+    fs::write(dir.join("src").join(std::ffi::OsStr::from_bytes(b"lat\xe9.ts")), "export const l = 1\n").unwrap();
+    let (status, report) = json(dir, &[]);
+    assert_eq!(status, 1, "{report}");
+    assert!(rules(&report).contains(&"swallowed-error".to_string()), "{report}");
+    commit(dir, "a Latin-1 file name");
+    let (status, report) = json(dir, &["--diff", "main..feature"]);
+    assert_eq!(status, 1, "{report}");
+    assert!(rules(&report).contains(&"swallowed-error".to_string()), "{report}");
+}
+
+#[test]
+fn type_aware_rules_read_the_types_of_installed_packages() {
+    let td = TempDir::new().unwrap();
+    let main = "import { save } from 'store'\nexport function main() {\n  save()\n}\n";
+    write(td.path(), "src/main.ts", main);
+    assert_eq!(rules(&json(td.path(), &[]).1), Vec::<String>::new());
+    write(td.path(), "node_modules/store/package.json", "{\"name\":\"store\",\"types\":\"index.d.ts\"}\n");
+    write(td.path(), "node_modules/store/index.d.ts", "export declare function save(): Promise<void>;\n");
+    let (_, report) = json(td.path(), &[]);
+    assert_eq!(rules(&report), ["floating-promise"]);
+    assert_eq!(report["findings"][0]["span"]["line"], 3);
+}
+
+#[test]
+fn each_snapshot_is_type_checked_as_committed() {
+    let caller = "import { save } from './api'\nexport function run() {\n  save()\n}\n";
+    let td = repo(&[("src/api.ts", "export function save(): void {}\n"), ("src/run.ts", caller)]);
+    let dir = td.path();
+    assert_eq!(rules(&json(dir, &[]).1), Vec::<String>::new());
+    write(dir, "src/api.ts", "export async function save(): Promise<void> {}\n");
+    commit(dir, "make save async");
+    for spec in ["main", "main..feature", "main...feature"] {
+        let (_, report) = json(dir, &["--diff", spec]);
+        assert_eq!(rules(&report), ["floating-promise"], "{spec}: {report}");
+        assert_eq!((&report["findings"][0]["path"], &report["findings"][0]["status"]), (&"src/run.ts".into(), &"new".into()));
+    }
+    assert_eq!(rules(&json(dir, &["--diff", "feature..main"]).1), Vec::<String>::new());
 }
 
 #[test]
@@ -399,9 +448,9 @@ fn list_rules_prints_the_registry() {
     }
 }
 
-/// Only `src/front/` may name the parser crates, so a parser upgrade touches one directory.
+/// Only `src/front/` may name the parser and type checker crates, so an upgrade touches one directory.
 #[test]
-fn only_the_front_end_names_oxc() {
+fn only_the_front_end_names_oxc_or_tsrs() {
     fn scan(dir: &Path, offenders: &mut Vec<String>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -410,7 +459,7 @@ fn only_the_front_end_names_oxc() {
             }
             if path.is_dir() {
                 scan(&path, offenders);
-            } else if fs::read_to_string(&path).unwrap().contains("oxc_") {
+            } else if fs::read_to_string(&path).map(|text| text.contains("oxc_") || text.contains("tsrs_")).unwrap() {
                 offenders.push(path.display().to_string());
             }
         }

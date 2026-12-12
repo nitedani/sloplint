@@ -22,7 +22,7 @@ pub struct Analysis {
     pub findings: Vec<Finding>,
 }
 
-pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
+pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String> {
     let workspace = Workspace::discover(snapshot);
     let inputs: Vec<_> = snapshot.texts().filter(|(path, _)| workspace::is_source(path) && !policy.is_excluded(path)).collect();
     let analyses: Vec<FileAnalysis> = inputs
@@ -75,6 +75,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
         receiver_types,
         snapshot: snapshot.clone(),
     };
+    findings.extend(front::typecheck::check(&program, policy)?);
     for rule in RULES {
         if let Run::Program(run) = rule.run {
             run(&program, &mut findings);
@@ -91,7 +92,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
     findings.retain(|f| active(f.rule, &f.path));
     let mut findings = suppression::apply(&program.files, findings, active);
     findings.retain(|f| active(f.rule, &f.path));
-    Analysis { program, findings }
+    Ok(Analysis { program, findings })
 }
 
 /// The files each `import.meta.glob` pattern matches: relative to the importer, or to the

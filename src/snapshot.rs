@@ -16,6 +16,8 @@ const MANIFEST_NAMES: &[&str] = &["package.json", "pnpm-workspace.yaml", ".gitat
 pub struct Snapshot {
     /// The commit, or `None` for the worktree.
     pub rev: Option<String>,
+    /// The directory every path is relative to; `None` for a snapshot built in memory.
+    pub root: Option<PathBuf>,
     /// Every file, read or not, outside `node_modules`.
     paths: BTreeSet<RepoPath>,
     /// Sources, manifests and zeroslop's own files.
@@ -45,10 +47,10 @@ impl Snapshot {
     /// The files on disk; inside git, those `git ls-files` lists, so a clean worktree holds what `HEAD` does.
     pub fn from_worktree(location: &Location) -> Result<Self, String> {
         let root = &location.root;
-        let mut snapshot = Snapshot::empty(None);
+        let mut snapshot = Snapshot::empty(None, Some(root.clone()));
         if location.in_git {
-            let listing = git(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
-            for path in listing.split('\0').filter(|p| !p.is_empty()) {
+            let listing = git_bytes(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+            for path in utf8_entries(&listing) {
                 snapshot.read_file(root, RepoPath::new(path))?;
             }
         } else {
@@ -68,10 +70,10 @@ impl Snapshot {
     }
 
     pub fn from_tree(root: &Path, rev: &str) -> Result<Self, String> {
-        let mut snapshot = Snapshot::empty(Some(rev.to_string()));
-        let listing = git(root, &["ls-tree", "-r", "-z", "-l", "--full-tree", rev])?;
+        let mut snapshot = Snapshot::empty(Some(rev.to_string()), Some(root.to_path_buf()));
+        let listing = git_bytes(root, &["ls-tree", "-r", "-z", "-l", "--full-tree", rev])?;
         let mut blobs = Vec::new();
-        for entry in listing.split('\0').filter(|e| !e.is_empty()) {
+        for entry in utf8_entries(&listing) {
             let (meta, path) = entry.split_once('\t').ok_or_else(|| format!("unexpected `git ls-tree` line: {entry}"))?;
             let fields: Vec<&str> = meta.split_whitespace().collect();
             let [mode, kind, object, size] = fields[..] else {
@@ -98,9 +100,10 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    fn empty(rev: Option<String>) -> Self {
+    fn empty(rev: Option<String>, root: Option<PathBuf>) -> Self {
         Snapshot {
             rev,
+            root,
             paths: BTreeSet::new(),
             texts: BTreeMap::new(),
             skipped: Vec::new(),
@@ -111,7 +114,7 @@ impl Snapshot {
 
     #[cfg(test)]
     pub fn from_texts(files: &[(&str, &str)]) -> Self {
-        let mut snapshot = Snapshot::empty(None);
+        let mut snapshot = Snapshot::empty(None, None);
         for (path, text) in files {
             snapshot.paths.insert(RepoPath::new(*path));
             snapshot.insert(RepoPath::new(*path), text.as_bytes().to_vec());
@@ -299,10 +302,19 @@ fn merge_base(root: &Path, a: &str, b: &str) -> Result<String, String> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    String::from_utf8(git_bytes(dir, args)?).map_err(|_| format!("git {} printed non-UTF-8 output", args.join(" ")))
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out =
         Command::new("git").args(args).current_dir(dir).stderr(Stdio::piped()).output().map_err(|e| format!("failed to run git: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    String::from_utf8(out.stdout).map_err(|_| format!("git {} printed non-UTF-8 output", args.join(" ")))
+    Ok(out.stdout)
+}
+
+/// The entries of a `-z` listing; one whose path is not UTF-8 cannot be a `RepoPath` and is left out.
+fn utf8_entries(listing: &[u8]) -> impl Iterator<Item = &str> {
+    listing.split(|b| *b == 0).filter(|e| !e.is_empty()).filter_map(|e| std::str::from_utf8(e).ok())
 }

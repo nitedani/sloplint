@@ -9,7 +9,7 @@ npx zeroslop                 # or: pnpm dlx zeroslop
 npx zeroslop --diff main     # what this branch adds over main
 ```
 
-The npm package runs a prebuilt binary for Linux (x64, arm64), macOS (arm64, x64) and Windows (x64). Elsewhere, or to build from source:
+The npm package runs a prebuilt binary for Linux (x64, arm64), macOS (arm64, x64) and Windows (x64). Elsewhere, or to build from source (with cmake and a C compiler):
 
 ```bash
 cargo install --git https://github.com/nitedani/sloplint
@@ -131,6 +131,27 @@ Imports resolve the way TypeScript does (tsconfig `paths` and `extends`, package
 `unused-export` and `unused-file` start from the entry points: a manifest's `exports`, `main`, `module`, `types` and `bin`, and the source files its `files` lists; files `package.json` scripts run; `index.html` module scripts; file paths written in tool configs such as `vite.config.ts`; Vike `+` files, Next `app/` and `pages/` files, Rakkas routes, Nest's `src/main` and decorated classes, Telefunc `.telefunc.` files and test setup files; anything under `scripts/` or `bin/`; files holding only `declare global` or `declare module` augmentations; and the globs under `[roots] entries`. An entry point's exports are its interface and are never reported. Where something zeroslop cannot read may import a file (a computed `import()` or `require()`, a `.vue`, `.svelte`, `.astro` or `.mdx` file, a framework zeroslop does not model, a package with no entry point), `unused-file` stays silent; in a package with a `.vue`, `.svelte`, `.astro` or `.mdx` file, `unused-export` does too.
 
 Generated files are parsed but not linted: `@generated`, `auto-generated`, `do not edit` and similar in the leading comment, `*.gen.ts` and `*.generated.ts(x)`, files `.gitattributes` marks `linguist-generated`, files an `.openapi-generator/FILES` manifest lists, and the build output under a tsconfig `outDir`.
+
+### Type-aware rules
+
+These read the types TypeScript infers, through [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker ported to Rust and built into the binary: no Node, no `typescript` package, no `node_modules` needed. Each snapshot is checked as committed, with the repository's `tsconfig.json` (a strict one when there is none) and the types of installed packages when `node_modules` is there. They run on production source files. A type the checker cannot find (a package that is not installed, a missing `@types/node`) reads as `any`, so in a file that reads one, itself or through its imports, the rules `any` could mislead stay silent: `implied-eval`, `unnecessary-type-assertion`, `redundant-type-constituent`, `duplicate-type-constituent`, `object-to-string` and `unsorted-array-sort`. `unnecessary-condition` leaves alone what TypeScript cannot judge: a property or reassigned variable a call may have changed, an index read, a global some runtimes lack, `while (true)`, and files without `strictNullChecks`.
+
+| Rule | Default | What it catches |
+|---|---|---|
+| `implied-eval` | error | A string of code passed to `setTimeout`, `setInterval` or `new Function` |
+| `unnecessary-condition` | warn | A condition, `?.`, `??` or `== null` the types prove is always the same |
+| `exhaustive-union` | warn | A `switch` on a union or enum that misses some of its members |
+| `floating-promise` | warn | A promise that is neither awaited, returned, voided nor caught |
+| `misused-promise` | warn | A promise used as a condition, or an async function passed where a void callback is expected |
+| `await-non-promise` | warn | `await` on a value whose type is not Promise-like |
+| `unnecessary-type-assertion` | warn | An `as T` or `!` that does not change the expression's type |
+| `redundant-type-constituent` | warn | A union or intersection member another member overrides: `string \| any`, `unknown & T` |
+| `duplicate-type-constituent` | warn | A union or intersection that repeats a member |
+| `throw-non-error` | warn | Throwing a string, a number or a plain object instead of an `Error` |
+| `object-to-string` | warn | An object without its own `toString()` turned into a string: `[object Object]` |
+| `for-in-array` | warn | `for..in` over an array |
+| `unsorted-array-sort` | warn | `.sort()` without a comparator on an array that is not of strings |
+| `unbound-method` | warn | A class method that uses `this`, taken off its object without binding it |
 
 ### Policy rules
 

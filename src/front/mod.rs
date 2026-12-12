@@ -5,8 +5,10 @@ mod extract;
 mod fingerprint;
 mod functions;
 pub mod local;
+mod narrowing;
 mod resolve;
 mod suppress;
+pub mod typecheck;
 
 use crate::config::Policy;
 use crate::finding::{Finding, Level, MODULE_ANCHOR};
