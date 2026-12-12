@@ -1,11 +1,13 @@
 use super::Cx;
 use crate::finding::{Finding, Witness};
+use crate::model::FileFacts;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
+use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind, Statement};
-use oxc_semantic::SymbolId;
+use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind, Expression, Statement, VariableDeclarationKind};
+use oxc_semantic::{SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, Span};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub static RULE: Rule = Rule {
     id: "low-cohesion-module",
@@ -33,6 +35,7 @@ struct Part {
     names: Vec<String>,
     declares: bool,
     exported: bool,
+    callable: bool,
     lines: usize,
 }
 
@@ -59,9 +62,10 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 };
                 parts.push(Part {
                     span,
-                    names: Vec::new(),
+                    names: vec!["default".to_string()],
                     declares: true,
                     exported: true,
+                    callable: matches!(&e.declaration, ExportDefaultDeclarationKind::FunctionDeclaration(_)),
                     lines: code_lines(span.source_text(cx.text())),
                 });
                 continue;
@@ -90,10 +94,13 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let span = statement.span();
         let declares = !symbols.is_empty();
         let names = symbols.into_iter().map(|(_, name)| name).collect();
-        parts.push(Part { span, names, declares, exported, lines: code_lines(span.source_text(cx.text())) });
+        let callable = matches!(declaration, Some(Declaration::FunctionDeclaration(_)))
+            || matches!(declaration, Some(Declaration::VariableDeclaration(v)) if v.declarations.iter().any(|d|
+                matches!(d.init.as_ref().map(Expression::get_inner_expression), Some(Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)))));
+        parts.push(Part { span, names, declares, exported, callable, lines: code_lines(span.source_text(cx.text())) });
     }
     for part in &mut parts {
-        part.exported |= part.names.iter().any(|n| exported_names.contains(n));
+        part.exported |= part.declares && part.names.iter().any(|n| exported_names.contains(n));
     }
     // Union the statements that reference each other's declarations.
     let mut group: Vec<usize> = (0..parts.len()).collect();
@@ -134,10 +141,18 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let message = format!("this file holds {} groups of exported code that never use each other", separate.len());
     let mut finding = cx.text_finding(&RULE, 0, 0, cx.path().as_str(), message);
     for members in separate {
-        let names: Vec<&str> = members.iter().flat_map(|i| &parts[*i].names).map(String::as_str).take(4).collect();
+        let names: Vec<_> = members
+            .iter()
+            .map(|&i| &parts[i])
+            .filter(|p| p.exported || p.callable)
+            .flat_map(|p| &p.names)
+            .map(String::as_str)
+            .take(5)
+            .collect();
+        let size = members.iter().filter(|&&i| parts[i].declares).count();
         let lines: usize = members.iter().map(|i| parts[*i].lines).sum();
         let first = parts[members[0]].span;
-        let note = format!("a group of {lines} lines: `{}`", names.join("`, `"));
+        let note = format!("{size} declarations, {lines} lines: `{}`", names.join("`, `"));
         finding.witness.push(Witness { path: cx.path().clone(), span: cx.span(first.start, first.end), note });
     }
     out.push(finding);
@@ -146,4 +161,114 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 /// Lines with code on them, blank and comment-only lines aside.
 fn code_lines(text: &str) -> usize {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("/*") && !l.starts_with('*')).count()
+}
+
+pub struct ModuleReferences {
+    pub state_users: Vec<Vec<usize>>,
+    pub module_calls: Vec<usize>,
+}
+
+/// Recover symbol references that FileFacts doesn't retain.
+pub fn module_references(file: &FileFacts, text: &str) -> ModuleReferences {
+    let allocator = Allocator::default();
+    let parsed = super::super::parse(&allocator, &file.path, text);
+    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+    let scoping = semantic.scoping();
+    let nodes = semantic.nodes();
+    let by_span: BTreeMap<_, _> = file.functions.iter().enumerate().map(|(i, f)| ((f.span.start, f.span.end), i)).collect();
+    let index = |span: Span| by_span.get(&(span.start, span.end)).copied();
+    let mut references = ModuleReferences { state_users: Vec::new(), module_calls: vec![0; file.functions.len()] };
+    for symbol in scoping.symbol_ids().filter(|&s| scoping.symbol_scope_id(s) == scoping.root_scope_id()) {
+        let declaration = nodes.kind(scoping.symbol_declaration(symbol));
+        let callable = match declaration {
+            AstKind::Function(f) => index(f.span),
+            AstKind::VariableDeclarator(d) => d.init.as_ref().and_then(|e| index(e.get_inner_expression().span())),
+            _ => None,
+        };
+        let refs = scoping.get_resolved_references(symbol);
+        if let Some(i) = callable {
+            references.module_calls[i] = refs.filter(|r| {
+                let id = r.node_id();
+                matches!(nodes.parent_kind(id), AstKind::CallExpression(c) if c.callee.get_inner_expression().span() == nodes.kind(id).span())
+                    && !nodes.ancestor_ids(id).any(|a| super::is_function(&nodes.kind(a)))
+            }).count();
+        } else if let AstKind::VariableDeclarator(d) = declaration {
+            let state = matches!(nodes.parent_kind(scoping.symbol_declaration(symbol)), AstKind::VariableDeclaration(v) if v.kind != VariableDeclarationKind::Const)
+                || d.init.as_ref().is_some_and(|e| {
+                    matches!(
+                        e.get_inner_expression(),
+                        Expression::ArrayExpression(_) | Expression::ObjectExpression(_) | Expression::NewExpression(_)
+                    )
+                });
+            if state {
+                let users: BTreeSet<_> = refs
+                    .filter(|r| r.is_value())
+                    .filter_map(|r| {
+                        nodes
+                            .ancestor_ids(r.node_id())
+                            .filter_map(|a| index(nodes.kind(a).span()))
+                            .find(|&i| file.functions[i].top_level || !file.functions[i].exported_as.is_empty())
+                    })
+                    .collect();
+                references.state_users.push(users.into_iter().collect());
+            }
+        }
+    }
+    references
+}
+
+/// Code lines and the subset occupied by literal data.
+pub fn module_lines(file: &FileFacts, text: &str) -> (usize, usize) {
+    let allocator = Allocator::default();
+    let parsed = super::super::parse(&allocator, &file.path, text);
+    let code = parsed.program.comments.iter().fold((0, String::with_capacity(text.len())), |(start, mut code), c| {
+        code.push_str(&text[start..c.span.start as usize]);
+        code.extend(c.span.source_text(text).bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }));
+        (c.span.end as usize, code)
+    });
+    let (end, mut code) = code;
+    code.push_str(&text[end..]);
+    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+    let mut literal_ranges = Vec::new();
+    for node in semantic.nodes().iter() {
+        let span = match node.kind() {
+            AstKind::ArrayExpression(a) if a.elements.iter().all(|e| e.as_expression().is_some_and(literal)) => a.span,
+            AstKind::ObjectExpression(o) if o.properties.iter().all(literal_property) => o.span,
+            _ => continue,
+        };
+        if literal_ranges.last().is_none_or(|outer: &Span| !outer.contains_inclusive(span)) {
+            literal_ranges.push(span);
+        }
+    }
+    let mut offset = 0;
+    let mut lines = 0;
+    let mut literals = 0;
+    for line in code.split_inclusive('\n') {
+        let start = offset + line.len() - line.trim_start().len();
+        let end = offset + line.trim_end().len();
+        offset += line.len();
+        if start >= end {
+            continue;
+        }
+        lines += 1;
+        let index = literal_ranges.partition_point(|range| range.end as usize <= start);
+        if literal_ranges.get(index).is_some_and(|range| range.start as usize <= start && end <= range.end as usize) {
+            literals += 1;
+        }
+    }
+    (lines, literals)
+}
+
+fn literal_property(property: &oxc_ast::ast::ObjectPropertyKind) -> bool {
+    matches!(property, oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().is_some() && literal(&p.value))
+}
+
+fn literal(expression: &Expression) -> bool {
+    match expression.get_inner_expression() {
+        Expression::ArrayExpression(a) => a.elements.iter().all(|e| e.as_expression().is_some_and(literal)),
+        Expression::ObjectExpression(o) => o.properties.iter().all(literal_property),
+        Expression::TemplateLiteral(t) => t.expressions.is_empty(),
+        Expression::UnaryExpression(u) => u.operator.is_arithmetic() && literal(&u.argument),
+        e => e.is_literal(),
+    }
 }

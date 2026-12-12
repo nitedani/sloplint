@@ -1,5 +1,5 @@
 use super::{Category, Lane, Priority, Rule, Run};
-use crate::finding::Finding;
+use crate::finding::{Finding, Witness};
 use crate::model::Program;
 
 pub static RULE: Rule = Rule {
@@ -17,4 +17,24 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-fn run(_program: &Program, _out: &mut Vec<Finding>) {}
+fn run(program: &Program, out: &mut Vec<Finding>) {
+    for details in program.package_cycle_details() {
+        let (file, index, span) = details.first;
+        let packages = &details.packages;
+        let facts = &program.files[file];
+        let import = &facts.imports[index];
+        let names = packages.join(", ");
+        let message = format!("{} workspace packages import each other at runtime: {names}", packages.len());
+        let mut finding = Finding::new(&RULE, &facts.path, span, &import.anchor, &names, message);
+        finding.measure = packages.len() as u32;
+        finding.witness = details
+            .cycle
+            .iter()
+            .map(|&(file, index, span)| {
+                let facts = &program.files[file];
+                Witness { path: facts.path.clone(), span, note: format!("imports `{}`", facts.imports[index].specifier) }
+            })
+            .collect();
+        out.push(finding);
+    }
+}
