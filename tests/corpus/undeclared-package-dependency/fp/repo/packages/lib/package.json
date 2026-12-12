@@ -1,0 +1,14 @@
+{
+  "name": "lib",
+  "version": "1.0.0",
+  "main": "src/index.ts",
+  "imports": {
+    "#util": "./src/util.ts"
+  },
+  "dependencies": {
+    "picocolors": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/estree": "^1.0.0"
+  }
+}

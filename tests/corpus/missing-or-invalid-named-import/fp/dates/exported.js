@@ -1,0 +1,1 @@
+exports.stamp = () => Date.now()

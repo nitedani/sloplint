@@ -43,6 +43,7 @@ export class Pool {
     letGo(held)
   }
   private bump(held: Held) {
+    // ^ unused-private-class-member
     held.refs++
   }
 }

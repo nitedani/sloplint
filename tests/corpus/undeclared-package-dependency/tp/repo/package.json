@@ -1,0 +1,10 @@
+{
+  "name": "repo",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "devDependencies": {
+    "zod": "^3.0.0"
+  }
+}

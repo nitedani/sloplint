@@ -1,0 +1,8 @@
+{
+  "name": "lib",
+  "version": "1.0.0",
+  "main": "src/index.ts",
+  "dependencies": {
+    "picocolors": "^1.0.0"
+  }
+}
