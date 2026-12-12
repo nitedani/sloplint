@@ -17,11 +17,13 @@ const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx
 const CONDITIONS: &[&str] = &["types", "import", "default", "require"];
 const LOCAL_PROTOCOLS: &[&str] = &["workspace:", "link:", "file:", "portal:"];
 
-/// The snapshot as a file system rooted at `/`: every path exists, manifests can be read.
+/// The snapshot as a file system rooted at `/`: every path exists, manifests can be read, and a
+/// path through a symlink is the path it points to.
 #[derive(Default)]
 struct Files {
     files: BTreeMap<String, Option<Arc<str>>>,
     dirs: BTreeSet<String>,
+    links: BTreeMap<String, String>,
 }
 
 impl Files {
@@ -35,17 +37,42 @@ impl Files {
             }
             files.files.insert(format!("/{path}"), snapshot.text(path).cloned());
         }
+        files.links = snapshot.links().iter().map(|(from, to)| (format!("/{from}"), format!("/{to}"))).collect();
         files
+    }
+
+    /// `path` with each symlink in it, a parent directory's included, replaced by its target;
+    /// `None` when the links go round in a loop.
+    fn real(&self, path: &str) -> Option<String> {
+        let mut path = path.to_string();
+        let mut followed = BTreeSet::new();
+        'follow: loop {
+            let ends = path.match_indices('/').skip(1).map(|(i, _)| i).chain([path.len()]);
+            for end in ends {
+                if let Some(target) = self.links.get(&path[..end]) {
+                    if !followed.insert(path[..end].to_string()) {
+                        return None;
+                    }
+                    path = format!("{}{}", target.trim_end_matches('/'), &path[end..]);
+                    continue 'follow;
+                }
+            }
+            return Some(path);
+        }
+    }
+
+    /// The file or directory at `path`, through symlinks: its real path, and whether it is a file.
+    fn find(&self, path: &str) -> Option<(String, bool)> {
+        let path = if self.links.is_empty() { path.to_string() } else { self.real(path)? };
+        let file = self.files.contains_key(&path);
+        (file || self.dirs.contains(&path)).then_some((path, file))
     }
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
         let path = path.to_str().ok_or(io::ErrorKind::NotFound)?;
-        if self.files.contains_key(path) {
-            Ok(FileMetadata::new(true, false, false))
-        } else if self.dirs.contains(path) {
-            Ok(FileMetadata::new(false, true, false))
-        } else {
-            Err(io::ErrorKind::NotFound.into())
+        match self.find(path) {
+            Some((_, file)) => Ok(FileMetadata::new(file, !file, false)),
+            None => Err(io::ErrorKind::NotFound.into()),
         }
     }
 }
@@ -62,7 +89,7 @@ impl FileSystem for SnapshotFs {
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        match path.to_str().and_then(|p| self.0.files.get(p)) {
+        match path.to_str().and_then(|p| self.0.find(p)).and_then(|(p, _)| self.0.files.get(&p)) {
             Some(Some(text)) => Ok(text.to_string()),
             Some(None) => Err(io::Error::new(io::ErrorKind::Unsupported, "slopzero does not read this file")),
             None => Err(io::ErrorKind::NotFound.into()),
@@ -171,13 +198,16 @@ impl Resolver {
             || package.manifest["version"].as_str().is_some_and(|v| range.contains(v))
     }
 
+    /// A found file, by its real path when it was found through a symlink.
     fn classify(&self, path: &Path) -> Resolution {
-        let path = RepoPath::new(path.to_string_lossy().trim_start_matches('/'));
+        let path = path.to_string_lossy();
+        let real = self.files.find(&path).map_or(path.to_string(), |(real, _)| real);
+        let path = RepoPath::new(real.trim_start_matches('/'));
         if workspace::is_source(&path) { Resolution::File(path) } else { Resolution::Asset }
     }
 
     fn exists(&self, path: &str) -> bool {
-        self.files.files.contains_key(&format!("/{path}"))
+        self.files.find(&format!("/{path}")).is_some_and(|(_, file)| file)
     }
 
     /// Every file a manifest names as an entry: `exports`, `main`, `module`, `types`, `browser`, `bin`.

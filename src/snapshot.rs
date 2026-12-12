@@ -24,6 +24,8 @@ pub struct Snapshot {
     paths: BTreeSet<RepoPath>,
     /// Sources, Markdown documents, manifests and slopzero's own files.
     texts: BTreeMap<RepoPath, Arc<str>>,
+    /// Symlinks to a path inside the repository, by the path they point to.
+    links: BTreeMap<RepoPath, RepoPath>,
     /// Files slopzero would read but did not: over 1 MB, or not UTF-8.
     pub skipped: Vec<RepoPath>,
     /// Why a `.slopzero.toml` or `.slopzero.allow` that exists could not be read.
@@ -62,6 +64,7 @@ impl Snapshot {
         let mut snapshot = Snapshot::empty(Some(rev.to_string()), Some(root.to_path_buf()));
         let listing = git_bytes(root, &["ls-tree", "-r", "-z", "-l", "--full-tree", rev])?;
         let mut blobs = Vec::new();
+        let mut links = Vec::new();
         for entry in utf8_entries(&listing) {
             let (meta, path) = entry.split_once('\t').ok_or_else(|| format!("unexpected `git ls-tree` line: {entry}"))?;
             let fields: Vec<&str> = meta.split_whitespace().collect();
@@ -69,7 +72,12 @@ impl Snapshot {
                 return Err(format!("unexpected `git ls-tree` line: {entry}"));
             };
             let path = RepoPath::new(path);
-            if kind != "blob" || mode == "120000" || path.as_str().split('/').any(|s| s == "node_modules") {
+            if kind != "blob" || path.as_str().split('/').any(|s| s == "node_modules") {
+                continue;
+            }
+            // A symlink's blob holds the path it points to.
+            if mode == "120000" {
+                links.push((path, object.to_string()));
                 continue;
             }
             snapshot.paths.insert(path.clone());
@@ -82,8 +90,13 @@ impl Snapshot {
             }
             blobs.push((path, object.to_string()));
         }
-        for ((path, _), bytes) in blobs.iter().zip(cat_blobs(root, &blobs)?) {
-            snapshot.insert(path.clone(), bytes);
+        let count = blobs.len();
+        blobs.extend(links);
+        for (i, ((path, _), bytes)) in blobs.iter().zip(cat_blobs(root, &blobs)?).enumerate() {
+            match i < count {
+                true => snapshot.insert(path.clone(), bytes),
+                false => snapshot.link(path.clone(), &String::from_utf8_lossy(&bytes)),
+            }
         }
         snapshot.skipped.sort();
         Ok(snapshot)
@@ -95,6 +108,7 @@ impl Snapshot {
             root,
             paths: BTreeSet::new(),
             texts: BTreeMap::new(),
+            links: BTreeMap::new(),
             skipped: Vec::new(),
             control_errors: BTreeMap::new(),
             history: History::default(),
@@ -111,7 +125,7 @@ impl Snapshot {
         snapshot
     }
 
-    /// Reads a regular file; symlinks, submodule checkouts and deleted tracked files are skipped.
+    /// Reads a regular file and records a symlink; submodule checkouts and deleted tracked files are skipped.
     fn read_file(&mut self, root: &Path, path: RepoPath) -> Result<(), String> {
         if path.as_str().split('/').any(|s| s == "node_modules") {
             return Ok(());
@@ -122,6 +136,12 @@ impl Snapshot {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(format!("failed to stat {path}: {e}")),
         };
+        if metadata.is_symlink() {
+            if let Some(target) = std::fs::read_link(&full).ok().as_deref().and_then(Path::to_str) {
+                self.link(path, &target.replace('\\', "/"));
+            }
+            return Ok(());
+        }
         if !metadata.is_file() || !self.paths.insert(path.clone()) || !wanted(&path) {
             return Ok(());
         }
@@ -140,6 +160,18 @@ impl Snapshot {
                 self.texts.insert(path, text.into());
             }
             Err(_) => self.skip(path, "not UTF-8"),
+        }
+    }
+
+    /// Records the symlink at `path` to `target`, relative to the link's directory. An absolute
+    /// target names a path on one machine; it and a target outside the repository are skipped.
+    fn link(&mut self, path: RepoPath, target: &str) {
+        if target.starts_with('/') || target.contains(':') {
+            return;
+        }
+        let Some(to) = workspace::join(workspace::parent(path.as_str()), target) else { return };
+        if !to.split('/').any(|s| s == "node_modules") {
+            self.links.insert(path, RepoPath::new(to));
         }
     }
 
@@ -167,6 +199,11 @@ impl Snapshot {
 
     pub fn paths(&self) -> &BTreeSet<RepoPath> {
         &self.paths
+    }
+
+    /// Symlinks inside the repository, by the path they point to; not among `paths`.
+    pub fn links(&self) -> &BTreeMap<RepoPath, RepoPath> {
+        &self.links
     }
 }
 
