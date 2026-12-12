@@ -1,5 +1,5 @@
 use super::pure_forwarder::forwards;
-use super::{Category, Priority, Rule, Run, at_function, function_witness};
+use super::{Category, Lane, Priority, Rule, Run, at_function, function_witness};
 use crate::finding::Finding;
 use crate::model::Program;
 
@@ -10,6 +10,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

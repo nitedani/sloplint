@@ -1,7 +1,7 @@
 //! One module's exported functions that say the same act with different verbs: `getUser`,
 //! `fetchPosts`, `loadComments`. A reader expects a different verb to mean a different act.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, MODULE_ANCHOR, Witness};
 use crate::front::local::words;
 use crate::model::{FileKind, Function, Program};
@@ -14,6 +14,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P4,
     category: Category::Readability,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

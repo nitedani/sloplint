@@ -1,9 +1,9 @@
 //! Files that commit after commit patches, where the patches left marks in the code.
 
-use super::{Category, Priority, Rule, Run, lexicon};
+use super::{Category, Lane, Priority, Rule, Run, lexicon};
 use crate::finding::{Finding, Span, Witness};
+use crate::history::Commit;
 use crate::model::{FileKind, Program, RepoPath};
-use crate::snapshot::Commit;
 use std::collections::BTreeMap;
 
 pub static RULE: Rule = Rule {
@@ -13,6 +13,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,
@@ -40,8 +41,8 @@ const SHOWN_COMMITS: usize = 5;
 
 fn run(program: &Program, findings: &[Finding], out: &mut Vec<Finding>) {
     let mut touched: BTreeMap<&RepoPath, Vec<&Commit>> = BTreeMap::new();
-    for commit in &program.snapshot.history {
-        for path in &commit.paths {
+    for commit in &program.snapshot.history.commits {
+        for path in commit.paths() {
             touched.entry(path).or_default().push(commit);
         }
     }

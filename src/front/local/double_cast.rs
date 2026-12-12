@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::Finding;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, TSType};
 
@@ -11,6 +11,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Types,
+    lane: Lane::Local,
     shadows: &["any-type", "type-assertion", "unsafe-type-assertion"],
     suppressible: true,
     max: None,

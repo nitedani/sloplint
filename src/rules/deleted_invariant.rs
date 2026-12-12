@@ -1,7 +1,7 @@
 //! A production function that loses an `assert(…)` or `invariant(…)` and gains no other check or
 //! `throw` in its place: a contract quietly dropped during a cleanup.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 use crate::model::{AssertCall, Program};
 
@@ -12,6 +12,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P1,
     category: Category::Integrity,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

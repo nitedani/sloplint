@@ -12,7 +12,7 @@ use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR, RuleId, Witness};
 use crate::markdown;
 use crate::model::{FileId, FileKind, Program, RepoPath, Resolution};
-use crate::rules::{Category, Priority, RULES, Rule, Run};
+use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{ArrowFunctionBody, Expression, Statement};
@@ -28,7 +28,7 @@ use tsrs_lint::engine::{self, Options};
 use tsrs_lint::payload::{Config, ConfiguredRule, Payload};
 
 macro_rules! type_rule {
-    ($name:ident, $id:literal, [$($tsrs:literal),+], $priority:ident, $category:ident, $summary:literal, $help:literal $(, shadows: $shadows:expr)?) => {
+    ($name:ident, $id:literal, [$($tsrs:literal),+], $priority:ident, $category:ident, $lane:ident, $summary:literal, $help:literal $(, shadows: $shadows:expr)?) => {
         pub static $name: Rule = Rule {
             id: $id,
             summary: $summary,
@@ -36,6 +36,7 @@ macro_rules! type_rule {
             profile: None,
             priority: Priority::$priority,
             category: Category::$category,
+            lane: Lane::$lane,
             shadows: type_rule!(@shadows $($shadows)?),
             suppressible: true,
             max: None,
@@ -53,6 +54,7 @@ type_rule!(
     ["no-array-delete"],
     P1,
     Correctness,
+    Local,
     "`delete` on an array element, which leaves a hole and keeps the length",
     "use `splice` to remove the element, or assign `undefined` if the index must stay"
 );
@@ -63,6 +65,7 @@ type_rule!(
     ["require-await"],
     P3,
     Async,
+    Local,
     "An `async` function with no `await`, which turns its throws into rejections for nothing",
     "remove `async`, or await what it was meant to wait for"
 );
@@ -73,18 +76,9 @@ type_rule!(
     ["await-thenable"],
     P3,
     Async,
+    Local,
     "`await` on a value whose type is not Promise-like",
     "drop the `await`, or await the promise the value was meant to be"
-);
-
-type_rule!(
-    BOOLEAN_COERCION_TRAP,
-    "boolean-coercion-trap",
-    ["strict-boolean-expressions"],
-    P3,
-    Types,
-    "A number or string, nullable or not, used as a condition, where `0` and `''` read as false",
-    "compare explicitly: `!== 0`, `!== ''`, `!= null`"
 );
 
 type_rule!(
@@ -93,6 +87,7 @@ type_rule!(
     ["no-confusing-void-expression"],
     P2,
     Types,
+    Local,
     "The result of a call that returns nothing, used as a value",
     "call it as a statement; arrow shorthand such as `() => log(x)` is fine"
 );
@@ -103,6 +98,7 @@ type_rule!(
     ["no-deprecated"],
     P3,
     Contracts,
+    Shape,
     "A use of something marked `@deprecated`",
     "use what the deprecation notice names instead"
 );
@@ -113,6 +109,7 @@ type_rule!(
     ["no-duplicate-type-constituents"],
     P4,
     Types,
+    Local,
     "A union or intersection that repeats a member",
     "remove the repeated member"
 );
@@ -123,11 +120,21 @@ type_rule!(
     ["switch-exhaustiveness-check"],
     P2,
     Types,
+    Local,
     "A `switch` on a union or enum that misses some of its members",
     "add a `case` for each missing member, or a `default` that asserts `never`"
 );
 
-type_rule!(FILTER_FIRST, "filter-first", ["prefer-find"], P4, Readability, "`.filter(..)[0]` to find one element", "use `.find(..)`");
+type_rule!(
+    FILTER_FIRST,
+    "filter-first",
+    ["prefer-find"],
+    P4,
+    Readability,
+    Local,
+    "`.filter(..)[0]` to find one element",
+    "use `.find(..)`"
+);
 
 type_rule!(
     FLOATING_PROMISE,
@@ -135,6 +142,7 @@ type_rule!(
     ["no-floating-promises"],
     P1,
     Async,
+    Local,
     "A promise that is neither awaited, returned, voided nor caught",
     "await it, return it, or handle its rejection with `.catch`"
 );
@@ -145,6 +153,7 @@ type_rule!(
     ["no-for-in-array"],
     P2,
     Correctness,
+    Local,
     "`for..in` over an array, which walks string keys and inherited properties",
     "use `for..of`, or `.entries()` when the index matters"
 );
@@ -155,6 +164,7 @@ type_rule!(
     ["no-generated-empty-object-type"],
     P3,
     Types,
+    Local,
     "A type that resolves to `{}`, which accepts any value but `null` and `undefined`",
     "write the type you mean, or `object` or `unknown`"
 );
@@ -165,6 +175,7 @@ type_rule!(
     ["no-implied-eval"],
     P1,
     Correctness,
+    Local,
     "A string of code run by `setTimeout`, `setInterval` or `new Function`",
     "pass a function instead of a string of code"
 );
@@ -175,6 +186,7 @@ type_rule!(
     ["related-getter-setter-pairs"],
     P3,
     Types,
+    Local,
     "A getter whose type its setter does not accept, so `x.a = x.a` fails",
     "make the getter's type assignable to the setter's parameter"
 );
@@ -185,6 +197,7 @@ type_rule!(
     ["consistent-return"],
     P2,
     Correctness,
+    Local,
     "A function that returns a value on some paths and nothing on others",
     "return a value on every path, or say `undefined` explicitly"
 );
@@ -195,6 +208,7 @@ type_rule!(
     ["prefer-includes"],
     P4,
     Readability,
+    Local,
     "`indexOf(x) !== -1` to test membership",
     "use `.includes(x)`"
 );
@@ -205,6 +219,7 @@ type_rule!(
     ["prefer-string-starts-ends-with"],
     P4,
     Readability,
+    Local,
     "A prefix or suffix check written with indexes, `slice` or a regular expression",
     "use `startsWith` or `endsWith`"
 );
@@ -215,6 +230,7 @@ type_rule!(
     ["no-meaningless-void-operator"],
     P4,
     Readability,
+    Local,
     "`void` on a call that already returns nothing",
     "remove the `void`"
 );
@@ -225,6 +241,7 @@ type_rule!(
     ["no-misused-promises"],
     P1,
     Async,
+    Local,
     "A promise used as a condition, or an async function where a void callback is expected",
     "await the promise first, or wrap the async callback so its rejection is handled"
 );
@@ -235,6 +252,7 @@ type_rule!(
     ["no-misused-spread"],
     P1,
     Correctness,
+    Local,
     "A spread into an object that loses what the value is: a promise, `Map`, function, array or class instance",
     "spread the fields you mean, or convert the value first, such as `Object.fromEntries(map)`",
     shadows: &["misused-promise"]
@@ -246,6 +264,7 @@ type_rule!(
     ["no-mixed-enums"],
     P3,
     Types,
+    Local,
     "An enum with both number and string members",
     "give every member the same kind of value"
 );
@@ -256,6 +275,7 @@ type_rule!(
     ["restrict-plus-operands"],
     P1,
     Correctness,
+    Local,
     "`+` on operands that do not add up: an object, a symbol, or a number and a bigint",
     "convert both sides to the same type first"
 );
@@ -266,6 +286,7 @@ type_rule!(
     ["prefer-readonly"],
     P4,
     Types,
+    Local,
     "A private field written only where it is declared or in the constructor, but not `readonly`",
     "mark it `readonly`"
 );
@@ -276,6 +297,7 @@ type_rule!(
     ["no-unsafe-class-instance-assignment"],
     P2,
     Types,
+    Local,
     "A plain object assigned where a class instance is expected, so `instanceof` and private fields fail",
     "construct the class, or type the target as an interface"
 );
@@ -286,6 +308,7 @@ type_rule!(
     ["prefer-nullish-coalescing"],
     P4,
     Readability,
+    Local,
     "`a || b` or `a ? a : b` for a default, which also replaces `0`, `''` and `false`",
     "use `a ?? b`"
 );
@@ -296,6 +319,7 @@ type_rule!(
     ["no-base-to-string"],
     P2,
     Correctness,
+    Local,
     "An object without its own `toString()` turned into a string: `[object Object]`",
     "format the fields you mean, or give the type a `toString()`",
     shadows: &["unsafe-template-value"]
@@ -307,6 +331,7 @@ type_rule!(
     ["prefer-optional-chain"],
     P4,
     Readability,
+    Local,
     "`a && a.b && a.b.c`: a chain of guards that `?.` says in one",
     "use `a?.b?.c`"
 );
@@ -317,6 +342,7 @@ type_rule!(
     ["prefer-reduce-type-parameter"],
     P4,
     Types,
+    Local,
     "`reduce(.., [] as T[])`: a cast on the initial value to type the accumulator",
     "pass the type as `reduce<T[]>(.., [])`",
     shadows: &["type-assertion"]
@@ -328,6 +354,7 @@ type_rule!(
     ["no-unnecessary-boolean-literal-compare"],
     P4,
     Readability,
+    Local,
     "A boolean compared with `true` or `false`",
     "use the boolean itself, or `!` it"
 );
@@ -338,6 +365,7 @@ type_rule!(
     ["no-redundant-type-constituents"],
     P3,
     Types,
+    Local,
     "A union or intersection member that another member already overrides: `string | any`, `unknown & T`",
     "remove the member that has no effect"
 );
@@ -348,6 +376,7 @@ type_rule!(
     ["prefer-promise-reject-errors"],
     P2,
     Errors,
+    Local,
     "A promise rejected with a value that is not an `Error`, so it carries no stack",
     "reject with an `Error`, or a subclass of it"
 );
@@ -358,6 +387,7 @@ type_rule!(
     ["prefer-return-this-type"],
     P4,
     Types,
+    Local,
     "A method that returns `this` typed as its class, which a subclass then loses",
     "type the return as `this`"
 );
@@ -368,6 +398,7 @@ type_rule!(
     ["no-unnecessary-type-parameters"],
     P3,
     Types,
+    Local,
     "A type parameter used once, which relates nothing and hides a cast",
     "replace it with its constraint, or with `unknown`"
 );
@@ -378,6 +409,7 @@ type_rule!(
     ["only-throw-error"],
     P3,
     Errors,
+    Local,
     "Throwing a value that is not an `Error`, so it carries no stack",
     "throw an `Error`, or a subclass of it"
 );
@@ -388,6 +420,7 @@ type_rule!(
     ["return-await"],
     P1,
     Async,
+    Local,
     "A promise returned without `await` inside `try`, so its rejection skips the `catch` and `finally` runs too early",
     "write `return await` inside the `try`"
 );
@@ -398,6 +431,7 @@ type_rule!(
     ["unbound-method"],
     P2,
     Correctness,
+    Local,
     "A class method that uses `this`, taken off its object without binding it",
     "call it as a method, bind it, or make it an arrow function property"
 );
@@ -408,6 +442,7 @@ type_rule!(
     ["use-unknown-in-catch-callback-variable"],
     P3,
     Errors,
+    Local,
     "A `.catch` or rejection callback whose parameter is not typed `unknown`, though anything can be thrown",
     "type the parameter `unknown` and narrow it"
 );
@@ -418,6 +453,7 @@ type_rule!(
     ["no-unnecessary-condition"],
     P3,
     Types,
+    Local,
     "A condition, `?.` or `??` that the types prove is always the same",
     "remove the check, or fix the type that says it cannot happen"
 );
@@ -428,6 +464,7 @@ type_rule!(
     ["no-unnecessary-qualifier"],
     P4,
     Readability,
+    Local,
     "A namespace or enum qualifier inside that same namespace or enum",
     "remove the qualifier"
 );
@@ -438,6 +475,7 @@ type_rule!(
     ["no-unnecessary-template-expression"],
     P4,
     Readability,
+    Local,
     "A template literal that only wraps a string: `${name}`",
     "use the value itself"
 );
@@ -448,6 +486,7 @@ type_rule!(
     ["no-unnecessary-type-arguments"],
     P4,
     Types,
+    Local,
     "A type argument equal to the parameter's default",
     "remove the type argument"
 );
@@ -458,6 +497,7 @@ type_rule!(
     ["no-unnecessary-type-assertion"],
     P4,
     Types,
+    Local,
     "An `as T` or `!` that does not change the expression's type",
     "remove the assertion"
 );
@@ -468,6 +508,7 @@ type_rule!(
     ["no-unnecessary-type-conversion"],
     P3,
     Types,
+    Local,
     "A conversion to the type the value already has: `String(str)`, `!!bool`, `+num`",
     "remove the conversion"
 );
@@ -478,6 +519,7 @@ type_rule!(
     ["no-unsafe-assignment", "no-unsafe-call", "no-unsafe-member-access", "no-unsafe-return"],
     P2,
     Types,
+    Local,
     "An `any` assigned, called, read from or returned, so type checking stops there",
     "narrow the value from `unknown` with a check, or type its source"
 );
@@ -488,6 +530,7 @@ type_rule!(
     ["no-unsafe-argument"],
     P2,
     Types,
+    Local,
     "An `any` passed as an argument to a typed parameter",
     "narrow the value before passing it, or type its source"
 );
@@ -498,6 +541,7 @@ type_rule!(
     ["no-unsafe-enum-assignment"],
     P3,
     Types,
+    Local,
     "A raw value or another enum's member assigned where an enum is expected",
     "assign a member of the expected enum"
 );
@@ -508,6 +552,7 @@ type_rule!(
     ["no-unsafe-enum-comparison"],
     P2,
     Types,
+    Local,
     "An enum compared with a raw value or with another enum",
     "compare it with a member of the same enum"
 );
@@ -518,6 +563,7 @@ type_rule!(
     ["restrict-template-expressions"],
     P2,
     Correctness,
+    Local,
     "An object, array or symbol in a template literal, which prints `[object Object]` or throws",
     "format the fields you mean, or convert the value with `String(..)` on purpose"
 );
@@ -528,6 +574,7 @@ type_rule!(
     ["no-unsafe-type-assertion"],
     P2,
     Types,
+    Local,
     "An `as T` that narrows a value to a type the checker cannot prove it has",
     "narrow it with a check, or type the source",
     shadows: &["type-assertion"]
@@ -539,6 +586,7 @@ type_rule!(
     ["no-unsafe-unary-minus"],
     P1,
     Correctness,
+    Local,
     "`-x` on a value that is not a number or a bigint, which gives `NaN`",
     "convert the value to a number first, or fix its type"
 );
@@ -549,6 +597,7 @@ type_rule!(
     ["require-array-sort-compare"],
     P2,
     Correctness,
+    Local,
     "`.sort()` without a comparator on an array that is not of strings, which sorts numbers as text",
     "pass a comparator such as `(a, b) => a - b`"
 );
@@ -559,6 +608,7 @@ type_rule!(
     ["no-useless-default-assignment"],
     P2,
     Types,
+    Local,
     "A default for a value the types say is never `undefined`: a fallback for a case that cannot happen",
     "remove the default, or make the type say the value can be missing"
 );
@@ -581,8 +631,7 @@ const MISSING_TYPES: &[&str] =
 static NEED_ANNOTATIONS: [&Rule; 2] = [&UNSAFE_ANY_LEAK, &UNSAFE_ARGUMENT];
 
 /// The rules a missing type misleads: the checker reads it as `any`, which these take at face value.
-static NEED_EVERY_TYPE: [&Rule; 17] = [
-    &BOOLEAN_COERCION_TRAP,
+static NEED_EVERY_TYPE: [&Rule; 16] = [
     &DUPLICATE_TYPE_CONSTITUENT,
     &IMPLIED_EVAL,
     &INCONSISTENT_RETURN,
@@ -659,10 +708,6 @@ fn options(tsrs: &str) -> Value {
         "return-await" => Value::String("error-handling-correctness-only".into()),
         "no-confusing-void-expression" => {
             flags(&[("ignoreArrowShorthand", true), ("ignoreVoidOperator", true), ("ignoreVoidReturningFunctions", true)])
-        }
-        // The trap is `0` and `''`; `any` and an optional boolean hold neither.
-        "strict-boolean-expressions" => {
-            flags(&[("allowNumber", false), ("allowString", false), ("allowAny", true), ("allowNullableBoolean", true)])
         }
         // `[...text]` splits a string into code points on purpose.
         "no-misused-spread" => Value::Object(JsonMap::from_iter([("allow".into(), Value::Array(vec![Value::String("string".into())]))])),

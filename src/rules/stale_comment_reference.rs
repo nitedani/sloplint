@@ -1,7 +1,7 @@
 //! A comment that names, in backticks, a declaration this change removed: the comment now
 //! points at nothing.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
 
 pub static RULE: Rule = Rule {
@@ -11,6 +11,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Comments,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

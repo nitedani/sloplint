@@ -1,7 +1,7 @@
 //! Markdown in the shape chat assistants write: emoji-led bullets, bold lead-in lists, headings
 //! written as headlines and prose strung together with em-dashes.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
 use crate::markdown::{self, Kind, Markdown};
 
@@ -12,6 +12,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P4,
     category: Category::Comments,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

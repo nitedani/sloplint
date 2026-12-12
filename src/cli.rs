@@ -5,6 +5,7 @@ use crate::config::{self, FailOn, Filters, Policy};
 use crate::diff::{self, Reported};
 use crate::finding::Status;
 use crate::front::PARSE_ERROR;
+use crate::history;
 use crate::model::{FileKind, Program, RepoPath};
 use crate::output::{self, FileCounts, Format, Report, Sort};
 use crate::program;
@@ -81,7 +82,14 @@ pub fn run() -> ExitCode {
     let cli = Cli::parse();
     if cli.list_rules {
         for rule in RULES {
-            println!("{:<32} {:<3} {:<13} {}", rule.id, rule.priority.as_str(), rule.category.as_str(), rule.summary);
+            println!(
+                "{:<32} {:<3} {:<5} {:<13} {}",
+                rule.id,
+                rule.priority.as_str(),
+                rule.lane.as_str(),
+                rule.category.as_str(),
+                rule.summary
+            );
         }
         return ExitCode::SUCCESS;
     }
@@ -108,7 +116,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         None => {
             let mut head = Snapshot::from_worktree(&location)?;
             if location.in_git {
-                head.history = snapshot::history(root, "HEAD", None);
+                head.history = history::load(root, "HEAD", None);
             }
             (head, None)
         }
@@ -119,9 +127,9 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
                 Some(rev) => Snapshot::from_tree(root, rev)?,
                 None => Snapshot::from_worktree(&location)?,
             };
-            head.history = snapshot::history(root, head_rev.as_deref().unwrap_or("HEAD"), Some(&base));
+            head.history = history::load(root, head_rev.as_deref().unwrap_or("HEAD"), Some(&base));
             let mut base_snapshot = Snapshot::from_tree(root, &base)?;
-            base_snapshot.history = snapshot::history(root, &base, None);
+            base_snapshot.history = history::load(root, &base, None);
             (head, Some(base_snapshot))
         }
     };

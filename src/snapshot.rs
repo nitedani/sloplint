@@ -1,5 +1,6 @@
 //! The repository at one moment, read from the worktree or from a git tree with two subprocesses.
 
+use crate::history::History;
 use crate::markdown;
 use crate::model::RepoPath;
 use crate::workspace;
@@ -27,19 +28,8 @@ pub struct Snapshot {
     pub skipped: Vec<RepoPath>,
     /// Why a `.slopzero.toml` or `.slopzero.allow` that exists could not be read.
     control_errors: BTreeMap<RepoPath, &'static str>,
-    /// The latest commits up to this snapshot, newest first; empty outside git.
-    pub history: Vec<Commit>,
-}
-
-/// A commit, without merges.
-#[derive(Clone)]
-pub struct Commit {
-    pub sha: String,
-    pub subject: String,
-    /// The files it changed.
-    pub paths: Vec<RepoPath>,
-    /// Part of the change under review in diff mode.
-    pub branch: bool,
+    /// The latest commits up to this snapshot.
+    pub history: History,
 }
 
 impl Snapshot {
@@ -107,7 +97,7 @@ impl Snapshot {
             texts: BTreeMap::new(),
             skipped: Vec::new(),
             control_errors: BTreeMap::new(),
-            history: Vec::new(),
+            history: History::default(),
         }
     }
 
@@ -178,31 +168,6 @@ impl Snapshot {
     pub fn paths(&self) -> &BTreeSet<RepoPath> {
         &self.paths
     }
-}
-
-const HISTORY_DEPTH: &str = "200";
-
-/// The latest commits up to `rev` in one `git log`, those after `base` marked as the branch's.
-/// Empty when git cannot read a history, as in a repository without commits.
-pub fn history(root: &Path, rev: &str, base: Option<&str>) -> Vec<Commit> {
-    let format = "--format=%x1e%H%x1f%s";
-    let args = ["log", "-n", HISTORY_DEPTH, "--no-merges", "--no-renames", "--numstat", format, rev, "--"];
-    let Ok(log) = git(root, &args) else { return Vec::new() };
-    let branch = base.map(|base| git(root, &["log", "--no-merges", "--format=%H", &format!("{base}..{rev}"), "--"]));
-    let branch: BTreeSet<&str> = branch.as_ref().and_then(|b| b.as_deref().ok()).unwrap_or("").lines().collect();
-    log.split('\x1e')
-        .filter_map(|entry| {
-            let (header, numstat) = entry.split_once('\n').unwrap_or((entry, ""));
-            let mut fields = header.split('\x1f');
-            let (sha, subject) = (fields.next()?, fields.next()?);
-            Some(Commit {
-                sha: sha.to_string(),
-                subject: subject.to_string(),
-                paths: numstat.lines().filter_map(|l| l.splitn(3, '\t').nth(2)).map(RepoPath::new).collect(),
-                branch: branch.contains(sha),
-            })
-        })
-        .collect()
 }
 
 fn wanted(path: &RepoPath) -> bool {
@@ -300,7 +265,7 @@ fn merge_base(root: &Path, a: &str, b: &str) -> Result<String, String> {
     git(root, &["merge-base", a, b]).map(|s| s.trim().to_string()).map_err(|e| format!("no merge base of {a} and {b}: {e}"))
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     String::from_utf8(git_bytes(dir, args)?).map_err(|_| format!("git {} printed non-UTF-8 output", args.join(" ")))
 }
 

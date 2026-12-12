@@ -4,54 +4,78 @@ mod ai_markdown_slop;
 mod asymmetric_clone_edit;
 mod barrel_bloat;
 mod bolted_on_parameter;
+mod branch_accretion;
 mod broken_markdown_table;
 mod call_site_ritual;
+mod cast_and_probe;
 mod complexity_regression;
 mod data_clump;
 mod default_changed;
 mod deleted_assertion;
 mod deleted_invariant;
 mod deleted_test;
+mod deps_bag;
+mod deps_suppression_density;
+mod dto_strip;
 mod duplicate_code;
 mod duplicate_type_shape;
+mod effect_cascade;
 mod field_leak;
 mod forwarding_chain;
+mod function_churn_thrash;
 mod generated_marker_added;
 mod generic_imports_specific;
+mod god_module;
 mod hotspot_function;
 mod hub_module;
+mod inlined_slice_complexity;
+mod interface_churn;
 mod internal_mock;
 mod layer_inversion;
+mod leaky_seam;
 pub mod lexicon;
 mod misplaced_export;
+mod missing_abort_propagation;
 mod module_cycle;
 mod moved_and_modified;
 mod mutating_query;
 mod near_duplicate;
 mod near_duplicate_type;
+mod optional_spread_ritual;
 mod optionality_regression;
+mod package_cycle;
 mod patch_pileup;
+mod persisted_rmw_across_await;
 mod pr_oversized;
 mod prop_drilling;
 mod pure_forwarder;
+mod reset_effect;
 mod scattered_env_read;
+mod shotgun_surgery;
+mod sibling_adapter_clone;
 mod sibling_naming;
 mod single_implementation_interface;
 mod softened_failure;
 mod stacked_retry;
 mod stale_comment_reference;
+mod state_accretion;
+mod state_explosion;
 mod strictness_regression;
 pub mod suppression;
 mod suppression_added;
+mod suppression_cluster;
 mod surface_growth;
 mod swapped_arguments;
 mod sync_to_async;
 mod tangle;
 mod temporal_coupling;
 mod test_app_source_import;
+mod test_double_in_prod_type;
 mod test_only_export;
 mod test_without_assertion;
+mod toctou_across_await;
 mod type_widening_regression;
+mod uncleaned_resource;
 mod unit_mismatch;
 mod unnecessary_export_hop;
 mod unresolved_import;
@@ -75,6 +99,7 @@ pub struct Rule {
     /// How much a true finding matters: orders the output and, against `--fail-on`, sets the exit code.
     pub priority: Priority,
     pub category: Category,
+    pub lane: Lane,
     /// Rules whose finding this rule's finding replaces when it covers the other's span in the same file.
     pub shadows: &'static [&'static str],
     /// False for findings about slopzero's own inputs: no directive can hide them.
@@ -166,6 +191,24 @@ impl Category {
     }
 }
 
+/// Where a true finding's fix lands.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Lane {
+    /// The fix moves a boundary: a signature other code depends on, a state model, which module owns something.
+    Shape,
+    /// The fix stays inside one function body.
+    Local,
+}
+
+impl Lane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Lane::Shape => "shape",
+            Lane::Local => "local",
+        }
+    }
+}
+
 pub enum Run {
     /// Pattern-matches one file's syntax inside `front`.
     Local(front::LocalCheck),
@@ -175,8 +218,8 @@ pub enum Run {
     LocalAndMarkdown(front::LocalCheck, markdown::Check),
     /// Reads the linked program of one snapshot.
     Program(fn(&Program, &mut Vec<Finding>)),
-    /// Reads the linked program and what the `Local` and `Program` rules found in it, before
-    /// suppressions.
+    /// Reads the linked program and what the other rules found in it that the policy keeps, after
+    /// shadowing and before suppressions.
     Findings(fn(&Program, &[Finding], &mut Vec<Finding>)),
     /// Compares the head program with the base; runs in diff mode only.
     Delta(fn(&Program, &Program, &mut Vec<Finding>)),
@@ -201,13 +244,14 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::AWAIT_NON_PROMISE,
     &barrel_bloat::RULE,
     &bolted_on_parameter::RULE,
-    &front::typecheck::BOOLEAN_COERCION_TRAP,
     &front::local::boolean_naming::RULE,
     &front::local::boolean_positional_args::RULE,
     &front::local::boolean_state_soup::RULE,
+    &branch_accretion::RULE,
     &broken_markdown_table::RULE,
     &call_site_ritual::RULE,
     &front::local::callback_pyramid::RULE,
+    &cast_and_probe::RULE,
     &front::local::catch_falls_through::RULE,
     &front::local::cognitive_complexity::RULE,
     &front::local::compat_shim::RULE,
@@ -223,15 +267,19 @@ pub static RULES: &[&Rule] = &[
     &deleted_invariant::RULE,
     &deleted_test::RULE,
     &front::typecheck::DEPRECATED_USE,
+    &deps_bag::RULE,
+    &deps_suppression_density::RULE,
     &front::local::derived_state_effect::RULE,
     &front::local::double_cast::RULE,
     &front::local::dropped_error_cause::RULE,
+    &dto_strip::RULE,
     &duplicate_code::RULE,
     &front::local::duplicate_settlement::RULE,
     &front::local::duplicate_store_factory::RULE,
     &front::typecheck::DUPLICATE_TYPE_CONSTITUENT,
     &duplicate_type_shape::RULE,
     &front::local::early_let_mutation::RULE,
+    &effect_cascade::RULE,
     &front::local::effect_fetch_setstate::RULE,
     &front::local::else_after_exit::RULE,
     &front::local::empty_string_sentinel::RULE,
@@ -241,14 +289,15 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::FILTER_FIRST,
     &front::local::finally_overrides_error::RULE,
     &front::local::flag_parameter::RULE,
-    &front::local::flatmap_filter::RULE,
     &front::typecheck::FLOATING_PROMISE,
     &front::local::focused_test::RULE,
     &front::typecheck::FOR_IN_ARRAY,
     &forwarding_chain::RULE,
+    &function_churn_thrash::RULE,
     &front::typecheck::GENERATED_EMPTY_OBJECT_TYPE,
     &generated_marker_added::RULE,
     &generic_imports_specific::RULE,
+    &god_module::RULE,
     &front::local::history_comment::RULE,
     &front::local::hoist_regex::RULE,
     &front::local::hoistable_inner_function::RULE,
@@ -264,11 +313,14 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::INCOMPATIBLE_ACCESSORS,
     &front::typecheck::INCONSISTENT_RETURN,
     &front::typecheck::INDEX_MEMBERSHIP,
+    &inlined_slice_complexity::RULE,
+    &interface_churn::RULE,
     &internal_mock::RULE,
     &suppression::INVALID,
     &front::local::json_roundtrip_clone::RULE,
     &layer_inversion::RULE,
     &front::local::leaked_listener::RULE,
+    &leaky_seam::RULE,
     &front::local::local_symbol_key::RULE,
     &front::local::log_and_rethrow::RULE,
     &front::local::long_comment::RULE,
@@ -282,6 +334,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::micro_helper_fragmentation::RULE,
     &front::local::mirrored_expectation::RULE,
     &misplaced_export::RULE,
+    &missing_abort_propagation::RULE,
     &front::typecheck::MISUSED_PROMISE,
     &front::typecheck::MISUSED_SPREAD,
     &front::typecheck::MIXED_ENUM,
@@ -297,19 +350,21 @@ pub static RULES: &[&Rule] = &[
     &front::local::narration_comment::RULE,
     &near_duplicate::RULE,
     &near_duplicate_type::RULE,
-    &front::local::nested_call_chain::RULE,
     &front::local::nested_ternary::RULE,
     &front::typecheck::NON_INSTANCE_ASSIGNMENT,
     &front::local::non_null_assertion::RULE,
     &front::typecheck::NULLISH_DEFAULT_OPPORTUNITY,
     &front::typecheck::OBJECT_TO_STRING,
     &front::typecheck::OPTIONAL_CHAIN_OPPORTUNITY,
+    &optional_spread_ritual::RULE,
     &optionality_regression::RULE,
     &front::local::over_mocked_test::RULE,
     &front::local::overlapping_cleanup::RULE,
+    &package_cycle::RULE,
     &front::local::param_mutation::RULE,
     &front::PARSE_ERROR,
     &patch_pileup::RULE,
+    &persisted_rmw_across_await::RULE,
     &pr_oversized::RULE,
     &front::local::predicate_returns_non_boolean::RULE,
     &front::local::promise_constructor_antipattern::RULE,
@@ -324,13 +379,15 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::REJECT_NON_ERROR,
     &front::local::repeated_condition::RULE,
     &front::local::repeated_literal::RULE,
+    &reset_effect::RULE,
     &front::local::rethrow_only_catch::RULE,
     &front::typecheck::RETURN_THIS_TYPE,
     &front::local::rollback_array::RULE,
     &front::local::roundtrip_conversion::RULE,
     &scattered_env_read::RULE,
-    &front::local::self_snapshot::RULE,
     &front::local::sequential_await::RULE,
+    &shotgun_surgery::RULE,
+    &sibling_adapter_clone::RULE,
     &sibling_naming::RULE,
     &front::local::side_effect_ternary::RULE,
     &front::local::silent_guard::RULE,
@@ -344,12 +401,15 @@ pub static RULES: &[&Rule] = &[
     &front::local::stale_check_after_await::RULE,
     &stale_comment_reference::RULE,
     &front::local::stale_parameter_doc::RULE,
+    &state_accretion::RULE,
+    &state_explosion::RULE,
     &front::local::stateless_class::RULE,
     &strictness_regression::RULE,
     &front::local::stringly_typed_params::RULE,
     &front::local::stub_implementation::RULE,
     &front::local::stuck_inflight_flag::RULE,
     &suppression_added::RULE,
+    &suppression_cluster::RULE,
     &surface_growth::RULE,
     &front::local::swallowed_error::RULE,
     &swapped_arguments::RULE,
@@ -360,6 +420,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::tautological_jsdoc::RULE,
     &temporal_coupling::RULE,
     &test_app_source_import::RULE,
+    &test_double_in_prod_type::RULE,
     &front::local::test_mode_branch::RULE,
     &test_only_export::RULE,
     &test_without_assertion::RULE,
@@ -367,6 +428,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::then_truthiness::RULE,
     &front::typecheck::THROW_NON_ERROR,
     &front::local::time_in_test::RULE,
+    &toctou_across_await::RULE,
     &front::local::todo_without_link::RULE,
     &front::local::too_many_positional::RULE,
     &front::local::trivial_test::RULE,
@@ -379,6 +441,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::UNBOUND_METHOD,
     &front::local::unchecked_cast_helper::RULE,
     &front::typecheck::UNCHECKED_REJECTION_PARAMETER,
+    &uncleaned_resource::RULE,
     &front::local::uncleared_interval::RULE,
     &unit_mismatch::RULE,
     &front::local::unload_listener::RULE,
@@ -475,12 +538,14 @@ mod tests {
         let mut listed = std::collections::BTreeMap::new();
         for line in include_str!("../../docs/rules.md").lines() {
             let mut cells = line.split('|').map(str::trim).skip(1);
-            let (Some(id), Some(priority), Some(category)) = (cells.next(), cells.next(), cells.next()) else { continue };
+            let (Some(id), Some(priority), Some(lane), Some(category)) = (cells.next(), cells.next(), cells.next(), cells.next()) else {
+                continue;
+            };
             let Some(id) = id.strip_prefix('`').and_then(|id| id.strip_suffix('`')) else { continue };
-            assert!(listed.insert(id, (priority, category)).is_none(), "docs/rules.md lists `{id}` twice");
+            assert!(listed.insert(id, (priority, lane, category)).is_none(), "docs/rules.md lists `{id}` twice");
         }
         for rule in RULES {
-            let expected = (rule.priority.as_str(), rule.category.as_str());
+            let expected = (rule.priority.as_str(), rule.lane.as_str(), rule.category.as_str());
             assert_eq!(listed.remove(rule.id), Some(expected), "docs/rules.md must list `{}` as {expected:?}", rule.id);
         }
         assert!(listed.is_empty(), "docs/rules.md lists rules that do not exist: {listed:?}");

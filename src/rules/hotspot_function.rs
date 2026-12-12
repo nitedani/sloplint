@@ -1,6 +1,6 @@
 //! A function where several rules point at once: the place a refactor pays most.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -10,6 +10,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

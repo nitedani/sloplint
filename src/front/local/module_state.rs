@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::model::FileKind;
-use crate::rules::{Category, Priority, Rule, Run, lexicon};
+use crate::rules::{Category, Lane, Priority, Rule, Run, lexicon};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Declaration, Expression, Statement, VariableDeclarationKind};
 use oxc_semantic::NodeId;
@@ -11,8 +11,9 @@ pub static RULE: Rule = Rule {
     summary: "Mutable state at module level: a reassigned `let`, or a `Map`, `Set`, array or object the file changes",
     help: "pass state explicitly, hold it on an instance, or scope it to a request/context",
     profile: None,
-    priority: Priority::P2,
+    priority: Priority::P3,
     category: Category::Architecture,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

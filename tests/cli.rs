@@ -1,81 +1,35 @@
 //! The command-line contract the PR gate depends on: exit codes, fail-closed input checks,
 //! deterministic output, and diff mode reporting only what a change adds.
 
+mod support;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use support::{code, commit, git, json, repo, rules, slopzero, write};
 use tempfile::TempDir;
 
-const SWALLOW: &str = "export function load(read: () => string) {\n  try {\n    return read()\n  } catch {\n    return null\n  }\n}\n";
+const LOST_ERROR: &str = "export function load(read: () => string) {\n  try {\n    return read()\n  } finally {\n    return null\n  }\n}\n";
 const CLEAN: &str = "export function add(a: number, b: number) {\n  return a + b\n}\n";
-
-fn write(root: &Path, rel: &str, text: &str) {
-    let path = root.join(rel);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn slopzero(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_slopzero")).current_dir(dir).args(args).output().unwrap()
-}
-
-fn code(out: &Output) -> i32 {
-    out.status.code().unwrap()
-}
-
-fn json(dir: &Path, args: &[&str]) -> (i32, serde_json::Value) {
-    let out = slopzero(dir, &[args, &["--format", "json"]].concat());
-    let value = serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("{e}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
-    (code(&out), value)
-}
-
-fn rules(report: &serde_json::Value) -> Vec<String> {
-    report["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap().to_string()).collect()
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-}
-
-/// A repo whose `main` holds `files`, with a `feature` branch checked out.
-fn repo(files: &[(&str, &str)]) -> TempDir {
-    let td = TempDir::new().unwrap();
-    git(td.path(), &["init", "-q", "-b", "main"]);
-    git(td.path(), &["config", "user.name", "t"]);
-    git(td.path(), &["config", "user.email", "t@example.com"]);
-    for (path, text) in files {
-        write(td.path(), path, text);
-    }
-    commit(td.path(), "base");
-    git(td.path(), &["checkout", "-q", "-b", "feature"]);
-    td
-}
-
-fn commit(dir: &Path, message: &str) {
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
-}
 
 #[test]
 fn exit_codes_follow_fail_on() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/ok.ts", CLEAN);
     assert_eq!(code(&slopzero(td.path(), &[])), 0);
-    write(td.path(), "src/load.ts", SWALLOW);
+    write(td.path(), "src/load.ts", LOST_ERROR);
     assert_eq!(code(&slopzero(td.path(), &[])), 1);
     assert_eq!(code(&slopzero(td.path(), &["--fail-on", "none"])), 0);
-    write(td.path(), ".slopzero.toml", "[rules]\n\"swallowed-error\" = \"p3\"\n");
+    write(td.path(), ".slopzero.toml", "[rules]\n\"finally-overrides-error\" = \"p3\"\n");
     assert_eq!(code(&slopzero(td.path(), &[])), 0);
     assert_eq!(code(&slopzero(td.path(), &["--fail-on", "p2"])), 0);
     assert_eq!(code(&slopzero(td.path(), &["--fail-on", "p3"])), 1);
     assert_eq!(code(&slopzero(td.path(), &["--fail-on", "warn"])), 1, "the old name of p4");
     assert_eq!(code(&slopzero(td.path(), &["--strict"])), 1);
-    write(td.path(), ".slopzero.toml", "fail_on = \"p3\"\n[rules]\n\"swallowed-error\" = \"p3\"\n");
+    write(td.path(), ".slopzero.toml", "fail_on = \"p3\"\n[rules]\n\"finally-overrides-error\" = \"p3\"\n");
     assert_eq!(code(&slopzero(td.path(), &[])), 1);
     assert_eq!(code(&slopzero(td.path(), &["--fail-on", "error"])), 0, "the old name of p1");
-    write(td.path(), ".slopzero.toml", "strict = true\n[rules]\n\"swallowed-error\" = \"p3\"\n");
+    write(td.path(), ".slopzero.toml", "strict = true\n[rules]\n\"finally-overrides-error\" = \"p3\"\n");
     assert_eq!(code(&slopzero(td.path(), &[])), 1);
 }
 
@@ -126,8 +80,8 @@ fn invalid_input_exits_2() {
     for config in [
         "typo = true\n",
         "[rules]\n\"no-such-rule\" = \"p1\"\n",
-        "[rules]\n\"swallowed-error\" = \"fatal\"\n",
-        "[rules]\n\"swallowed-error\" = \"error\"\n",
+        "[rules]\n\"finally-overrides-error\" = \"fatal\"\n",
+        "[rules]\n\"finally-overrides-error\" = \"error\"\n",
         "fail_on = \"error\"\n",
         "[rules]\n\"parse-error\" = \"off\"\n",
         "exclude = [\"[\"]\n",
@@ -183,7 +137,7 @@ fn a_clean_worktree_holds_what_head_holds() {
         git(dir, &["add", "src/link.ts"]);
     }
     let vendor = dir.join("vendor");
-    write(&vendor, "vendor.ts", SWALLOW);
+    write(&vendor, "vendor.ts", LOST_ERROR);
     git(&vendor, &["init", "-q"]);
     git(&vendor, &["add", "vendor.ts"]);
     git(&vendor, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "vendor"]);
@@ -201,15 +155,15 @@ fn a_file_name_that_is_not_utf8_is_skipped_and_the_rest_linted() {
     use std::os::unix::ffi::OsStrExt;
     let td = repo(&[("src/ok.ts", CLEAN)]);
     let dir = td.path();
-    write(dir, "src/load.ts", SWALLOW);
+    write(dir, "src/load.ts", LOST_ERROR);
     fs::write(dir.join("src").join(std::ffi::OsStr::from_bytes(b"lat\xe9.ts")), "export const l = 1\n").unwrap();
     let (status, report) = json(dir, &[]);
     assert_eq!(status, 1, "{report}");
-    assert!(rules(&report).contains(&"swallowed-error".to_string()), "{report}");
+    assert!(rules(&report).contains(&"finally-overrides-error".to_string()), "{report}");
     commit(dir, "a Latin-1 file name");
     let (status, report) = json(dir, &["--diff", "main..feature"]);
     assert_eq!(status, 1, "{report}");
-    assert!(rules(&report).contains(&"swallowed-error".to_string()), "{report}");
+    assert!(rules(&report).contains(&"finally-overrides-error".to_string()), "{report}");
 }
 
 #[test]
@@ -245,7 +199,7 @@ fn each_snapshot_is_type_checked_as_committed() {
 fn output_is_byte_identical_across_runs() {
     let td = TempDir::new().unwrap();
     for i in 0..30 {
-        write(td.path(), &format!("src/m{i}/index.ts"), SWALLOW);
+        write(td.path(), &format!("src/m{i}/index.ts"), LOST_ERROR);
         write(td.path(), &format!("src/m{i}/c.tsx"), "export const C = (x: any) => (x.then ? 1 : 2)\n");
     }
     for format in ["json", "sarif", "text"] {
@@ -259,24 +213,24 @@ fn output_is_byte_identical_across_runs() {
 
 #[test]
 fn diff_reports_only_what_the_change_adds() {
-    let td = repo(&[("src/existing.ts", SWALLOW), ("src/clean.ts", CLEAN)]);
+    let td = repo(&[("src/existing.ts", LOST_ERROR), ("src/clean.ts", CLEAN)]);
     let dir = td.path();
     write(dir, "src/clean.ts", &CLEAN.replace("a + b", "b + a"));
     let (status, report) = json(dir, &["--diff", "main"]);
     assert_eq!(status, 0, "{report}");
     assert_eq!(report["inherited"], 1);
 
-    write(dir, "src/clean.ts", &format!("{CLEAN}{}", SWALLOW.replace("load", "load2")));
+    write(dir, "src/clean.ts", &format!("{CLEAN}{}", LOST_ERROR.replace("load", "load2")));
     let (status, report) = json(dir, &["--diff", "main"]);
     assert_eq!(status, 1);
-    assert_eq!(rules(&report), ["swallowed-error"]);
+    assert_eq!(rules(&report), ["finally-overrides-error"]);
     assert_eq!(report["findings"][0]["path"], "src/clean.ts");
     assert_eq!(report["findings"][0]["status"], "new");
 
     commit(dir, "add slop");
     for spec in ["main..feature", "main...feature", "main..HEAD"] {
         let (status, report) = json(dir, &["--diff", spec]);
-        assert_eq!((status, rules(&report)), (1, vec!["swallowed-error".to_string()]), "{spec}");
+        assert_eq!((status, rules(&report)), (1, vec!["finally-overrides-error".to_string()]), "{spec}");
     }
     assert_eq!(code(&slopzero(dir, &["--diff", "feature..main"])), 0);
 }
@@ -296,11 +250,11 @@ fn keys_ignore_line_shifts_and_local_names() {
 
 #[test]
 fn moving_and_renaming_slop_adds_nothing() {
-    let td = repo(&[("src/existing.ts", SWALLOW)]);
+    let td = repo(&[("src/existing.ts", LOST_ERROR)]);
     let dir = td.path();
     fs::create_dir_all(dir.join("src/moved")).unwrap();
     git(dir, &["mv", "src/existing.ts", "src/moved/old.ts"]);
-    write(dir, "src/moved/old.ts", &format!("\n{}", SWALLOW.replace("load", "loadText")));
+    write(dir, "src/moved/old.ts", &format!("\n{}", LOST_ERROR.replace("load", "loadText")));
     commit(dir, "move the file and rename the function");
     let (status, report) = json(dir, &["--diff", "main..feature"]);
     assert_eq!(status, 0, "{report}");
@@ -385,8 +339,8 @@ fn an_import_that_closes_a_cycle_is_reported_with_that_import() {
 
 #[test]
 fn a_second_copy_of_existing_slop_is_new() {
-    let td = repo(&[("src/a.ts", SWALLOW)]);
-    write(td.path(), "src/b.ts", SWALLOW);
+    let td = repo(&[("src/a.ts", LOST_ERROR)]);
+    write(td.path(), "src/b.ts", LOST_ERROR);
     let (status, report) = json(td.path(), &["--diff", "main"]);
     assert_eq!(status, 1);
     assert_eq!(report["findings"][0]["path"], "src/b.ts");
@@ -395,8 +349,8 @@ fn a_second_copy_of_existing_slop_is_new() {
 #[test]
 fn a_subdirectory_scan_maps_diff_paths() {
     let td = repo(&[("packages/app/src/ok.ts", CLEAN), ("packages/lib/src/ok.ts", CLEAN)]);
-    write(td.path(), "packages/app/src/load.ts", SWALLOW);
-    write(td.path(), "packages/lib/src/load.ts", SWALLOW);
+    write(td.path(), "packages/app/src/load.ts", LOST_ERROR);
+    write(td.path(), "packages/lib/src/load.ts", LOST_ERROR);
     let (status, report) = json(&td.path().join("packages/app"), &["--diff", "main"]);
     assert_eq!(status, 1);
     let paths: Vec<&str> = report["findings"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
@@ -408,9 +362,9 @@ fn a_subdirectory_scan_maps_diff_paths() {
 #[test]
 fn policy_comes_from_the_base_in_diff_mode() {
     let td = repo(&[("src/ok.ts", CLEAN)]);
-    write(td.path(), ".slopzero.toml", "exclude = [\"src/**\"]\n[rules]\n\"swallowed-error\" = \"off\"\n");
+    write(td.path(), ".slopzero.toml", "exclude = [\"src/**\"]\n[rules]\n\"finally-overrides-error\" = \"off\"\n");
     write(td.path(), ".slopzero.allow", "");
-    write(td.path(), "src/load.ts", SWALLOW);
+    write(td.path(), "src/load.ts", LOST_ERROR);
     let out = slopzero(td.path(), &["--diff", "main"]);
     assert_eq!(code(&out), 1);
     assert!(String::from_utf8_lossy(&out.stdout).contains("the base's copy applies until it merges"));
@@ -419,25 +373,25 @@ fn policy_comes_from_the_base_in_diff_mode() {
 
 #[test]
 fn marking_a_hand_written_file_generated_is_reported() {
-    let td = repo(&[("src/load.ts", SWALLOW)]);
-    write(td.path(), "src/load.ts", &format!("// @generated\n{SWALLOW}"));
+    let td = repo(&[("src/load.ts", LOST_ERROR)]);
+    write(td.path(), "src/load.ts", &format!("// @generated\n{LOST_ERROR}"));
     let (status, report) = json(td.path(), &["--diff", "main"]);
     assert_eq!(status, 1);
     assert_eq!(rules(&report), ["generated-marker-added"]);
-    write(td.path(), "src/new.ts", &format!("// Code generated by protoc. DO NOT EDIT.\n{SWALLOW}"));
-    write(td.path(), "src/load.ts", SWALLOW);
+    write(td.path(), "src/new.ts", &format!("// Code generated by protoc. DO NOT EDIT.\n{LOST_ERROR}"));
+    write(td.path(), "src/load.ts", LOST_ERROR);
     assert_eq!(code(&slopzero(td.path(), &["--diff", "main"])), 0, "a new generated file is not a marker added");
 }
 
 #[test]
 fn the_allowlist_mutes_current_findings_but_not_parse_errors() {
     let td = TempDir::new().unwrap();
-    write(td.path(), "src/load.ts", SWALLOW);
+    write(td.path(), "src/load.ts", LOST_ERROR);
     write(td.path(), "src/broken.ts", "export const x = 1 +;\n");
     let out = slopzero(td.path(), &["--update-allow", ".slopzero.allow"]);
     assert_eq!(code(&out), 0);
     let allow = fs::read_to_string(td.path().join(".slopzero.allow")).unwrap();
-    assert!(allow.contains("swallowed-error:src/load.ts#load:"), "{allow}");
+    assert!(allow.contains("finally-overrides-error:src/load.ts#load:"), "{allow}");
     let (status, report) = json(td.path(), &[]);
     assert_eq!((status, rules(&report)), (1, vec!["parse-error".to_string()]));
     write(td.path(), "src/broken.ts", "export const x = 1\n");
@@ -449,11 +403,11 @@ fn the_allowlist_mutes_current_findings_but_not_parse_errors() {
 #[test]
 fn generated_and_oversized_files_are_counted_not_linted() {
     let td = TempDir::new().unwrap();
-    write(td.path(), "src/api.ts", &format!("/* auto-generated by OpenAPI Generator */\n{SWALLOW}"));
+    write(td.path(), "src/api.ts", &format!("/* auto-generated by OpenAPI Generator */\n{LOST_ERROR}"));
     write(td.path(), ".gitattributes", "src/proto/** linguist-generated\n");
-    write(td.path(), "src/proto/msg.ts", SWALLOW);
+    write(td.path(), "src/proto/msg.ts", LOST_ERROR);
     write(td.path(), "client/.openapi-generator/FILES", "apis/PetApi.ts\n");
-    write(td.path(), "client/apis/PetApi.ts", &format!("{SWALLOW}import './gone'\n"));
+    write(td.path(), "client/apis/PetApi.ts", &format!("{LOST_ERROR}import './gone'\n"));
     write(td.path(), "src/big.ts", &"export const x = 1\n".repeat(60_000));
     let (status, report) = json(td.path(), &["--strict"]);
     assert_eq!(status, 0, "{report}");
@@ -474,21 +428,21 @@ fn a_manifest_that_does_not_parse_is_reported() {
 #[test]
 fn sarif_carries_rules_and_fingerprints() {
     let td = TempDir::new().unwrap();
-    write(td.path(), "src/load.ts", SWALLOW);
+    write(td.path(), "src/load.ts", LOST_ERROR);
     let out = slopzero(td.path(), &["--format", "sarif"]);
     assert_eq!(code(&out), 1);
     let sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let run = &sarif["runs"][0];
     assert_eq!(sarif["version"], "2.1.0");
     let ids: Vec<&str> = run["tool"]["driver"]["rules"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
-    assert!(ids.contains(&"swallowed-error") && ids.contains(&"parse-error"));
+    assert!(ids.contains(&"finally-overrides-error") && ids.contains(&"parse-error"));
     let result = &run["results"][0];
-    assert_eq!(ids[result["ruleIndex"].as_u64().unwrap() as usize], "swallowed-error");
+    assert_eq!(ids[result["ruleIndex"].as_u64().unwrap() as usize], "finally-overrides-error");
     assert_eq!(
         (result["level"].as_str(), result["rank"].as_f64(), result["properties"]["priority"].as_str()),
         (Some("error"), Some(100.0), Some("P1"))
     );
-    assert!(result["partialFingerprints"]["slopzero/v1"].as_str().unwrap().starts_with("swallowed-error:src/load.ts#load:"));
+    assert!(result["partialFingerprints"]["slopzero/v1"].as_str().unwrap().starts_with("finally-overrides-error:src/load.ts#load:"));
     assert_eq!(result["locations"][0]["physicalLocation"]["artifactLocation"]["uriBaseId"], "%SRCROOT%");
 }
 
@@ -497,20 +451,20 @@ fn findings_sort_by_priority_and_top_caps_only_the_text() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/a.ts", "export const pick = (a: boolean, b: boolean) => (a ? (b ? 1 : 2) : 3)\n");
     write(td.path(), "src/b.ts", "async function save() {}\nexport function run() {\n  save()\n}\n");
-    write(td.path(), "src/c.ts", SWALLOW);
+    write(td.path(), "src/c.ts", LOST_ERROR);
     let (exit, report) = json(td.path(), &[]);
     assert_eq!(exit, 1);
-    assert_eq!(rules(&report), ["floating-promise", "swallowed-error", "nested-ternary"]);
+    assert_eq!(rules(&report), ["finally-overrides-error", "floating-promise", "nested-ternary"]);
     assert_eq!(report["summary"]["total"], 3);
     assert_eq!(report["summary"]["by_priority"], serde_json::json!({ "P1": 2, "P2": 0, "P3": 1, "P4": 0 }));
     assert_eq!((report["findings"][2]["priority"].as_str(), report["findings"][2]["rank"].as_f64()), (Some("P3"), Some(50.0)));
     assert!(report["findings"][0].get("level").is_none(), "{report}");
-    assert_eq!(rules(&json(td.path(), &["--sort", "path"]).1), ["nested-ternary", "floating-promise", "swallowed-error"]);
+    assert_eq!(rules(&json(td.path(), &["--sort", "path"]).1), ["nested-ternary", "floating-promise", "finally-overrides-error"]);
     let out = slopzero(td.path(), &["--top", "1"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(code(&out), 1);
-    assert!(text.starts_with("== P1 critical (2) ==\n\nP1[floating-promise]: "), "{text}");
-    assert!(text.contains("showing 1 of 3 finding(s)") && !text.contains("swallowed-error"), "{text}");
+    assert!(text.starts_with("== P1 critical (2) ==\n\nP1[finally-overrides-error]: "), "{text}");
+    assert!(text.contains("showing 1 of 3 finding(s)") && !text.contains("floating-promise"), "{text}");
     assert!(text.contains("slopzero: 3 finding(s) (P1: 2, P2: 0, P3: 1, P4: 0)"), "{text}");
     let text = String::from_utf8_lossy(&slopzero(td.path(), &[]).stdout).to_string();
     assert_eq!(text.matches("== P1 critical").count(), 1, "{text}");
@@ -640,6 +594,12 @@ fn patched(text: &str, commits: &[&str]) -> TempDir {
     td
 }
 
+/// The `patch-pileup` findings, with the `swallowed-error` findings that mark the file as patched turned on.
+fn pileups(dir: &Path, args: &[&str]) -> Vec<serde_json::Value> {
+    let (_, report) = json(dir, &[args, &["--only", "patch-pileup,swallowed-error", "--fail-on", "none"]].concat());
+    report["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == "patch-pileup").cloned().collect()
+}
+
 #[test]
 fn a_scarred_file_patched_again_and_again_is_reported() {
     let fixes = [
@@ -651,9 +611,9 @@ fn a_scarred_file_patched_again_and_again_is_reported() {
         "Handle the edge case of a BOM",
     ];
     let td = patched(SCARRED, &fixes);
-    let (_, report) = json(td.path(), &["--only", "patch-pileup", "--fail-on", "none"]);
-    assert_eq!(rules(&report), ["patch-pileup"], "{report}");
-    let finding = &report["findings"][0];
+    let found = pileups(td.path(), &[]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let finding = &found[0];
     assert_eq!(finding["measure"], 6);
     let notes: Vec<&str> = finding["witness"].as_array().unwrap().iter().map(|w| w["note"].as_str().unwrap()).collect();
     assert_eq!(notes.len(), 5);
@@ -662,13 +622,12 @@ fn a_scarred_file_patched_again_and_again_is_reported() {
     git(td.path(), &["checkout", "-q", "-b", "another-fix"]);
     write(td.path(), "src/load.ts", &format!("{SCARRED}// again\n"));
     commit(td.path(), "fix: another workaround");
-    let (_, report) = json(td.path(), &["--diff", "main", "--only", "patch-pileup", "--fail-on", "none"]);
-    assert_eq!(report["findings"][0]["status"], "worsened", "{report}");
+    let found = pileups(td.path(), &["--diff", "main"]);
+    assert_eq!(found[0]["status"], "worsened", "{found:?}");
 
     let features = ["Add loading", "Support streams", "Rename the reader", "Document load", "Add a cache", "Test the loader"];
     let td = patched(SCARRED, &features);
-    let (_, report) = json(td.path(), &["--only", "patch-pileup", "--fail-on", "none"]);
-    assert_eq!(rules(&report), Vec::<String>::new(), "feature commits are not patches");
+    assert!(pileups(td.path(), &[]).is_empty(), "feature commits are not patches");
     git(td.path(), &["checkout", "-q", "-b", "rework"]);
     for i in 0..4 {
         write(
@@ -681,15 +640,12 @@ fn a_scarred_file_patched_again_and_again_is_reported() {
         );
         commit(td.path(), &format!("Rework step {i}"));
     }
-    let (_, report) = json(td.path(), &["--diff", "main", "--only", "patch-pileup", "--fail-on", "none"]);
-    assert_eq!(rules(&report), ["patch-pileup"], "four commits of one branch on a scarred file: {report}");
-    let (_, report) = json(patched(CLEAN, &fixes).path(), &["--only", "patch-pileup", "--fail-on", "none"]);
-    assert_eq!(rules(&report), Vec::<String>::new(), "clean code carries no marks");
+    assert_eq!(pileups(td.path(), &["--diff", "main"]).len(), 1, "four commits of one branch on a scarred file");
+    assert!(pileups(patched(CLEAN, &fixes).path(), &[]).is_empty(), "clean code carries no marks");
 
     let plain = TempDir::new().unwrap();
     write(plain.path(), "src/load.ts", SCARRED);
-    let (status, report) = json(plain.path(), &["--only", "patch-pileup", "--fail-on", "none"]);
-    assert_eq!((status, rules(&report)), (0, Vec::<String>::new()), "outside git there is no history");
+    assert!(pileups(plain.path(), &[]).is_empty(), "outside git there is no history");
 }
 
 #[test]
@@ -956,7 +912,7 @@ fn the_npm_launcher_runs_the_binary_and_passes_its_exit_code() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("patch-pileup"));
     write(td.path(), "src/ok.ts", CLEAN);
     assert_eq!(code(&node(&[launcher, "."], td.path())), 0);
-    write(td.path(), "src/load.ts", SWALLOW);
+    write(td.path(), "src/load.ts", LOST_ERROR);
     assert_eq!(code(&node(&[launcher, "."], td.path())), 1);
     assert_eq!(code(&node(&[launcher, "--only", "no-such-rule"], td.path())), 2);
 

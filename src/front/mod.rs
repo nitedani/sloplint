@@ -1,22 +1,27 @@
 //! The edge: the only module that names the parser. Everything it returns is plain data.
 
+mod awaits;
+mod decisions;
 mod elements;
 mod extract;
 mod fingerprint;
 mod functions;
 pub mod local;
 mod narrowing;
+mod react;
 mod resolve;
+mod seams;
+mod state;
 mod suppress;
 pub mod typecheck;
 
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR};
-use crate::model::{FileFacts, FileKind, JsxRuntime, RepoPath};
-use crate::rules::{Category, Priority, RULES, Rule, Run};
+use crate::model::{FileFacts, FileKind, JsxRuntime, RepoPath, Seams};
+use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
-use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
+use oxc_parser::{Parser, ParserReturn};
+use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::SourceType;
 
 pub use local::LocalCheck;
@@ -30,6 +35,7 @@ pub static PARSE_ERROR: Rule = Rule {
     profile: None,
     priority: Priority::P1,
     category: Category::Integrity,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: false,
     max: None,
@@ -58,8 +64,7 @@ fn is_tool_config(path: &RepoPath, kind: FileKind) -> bool {
 
 pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAnalysis {
     let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path.as_str()).unwrap_or_default();
-    let parsed = Parser::new(&allocator, text, source_type).parse();
+    let parsed = parse(&allocator, path, text);
     let lines = local::LineIndex::new(text);
     if let Some(error) = parsed.diagnostics.iter().next() {
         let start = error.labels.first().map_or(0, |l| l.offset());
@@ -83,37 +88,20 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             member_reads: Vec::new(),
             env_reads: Vec::new(),
             comment_refs: Vec::new(),
+            decisions: Vec::new(),
+            components: Vec::new(),
+            class_states: Vec::new(),
+            module_state_slots: Vec::new(),
+            seams: Seams::default(),
+            async_traces: Vec::new(),
         };
         return FileAnalysis { facts, findings: vec![finding] };
     }
     let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
-    let kind = match policy.kind {
-        FileKind::Source if extract::has_module_level_tests(&semantic) => FileKind::Test,
-        FileKind::Source if extract::is_ambient(&semantic) => FileKind::Declaration,
-        kind => kind,
-    };
-    let cx = local::Cx::new(&semantic, path, &lines, kind, policy);
-    let module = extract::module(&cx);
-    let facts = FileFacts {
-        path: path.clone(),
-        kind,
-        parsed: true,
-        imports: module.imports,
-        exports: module.exports,
-        stars: module.stars,
-        globs: module.globs,
-        open_imports: module.open_imports,
-        config_paths: if is_tool_config(path, kind) { extract::path_literals(&cx) } else { Vec::new() },
-        suppressions: suppress::directives(&cx),
-        functions: functions::functions(&cx, &module.bindings),
-        types: functions::types(&cx, &module.bindings),
-        shapes: functions::shapes(&cx),
-        member_reads: functions::member_reads(&cx, &module.bindings),
-        env_reads: extract::env_reads(&cx),
-        comment_refs: extract::comment_refs(&cx),
-    };
+    let cx = local::Cx::new(&semantic, path, &lines, kind(&semantic, policy.kind), policy);
+    let facts = extract(&cx);
     let mut findings = Vec::new();
-    if kind != FileKind::Generated {
+    if cx.kind != FileKind::Generated {
         for rule in RULES {
             if let Run::Local(check) | Run::LocalAndMarkdown(check, _) = rule.run {
                 check(&cx, &mut findings);
@@ -121,4 +109,62 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
         }
     }
     FileAnalysis { facts, findings }
+}
+
+/// The facts of one file's text without running any rule, or `None` when the parser rejects it.
+/// Reads old revisions as well as the head.
+#[allow(dead_code, reason = "the v2 history pass reads it")]
+pub fn facts(path: &RepoPath, text: &str, policy: &FilePolicy) -> Option<FileFacts> {
+    let allocator = Allocator::default();
+    let parsed = parse(&allocator, path, text);
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let lines = local::LineIndex::new(text);
+    let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
+    Some(extract(&local::Cx::new(&semantic, path, &lines, kind(&semantic, policy.kind), policy)))
+}
+
+fn parse<'a>(allocator: &'a Allocator, path: &RepoPath, text: &'a str) -> ParserReturn<'a> {
+    let source_type = SourceType::from_path(path.as_str()).unwrap_or_default();
+    Parser::new(allocator, text, source_type).parse()
+}
+
+/// A source file with tests at module level is a test file, and one of ambient declarations only is a declaration file.
+fn kind(semantic: &Semantic, kind: FileKind) -> FileKind {
+    match kind {
+        FileKind::Source if extract::has_module_level_tests(semantic) => FileKind::Test,
+        FileKind::Source if extract::is_ambient(semantic) => FileKind::Declaration,
+        kind => kind,
+    }
+}
+
+fn extract(cx: &local::Cx) -> FileFacts {
+    let path = cx.path();
+    let module = extract::module(cx);
+    let functions = functions::functions(cx, &module.bindings);
+    FileFacts {
+        path: path.clone(),
+        kind: cx.kind,
+        parsed: true,
+        config_paths: if is_tool_config(path, cx.kind) { extract::path_literals(cx) } else { Vec::new() },
+        suppressions: suppress::directives(cx),
+        types: functions::types(cx, &module.bindings),
+        shapes: functions::shapes(cx),
+        member_reads: functions::member_reads(cx, &module.bindings),
+        env_reads: extract::env_reads(cx),
+        comment_refs: extract::comment_refs(cx),
+        decisions: decisions::decisions(cx, &functions),
+        components: react::components(cx, &functions),
+        class_states: state::class_states(cx),
+        module_state_slots: state::module_state_slots(cx),
+        seams: seams::seams(cx, &functions, &module.bindings),
+        async_traces: awaits::traces(cx, &functions),
+        functions,
+        imports: module.imports,
+        exports: module.exports,
+        stars: module.stars,
+        globs: module.globs,
+        open_imports: module.open_imports,
+    }
 }

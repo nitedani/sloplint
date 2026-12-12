@@ -1,4 +1,4 @@
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
 use crate::model::{Program, RepoPath, Suppression};
 use std::collections::BTreeMap;
@@ -10,6 +10,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Integrity,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: false,
     max: None,

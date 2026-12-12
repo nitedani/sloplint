@@ -1,7 +1,7 @@
 use super::Cx;
 use super::double_cast::{cast, inner_cast};
 use crate::finding::Finding;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{TSType, TSTypeName};
 
@@ -10,8 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "An `as T` cast other than `as const`: the compiler takes the author's word for the type",
     help: "narrow with a check, use `satisfies`, or type the source",
     profile: None,
-    priority: Priority::P3,
+    priority: Priority::P4,
     category: Category::Types,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

@@ -1,4 +1,4 @@
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
 use crate::model::{ExportSource, FileId, FileKind, Profile, Program, Resolution, Uses};
 use std::collections::BTreeSet;
@@ -10,6 +10,7 @@ pub static RULE: Rule = Rule {
     profile: Some(Profile::App),
     priority: Priority::P3,
     category: Category::Architecture,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

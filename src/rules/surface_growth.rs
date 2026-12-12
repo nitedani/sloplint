@@ -1,7 +1,7 @@
 //! A change that widens a module's surface at once: an exported options type that gains four
 //! members, or a file that gains eight exports. Each one is API someone must learn and keep.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
 use crate::model::{FileKind, Program};
 
@@ -12,6 +12,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

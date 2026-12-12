@@ -1,5 +1,5 @@
 use super::lexicon;
-use super::{Category, Priority, Rule, Run, at_function, function_witness};
+use super::{Category, Lane, Priority, Rule, Run, at_function, function_witness};
 use crate::finding::Finding;
 use crate::model::{Effects, FunctionId, Program};
 
@@ -10,6 +10,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Errors,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

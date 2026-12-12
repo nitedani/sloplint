@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::Finding;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, Expression, Statement};
 use oxc_semantic::NodeId;
@@ -13,6 +13,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P1,
     category: Category::Correctness,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

@@ -1,7 +1,7 @@
 //! A new export that one other module alone imports: the code lives in one module and serves
 //! another, which is where it belongs.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -11,6 +11,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

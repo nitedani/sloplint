@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::Finding;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, MethodDefinitionKind, TSType};
 use oxc_span::GetSpan;
@@ -13,6 +13,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

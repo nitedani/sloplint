@@ -2,7 +2,6 @@ export async function firstOk(urls: string[], get: (url: string) => Promise<stri
   for (const url of urls) {
     const page = await get(url)
     if (page) return page
-    // ^ boolean-coercion-trap
   }
   return undefined
 }

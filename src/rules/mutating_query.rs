@@ -1,4 +1,4 @@
-use super::{Category, Priority, Rule, Run, at_function};
+use super::{Category, Lane, Priority, Rule, Run, at_function};
 use crate::finding::{Finding, Witness};
 use crate::model::{FileFacts, FileKind, Function, Program};
 use crate::program::calls::nonlocal_writes;
@@ -10,6 +10,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

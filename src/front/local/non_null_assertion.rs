@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::Finding;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
 pub static RULE: Rule = Rule {
@@ -8,8 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "A non-null assertion `x!`: the compiler takes the author's word that it is present",
     help: "assert it with a message, or type it as present at its source",
     profile: None,
-    priority: Priority::P3,
+    priority: Priority::P4,
     category: Category::Types,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

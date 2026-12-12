@@ -1,7 +1,7 @@
 //! One more positional parameter on a function that already had three: the signature grows
 //! by accretion instead of being reshaped.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -11,6 +11,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

@@ -4,7 +4,7 @@
 use super::{Cx, assertion, callee_chain, is_test_call, root_name};
 use crate::finding::Finding;
 use crate::model::FileKind;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, CallExpression, Expression};
 use oxc_semantic::NodeId;
@@ -18,6 +18,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P3,
     category: Category::Tests,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

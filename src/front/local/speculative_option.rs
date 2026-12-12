@@ -1,7 +1,7 @@
 use super::Cx;
 use super::mixed_positional_options::own_params;
 use crate::finding::{Finding, Witness};
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::ast::{Argument, BindingPattern, ObjectPropertyKind, TSSignature, TSType};
 use oxc_span::GetSpan;
 use std::collections::BTreeSet;
@@ -13,6 +13,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

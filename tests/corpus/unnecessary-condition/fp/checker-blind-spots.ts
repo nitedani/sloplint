@@ -21,7 +21,6 @@ export function copy(text: string, accounts: Record<string, string[]>, id: strin
   globalThis.addEventListener?.('pagehide', onHide)
   const ids = accounts[id] ?? []
   if (navigator.clipboard && typeof navigator?.userAgent === 'string') return navigator.clipboard.writeText(text)
-  // ^ boolean-coercion-trap
   return ids
 }
 function onHide() {

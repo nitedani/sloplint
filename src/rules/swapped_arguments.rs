@@ -1,7 +1,7 @@
 //! `draw(height, width)` against `function draw(width, height)`: two arguments named after each
 //! other's parameters. The types agree, so only the names tell the roles were crossed.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 use crate::model::Program;
 
@@ -12,6 +12,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P1,
     category: Category::Correctness,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

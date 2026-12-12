@@ -1,7 +1,7 @@
 //! A change to one copy of duplicated code that leaves the other copies as they were: a fix
 //! applied once where it was needed in several places.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -11,6 +11,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Duplication,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

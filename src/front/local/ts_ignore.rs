@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::Finding;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "ts-ignore",
@@ -9,6 +9,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Types,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

@@ -1,7 +1,7 @@
 //! `setTimeout(retry, delaySeconds)` or `wait(timeoutMinutes)` for `wait(timeoutMs)`: a value in
 //! one unit handed to a slot that names another, off by a factor of 1000 or 60.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 use crate::model::{Owner, Program};
 
@@ -12,6 +12,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P1,
     category: Category::Correctness,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

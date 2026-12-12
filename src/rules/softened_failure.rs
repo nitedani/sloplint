@@ -1,7 +1,7 @@
 //! A production function that throws less and logs or returns empty more: a failure the caller
 //! used to see now passes as success.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 use crate::model::Program;
 
@@ -12,6 +12,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P1,
     category: Category::Errors,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

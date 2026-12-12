@@ -82,22 +82,22 @@ In diff mode `.slopzero.toml` and `.slopzero.allow` come from the base, so a pul
 
 ## Rules
 
-slopzero has 230 rules, all on by default. [docs/rules.md](docs/rules.md) lists each one with its priority and what it catches, and `slopzero --list-rules` prints them.
+slopzero has 250 rules, all on by default. [docs/rules.md](docs/rules.md) lists each one with its priority, its lane and what it catches, and `slopzero --list-rules` prints them.
 
 | Category | Rules | For example |
 |---|---|---|
 | correctness | 28 | `identical-branches`, `loose-equality`, `broken-markdown-table` |
 | errors | 17 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
-| async | 13 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
-| lifecycle | 8 | `leaked-listener`, `uncleared-interval`, `unreleased-reader` |
-| types | 32 | `any-type`, `double-cast`, `unnecessary-condition` |
-| tests | 17 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
-| architecture | 28 | `module-cycle`, `unused-export`, `layer-inversion` |
-| duplication | 6 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
-| contracts | 22 | `flag-parameter`, `optionality-regression`, `speculative-option` |
-| readability | 36 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
+| async | 16 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| lifecycle | 11 | `leaked-listener`, `uncleared-interval`, `unreleased-reader` |
+| types | 35 | `any-type`, `double-cast`, `unnecessary-condition` |
+| tests | 16 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
+| architecture | 36 | `module-cycle`, `unused-export`, `layer-inversion` |
+| duplication | 7 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
+| contracts | 24 | `flag-parameter`, `optionality-regression`, `speculative-option` |
+| readability | 35 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
-| integrity | 12 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
+| integrity | 14 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
 
 ## Suppressions
 

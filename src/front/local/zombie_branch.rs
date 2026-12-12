@@ -1,7 +1,7 @@
 use super::Cx;
 use super::mixed_positional_options::own_params;
 use crate::finding::{Finding, Witness};
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression, Statement, UnaryOperator, VariableDeclarationKind};
 use oxc_semantic::SymbolId;
@@ -15,6 +15,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Correctness,
+    lane: Lane::Local,
     shadows: &["unnecessary-condition"],
     suppressible: true,
     max: None,

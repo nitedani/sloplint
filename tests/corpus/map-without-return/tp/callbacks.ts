@@ -7,7 +7,7 @@ export function prices(items: { price: number }[]) {
 
 export function cheap(items: { price: number }[]) {
   return items.filter(function (item) {
-    // ^ map-without-return unnecessary-condition boolean-coercion-trap
+    // ^ map-without-return unnecessary-condition
     item.price < 10
   })
 }

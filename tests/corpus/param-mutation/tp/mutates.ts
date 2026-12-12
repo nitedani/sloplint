@@ -4,7 +4,7 @@ interface Options {
 }
 export function withDefaults(options: Options) {
   options.timeout = options.timeout || 1000
-  // ^ param-mutation boolean-coercion-trap
+  // ^ param-mutation
   return options
 }
 export function lastRetry(options: Options) {

@@ -1,7 +1,7 @@
 //! A tsconfig that turns off a strictness flag the base had on: every file it covers loses checks
 //! at once, with no line of code to review.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, MODULE_ANCHOR};
 use crate::front::local::LineIndex;
 use crate::model::{Program, RepoPath};
@@ -15,6 +15,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P1,
     category: Category::Integrity,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: false,
     max: None,

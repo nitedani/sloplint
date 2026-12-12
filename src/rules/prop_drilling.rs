@@ -1,4 +1,4 @@
-use super::{Category, Priority, Rule, Run, at_function, function_witness};
+use super::{Category, Lane, Priority, Rule, Run, at_function, function_witness};
 use crate::finding::Finding;
 use crate::model::{BodyShape, FunctionId, Program};
 use std::collections::BTreeSet;
@@ -10,6 +10,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

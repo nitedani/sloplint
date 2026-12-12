@@ -2,7 +2,7 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::front::fingerprint;
 use crate::model::JsxRuntime;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::BindingPattern;
 use oxc_semantic::NodeId;
@@ -15,6 +15,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

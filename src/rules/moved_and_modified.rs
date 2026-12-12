@@ -1,7 +1,7 @@
 //! A function moved to another file and rewritten in the same change: the diff shows a deletion
 //! and an addition, and the rewrite hides between them.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -11,6 +11,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P3,
     category: Category::Integrity,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

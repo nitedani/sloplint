@@ -1,7 +1,7 @@
 //! Generic code (`utils/`, `shared/`, `core/`) that imports a feature (`pages/`, `components/`):
 //! the dependency points the wrong way, so the generic layer can no longer be reused alone.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
 
 pub static RULE: Rule = Rule {
@@ -11,6 +11,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

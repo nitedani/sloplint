@@ -1,7 +1,7 @@
 use super::Cx;
 use super::mixed_positional_options::own_params;
 use crate::finding::Finding;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "too-many-positional",
@@ -10,6 +10,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P3,
     category: Category::Contracts,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

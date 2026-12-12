@@ -1,4 +1,4 @@
-use super::{Category, Priority, Rule, Run, at_function};
+use super::{Category, Lane, Priority, Rule, Run, at_function};
 use crate::finding::Finding;
 use crate::model::{Effects, Program};
 
@@ -9,6 +9,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P1,
     category: Category::Tests,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

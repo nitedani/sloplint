@@ -1,7 +1,7 @@
 //! A Markdown table whose rows do not line up with its header, which GitHub renders with cells
 //! dropped, padded or split.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
 use crate::markdown::{self, Kind, Markdown};
 
@@ -12,6 +12,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Correctness,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

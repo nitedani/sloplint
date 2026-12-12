@@ -7,5 +7,5 @@ export function settle<T>(value: T | Promise<T>, raw: unknown, plain: object) {
   if (r.then) return 2
   // ^ then-truthiness unsafe-any-leak
   return plain && plain.then ? 3 : 4
-  // ^ then-truthiness unnecessary-condition optional-chain-opportunity boolean-coercion-trap
+  // ^ then-truthiness unnecessary-condition optional-chain-opportunity
 }

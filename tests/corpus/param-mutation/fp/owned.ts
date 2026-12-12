@@ -3,7 +3,6 @@ interface Options {
 }
 export function withDefaults(options: Options): Options {
   return { ...options, timeout: options.timeout || 1000 }
-  // ^ boolean-coercion-trap
 }
 export function applyDefaults(options: Options) {
   options.timeout ||= 1000

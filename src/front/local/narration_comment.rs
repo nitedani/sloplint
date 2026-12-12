@@ -1,6 +1,6 @@
 use super::{Cx, words};
 use crate::finding::Finding;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "narration-comment",
@@ -9,6 +9,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P4,
     category: Category::Comments,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

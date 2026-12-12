@@ -1,7 +1,7 @@
 //! Two object types that are almost the same: most fields shared by name and type, a few apart.
 //! One is usually the other plus or minus a field, written out again.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -11,6 +11,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P3,
     category: Category::Duplication,
+    lane: Lane::Shape,
     shadows: &[],
     suppressible: true,
     max: None,

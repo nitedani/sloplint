@@ -1,4 +1,4 @@
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
 use crate::model::{ImportKind, Program, Resolution};
 
@@ -7,8 +7,9 @@ pub static RULE: Rule = Rule {
     summary: "A test that mocks a module of this repository, so the code it claims to test never runs",
     help: "test the real module, or pass the dependency in and give the test a fake",
     profile: None,
-    priority: Priority::P2,
+    priority: Priority::P3,
     category: Category::Tests,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

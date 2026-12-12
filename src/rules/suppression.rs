@@ -1,6 +1,6 @@
 //! `// slopzero-ignore <rule>[, <rule>]: <reason>` directives: what they hide, and when they are wrong.
 
-use super::{Category, Priority, Rule, Run};
+use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, RuleId};
 use crate::model::{RepoPath, Suppression};
 use std::collections::BTreeMap;
@@ -12,6 +12,7 @@ pub static INVALID: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Integrity,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: false,
     max: None,
@@ -26,6 +27,7 @@ pub static UNUSED: Rule = Rule {
     profile: None,
     priority: Priority::P3,
     category: Category::Integrity,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: false,
     max: None,

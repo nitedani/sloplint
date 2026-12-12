@@ -2,7 +2,7 @@ use super::Cx;
 use super::mixed_positional_options::own_params;
 use crate::finding::Finding;
 use crate::model::Profile;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{TSType, TSTypeName};
 use oxc_span::GetSpan;
@@ -14,6 +14,7 @@ pub static RULE: Rule = Rule {
     profile: Some(Profile::Library),
     priority: Priority::P2,
     category: Category::Contracts,
+    lane: Lane::Shape,
     shadows: &["any-type"],
     suppressible: true,
     max: None,

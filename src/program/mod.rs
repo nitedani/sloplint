@@ -2,6 +2,8 @@
 
 pub mod calls;
 pub mod clones;
+mod evolution;
+mod geometry;
 mod link;
 mod roots;
 
@@ -9,7 +11,7 @@ use crate::config::Policy;
 use crate::finding::Finding;
 use crate::front::{self, FileAnalysis, FilePolicy, PARSE_ERROR, Resolver};
 use crate::markdown::{self, Markdown};
-use crate::model::{Doc, FileFacts, FileId, JsxRuntime, Program, RepoPath, Resolution};
+use crate::model::{Doc, Evolution, FileFacts, FileId, Geometry, JsxRuntime, Program, RepoPath, Resolution};
 use crate::rules::{RULES, Run, suppression};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Workspace};
@@ -62,7 +64,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
         .enumerate()
         .map(|(file, facts)| facts.member_reads.iter().map(|read| linker.type_decl(file, &read.receiver)).collect())
         .collect();
-    let program = Program {
+    let mut program = Program {
         workspace,
         files,
         resolutions,
@@ -78,7 +80,11 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
         layers: policy.layers.clone(),
         snapshot: snapshot.clone(),
         docs,
+        evolution: Evolution::default(),
+        geometry: Geometry::default(),
     };
+    program.evolution = evolution::trace(&program, policy);
+    program.geometry = geometry::measure(&program);
     findings.extend(front::typecheck::check(&program, policy)?);
     for rule in RULES {
         if let Run::Program(run) = rule.run {
@@ -89,16 +95,17 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
             findings.extend(found);
         }
     }
+    let active = |rule, path: &RepoPath| policy.priority(rule, path, program.profile(path)).is_some();
+    findings.retain(|f| active(f.rule, &f.path));
+    let mut findings = shadow(findings);
     let mut accrued = Vec::new();
     for rule in RULES {
         if let Run::Findings(run) = rule.run {
             run(&program, &findings, &mut accrued);
         }
     }
+    accrued.retain(|f| active(f.rule, &f.path));
     findings.extend(accrued);
-    let active = |rule, path: &RepoPath| policy.priority(rule, path, program.profile(path)).is_some();
-    findings.retain(|f| active(f.rule, &f.path));
-    let findings = shadow(findings);
     let mut findings = suppression::apply(program.suppressions(), findings, active);
     findings.retain(|f| active(f.rule, &f.path));
     Ok(Analysis { program, findings })

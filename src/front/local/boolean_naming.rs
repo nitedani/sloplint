@@ -4,7 +4,7 @@
 use super::{Cx, key_name, words};
 use crate::finding::Finding;
 use crate::model::FileKind;
-use crate::rules::{Category, Priority, Rule, Run};
+use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Expression};
 use oxc_syntax::operator::UnaryOperator;
@@ -16,6 +16,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P3,
     category: Category::Readability,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,
