@@ -1,0 +1,54 @@
+use super::Cx;
+use crate::finding::{Finding, Level};
+use crate::rules::{Category, Priority, Rule, Run};
+use oxc_ast::AstKind;
+
+pub static RULE: Rule = Rule {
+    id: "derived-state-effect",
+    summary: "A `useEffect` that only computes a value from props or state and stores it with a state setter: an extra render with stale state in between",
+    help: "compute the value during render, with `useMemo` if it is expensive",
+    default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Lifecycle,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check),
+    rewitness: None,
+};
+use oxc_ast::ast::{Argument, ArrowFunctionBody, Expression, Statement};
+use oxc_span::GetSpan;
+
+/// Names whose use makes an effect synchronize with something outside React.
+const OUTSIDE: &[&str] =
+    &["window", "document", "localStorage", "sessionStorage", "navigator", "fetch", "Date", "Math", "setTimeout", "setInterval", "current"];
+
+fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    for node in cx.nodes() {
+        let AstKind::CallExpression(call) = node.kind() else { continue };
+        if super::callee_name(&call.callee) != Some("useEffect") || call.arguments.len() < 2 {
+            continue;
+        }
+        let body = match call.arguments[0].as_expression().map(Expression::get_inner_expression) {
+            Some(Expression::ArrowFunctionExpression(f)) if !f.r#async => &f.body,
+            _ => continue,
+        };
+        let statements: &[Statement] = match body {
+            ArrowFunctionBody::FunctionBody(b) => &b.statements,
+            _ => continue,
+        };
+        let Some((Statement::ExpressionStatement(last), before)) = statements.split_last() else { continue };
+        let Expression::CallExpression(set) = last.expression.get_inner_expression() else { continue };
+        let setter = matches!(set.callee.get_inner_expression(), Expression::Identifier(id) if id.name.starts_with("set") && id.name[3..].starts_with(char::is_uppercase));
+        let only_consts = before.iter().all(|s| matches!(s, Statement::VariableDeclaration(_)));
+        let arguments: Vec<&Argument> = set.arguments.iter().collect();
+        let text = body.span().source_text(cx.text());
+        let outside = OUTSIDE.iter().any(|w| super::has_phrase(text, w)) || text.contains("await");
+        let updater = arguments.first().and_then(|a| a.as_expression()).is_some_and(|e| {
+            matches!(e.get_inner_expression(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
+        });
+        if setter && only_consts && arguments.len() == 1 && !outside && !updater {
+            out.push(cx.finding(&RULE, node.id(), "this effect only derives state from other state".to_string()));
+        }
+    }
+}

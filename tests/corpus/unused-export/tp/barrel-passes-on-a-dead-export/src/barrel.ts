@@ -1,2 +1,2 @@
 export { used, unused } from './impl'
-// ^ unused-export
+// ^ unused-export unnecessary-export-hop

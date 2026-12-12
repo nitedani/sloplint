@@ -7,6 +7,7 @@ export function sumPair(a: number, b: number) {
   const doubled = total * 2
   console.info(doubled)
   const halved = doubled / 2
+  // ^ single-use-alias
   return halved
 }
 
@@ -16,6 +17,7 @@ export function sumTwice(a: number, b: number) {
   const doubled = total * 2
   console.info(doubled)
   const halved = doubled / 2
+  // ^ single-use-alias
   return halved
 }
 

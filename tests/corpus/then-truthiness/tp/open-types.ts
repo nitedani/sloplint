@@ -1,4 +1,5 @@
 export function settle<T>(value: T | Promise<T>, raw: unknown, plain: object) {
+// ^ hotspot-function
   if (value.then) return 1
   // ^ then-truthiness
   const r: any = raw

@@ -1,0 +1,33 @@
+//! An exported function that turned `async`: a caller that does not await it now gets a promise
+//! where it read a value.
+
+use super::{Category, Priority, Rule, Run};
+use crate::finding::{Finding, Level, Witness};
+
+pub static RULE: Rule = Rule {
+    id: "sync-to-async",
+    summary: "An exported function that was synchronous at base and is `async` now: callers that do not `await` it read a promise",
+    help: "update every caller in the same change, or add an async variant beside the synchronous one",
+    default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Contracts,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Delta(run),
+    rewitness: None,
+};
+use crate::model::Program;
+
+fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
+    for (path, function, before) in super::same_functions(head, base) {
+        let promised = before.returns.as_deref().is_some_and(|r| r.starts_with("Promise<"));
+        if function.exported_as.is_empty() || before.exported_as.is_empty() || before.is_async || promised || !function.is_async {
+            continue;
+        }
+        let message = format!("`{}` is `async` now; it returned its value directly at base", function.label());
+        let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, "", message);
+        finding.witness.push(Witness { path: path.clone(), span: before.span, note: "synchronous at base".to_string() });
+        out.push(finding);
+    }
+}

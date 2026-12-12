@@ -80,6 +80,8 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             types: Vec::new(),
             shapes: Vec::new(),
             member_reads: Vec::new(),
+            env_reads: Vec::new(),
+            comment_refs: Vec::new(),
         };
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -106,6 +108,8 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
         types: functions::types(&cx, &module.bindings),
         shapes: functions::shapes(&cx),
         member_reads: functions::member_reads(&cx, &module.bindings),
+        env_reads: extract::env_reads(&cx),
+        comment_refs: extract::comment_refs(&cx),
     };
     let mut findings = Vec::new();
     if kind != FileKind::Generated {

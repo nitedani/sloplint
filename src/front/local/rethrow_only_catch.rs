@@ -1,0 +1,32 @@
+use super::Cx;
+use crate::finding::{Finding, Level};
+use crate::rules::{Category, Priority, Rule, Run};
+use oxc_ast::AstKind;
+
+pub static RULE: Rule = Rule {
+    id: "rethrow-only-catch",
+    summary: "`catch (e) { throw e }` and nothing else: a `try` that changes nothing",
+    help: "remove the `try`/`catch`, or add the context the error lacks with `{ cause }`",
+    default: [Level::Warn; 2],
+    priority: Priority::P4,
+    category: Category::Errors,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check),
+    rewitness: None,
+};
+use oxc_ast::ast::{Expression, Statement};
+
+fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    for node in cx.nodes() {
+        let AstKind::TryStatement(t) = node.kind() else { continue };
+        let Some(handler) = &t.handler else { continue };
+        let Some(param) = handler.param.as_ref().and_then(|p| p.pattern.get_binding_identifier()) else { continue };
+        let rethrows = matches!(handler.body.body.as_slice(), [Statement::ThrowStatement(s)] if matches!(s.argument.get_inner_expression(), Expression::Identifier(id) if id.name == param.name));
+        if rethrows && t.finalizer.is_none() {
+            let span = handler.span;
+            out.push(cx.text_finding(&RULE, span.start, span.end, &param.name, "this `catch` only throws the error again".to_string()));
+        }
+    }
+}

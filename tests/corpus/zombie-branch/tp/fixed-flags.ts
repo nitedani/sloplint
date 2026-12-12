@@ -9,6 +9,7 @@ export function read(key: string, store: Map<string, string>): string | undefine
 }
 
 function render(text: string, escape: boolean): string {
+// ^ constant-parameter
   let out = text
   if (!escape) {
     // ^ zombie-branch

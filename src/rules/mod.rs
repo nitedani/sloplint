@@ -1,40 +1,57 @@
 //! The one list of what zeroslop checks. `--list-rules`, every rule-id validation, SARIF and severities read it.
 
+mod asymmetric_clone_edit;
 mod barrel_bloat;
+mod bolted_on_parameter;
+mod call_site_ritual;
 mod complexity_regression;
 mod data_clump;
+mod default_changed;
 mod deleted_assertion;
 mod deleted_invariant;
+mod deleted_test;
 mod duplicate_code;
 mod duplicate_type_shape;
 mod field_leak;
 mod forwarding_chain;
 mod generated_marker_added;
+mod generic_imports_specific;
+mod hotspot_function;
+mod hub_module;
 mod internal_mock;
 mod layer_inversion;
 pub mod lexicon;
+mod misplaced_export;
 mod module_cycle;
+mod moved_and_modified;
 mod mutating_query;
 mod near_duplicate;
+mod near_duplicate_type;
+mod optionality_regression;
 mod patch_pileup;
 mod pr_oversized;
 mod prop_drilling;
 mod pure_forwarder;
+mod scattered_env_read;
 mod sibling_naming;
 mod single_implementation_interface;
 mod softened_failure;
 mod stacked_retry;
+mod stale_comment_reference;
 mod strictness_regression;
 pub mod suppression;
 mod suppression_added;
 mod surface_growth;
 mod swapped_arguments;
+mod sync_to_async;
 mod tangle;
 mod temporal_coupling;
 mod test_app_source_import;
 mod test_only_export;
 mod test_without_assertion;
+mod type_widening_regression;
 mod unit_mismatch;
+mod unnecessary_export_hop;
 mod unresolved_import;
 mod unused_export;
 mod unused_file;
@@ -166,14 +183,18 @@ pub static RULES: &[&Rule] = &[
     &front::local::alibi_comment::RULE,
     &front::local::any_type::RULE,
     &front::typecheck::ARRAY_DELETE,
+    &front::local::assert_never_throws::RULE,
+    &asymmetric_clone_edit::RULE,
     &front::typecheck::ASYNC_WITHOUT_AWAIT,
     &front::local::await_in_loop::RULE,
     &front::typecheck::AWAIT_NON_PROMISE,
     &barrel_bloat::RULE,
+    &bolted_on_parameter::RULE,
     &front::typecheck::BOOLEAN_COERCION_TRAP,
     &front::local::boolean_naming::RULE,
     &front::local::boolean_positional_args::RULE,
     &front::local::boolean_state_soup::RULE,
+    &call_site_ritual::RULE,
     &front::local::callback_pyramid::RULE,
     &front::local::catch_falls_through::RULE,
     &front::local::cognitive_complexity::RULE,
@@ -181,15 +202,20 @@ pub static RULES: &[&Rule] = &[
     &complexity_regression::RULE,
     &front::typecheck::CONFUSING_VOID_EXPRESSION,
     &front::local::console_log::RULE,
+    &front::local::constant_parameter::RULE,
     &data_clump::RULE,
     &front::local::deep_nesting::RULE,
+    &default_changed::RULE,
     &front::local::defensive_fallback_chain::RULE,
     &deleted_assertion::RULE,
     &deleted_invariant::RULE,
+    &deleted_test::RULE,
     &front::typecheck::DEPRECATED_USE,
+    &front::local::derived_state_effect::RULE,
     &front::local::double_cast::RULE,
     &front::local::dropped_error_cause::RULE,
     &duplicate_code::RULE,
+    &front::local::duplicate_settlement::RULE,
     &front::local::duplicate_store_factory::RULE,
     &front::typecheck::DUPLICATE_TYPE_CONSTITUENT,
     &duplicate_type_shape::RULE,
@@ -210,28 +236,40 @@ pub static RULES: &[&Rule] = &[
     &forwarding_chain::RULE,
     &front::typecheck::GENERATED_EMPTY_OBJECT_TYPE,
     &generated_marker_added::RULE,
+    &generic_imports_specific::RULE,
     &front::local::history_comment::RULE,
     &front::local::hoist_regex::RULE,
+    &front::local::hoistable_inner_function::RULE,
     &front::local::hot_path_allocation::RULE,
+    &hotspot_function::RULE,
+    &hub_module::RULE,
     &front::local::identical_branches::RULE,
+    &front::local::identity_mapper::RULE,
     &front::typecheck::IMPLIED_EVAL,
     &front::local::import_alias::RULE,
+    &front::local::imported_state_mutation::RULE,
     &front::local::in_narrowing::RULE,
     &front::typecheck::INCOMPATIBLE_ACCESSORS,
     &front::typecheck::INCONSISTENT_RETURN,
     &front::typecheck::INDEX_MEMBERSHIP,
     &internal_mock::RULE,
     &suppression::INVALID,
+    &front::local::json_roundtrip_clone::RULE,
     &layer_inversion::RULE,
     &front::local::leaked_listener::RULE,
+    &front::local::local_symbol_key::RULE,
     &front::local::log_and_rethrow::RULE,
     &front::local::long_comment::RULE,
     &front::local::long_condition::RULE,
+    &front::local::loose_equality::RULE,
+    &front::local::low_cohesion_class::RULE,
     &front::local::low_cohesion_module::RULE,
     &front::typecheck::MANUAL_STARTS_ENDS_WITH,
     &front::local::map_without_return::RULE,
     &front::typecheck::MEANINGLESS_VOID,
     &front::local::micro_helper_fragmentation::RULE,
+    &front::local::mirrored_expectation::RULE,
+    &misplaced_export::RULE,
     &front::typecheck::MISUSED_PROMISE,
     &front::typecheck::MISUSED_SPREAD,
     &front::typecheck::MIXED_ENUM,
@@ -241,10 +279,12 @@ pub static RULES: &[&Rule] = &[
     &module_cycle::RULE,
     &front::local::module_state::RULE,
     &front::local::monkey_patch::RULE,
+    &moved_and_modified::RULE,
     &front::typecheck::MUTABLE_PRIVATE_FIELD,
     &mutating_query::RULE,
     &front::local::narration_comment::RULE,
     &near_duplicate::RULE,
+    &near_duplicate_type::RULE,
     &front::local::nested_call_chain::RULE,
     &front::local::nested_ternary::RULE,
     &front::typecheck::NON_INSTANCE_ASSIGNMENT,
@@ -252,42 +292,57 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::NULLISH_DEFAULT_OPPORTUNITY,
     &front::typecheck::OBJECT_TO_STRING,
     &front::typecheck::OPTIONAL_CHAIN_OPPORTUNITY,
+    &optionality_regression::RULE,
     &front::local::over_mocked_test::RULE,
     &front::local::overlapping_cleanup::RULE,
     &front::local::param_mutation::RULE,
     &front::PARSE_ERROR,
     &patch_pileup::RULE,
     &pr_oversized::RULE,
+    &front::local::predicate_returns_non_boolean::RULE,
     &front::local::promise_constructor_antipattern::RULE,
     &prop_drilling::RULE,
     &pure_forwarder::RULE,
+    &front::local::race_timer_leak::RULE,
     &front::local::raw_sql::RULE,
     &front::typecheck::REDUCE_INITIALIZER_CAST,
     &front::typecheck::REDUNDANT_BOOLEAN_COMPARISON,
+    &front::local::redundant_state_flag::RULE,
     &front::typecheck::REDUNDANT_TYPE_CONSTITUENT,
     &front::typecheck::REJECT_NON_ERROR,
+    &front::local::repeated_condition::RULE,
     &front::local::repeated_literal::RULE,
+    &front::local::rethrow_only_catch::RULE,
     &front::typecheck::RETURN_THIS_TYPE,
     &front::local::rollback_array::RULE,
+    &front::local::roundtrip_conversion::RULE,
+    &scattered_env_read::RULE,
     &front::local::self_snapshot::RULE,
     &front::local::sequential_await::RULE,
     &sibling_naming::RULE,
     &front::local::side_effect_ternary::RULE,
     &front::local::silent_guard::RULE,
     &single_implementation_interface::RULE,
+    &front::local::single_use_alias::RULE,
     &front::typecheck::SINGLE_USE_TYPE_PARAMETER,
+    &front::local::skipped_test::RULE,
     &softened_failure::RULE,
     &front::local::speculative_option::RULE,
     &stacked_retry::RULE,
     &front::local::stale_check_after_await::RULE,
+    &stale_comment_reference::RULE,
+    &front::local::stale_parameter_doc::RULE,
     &front::local::stateless_class::RULE,
     &strictness_regression::RULE,
     &front::local::stringly_typed_params::RULE,
     &front::local::stub_implementation::RULE,
+    &front::local::stuck_inflight_flag::RULE,
     &suppression_added::RULE,
     &surface_growth::RULE,
     &front::local::swallowed_error::RULE,
     &swapped_arguments::RULE,
+    &front::local::sync_named_async::RULE,
+    &sync_to_async::RULE,
     &tangle::RULE,
     &front::local::tautological_assertion::RULE,
     &front::local::tautological_jsdoc::RULE,
@@ -303,16 +358,20 @@ pub static RULES: &[&Rule] = &[
     &front::local::todo_without_link::RULE,
     &front::local::too_many_positional::RULE,
     &front::local::trivial_test::RULE,
+    &front::local::try_named_throws::RULE,
     &front::local::ts_ignore::RULE,
     &front::local::type_assertion::RULE,
+    &type_widening_regression::RULE,
     &front::local::unawaited_async_assertion::RULE,
     &front::typecheck::UNAWAITED_RETURN_IN_TRY,
     &front::typecheck::UNBOUND_METHOD,
+    &front::local::unchecked_cast_helper::RULE,
     &front::typecheck::UNCHECKED_REJECTION_PARAMETER,
     &front::local::uncleared_interval::RULE,
     &unit_mismatch::RULE,
     &front::local::unload_listener::RULE,
     &front::typecheck::UNNECESSARY_CONDITION,
+    &unnecessary_export_hop::RULE,
     &front::typecheck::UNNECESSARY_QUALIFIER,
     &front::typecheck::UNNECESSARY_TEMPLATE_EXPRESSION,
     &front::typecheck::UNNECESSARY_TYPE_ARGUMENTS,
@@ -331,11 +390,15 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::UNSAFE_UNARY_MINUS,
     &front::typecheck::UNSORTED_ARRAY_SORT,
     &front::local::unstable_store_args::RULE,
+    &front::local::unthrowing_try::RULE,
     &front::local::unused_binding::RULE,
     &unused_export::RULE,
     &unused_file::RULE,
+    &front::local::unused_parameter::RULE,
     &suppression::UNUSED,
+    &front::local::unvalidated_parse::RULE,
     &front::typecheck::USELESS_DEFAULT_ASSIGNMENT,
+    &front::local::vague_error_message::RULE,
     &front::local::variable_shadowing::RULE,
     &front::local::wall_clock_assertion::RULE,
     &front::local::weak_assertions::RULE,

@@ -1,0 +1,39 @@
+//! One more positional parameter on a function that already had three: the signature grows
+//! by accretion instead of being reshaped.
+
+use super::{Category, Priority, Rule, Run};
+use crate::finding::{Finding, Level, Witness};
+
+pub static RULE: Rule = Rule {
+    id: "bolted-on-parameter",
+    summary: "A parameter added to a function that already had three or more",
+    help: "group the parameters into an options object, or split the function",
+    default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Contracts,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Delta(run),
+    rewitness: None,
+};
+use crate::model::Program;
+
+const MIN_BEFORE: usize = 3;
+
+fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
+    for (path, function, before) in super::same_functions(head, base) {
+        if function.inline || function.name.is_none() || before.params.len() < MIN_BEFORE || function.params.len() <= before.params.len() {
+            continue;
+        }
+        let message = format!("`{}` grows from {} to {} parameters", function.label(), before.params.len(), function.params.len());
+        let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, "", message);
+        finding.measure = function.params.len() as u32;
+        finding.witness.push(Witness {
+            path: path.clone(),
+            span: before.span,
+            note: format!("{} parameters at base", before.params.len()),
+        });
+        out.push(finding);
+    }
+}

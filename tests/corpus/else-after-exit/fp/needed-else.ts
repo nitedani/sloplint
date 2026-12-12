@@ -12,6 +12,7 @@ export function describe(value: number | undefined, verbose: boolean): string {
     return 'zero'
   } else {
     const label = text.trim()
+    // ^ single-use-alias
     return label
   }
 }
@@ -22,6 +23,7 @@ export function pick(value: number): string {
     return 'positive'
   } else {
     const label = 'other'
+    // ^ single-use-alias
     return label
   }
   return label

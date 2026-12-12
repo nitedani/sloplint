@@ -1,4 +1,5 @@
 export function f(job: Promise<void>, x: unknown) {
+// ^ hotspot-function
   // zeroslop-ignore swallowed-error: the job reports its own failures
   job.catch(() => {})
   // ^ then-chain

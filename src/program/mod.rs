@@ -79,7 +79,11 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
     findings.extend(front::typecheck::check(&program, policy)?);
     for rule in RULES {
         if let Run::Program(run) = rule.run {
-            run(&program, &mut findings);
+            let mut found = Vec::new();
+            run(&program, &mut found);
+            // A program rule with a limit reports every candidate with its measure; the policy's limit picks.
+            found.retain(|f| rule.max.is_none() || f.measure >= policy.max(rule, &f.path));
+            findings.extend(found);
         }
     }
     let mut accrued = Vec::new();

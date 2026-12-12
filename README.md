@@ -136,28 +136,44 @@ What one file's syntax, scopes and control flow show.
 | `unreachable-code` | P1 | warn | Statements after a `return`, `throw`, `break` or `continue` that always leaves the block; hoisted functions, types and a closing `break` aside |
 | `unreleased-reader` | P1 | warn | `getReader()`, `tee()` or a `Request`/`Response` `clone()` with a path to a normal return that never releases or reads it |
 | `any-type` | P2 | error | `any` outside tests, except a `catch` parameter, `T extends (...args: any[]) => any` or `Record<string, any>`, and overload implementations |
+| `assert-never-throws` | P2 | warn | An `assert*` function (or an `ensure*` declared `asserts x`) that never throws; `*Warning`, `*Info` and `*Log` aside |
 | `boolean-state-soup` | P2 | warn | Three or more boolean states that always change together, one at a time true: one state spread over several flags |
 | `callback-pyramid` | P2 | error | Function literals passed as arguments, nested three deep (`describe`/`it` blocks aside) |
 | `cognitive-complexity` | P2 | warn | SonarSource cognitive complexity over `max` (20), each function, arrow and callback scored alone |
 | `compat-shim` | P2 | error | `legacy`/`compat`/`shim` names, files and comments; `export const old = current`; `@deprecated` before 1.0; one function taking two argument orders |
+| `derived-state-effect` | P2 | warn | A `useEffect` that only computes a value and stores it with a state setter |
 | `double-cast` | P2 | error | `as any`, `<any>x`, `as unknown as T`, outside tests |
 | `dropped-error-cause` | P2 | error | `throw new X(..)` in a `catch` without `{ cause }` or a mention of the caught error |
+| `duplicate-settlement` | P2 | warn | `resolve` or `reject` called again on a path that already settled the promise |
 | `duplicate-store-factory` | P2 | warn | Two components in a file calling the same `create*` store factory in `useMemo` |
 | `effect-fetch-setstate` | P2 | warn | A `useEffect` that loads data through `.then` or an async function into a state setter |
+| `imported-state-mutation` | P2 | warn | `items.push(x)`, `config.debug = true` or `cache.clear()` on state another module of the repository owns |
 | `invalid-suppression` | P2 | error | A `zeroslop-ignore` with an unknown rule or no reason |
+| `json-roundtrip-clone` | P2 | warn | `JSON.parse(JSON.stringify(x))` in source, which drops `undefined`, functions and dates; use `structuredClone` |
+| `loose-equality` | P2 | warn | `==` and `!=`; `x == null` and `typeof x == 'string'` aside |
 | `low-cohesion-module` | P2 | warn | A file of more than 200 lines that holds three or more groups of exported code that never use each other |
 | `module-state` | P2 | warn | A module-level `let` that is reassigned, or a module-level `Map`, `Set`, array or object the file changes, outside tests |
 | `monkey-patch` | P2 | off / error | A method of a parameter or import replaced, a global added, another class's prototype patched; a `Symbol.for(..)` key with `configurable: true` and `g.x ??= {}` aside |
 | `overlapping-cleanup` | P2 | warn | Two cleanup mechanisms (registry, weak map, abort listener, close list) for one object in one function |
 | `param-mutation` | P2 | warn | A function that writes to a parameter's fields or elements (`p.x = ..`, `p.push(..)`, `delete p.x`) when its name does not say so (`set*`, `add*`, `update*`, `register*`…) |
+| `predicate-returns-non-boolean` | P2 | warn | An `is*`, `has*`, `can*` or `should*` function declared or written to return a string, number, object or array |
+| `race-timer-leak` | P2 | warn | `Promise.race` against a `setTimeout` that nothing clears |
 | `raw-sql` | P2 | warn | `$queryRaw`, `$executeRaw`, their `Unsafe` forms or a `sql` template with no `// raw: <why>` on its line or the line above |
+| `redundant-state-flag` | P2 | warn | `hasError` or `isItemsEmpty` kept beside the `error` or `items` it describes; set in a `catch` aside |
+| `repeated-condition` | P2 | warn | The same test twice in one `if`/`else if` chain or one `&&`/`||` chain |
 | `silent-guard` | P2 | warn | `if (!x) return` (or `return null`, `continue`) on a value not typed `unknown`, with no comment, outside `parse*`/`validate*`/`is*` |
+| `skipped-test` | P2 | warn | `it.skip`, `describe.skip`, `xit`, `xdescribe`, `xtest`, `test.fixme` |
 | `speculative-option` | P2 | warn | An option of a function that no call passes: a choice nobody makes |
+| `stuck-inflight-flag` | P2 | warn | `busy = true; await …; busy = false` with the reset outside `finally` |
+| `sync-named-async` | P2 | warn | A `*Sync` function that is `async` or returns a `Promise` |
 | `then-truthiness` | P2 | error | `if (x.then)`, `x && x.then`, `!!x?.then` on a value typed `any`, `unknown` or generic, instead of `typeof x.then === 'function'` |
+| `try-named-throws` | P2 | warn | A `try*` function that throws itself |
 | `ts-ignore` | P2 | error | `@ts-ignore`, `@ts-nocheck`, a bare `@ts-expect-error`, at the start of a comment only |
+| `unchecked-cast-helper` | P2 | warn | `(x: unknown) => x as T`: a helper that casts an untyped parameter without a check |
 | `unload-listener` | P2 | off / error | A `pagehide`, `beforeunload` or `unload` listener |
 | `unreasoned-disable` | P2 | error | `eslint-disable*`, `oxlint-disable*` without `-- reason`; `biome-ignore` without `: reason` |
 | `unstable-store-args` | P2 | warn | Inline or ternary-picked functions passed to `useSyncExternalStore` |
+| `unvalidated-parse` | P2 | warn | `JSON.parse(text) as T`, `(await res.json()) as T`: parsed input given a type nothing checked |
 | `weak-boundary-type` | P2 | off / warn | An exported signature that takes or returns `Function`, `Object`, `{}` or `Record<string, any>` |
 | `wrapper-registry` | P2 | warn | A public wrapper factory remembering what it wrapped in a module `WeakMap`/`WeakSet` |
 | `zombie-branch` | P2 | warn | A branch that can never run: its condition is a private `const` set to `true` or `false`, or a parameter every caller passes the same literal |
@@ -165,6 +181,7 @@ What one file's syntax, scopes and control flow show.
 | `await-in-loop` | P3 | warn | `await` in a `for..of` whose iterations share no value |
 | `boolean-naming` | P3 | warn | Double negatives: `isNotReady`, `hasNoItems`, `!noCache`, `!isDisabled` aside |
 | `boolean-positional-args` | P3 | warn | A call with two or more boolean literals |
+| `constant-parameter` | P3 | warn | A parameter of a function only its file calls, passed the same literal at three or more calls |
 | `deep-nesting` | P3 | warn | Loops, branches, `switch` and `try` nested five or more deep inside one function |
 | `defensive-fallback-chain` | P3 | warn | `a?.b?.c?.d ?? ''` on a path the same function also reads without `?.`: a guess about what may be missing |
 | `empty-string-sentinel` | P3 | warn | `return ''` in a `catch` or as a missing-value guard (`if (!x) return ''`), outside `format*`, `render*`, `to*`… functions |
@@ -173,9 +190,12 @@ What one file's syntax, scopes and control flow show.
 | `flatmap-filter` | P3 | error | `flatMap(x => c ? [] : [x])` to filter; `Object.fromEntries(x.flatMap(..))` |
 | `hot-path-allocation` | P3 | warn | `new Intl.*`, `new TextEncoder()`, `new TextDecoder()` or a `Set`/`Map` of literals inside a loop, built from nothing the loop changes |
 | `in-narrowing` | P3 | warn | `'p' in x` in an `if` or `?:` test, where `x` is typed as a union of this repository's types |
+| `local-symbol-key` | P3 | warn | `globalThis[Symbol('x')]`: a module-local symbol as a global key, which a second copy of the module misses; use `Symbol.for` |
 | `log-and-rethrow` | P3 | warn | A `catch` that only logs the error and throws it again, under a caller that logs it too |
 | `long-condition` | P3 | error | An `if` test with more than three `&&`/`\ |
+| `low-cohesion-class` | P3 | warn | A class of four or more methods whose members split into groups that never touch each other |
 | `micro-helper-fragmentation` | P3 | warn | A function that calls five or more one-line helpers in a row, each used only there |
+| `mirrored-expectation` | P3 | warn | `expect(f(x)).toEqual(f(x))`: a test whose expected value is computed the way the actual one is; determinism tests aside |
 | `mixed-positional-options` | P3 | error | `(a, { b }, c)`; callbacks, overload implementations and subclass methods aside |
 | `mixed-responsibility-name` | P3 | warn | `loadAndValidateAndSave` |
 | `nested-call-chain` | P3 | warn | A call argument that is a call with three or more arguments holding calls |
@@ -193,6 +213,7 @@ What one file's syntax, scopes and control flow show.
 | `trivial-test` | P3 | warn | A test that asserts but calls nothing imported, defined outside it or handed to it: `expect(typeof parse).toBe('function')` |
 | `type-assertion` | P3 | warn | `as T`, except `as const` |
 | `unused-binding` | P3 | error | A local, import or type nothing reads; `_`-prefixed names, parameters and exported names do not count |
+| `unused-parameter` | P3 | warn | A trailing parameter a non-exported function never reads; `_`-prefixed names and imposed signatures aside |
 | `unused-suppression` | P3 | error | A `zeroslop-ignore` that hides nothing |
 | `variable-shadowing` | P3 | warn | A block declares a variable of the same name as one of its function's, which is read before and after the block |
 | `wall-clock-assertion` | P3 | error | `Date.now()` or `performance.now()` inside `expect(..)` |
@@ -204,13 +225,21 @@ What one file's syntax, scopes and control flow show.
 | `else-after-exit` | P4 | warn | An `else` after an `if` branch that always returns, throws, breaks or continues |
 | `history-comment` | P4 | error | `previously`, `no longer`, `used to`, `this PR`… in a comment with no URL; a dependency or browser version such as `react@19.2.0` is not history |
 | `hoist-regex` | P4 | warn | A constant regex built inside a function (`g`/`y` regexes aside) |
+| `hoistable-inner-function` | P4 | warn | A named inner function of five or more lines that uses nothing of the function around it |
+| `identity-mapper` | P4 | warn | `.map(x => x)`, `.filter(() => true)`, `.then(x => x)` |
 | `import-alias` | P4 | error | `import { a as b }` when nothing in the file is named `a`, no other module's `a` is imported and `a` is no global such as `setTimeout`; `import { strict as assert } from 'node:assert'` aside |
 | `long-comment` | P4 | warn | A comment over `max` (4) lines on a declaration that is not exported |
 | `narration-comment` | P4 | warn | "This function…", "Here we…", or a comment repeating the next line's words |
 | `repeated-literal` | P4 | warn | A string of eight or more characters written five or more times in a file's functions; paths, keys, types, `case` labels and `typeof` checks aside |
+| `rethrow-only-catch` | P4 | warn | `catch (e) { throw e }` and nothing else |
+| `roundtrip-conversion` | P4 | warn | `String(String(x))`, `Boolean(!!x)`, `Array.from([...x])`, `Object.entries(Object.fromEntries(x))` |
+| `single-use-alias` | P4 | warn | `const result = expr; return result` |
+| `stale-parameter-doc` | P4 | warn | A JSDoc `@param` naming a parameter the function no longer has |
 | `stateless-class` | P4 | warn | A class of only static methods, or of one method that uses no state, used only to call them |
 | `tautological-jsdoc` | P4 | error | `@param reader the reader`, `@returns` repeating the function's name |
 | `todo-without-link` | P4 | warn | A `TODO` with no link; `TODO/<label>` aside |
+| `unthrowing-try` | P4 | warn | A `try` around code that cannot throw: no call, `new`, `await`, iteration or member access |
+| `vague-error-message` | P4 | warn | `throw new Error()`, `new Error('failed')`, `'something went wrong'`; an error class of its own with no message aside |
 
 ### Semantic rules
 
@@ -229,6 +258,7 @@ What the linked program shows: the call graph, clone classes, tests and what the
 | `test-app-source-import` | P2 | error | An example, e2e or test app importing another package's `src/` by a relative path |
 | `data-clump` | P3 | warn | The same three parameters, by name and type, in a row in three or more functions of one package |
 | `duplicate-type-shape` | P3 | warn | An object type of four or more members declared again in another file |
+| `near-duplicate-type` | P3 | warn | Two object types of four or more fields sharing 80% of them, but not all |
 | `test-only-export` | P3 | warn | An export of production code that only tests import |
 | `sibling-naming` | P4 | warn | A file exporting functions named with three synonyms for one verb: `getUser`, `fetchPosts`, `loadComments` |
 
@@ -239,8 +269,12 @@ How modules, packages and layers depend on each other.
 | Rule | Priority | Default | What it catches |
 |---|---|---|---|
 | `layer-inversion` | P1 | warn | An import that reaches past another package's `exports` into its files, or up a `[[layer]]` the config forbids |
+| `call-site-ritual` | P2 | warn | The same two calls of the repository, as consecutive statements, in three or more functions |
 | `field-leak` | P2 | warn | Another module reads a `private`, `protected` or `_`-prefixed member of a class or interface of this repository, on a receiver typed by annotation, `new Class()` or the class itself; subclasses and tests aside |
 | `forwarding-chain` | P2 | warn | Three or more pure forwarders in a row |
+| `generic-imports-specific` | P2 | warn | A module under `utils/`, `shared/`, `common/`, `core/` or `lib/` importing one under `pages/`, `features/` or `components/` |
+| `hotspot-function` | P2 | warn | A function with four or more findings of three or more rules: where a refactor pays most |
+| `hub-module` | P2 | warn | A module that ten or more modules import and that imports `max` (15) or more itself |
 | `module-cycle` | P2 | error | Modules that import each other at runtime; `import type`, type-only uses and `import()` do not count |
 | `patch-pileup` | P2 | warn | A source file that keeps being patched (five fixes, reverts or workarounds in the last 200 commits; seven commits, half of them patches; or four commits on the branch) and carries the marks: a function of cognitive complexity 15 or more, or two findings such as `silent-guard`, `swallowed-error`, `compat-shim` or `double-cast` |
 | `tangle` | P2 | warn | A directory and its subdirectory that import each other at runtime, barrel re-exports aside |
@@ -250,8 +284,10 @@ How modules, packages and layers depend on each other.
 | `barrel-bloat` | P3 | warn / off | An internal `index` file that re-exports ten or more modules, whose importers each use one or two of them |
 | `prop-drilling` | P3 | warn | A value passed unchanged through four or more functions, over two or more files, before one reads it |
 | `pure-forwarder` | P3 | error | A module-level function that only returns a call of another with its own parameters, unchanged; entry-point exports, values and `obj.method(x)` aside |
+| `scattered-env-read` | P3 | warn | The same `process.env.KEY` or `import.meta.env.KEY` read in three or more files of one package; examples aside |
 | `single-implementation-interface` | P3 | warn | An interface or abstract class that one class implements and no entry point exports |
 | `temporal-coupling` | P3 | warn | Two files with no import between them that change in the same commits most of the time |
+| `unnecessary-export-hop` | P3 | warn | A non-index module re-exporting a value only its own package imports |
 
 Imports resolve the way TypeScript does (tsconfig `paths` and `extends`, package `imports`, `.js` naming a `.ts` file) and workspace packages (`pnpm-workspace.yaml`, `workspaces`) resolve to their source through `exports`, `main` or `types`, all without `node_modules`. A relative import of a build output, such as a root shim's `require('./dist/x.js')`, resolves to its source too.
 
@@ -269,10 +305,20 @@ These compare the base with the head, so they run with `--diff` only.
 | `generated-marker-added` | P1 | error | A hand-written file that gains a generated-code marker (diff mode) |
 | `softened-failure` | P1 | warn | A production function that drops a `throw` and adds a `console.warn`/`console.error` or an empty `return` instead |
 | `strictness-regression` | P1 | error | A `tsconfig*.json` that turns off `strict`, `strictNullChecks`, `noImplicitAny`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitReturns`, `noFallthroughCasesInSwitch`, `verbatimModuleSyntax` or `isolatedModules`, through `extends` too; it cannot be suppressed |
+| `asymmetric-clone-edit` | P2 | warn | A change to one copy of duplicated code that leaves its other copies as they were |
+| `bolted-on-parameter` | P2 | warn | A parameter added to a function that already had three or more |
 | `complexity-regression` | P2 | warn | A function whose cognitive complexity rose by 5 or more, to 10 or more (diff mode) |
+| `default-changed` | P2 | warn | An exported function whose default parameter value changed from one literal to another |
 | `deleted-assertion` | P2 | warn | A test that lost assertions (diff mode) |
+| `deleted-test` | P2 | warn | A deleted test file or removed tests, unless the same titles appear in another test file |
+| `optionality-regression` | P2 | warn | An exported parameter or type property that was optional at base and is required now |
+| `stale-comment-reference` | P2 | warn | A comment naming in backticks a declaration the change removed |
 | `suppression-added` | P2 | warn | A `zeroslop-ignore` directive the change adds (diff mode) |
 | `surface-growth` | P2 | warn | An exported type that gains four or more members, or a file that gains eight or more exports, in one change (diff mode) |
+| `sync-to-async` | P2 | warn | An exported function that was synchronous at base and is `async` now |
+| `type-widening-regression` | P2 | warn | An exported parameter or return type that was concrete at base and is `any`, `unknown`, `object` or `Function` now |
+| `misplaced-export` | P3 | warn | A new export its module does not use and exactly one other module imports |
+| `moved-and-modified` | P3 | warn | A function moved to another file and rewritten in the same change |
 | `pr-oversized` | P3 | warn | A change over 100 source files or 2,500 lines of production code (diff mode) |
 
 ### Type-aware rules

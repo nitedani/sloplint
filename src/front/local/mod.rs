@@ -3,6 +3,7 @@
 pub mod ai_prose_comment;
 pub mod alibi_comment;
 pub mod any_type;
+pub mod assert_never_throws;
 pub mod await_in_loop;
 pub mod boolean_naming;
 pub mod boolean_positional_args;
@@ -12,10 +13,13 @@ pub mod catch_falls_through;
 pub mod cognitive_complexity;
 pub mod compat_shim;
 pub mod console_log;
+pub mod constant_parameter;
 pub mod deep_nesting;
 pub mod defensive_fallback_chain;
+pub mod derived_state_effect;
 pub mod double_cast;
 pub mod dropped_error_cause;
+pub mod duplicate_settlement;
 pub mod duplicate_store_factory;
 pub mod early_let_mutation;
 pub mod effect_fetch_setstate;
@@ -28,17 +32,25 @@ pub mod flatmap_filter;
 pub mod focused_test;
 pub mod history_comment;
 pub mod hoist_regex;
+pub mod hoistable_inner_function;
 pub mod hot_path_allocation;
 pub mod identical_branches;
+pub mod identity_mapper;
 pub mod import_alias;
+pub mod imported_state_mutation;
 pub mod in_narrowing;
+pub mod json_roundtrip_clone;
 pub mod leaked_listener;
+pub mod local_symbol_key;
 pub mod log_and_rethrow;
 pub mod long_comment;
 pub mod long_condition;
+pub mod loose_equality;
+pub mod low_cohesion_class;
 pub mod low_cohesion_module;
 pub mod map_without_return;
 pub mod micro_helper_fragmentation;
+pub mod mirrored_expectation;
 pub mod mixed_positional_options;
 pub mod mixed_responsibility_name;
 pub mod module_state;
@@ -50,20 +62,31 @@ pub mod non_null_assertion;
 pub mod over_mocked_test;
 pub mod overlapping_cleanup;
 pub mod param_mutation;
+pub mod predicate_returns_non_boolean;
 pub mod promise_constructor_antipattern;
+pub mod race_timer_leak;
 pub mod raw_sql;
+pub mod redundant_state_flag;
+pub mod repeated_condition;
 pub mod repeated_literal;
+pub mod rethrow_only_catch;
 pub mod rollback_array;
+pub mod roundtrip_conversion;
 pub mod self_snapshot;
 pub mod sequential_await;
 pub mod side_effect_ternary;
 pub mod silent_guard;
+pub mod single_use_alias;
+pub mod skipped_test;
 pub mod speculative_option;
 pub mod stale_check_after_await;
+pub mod stale_parameter_doc;
 pub mod stateless_class;
 pub mod stringly_typed_params;
 pub mod stub_implementation;
+pub mod stuck_inflight_flag;
 pub mod swallowed_error;
+pub mod sync_named_async;
 pub mod tautological_assertion;
 pub mod tautological_jsdoc;
 pub mod test_mode_branch;
@@ -73,16 +96,22 @@ pub mod time_in_test;
 pub mod todo_without_link;
 pub mod too_many_positional;
 pub mod trivial_test;
+pub mod try_named_throws;
 pub mod ts_ignore;
 pub mod type_assertion;
 pub mod unawaited_async_assertion;
+pub mod unchecked_cast_helper;
 pub mod uncleared_interval;
 pub mod unload_listener;
 pub mod unreachable_code;
 pub mod unreasoned_disable;
 pub mod unreleased_reader;
 pub mod unstable_store_args;
+pub mod unthrowing_try;
 pub mod unused_binding;
+pub mod unused_parameter;
+pub mod unvalidated_parse;
+pub mod vague_error_message;
 pub mod variable_shadowing;
 pub mod wall_clock_assertion;
 pub mod weak_assertions;
@@ -553,6 +582,17 @@ pub fn root_name<'a>(e: &Expression<'a>) -> Option<&'a str> {
         Expression::CallExpression(c) => root_name(&c.callee),
         _ => None,
     }
+}
+
+/// `process.env` or `import.meta.env`.
+pub fn is_env(e: &Expression) -> bool {
+    let Expression::StaticMemberExpression(m) = e.get_inner_expression() else { return false };
+    m.property.name == "env"
+        && match m.object.get_inner_expression() {
+            Expression::Identifier(id) => id.name == "process",
+            Expression::ImportMeta(_) => true,
+            _ => false,
+        }
 }
 
 pub fn has_url(text: &str) -> bool {

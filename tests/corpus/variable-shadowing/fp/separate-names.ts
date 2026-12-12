@@ -22,6 +22,7 @@ export function lastOnly(values: string[]): string {
   const value = values[0] ?? ''
   if (values.length > 1) {
     const value = values[values.length - 1] ?? ''
+    // ^ single-use-alias
     return value
   }
   return value

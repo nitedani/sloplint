@@ -225,7 +225,7 @@ fn each_snapshot_is_type_checked_as_committed() {
     commit(dir, "make save async");
     for spec in ["main", "main..feature", "main...feature"] {
         let (_, report) = json(dir, &["--diff", spec]);
-        assert_eq!(rules(&report), ["floating-promise"], "{spec}: {report}");
+        assert_eq!(rules(&report), ["floating-promise", "sync-to-async"], "{spec}: {report}");
         assert_eq!((&report["findings"][0]["path"], &report["findings"][0]["status"]), (&"src/run.ts".into(), &"new".into()));
     }
     assert_eq!(rules(&json(dir, &["--diff", "feature..main"]).1), Vec::<String>::new());
@@ -719,9 +719,17 @@ fn an_added_suppression_is_reported_and_a_moved_one_is_not() {
 
 /// The messages of `rule` when the worktree writes `head` over the `base` committed on `main`.
 fn delta_messages(base: &[(&str, &str)], head: &[(&str, &str)], rule: &str) -> Vec<String> {
+    delta_removing(base, head, &[], rule)
+}
+
+/// `delta_messages`, with the worktree also deleting `removed`.
+fn delta_removing(base: &[(&str, &str)], head: &[(&str, &str)], removed: &[&str], rule: &str) -> Vec<String> {
     let td = repo(base);
     for (path, text) in head {
         write(td.path(), path, text);
+    }
+    for path in removed {
+        fs::remove_file(td.path().join(path)).unwrap();
     }
     let (_, report) = json(td.path(), &["--diff", "main", "--only", rule, "--fail-on", "none"]);
     report["findings"].as_array().unwrap().iter().map(|f| f["message"].as_str().unwrap().to_string()).collect()
@@ -770,6 +778,148 @@ fn a_throw_turned_into_a_warning_is_reported() {
     assert_eq!(found, ["`parse` throws 1 time(s) less and logs a warning instead"]);
     let rethrows = PARSE.replace("throw new Error('the input is empty')", "throw new RangeError('the input is empty')");
     assert_eq!(delta_messages(&base, &[("src/parse.ts", &rethrows)], "softened-failure"), Vec::<String>::new());
+}
+
+const SAVE: &str = "declare function send(path: string, body: object): Promise<Response>
+
+export async function saveUser(user: { id: string; name: string }) {
+  const body = { id: user.id, name: user.name.trim() }
+  if (body.name === '') throw new Error('a user needs a name')
+  const response = await send('/users', body)
+  if (!response.ok) throw new Error(`saving failed: ${response.status}`)
+  return response.status
+}
+
+export async function saveTeam(team: { id: string; name: string }) {
+  const payload = { id: team.id, name: team.name.trim() }
+  if (payload.name === '') throw new Error('a team needs a name')
+  const result = await send('/teams', payload)
+  if (!result.ok) throw new Error(`saving failed: ${result.status}`)
+  return result.status
+}
+";
+
+#[test]
+fn fixing_one_copy_of_duplicated_code_is_reported() {
+    let base = [("src/save.ts", SAVE)];
+    let one = SAVE.replacen(
+        "if (!response.ok) throw new Error(`saving failed: ${response.status}`)",
+        "if (response.status >= 400) throw new Error(`saving failed: ${response.status}`)",
+        1,
+    );
+    assert_eq!(
+        delta_messages(&base, &[("src/save.ts", &one)], "asymmetric-clone-edit"),
+        ["`saveUser` changed, but its copy `saveTeam` did not"]
+    );
+    let both = one.replace("if (!result.ok)", "if (result.status >= 400)");
+    assert_eq!(delta_messages(&base, &[("src/save.ts", &both)], "asymmetric-clone-edit"), Vec::<String>::new());
+}
+
+const GREET: &str = "export type Options = { name?: string; loud?: boolean }\n\nexport function greet(name?: string, punctuation = '!') {\n  return `Hello, ${name ?? 'you'}${punctuation}`\n}\n";
+
+#[test]
+fn a_contract_made_stricter_or_looser_is_reported() {
+    let base = [("src/greet.ts", GREET)];
+    let required = GREET.replace("name?: string;", "name: string;").replace("greet(name?: string,", "greet(name: string | undefined,");
+    assert_eq!(
+        delta_messages(&base, &[("src/greet.ts", &required)], "optionality-regression"),
+        ["`Options.name` was optional and is required now", "`name` of `greet` was optional and is required now"]
+    );
+    let widened = GREET.replace("greet(name?: string,", "greet(name?: any,");
+    assert_eq!(
+        delta_messages(&base, &[("src/greet.ts", &widened)], "type-widening-regression"),
+        ["`name` of `greet` widened from `string` to `any`"]
+    );
+    let quieter = GREET.replace("punctuation = '!'", "punctuation = '.'");
+    assert_eq!(
+        delta_messages(&base, &[("src/greet.ts", &quieter)], "default-changed"),
+        ["the default of `punctuation` in `greet` changed from `'!'` to `'.'`"]
+    );
+    let unchanged = GREET.replace("'you'", "'friend'");
+    for rule in ["optionality-regression", "type-widening-regression", "default-changed"] {
+        assert_eq!(delta_messages(&base, &[("src/greet.ts", &unchanged)], rule), Vec::<String>::new(), "{rule}");
+    }
+}
+
+const BOX: &str = "export function box(width: number, height: number, depth: number) {\n  return width * height * depth\n}\n";
+
+#[test]
+fn a_fourth_parameter_and_a_new_async_are_reported() {
+    let base = [("src/box.ts", BOX)];
+    let bolted = BOX.replace("depth: number)", "depth: number, scale: number)").replace("* depth", "* depth * scale");
+    assert_eq!(delta_messages(&base, &[("src/box.ts", &bolted)], "bolted-on-parameter"), ["`box` grows from 3 to 4 parameters"]);
+    let options = BOX.replace("(width: number, height: number, depth: number)", "(width: number, height: number)").replace(" * depth", "");
+    assert_eq!(delta_messages(&base, &[("src/box.ts", &options)], "bolted-on-parameter"), Vec::<String>::new());
+    let awaited = BOX.replace("export function", "export async function");
+    assert_eq!(
+        delta_messages(&base, &[("src/box.ts", &awaited)], "sync-to-async"),
+        ["`box` is `async` now; it returned its value directly at base"]
+    );
+    assert_eq!(delta_messages(&base, &[("src/box.ts", &bolted)], "sync-to-async"), Vec::<String>::new());
+}
+
+const TWO_TESTS: &str = "import { expect, test } from 'vitest'\nimport { add } from './add'\n\ntest('adds', () => {\n  expect(add(1, 2)).toBe(3)\n})\n\ntest('adds negatives', () => {\n  expect(add(-1, -2)).toBe(-3)\n})\n";
+
+#[test]
+fn deleting_tests_is_reported_unless_they_moved() {
+    let base = [("src/add.ts", CLEAN), ("src/add.test.ts", TWO_TESTS)];
+    assert_eq!(delta_removing(&base, &[], &["src/add.test.ts"], "deleted-test"), ["this change deletes a test file with 2 test(s)"]);
+    let fewer = TWO_TESTS.replace("\ntest('adds negatives', () => {\n  expect(add(-1, -2)).toBe(-3)\n})\n", "");
+    assert_eq!(delta_messages(&base, &[("src/add.test.ts", &fewer)], "deleted-test"), ["this change removes 1 test(s): `adds negatives`"]);
+    assert_eq!(delta_removing(&base, &[("src/math.test.ts", TWO_TESTS)], &["src/add.test.ts"], "deleted-test"), Vec::<String>::new());
+}
+
+const CACHE: &str = "/** Fills itself on first use: see `loadCache`. */\nexport function readCache(key: string) {\n  return loadCache()[key]\n}\n\nfunction loadCache(): Record<string, string> {\n  return { a: '1' }\n}\n";
+
+#[test]
+fn a_comment_naming_a_removed_function_is_reported() {
+    let base = [("src/cache.ts", CACHE)];
+    let inlined = CACHE
+        .replace("loadCache()[key]", "({ a: '1' } as Record<string, string>)[key]")
+        .replace("\nfunction loadCache(): Record<string, string> {\n  return { a: '1' }\n}\n", "");
+    assert_eq!(
+        delta_messages(&base, &[("src/cache.ts", &inlined)], "stale-comment-reference"),
+        ["this comment names `loadCache`, which this change removed"]
+    );
+    let renamed = CACHE.replace("loadCache", "fillCache");
+    assert_eq!(delta_messages(&base, &[("src/cache.ts", &renamed)], "stale-comment-reference"), Vec::<String>::new());
+}
+
+const PRICES: &str = "export function total(prices: number[]) {\n  return prices.reduce((sum, p) => sum + p, 0)\n}\n";
+const CHECKOUT: &str = "import { total } from './prices'\n\nexport function checkout(prices: number[]) {\n  return total(prices)\n}\n";
+
+#[test]
+fn a_new_export_only_one_other_module_uses_is_reported() {
+    let base = [("src/prices.ts", PRICES), ("src/checkout.ts", CHECKOUT)];
+    let added = format!("{PRICES}\nexport function receipt(prices: number[]) {{\n  return prices.map((p) => `${{p}}`).join('\\n')\n}}\n");
+    let used = CHECKOUT
+        .replace("import { total }", "import { receipt, total }")
+        .replace("return total(prices)", "return [total(prices), receipt(prices)]");
+    assert_eq!(
+        delta_messages(&base, &[("src/prices.ts", &added), ("src/checkout.ts", &used)], "misplaced-export"),
+        ["`receipt` is new here, unused here, and only `src/checkout.ts` imports it"]
+    );
+    let own = format!("{added}\nexport function printed(prices: number[]) {{\n  return receipt(prices).length\n}}\n");
+    assert_eq!(delta_messages(&base, &[("src/prices.ts", &own), ("src/checkout.ts", &used)], "misplaced-export"), Vec::<String>::new());
+}
+
+const REPORT: &str = "export function report(rows: string[][]) {\n  const header = rows[0] ?? []\n  const body = rows.slice(1)\n  const lines = body.map((r) => r.join(','))\n  const width = header.length\n  const title = `${width} columns`\n  return [title, ...lines].join('\\n')\n}\n";
+
+#[test]
+fn a_function_moved_and_rewritten_at_once_is_reported() {
+    let base = [("src/report.ts", REPORT), ("src/main.ts", "import { report } from './report'\n\nconsole.info(report([]))\n")];
+    let rewritten = REPORT
+        .replace(
+            "  const width = header.length\n  const title = `${width} columns`\n",
+            "  const title = `${header.length} columns, ${body.length} rows`\n",
+        )
+        .replace("r.join(',')", "r.join(';')");
+    let head = [("src/table.ts", rewritten.as_str()), ("src/main.ts", "import { report } from './table'\n\nconsole.info(report([]))\n")];
+    let found = delta_removing(&base, &head, &["src/report.ts"], "moved-and-modified");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("`report` moved from `src/report.ts` and kept only"), "{found:?}");
+    let moved = [("src/table.ts", REPORT), ("src/main.ts", "import { report } from './table'\n\nconsole.info(report([]))\n")];
+    assert_eq!(delta_removing(&base, &moved, &["src/report.ts"], "moved-and-modified"), Vec::<String>::new());
 }
 
 fn node(args: &[&str], dir: &Path) -> Output {

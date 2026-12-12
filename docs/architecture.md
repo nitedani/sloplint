@@ -5,11 +5,11 @@ zeroslop builds a complete model of the repository at one moment, a *program*, a
 ## Concepts
 
 - **Snapshot** (`src/snapshot.rs`): the repository's files at one moment, read from the worktree or a git tree, with its latest 200 commits.
-- **File facts** (`src/model.rs`): what the parser learned about one file, as plain data: imports, exports, functions with their calls, writes and assertions, types with their private members, suppression directives.
+- **File facts** (`src/model.rs`): what the parser learned about one file, as plain data: imports, exports, functions with their parameters (type text, optional, default), calls, writes, throws and assertions, types with their fields and private members, `process.env` and `import.meta.env` reads, names a comment cites in backticks, suppression directives.
 - **Program** (`src/model.rs`): every file's facts, resolved and linked: where each import leads, who reads each export, which files any entry point reaches, the call graph, clone classes.
 - **Rule** (`src/rules/mod.rs`): an id, a default level per profile (app, library) and how it runs. `RULES` is the one list; `--list-rules`, rule-id validation, SARIF and the README test read it.
 - **Finding** (`src/finding.rs`): a rule, a path, a span and a key, `rule:path#anchor:content`. The anchor is the chain of enclosing named declarations and the content a normalized hash of the subject, so a key holds no line number.
-- **Policy** (`src/config.rs`): `.zeroslop.toml`, the allowlist and the command-line filters, validated.
+- **Configuration** (`src/config.rs`): `.zeroslop.toml`, the allowlist and the command-line filters, validated.
 
 ## The parser and the checker stay in `src/front/`
 
@@ -18,13 +18,13 @@ Only `src/front/` names `oxc_*` and `tsrs_*` crates; a test fails if any other f
 ## The pipeline
 
 1. **Locate and read.** `snapshot::locate` finds the git toplevel. A full scan reads the worktree; `--diff A` reads `merge-base(A, HEAD)` and the worktree, `A..B` reads two trees, `A...B` reads `merge-base(A, B)` and `B`. Trees come from `git ls-tree` and one `git cat-file --batch`. One `git log` per snapshot gives its history; in diff mode the commits of the change are marked.
-2. **Load the policy**, from the base in diff mode.
+2. **Load the configuration**, from the base in diff mode.
 3. **Discover the workspace** (`src/workspace.rs`): packages from `pnpm-workspace.yaml` and `workspaces`, each with its tsconfig, JSX runtime and profile, and the kind of every file: source, test, story, config, declaration or generated.
 4. **Analyze each file** in parallel (`src/front/`): parse, build scopes and the control-flow graph, extract the facts, run the `Local` rules.
 5. **Resolve every import** the way TypeScript does, with `oxc_resolver` over an in-memory view of the snapshot. Workspace packages resolve to their source through `exports`, `main` or `types`, and an import of a build output resolves to the file it is built from, so nothing needs `node_modules`.
 6. **Link** (`src/program/`): find the entry points, trace each imported name through re-exports and `export *` to its declaration, record who reads each export as a value or a type, mark which files a production entry point, only tests, or nothing reaches, and keep the runtime import edges. Then resolve calls, summarize each function's effects through what it calls, find clone classes, and resolve the type of each typed member read.
 7. **Type-check** the snapshot and run the `TypeAware` rules (see below).
-8. **Run the program rules**: `Program` rules read the linked program, then `Findings` rules read it together with the other rules' findings. Rules the policy turns off drop out, a finding drops when an active rule's finding that lists its rule in `shadows` covers its span, and then suppressions apply.
+8. **Run the program rules**: `Program` rules read the linked program, then `Findings` rules read it together with the other rules' findings. Rules the configuration turns off drop out, a rule with a `max` keeps the findings whose measure reaches it, a finding drops when an active rule's finding that lists its rule in `shadows` covers its span, and then suppressions apply.
 9. **Subtract.** In diff mode each head finding is matched to the base by key: more instances or a larger measure under a key is new or worsened, the rest inherited. A finding whose key vanished but whose content reappears elsewhere only moved. `Delta` rules compare the two programs directly.
 10. **Order and render.** By default findings sort by level, then by their rule's priority (P1 to P4) and rule, then worst measure first; `--sort path` sorts by file. The report renders as text, grouped by priority, JSON or SARIF; `--top` shortens only the text.
 
@@ -50,6 +50,10 @@ Every function body of a source file becomes a sequence of elements: one per sta
 ## The base sets the bar
 
 In diff mode `.zeroslop.toml` and `.zeroslop.allow` come from the base: a change cannot turn a rule off, widen an exclude or allowlist its own findings, and its edits apply once it merges. `suppression-added` reports each directive the change adds, `generated-marker-added` a hand-written file that gains a generated-code banner, and `deleted-assertion` a test that loses assertions.
+
+## What a change does to a contract
+
+`Delta` rules read the base and the head side by side, matching a function across them by its path and anchor (`same_functions`), a test by its title and a clone class by its content. They report what no single snapshot shows: a parameter or property that turned required (`optionality-regression`), a concrete type that turned `any` (`type-widening-regression`), a changed default, a new `async`, a fourth parameter, a check or a `throw` that went away (`deleted-invariant`, `softened-failure`), a weaker tsconfig (`strictness-regression`), removed tests, a comment naming a deleted declaration, one copy of duplicated code fixed and the others not, and a function moved and rewritten in one go.
 
 ## History and scars
 

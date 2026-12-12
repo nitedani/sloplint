@@ -1,6 +1,7 @@
 declare function send(path: string, body: object): Promise<Response>
 
 export async function saveUser(user: { id: string; name: string }) {
+// ^ hotspot-function
   const body = { id: user.id, name: user.name.trim() }
 // ^ duplicate-code
   if (!body.name) throw new Error('a user needs a name')

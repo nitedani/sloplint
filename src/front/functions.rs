@@ -7,8 +7,8 @@ use super::extract::ImportBindings;
 use super::fingerprint;
 use super::local::{self, Cx, cognitive_complexity};
 use crate::model::{
-    AssertCall, BodyShape, Call, Callee, FileKind, Function, Member, MemberRead, Owner, Param, TypeDecl, TypeKind, TypeRef, TypeShape,
-    Write,
+    AssertCall, BodyShape, Call, Callee, Field, FileKind, Function, Member, MemberRead, Owner, Param, TypeDecl, TypeKind, TypeRef,
+    TypeShape, Write,
 };
 use crate::rules::lexicon;
 use oxc_ast::AstKind;
@@ -106,7 +106,8 @@ pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
                 }
                 let callee = resolve.callee(&call.callee);
                 let args = call.arguments.iter().map(argument_name).collect();
-                function.calls.push(Call { callee, name: name.to_string(), root, args, receiver, memo_guarded, span });
+                let step = is_step(cx, node.id());
+                function.calls.push(Call { callee, name: name.to_string(), root, args, receiver, memo_guarded, step, span });
             }
             AstKind::ThrowStatement(_) => function.throws += 1,
             AstKind::ReturnStatement(r) if r.argument.as_ref().is_none_or(is_nothing) => function.empty_returns += 1,
@@ -184,6 +185,11 @@ fn push_write(cx: &Cx, function: &mut Function, target: Option<Owner>, span: Spa
     function.writes.push(Write { target, text, memo_guarded, span: cx.span(span.start, span.end) });
 }
 
+/// A type's text without whitespace, for comparing.
+fn squashed(cx: &Cx, span: Span) -> String {
+    source(cx, span).chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 fn source<'a>(cx: &Cx<'_, 'a>, span: Span) -> &'a str {
     &cx.text()[span.start as usize..span.end as usize]
 }
@@ -259,6 +265,25 @@ fn returns(statement: &Statement) -> bool {
 }
 
 /// `expect(x)` in `expect(x).toBe(y)`: the head of an assertion chain, which the matcher counts for.
+fn is_step(cx: &Cx, call: NodeId) -> bool {
+    let mut node = call;
+    loop {
+        let (parent, kind) = cx.parent(node);
+        match kind {
+            AstKind::AwaitExpression(_)
+            | AstKind::ParenthesizedExpression(_)
+            | AstKind::ChainExpression(_)
+            | AstKind::TSAsExpression(_)
+            | AstKind::TSNonNullExpression(_) => node = parent,
+            AstKind::ExpressionStatement(_) | AstKind::ReturnStatement(_) => return true,
+            AstKind::VariableDeclarator(d) => {
+                return d.init.as_ref().is_some_and(|init| init.span() == cx.semantic.nodes().kind(node).span());
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn is_chain_head(cx: &Cx, call: NodeId) -> bool {
     matches!(cx.parent(call).1, AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_))
 }
@@ -283,9 +308,11 @@ fn function(cx: &Cx, node: NodeId, owners: &Owners, exported: &BTreeMap<SymbolId
         }),
         None => true,
     };
-    let (params, statements) = match kind {
-        AstKind::Function(f) => (&f.params, f.body.as_ref().map_or(0, |b| b.statements.len())),
-        AstKind::ArrowFunctionExpression(f) => (&f.params, f.body.as_expression().map_or_else(|| arrow_statements(&f.body), |_| 1)),
+    let (params, statements, is_async, returns) = match kind {
+        AstKind::Function(f) => (&f.params, f.body.as_ref().map_or(0, |b| b.statements.len()), f.r#async, f.return_type.as_deref()),
+        AstKind::ArrowFunctionExpression(f) => {
+            (&f.params, f.body.as_expression().map_or_else(|| arrow_statements(&f.body), |_| 1), f.r#async, f.return_type.as_deref())
+        }
         _ => unreachable!("only function-like nodes are functions"),
     };
     let class = match cx.parent(node).1 {
@@ -315,6 +342,8 @@ fn function(cx: &Cx, node: NodeId, owners: &Owners, exported: &BTreeMap<SymbolId
         test,
         statements: statements as u32,
         cognitive: cognitive_complexity::score(cx, node),
+        is_async,
+        returns: returns.map(|t| squashed(cx, t.type_annotation.span())),
         params: parameters(cx, params),
         body: BodyShape::Other,
         calls: Vec::new(),
@@ -344,6 +373,9 @@ fn parameters(cx: &Cx, params: &FormalParameters) -> Vec<Param> {
         .map(|p| Param {
             name: p.pattern.get_binding_identifier().map(|id| id.name.to_string()),
             annotation: p.type_annotation.as_ref().map(|t| hash(t.type_annotation.span())),
+            type_text: p.type_annotation.as_ref().map(|t| squashed(cx, t.type_annotation.span())),
+            optional: p.optional || p.initializer.is_some(),
+            default: p.initializer.as_ref().filter(|e| e.is_literal()).map(|e| source(cx, e.span()).to_string()),
             rest: false,
             forwarded: None,
         })
@@ -351,7 +383,8 @@ fn parameters(cx: &Cx, params: &FormalParameters) -> Vec<Param> {
     if let Some(rest) = &params.rest {
         let name = rest.rest.argument.get_binding_identifier().map(|id| id.name.to_string());
         let annotation = rest.type_annotation.as_ref().map(|t| hash(t.type_annotation.span()));
-        out.push(Param { name, annotation, rest: true, forwarded: None });
+        let type_text = rest.type_annotation.as_ref().map(|t| squashed(cx, t.type_annotation.span()));
+        out.push(Param { name, annotation, type_text, optional: true, default: None, rest: true, forwarded: None });
     }
     out
 }
@@ -599,6 +632,7 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
     let mut out = Vec::new();
     for node in cx.nodes() {
         let mut members = Vec::new();
+        let mut fields = Vec::new();
         let (id, kind, implements, extends, private_members) = match node.kind() {
             AstKind::TSInterfaceDeclaration(d) => {
                 let extends = d.extends.iter().filter_map(|h| type_name_ref(cx, bindings, &h.type_name)).collect();
@@ -608,6 +642,7 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
                     _ => None,
                 });
                 members = d.body.body.iter().filter_map(signature_name).map(String::from).collect();
+                fields = d.body.body.iter().filter_map(|s| field(cx, s)).collect();
                 (&d.id, TypeKind::Interface, Vec::new(), extends, private_members(cx, signatures))
             }
             AstKind::Class(c) => {
@@ -636,6 +671,7 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
             AstKind::TSTypeAliasDeclaration(d) => {
                 if let TSType::TSTypeLiteral(literal) = &d.type_annotation {
                     members = literal.members.iter().filter_map(signature_name).map(String::from).collect();
+                    fields = literal.members.iter().filter_map(|s| field(cx, s)).collect();
                 }
                 (&d.id, TypeKind::Alias, Vec::new(), Vec::new(), Vec::new())
             }
@@ -651,10 +687,21 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
             implements,
             extends,
             members,
+            fields,
             private_members,
         });
     }
     out
+}
+
+fn field(cx: &Cx, signature: &TSSignature) -> Option<Field> {
+    let TSSignature::TSPropertySignature(p) = signature else { return None };
+    let type_text = p.type_annotation.as_ref().map_or_else(String::new, |t| squashed(cx, t.type_annotation.span()));
+    Some(Field {
+        name: local::key_name(&p.key)?.to_string(),
+        optional: p.optional,
+        type_hash: xxhash_rust::xxh3::xxh3_64(type_text.as_bytes()),
+    })
 }
 
 fn signature_name<'a>(signature: &TSSignature<'a>) -> Option<&'a str> {

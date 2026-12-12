@@ -6,6 +6,7 @@ export function headers(token: string, state: State) {
 }
 export function kinds(values: unknown[]) {
   return values.filter((v) => typeof v === 'function' || typeof v === 'function' || typeof v === 'function' || typeof v === 'function' || typeof v === 'function')
+  // ^ repeated-condition repeated-condition repeated-condition repeated-condition
 }
 interface Upload {
   status: 'first-attach' | 'attached'

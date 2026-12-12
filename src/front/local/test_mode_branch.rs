@@ -1,4 +1,4 @@
-use super::Cx;
+use super::{Cx, is_env};
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
@@ -40,15 +40,4 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             out.push(cx.finding(&RULE, node.id(), format!("production code reads `{name}` to behave differently under test")));
         }
     }
-}
-
-/// `process.env` or `import.meta.env`.
-fn is_env(e: &Expression) -> bool {
-    let Expression::StaticMemberExpression(m) = e.get_inner_expression() else { return false };
-    m.property.name == "env"
-        && match m.object.get_inner_expression() {
-            Expression::Identifier(id) => id.name == "process",
-            Expression::ImportMeta(_) => true,
-            _ => false,
-        }
 }

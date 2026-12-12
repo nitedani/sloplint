@@ -2,7 +2,7 @@
 
 use super::fingerprint;
 use super::local::Cx;
-use crate::model::{Export, ExportSource, Glob, Import, ImportKind, NameUse, RepoPath, Uses};
+use crate::model::{Export, ExportSource, Glob, Import, ImportKind, Mention, NameUse, RepoPath, Uses};
 use crate::workspace;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -448,4 +448,37 @@ fn callee_root<'a>(callee: &'a Expression<'a>) -> Option<&'a str> {
 fn is_global_call(cx: &Cx, call: &CallExpression, name: &str) -> bool {
     let Expression::Identifier(id) = &call.callee else { return false };
     id.name == name && id.reference_id.get().is_none_or(|r| cx.semantic.scoping().get_reference(r).symbol_id().is_none())
+}
+
+/// Every `process.env.KEY` and `import.meta.env.KEY` read.
+pub fn env_reads(cx: &Cx) -> Vec<Mention> {
+    let mut out = Vec::new();
+    for node in cx.nodes() {
+        if let AstKind::StaticMemberExpression(m) = node.kind()
+            && super::local::is_env(&m.object)
+        {
+            out.push(Mention { name: m.property.name.to_string(), span: cx.span(m.span.start, m.span.end) });
+        }
+    }
+    out
+}
+
+/// Identifiers comments name in backticks, written in camelCase, snake_case or PascalCase so they
+/// are code and not a word: `` `loadConfig` ``, `` `MAX_SIZE` ``.
+pub fn comment_refs(cx: &Cx) -> Vec<Mention> {
+    let mut out = Vec::new();
+    for (comment, body) in cx.comments() {
+        let start = comment.content_span().start as usize;
+        for (_, quoted) in body.split('`').enumerate().filter(|(i, _)| i % 2 == 1) {
+            let identifier = quoted.len() >= 4
+                && quoted.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && quoted.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            let compound = quoted.contains('_') || quoted.chars().skip(1).any(|c| c.is_ascii_uppercase());
+            if identifier && compound {
+                let at = start + body.find(&format!("`{quoted}`")).unwrap_or(0);
+                out.push(Mention { name: quoted.to_string(), span: cx.span(at as u32, (at + quoted.len() + 2) as u32) });
+            }
+        }
+    }
+    out
 }

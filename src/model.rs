@@ -201,6 +201,17 @@ pub struct FileFacts {
     pub shapes: Vec<TypeShape>,
     /// Reads of a member on a receiver whose type the file names.
     pub member_reads: Vec<MemberRead>,
+    /// `process.env.KEY` and `import.meta.env.KEY` reads, by key.
+    pub env_reads: Vec<Mention>,
+    /// Identifiers a comment names in backticks: `` `loadConfig` ``.
+    pub comment_refs: Vec<Mention>,
+}
+
+/// A name written at a place: an environment variable read, an identifier a comment names.
+#[derive(Clone, Debug)]
+pub struct Mention {
+    pub name: String,
+    pub span: Span,
 }
 
 /// A function declaration, arrow, method, accessor, constructor or callback.
@@ -230,6 +241,9 @@ pub struct Function {
     pub statements: u32,
     /// SonarSource cognitive complexity of the body alone.
     pub cognitive: u32,
+    pub is_async: bool,
+    /// The return type annotation, whitespace removed.
+    pub returns: Option<String>,
     pub params: Vec<Param>,
     pub body: BodyShape,
     /// Calls in its own body, nested functions aside.
@@ -289,6 +303,12 @@ pub struct Param {
     pub name: Option<String>,
     /// Hash of the type annotation's text.
     pub annotation: Option<u64>,
+    /// The type annotation, whitespace removed.
+    pub type_text: Option<String>,
+    /// `x?`, a default or a rest: callers may leave it out.
+    pub optional: bool,
+    /// A default written as a literal, as written: `10`, `'utf8'`, `true`.
+    pub default: Option<String>,
     pub rest: bool,
     /// Its only use passes it on unchanged: argument `.1` of `calls[.0]`.
     pub forwarded: Option<(usize, usize)>,
@@ -353,6 +373,8 @@ pub struct Call {
     pub receiver: Owner,
     /// Inside, or after an early return on, a check of the same object: a lazy cache filling itself.
     pub memo_guarded: bool,
+    /// A statement of its own: `f()`, `await f()`, `const x = f()` or `return f()`, not part of a larger expression.
+    pub step: bool,
     pub span: Span,
 }
 
@@ -399,8 +421,18 @@ pub struct TypeDecl {
     pub extends: Vec<TypeRef>,
     /// The names of an interface's or an object type alias's members.
     pub members: Vec<String>,
+    /// An interface's or an object type alias's properties.
+    pub fields: Vec<Field>,
     /// Members other modules should not read: `private`, `protected`, or named with a leading `_`.
     pub private_members: Vec<Member>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Field {
+    pub name: String,
+    pub optional: bool,
+    /// Hash of the type annotation's text, whitespace removed.
+    pub type_hash: u64,
 }
 
 #[derive(Clone, Debug)]
