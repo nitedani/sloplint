@@ -18,7 +18,7 @@ pub static RULE: Rule = Rule {
     run: Run::Program(run),
     rewitness: None,
 };
-use crate::model::{FileKind, ImportKind, Program, RepoPath, Resolution};
+use crate::model::{EdgeKind, FileKind, Program, RepoPath};
 
 const GENERIC: &[&str] = &["utils", "util", "shared", "common", "core", "lib", "helpers"];
 const SPECIFIC: &[&str] = &["pages", "routes", "features", "views", "components", "screens"];
@@ -32,9 +32,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         if facts.kind != FileKind::Source || !has_dir(&facts.path, GENERIC) || has_dir(&facts.path, SPECIFIC) {
             continue;
         }
-        for (import, resolution) in facts.imports.iter().zip(&program.resolutions[file]) {
-            let Resolution::File(target) = resolution else { continue };
-            if import.type_only || import.kind == ImportKind::Mock || !has_dir(target, SPECIFIC) || has_dir(target, GENERIC) {
+        for (index, target, kind) in program.imports.of(file) {
+            let (import, target) = (&facts.imports[index], &program.files[target].path);
+            if !matches!(kind, EdgeKind::Load | EdgeKind::Dynamic) || !has_dir(target, SPECIFIC) || has_dir(target, GENERIC) {
                 continue;
             }
             let message = format!("generic code imports the feature module `{target}`");

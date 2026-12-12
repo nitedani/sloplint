@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 /// Every function's sites, closed or not; a function that is no component can have open
 /// render sites, the uses that pass it on.
 pub fn index(program: &Program) -> Demand {
+    #[cfg(test)]
+    super::passes::ran("demand");
     let functions = program.calls.functions.len();
     let mut callers = vec![Vec::new(); functions];
     for (caller, targets) in program.calls.targets.iter().enumerate() {
@@ -48,7 +50,7 @@ impl<'p> Components<'p> {
                 exported.extend(function.exported_as.iter().map(|name| ((file, name.as_str()), index)));
             }
         }
-        Components { linker: Linker::new(&program.files, &program.resolutions), first, exported }
+        Components { linker: program.linker(), first, exported }
     }
 
     fn function(&self, file: FileId, callee: &Callee) -> Option<FunctionId> {

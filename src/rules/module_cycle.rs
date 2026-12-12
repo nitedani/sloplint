@@ -1,7 +1,8 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, MODULE_ANCHOR, Witness};
+use crate::graph;
 use crate::model::{Edge, FileId, FileKind, Program};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
     id: "module-cycle",
@@ -68,31 +69,15 @@ fn rewitness(head: &Program, base: &Program, finding: &mut Finding) {
 
 /// The shortest cycle that starts with `edge`, as one witness per import.
 fn shortest_through(program: &Program, cycle: &Cycle, (from, edge): &(FileId, Edge)) -> Option<Vec<Witness>> {
-    let mut previous: BTreeMap<FileId, (FileId, &Edge)> = BTreeMap::new();
-    let mut queue = VecDeque::from([edge.to]);
-    let mut seen = BTreeSet::from([edge.to]);
-    while let Some(file) = queue.pop_front().filter(|f| f != from) {
-        for (_, next) in cycle.edges.iter().filter(|(f, _)| *f == file) {
-            if seen.insert(next.to) {
-                previous.insert(next.to, (file, next));
-                queue.push_back(next.to);
-            }
-        }
+    let mut next = vec![Vec::new(); program.files.len()];
+    for (file, e) in cycle.edges.iter().filter(|(file, e)| file != from || e.to == edge.to) {
+        next[*file].push(e.to);
     }
-    if !seen.contains(from) {
-        return None;
-    }
-    let mut steps = vec![(*from, edge)];
-    let mut at = *from;
-    while at != edge.to {
-        let (before, step) = previous[&at];
-        steps.insert(1, (before, step));
-        at = before;
-    }
-    let witness = steps.into_iter().map(|(file, step)| Witness {
-        path: program.files[file].path.clone(),
-        span: step.span,
-        note: format!("imports {}", program.files[step.to].path),
+    let files = graph::shortest_cycle(&next, *from, |_| true)?;
+    let witness = (0..files.len()).map(|i| {
+        let (file, to) = (files[i], files[(i + 1) % files.len()]);
+        let step = program.runtime_edges[file].iter().find(|e| e.to == to).expect("a cycle follows runtime edges");
+        Witness { path: program.files[file].path.clone(), span: step.span, note: format!("imports {}", program.files[to].path) }
     });
     Some(witness.collect())
 }
@@ -114,89 +99,8 @@ fn cycles(program: &Program) -> Vec<Cycle> {
     out
 }
 
-/// Tarjan's strongly connected components of the graph where `to` names each edge's head, with an
-/// explicit stack so deep import chains cannot overflow the call stack.
+/// The strongly connected components of a graph whose edges name their head through `to`.
 pub fn components<E>(edges: &[Vec<E>], to: impl Fn(&E) -> usize) -> Vec<Vec<usize>> {
-    const UNVISITED: usize = usize::MAX;
-    let mut index = vec![UNVISITED; edges.len()];
-    let mut low = vec![0; edges.len()];
-    let mut on_stack = vec![false; edges.len()];
-    let mut stack = Vec::new();
-    let mut next_index = 0;
-    let mut out = Vec::new();
-    for start in 0..edges.len() {
-        if index[start] != UNVISITED {
-            continue;
-        }
-        let mut work: Vec<(FileId, usize)> = vec![(start, 0)];
-        while let Some(&(file, child)) = work.last() {
-            if child == 0 && index[file] == UNVISITED {
-                index[file] = next_index;
-                low[file] = next_index;
-                next_index += 1;
-                stack.push(file);
-                on_stack[file] = true;
-            }
-            if let Some(edge) = edges[file].get(child) {
-                work.last_mut().expect("the loop holds a frame").1 += 1;
-                let next = to(edge);
-                if index[next] == UNVISITED {
-                    work.push((next, 0));
-                } else if on_stack[next] {
-                    low[file] = low[file].min(index[next]);
-                }
-                continue;
-            }
-            work.pop();
-            if let Some(&(parent, _)) = work.last() {
-                low[parent] = low[parent].min(low[file]);
-            }
-            if low[file] == index[file] {
-                let mut component = Vec::new();
-                while let Some(member) = stack.pop() {
-                    on_stack[member] = false;
-                    component.push(member);
-                    if member == file {
-                        break;
-                    }
-                }
-                out.push(component);
-            }
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::finding::Span;
-
-    fn graph(adjacency: &[&[FileId]]) -> Vec<Vec<Edge>> {
-        let edge = |to| Edge { to, import: 0, span: Span::default(), reexport: false };
-        adjacency.iter().map(|targets| targets.iter().map(|t| edge(*t)).collect()).collect()
-    }
-
-    fn sorted(mut components: Vec<Vec<FileId>>) -> Vec<Vec<FileId>> {
-        components.iter_mut().for_each(|c| c.sort());
-        components.retain(|c| c.len() > 1);
-        components.sort();
-        components
-    }
-
-    #[test]
-    fn finds_components() {
-        let edges = graph(&[&[1], &[2], &[0, 3], &[4], &[3], &[]]);
-        assert_eq!(sorted(components(&edges, |e| e.to)), vec![vec![0, 1, 2], vec![3, 4]]);
-    }
-
-    #[test]
-    fn a_chain_of_a_million_modules_does_not_overflow() {
-        let n = 1_000_000;
-        let adjacency: Vec<Vec<FileId>> = (0..n).map(|i| vec![(i + 1) % n]).collect();
-        let refs: Vec<&[FileId]> = adjacency.iter().map(Vec::as_slice).collect();
-        let components = components(&graph(&refs), |e| e.to);
-        assert_eq!(components.len(), 1);
-        assert_eq!(components[0].len(), n);
-    }
+    let edges: Vec<Vec<usize>> = edges.iter().map(|e| e.iter().map(&to).collect()).collect();
+    graph::scc(&edges)
 }

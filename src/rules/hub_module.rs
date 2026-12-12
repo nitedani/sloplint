@@ -18,7 +18,7 @@ pub static RULE: Rule = Rule {
     run: Run::Program(run),
     rewitness: None,
 };
-use crate::model::{FileId, FileKind, ImportKind, Program, Resolution};
+use crate::model::{EdgeKind, FileId, FileKind, Program};
 use std::collections::BTreeSet;
 
 const MIN_IMPORTERS: usize = 10;
@@ -28,15 +28,13 @@ const MIN_IMPORTERS: usize = 10;
 fn run(program: &Program, out: &mut Vec<Finding>) {
     let mut importers: Vec<BTreeSet<FileId>> = vec![BTreeSet::new(); program.files.len()];
     let mut imported: Vec<BTreeSet<FileId>> = vec![BTreeSet::new(); program.files.len()];
-    for (file, facts) in program.files.iter().enumerate() {
-        for (import, resolution) in facts.imports.iter().zip(&program.resolutions[file]) {
-            let Resolution::File(path) = resolution else { continue };
-            let Some(target) = program.file(path).filter(|t| *t != file) else { continue };
-            if import.type_only || import.kind == ImportKind::Mock {
+    for (file, targets) in imported.iter_mut().enumerate() {
+        for (_, target, kind) in program.imports.of(file) {
+            if target == file || !matches!(kind, EdgeKind::Load | EdgeKind::Dynamic) {
                 continue;
             }
             importers[target].insert(file);
-            imported[file].insert(target);
+            targets.insert(target);
         }
     }
     for (file, facts) in program.files.iter().enumerate() {

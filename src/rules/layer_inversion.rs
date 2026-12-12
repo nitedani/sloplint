@@ -1,6 +1,6 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
-use crate::model::{FileKind, Import, ImportKind, Program, RepoPath, Resolution, Uses};
+use crate::model::{EdgeKind, FileKind, Import, Program, RepoPath};
 use serde_json::Value;
 
 pub static RULE: Rule = Rule {
@@ -20,11 +20,11 @@ pub static RULE: Rule = Rule {
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
     for (file, facts) in program.files.iter().enumerate().filter(|(_, f)| f.kind == FileKind::Source) {
-        for (import, resolution) in facts.imports.iter().zip(&program.resolutions[file]) {
-            let Resolution::File(target) = resolution else { continue };
-            if !at_runtime(import) {
+        for (index, target, kind) in program.imports.of(file) {
+            if !matches!(kind, EdgeKind::Load | EdgeKind::Dynamic) {
                 continue;
             }
+            let (import, target) = (&facts.imports[index], &program.files[target].path);
             let Some(message) = inverted_layer(program, &facts.path, target).or_else(|| bypass(program, &facts.path, import, target))
             else {
                 continue;
@@ -32,17 +32,6 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             out.push(Finding::new(&RULE, &facts.path, import.span, &import.anchor, &import.specifier, message));
         }
     }
-}
-
-/// An import that runs the target: not `import type`, a mock, or one only read in types.
-fn at_runtime(import: &Import) -> bool {
-    !import.type_only
-        && import.kind != ImportKind::Mock
-        && match &import.uses {
-            Uses::Nothing => true,
-            Uses::Names(names) => names.iter().any(|n| n.value),
-            Uses::All { type_only } => !type_only,
-        }
 }
 
 fn inverted_layer(program: &Program, from: &RepoPath, to: &RepoPath) -> Option<String> {

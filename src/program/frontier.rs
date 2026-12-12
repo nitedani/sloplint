@@ -1,18 +1,18 @@
 //! The closed part of the program: the functions and types every use of which slopzero sees. Methods
 //! and callbacks are never closed: a receiver or a caller slopzero does not see picks them.
 
-use super::demand;
 use super::link::Linker;
+use crate::graph;
 use crate::model::{
-    Callee, Coverage, Demand, ExportSource, FileFacts, FileId, FileKind, Frontier, FunctionId, ImportKind, Liveness, Program, Resolution,
-    TypeDecl, TypeKind, Uses,
+    Callee, Coverage, EdgeKind, ExportSource, FileFacts, FileId, FileKind, Frontier, FunctionId, ImportKind, Liveness, Program, TypeDecl,
+    TypeKind, Uses,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
+/// Reads `program.demand`.
 pub fn find(program: &Program) -> Frontier {
     let reach = Reach::new(program);
-    let demand = demand::index(program);
-    let closed: Vec<bool> = (0..program.calls.functions.len()).map(|id| reach.closed_function(program, &demand, id)).collect();
+    let closed: Vec<bool> = (0..program.calls.functions.len()).map(|id| reach.closed_function(program, id)).collect();
     let closed_types = reach.closed_types(program);
     let coverage = coverage(program, &closed, &closed_types);
     Frontier { closed, closed_types, coverage }
@@ -31,21 +31,15 @@ struct Reach<'p> {
 
 impl<'p> Reach<'p> {
     fn new(program: &'p Program) -> Self {
-        let files = &program.files;
-        let mut public: Vec<bool> = (0..files.len())
-            .map(|f| {
-                program.templated[f]
-                    || program.liveness[f] == Liveness::Unknown
-                    || !matches!(files[f].kind, FileKind::Source | FileKind::Test | FileKind::Story)
-            })
-            .collect();
-        let mut escaped = VecDeque::new();
+        let (files, imports) = (&program.files, &program.imports);
+        let linker = program.linker();
+        let mut escaped: Vec<FileId> = imports.globs.iter().flatten().map(|(file, _)| *file).collect();
         let mut dynamic = BTreeSet::new();
-        let linker = Linker::new(files, &program.resolutions);
         for (file, facts) in files.iter().enumerate() {
-            for (index, import) in facts.imports.iter().enumerate().filter(|(_, i)| i.kind != ImportKind::Mock) {
+            for (index, to, _) in imports.of(file).filter(|(_, _, kind)| *kind != EdgeKind::Mock) {
+                let import = &facts.imports[index];
                 match &import.uses {
-                    Uses::All { type_only: false } => escaped.extend(target(program, file, index)),
+                    Uses::All { type_only: false } => escaped.push(to),
                     Uses::Names(names) if matches!(import.kind, ImportKind::Dynamic | ImportKind::Require) => {
                         let declared = names.iter().filter_map(|n| linker.declared(file, index, &n.name));
                         dynamic.extend(declared.map(|(declaring, name)| (declaring, name.to_string())));
@@ -54,17 +48,21 @@ impl<'p> Reach<'p> {
                 }
             }
         }
-        for targets in super::glob_targets(files, &program.workspace) {
-            escaped.extend(targets.into_iter().map(|(file, _)| file));
-        }
         // A module object that escapes takes along every module it re-exports.
-        let mut seen = vec![false; files.len()];
-        while let Some(file) = escaped.pop_front() {
-            if !std::mem::replace(&mut seen[file], true) {
-                public[file] = true;
-                escaped.extend(reexported(&files[file]).filter_map(|import| target(program, file, import)));
-            }
-        }
+        let reexports: Vec<Vec<FileId>> = files
+            .iter()
+            .enumerate()
+            .map(|(file, facts)| reexported(facts).filter_map(|import| imports.target(file, import)).collect())
+            .collect();
+        let escaped = graph::reach(&reexports, escaped, |_, _| true);
+        let public = (0..files.len())
+            .map(|f| {
+                escaped[f]
+                    || program.templated[f]
+                    || program.liveness[f] == Liveness::Unknown
+                    || !matches!(files[f].kind, FileKind::Source | FileKind::Test | FileKind::Story)
+            })
+            .collect();
         let exposed = program.referrers.iter().filter(|(_, rs)| rs.iter().any(|r| r.interface)).map(|(key, _)| *key).collect();
         Reach { linker, public, exposed, dynamic }
     }
@@ -80,8 +78,8 @@ impl<'p> Reach<'p> {
 
     /// A module-level function whose every use is a call or a JSX element slopzero reads in full,
     /// and which, if exported, no root, escaping module object or dynamic import passes on.
-    fn closed_function(&self, program: &Program, demand: &Demand, id: FunctionId) -> bool {
-        let function = program.function(id);
+    fn closed_function(&self, program: &Program, id: FunctionId) -> bool {
+        let (function, demand) = (program.function(id), &program.demand);
         let (file, _) = program.calls.functions[id];
         let renders_known = demand.renders[id].iter().all(|(f, r)| !program.files[*f].renders[*r].open);
         let calls_known = demand.callers[id].iter().all(|(caller, call)| !program.function(*caller).calls[*call].spreads);
@@ -97,40 +95,33 @@ impl<'p> Reach<'p> {
             ["declare global", "declare module", "namespace "].iter().any(|word| text.contains(word))
         };
         let reaches_out = |file: FileId| files[file].exports.iter().any(|e| self.reaches_out(program, file, &e.name));
-        let mut open: Vec<bool> = (0..files.len()).map(|f| self.public[f] || reaches_out(f) || augments(f)).collect();
-        let mut queue: Vec<FileId> = (0..files.len()).filter(|f| open[*f]).collect();
-        while let Some(file) = queue.pop() {
-            for (index, import) in files[file].imports.iter().enumerate() {
-                let declaring: Vec<FileId> = match &import.uses {
-                    Uses::All { .. } => target(program, file, index).into_iter().collect(),
-                    Uses::Names(names) => names
-                        .iter()
-                        .filter_map(|n| self.linker.declared(file, index, &n.name))
-                        .filter(|(declaring, name)| files[*declaring].types.iter().any(|t| t.exported_as.iter().any(|e| e == name)))
-                        .map(|(declaring, _)| declaring)
-                        .collect(),
-                    Uses::Nothing => Vec::new(),
-                };
-                for declaring in declaring {
-                    if !std::mem::replace(&mut open[declaring], true) {
-                        queue.push(declaring);
-                    }
-                }
-            }
-        }
+        // What an open file takes a type from is open too.
+        let type_sources: Vec<Vec<FileId>> = files
+            .iter()
+            .enumerate()
+            .map(|(file, facts)| {
+                let imports = facts.imports.iter().enumerate();
+                imports
+                    .flat_map(|(index, import)| match &import.uses {
+                        Uses::All { .. } => program.imports.target(file, index).into_iter().collect(),
+                        Uses::Names(names) => names
+                            .iter()
+                            .filter_map(|n| self.linker.declared(file, index, &n.name))
+                            .filter(|(declaring, name)| files[*declaring].types.iter().any(|t| t.exported_as.iter().any(|e| e == name)))
+                            .map(|(declaring, _)| declaring)
+                            .collect(),
+                        Uses::Nothing => Vec::new(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let open =
+            graph::reach(&type_sources, (0..files.len()).filter(|f| self.public[*f] || reaches_out(*f) || augments(*f)), |_, _| true);
         let mut closed = BTreeSet::new();
         for (file, facts) in files.iter().enumerate().filter(|(f, _)| !open[*f]) {
             closed.extend(facts.types.iter().enumerate().filter(|(_, decl)| is_object(decl)).map(|(index, _)| (file, index)));
         }
         closed
-    }
-}
-
-/// The file of the program an import leads to.
-fn target(program: &Program, file: FileId, import: usize) -> Option<FileId> {
-    match &program.resolutions[file][import] {
-        Resolution::File(path) => program.file(path),
-        _ => None,
     }
 }
 

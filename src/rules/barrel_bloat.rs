@@ -1,6 +1,6 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
-use crate::model::{ExportSource, FileId, FileKind, Profile, Program, Resolution, Uses};
+use crate::model::{ExportSource, FileId, FileKind, Profile, Program, Uses};
 use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
@@ -27,10 +27,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         if facts.kind != FileKind::Source || !facts.path.file_name().starts_with("index.") || program.roots.contains(&file) {
             continue;
         }
-        let target = |import: usize| match &program.resolutions[file][import] {
-            Resolution::File(path) => program.file(path),
-            _ => None,
-        };
+        let target = |import: usize| program.imports.target(file, import);
         let sources: BTreeSet<FileId> = facts
             .exports
             .iter()
@@ -47,11 +44,8 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         // Per importer, the modules behind the names it takes; unknown when a name comes through `export *`.
         let mut sparse = 0;
         for (importer, other) in program.files.iter().enumerate() {
-            for (import, resolution) in other.imports.iter().zip(&program.resolutions[importer]) {
-                let (Resolution::File(path), Uses::Names(names)) = (resolution, &import.uses) else { continue };
-                if path != &facts.path {
-                    continue;
-                }
+            for (index, _, _) in program.imports.of(importer).filter(|(_, to, _)| *to == file) {
+                let Uses::Names(names) = &other.imports[index].uses else { continue };
                 let origins: Option<BTreeSet<FileId>> = names
                     .iter()
                     .map(|n| {

@@ -14,7 +14,7 @@ mod summaries;
 mod symbols;
 
 use crate::config::Policy;
-use crate::finding::Finding;
+use crate::finding::{Finding, Span};
 use crate::front::{self, FileAnalysis, FilePolicy, PARSE_ERROR, Resolver};
 use crate::gate;
 use crate::markdown::{self, Markdown};
@@ -23,7 +23,6 @@ use crate::rules::{RULES, Run};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Workspace};
 use globset::GlobBuilder;
-use link::GlobTargets;
 use rayon::prelude::*;
 
 pub struct Analysis {
@@ -66,11 +65,11 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
     let resolver = Resolver::new(snapshot, &workspace);
     let resolutions: Vec<Vec<Resolution>> =
         files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve(&f.path, &i.specifier)).collect()).collect();
-    let globs = glob_targets(&files, &workspace);
     let roots = roots::find(snapshot, &workspace, &resolver, &files, policy);
     let verbatim = |f: FileId| workspace.package_of(&files[f].path).is_some_and(|p| p.verbatim);
-    let linker = link::Linker::new(&files, &resolutions);
-    let links = link::link(&linker, &globs, &roots.files, verbatim, |f| roots.open[f]);
+    let imports = link::imports(&files, &resolutions, glob_targets(&files, &workspace), verbatim);
+    let linker = link::Linker::new(&files, &imports);
+    let links = link::link(&linker, &roots.files, |f| roots.open[f]);
     let symbols = symbols::graph(&files, &linker, verbatim);
     let calls = calls::graph(&files, &linker);
     let implementers = linker.implementers();
@@ -84,6 +83,7 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
         workspace,
         files,
         resolutions,
+        imports,
         roots: roots.files,
         referrers: links.referrers,
         liveness: links.liveness,
@@ -113,8 +113,8 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
     program.flow = crate::flow::report::report(&program);
     program.evolution = evolution::trace(&program, policy);
     program.geometry = geometry::measure(&program);
-    program.frontier = frontier::find(&program);
     program.demand = demand::index(&program);
+    program.frontier = frontier::find(&program);
     findings.extend(front::typecheck::check(&program, policy)?);
     for rule in RULES {
         if let Run::Program(run) = rule.run {
@@ -141,7 +141,9 @@ fn read_docs(snapshot: &Snapshot, policy: &Policy, findings: &mut Vec<Finding>) 
 
 /// The files each `import.meta.glob` pattern matches: relative to the importer, or to the
 /// importer's package when the pattern starts with `/`.
-fn glob_targets(files: &[FileFacts], workspace: &Workspace) -> GlobTargets {
+fn glob_targets(files: &[FileFacts], workspace: &Workspace) -> Vec<Vec<(FileId, Span)>> {
+    #[cfg(test)]
+    passes::ran("globs");
     files
         .iter()
         .map(|facts| {
@@ -159,6 +161,26 @@ fn glob_targets(files: &[FileFacts], workspace: &Workspace) -> GlobTargets {
             targets
         })
         .collect()
+}
+
+/// How many times each counted pass ran on this thread, for the test that each runs once per program.
+#[cfg(test)]
+pub(crate) mod passes {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        static RAN: RefCell<BTreeMap<&'static str, usize>> = RefCell::default();
+    }
+
+    pub fn ran(pass: &'static str) {
+        RAN.with(|ran| *ran.borrow_mut().entry(pass).or_default() += 1);
+    }
+
+    /// The passes run since the last call, with their counts.
+    pub fn take() -> BTreeMap<&'static str, usize> {
+        RAN.with(|ran| std::mem::take(&mut *ran.borrow_mut()))
+    }
 }
 
 #[cfg(test)]
@@ -179,6 +201,24 @@ mod tests {
             analysis.findings.iter().map(|f| f.rule.name()).filter(|r| ["any-type", "double-cast"].contains(r)).collect();
         rules.sort();
         rules
+    }
+
+    #[test]
+    fn each_program_pass_runs_once_and_the_frontier_covers_every_function() {
+        let snapshot = Snapshot::from_texts(&[
+            ("package.json", r#"{ "name": "app", "private": true }"#),
+            ("src/index.ts", "import { run } from './run'\nconst pages = import.meta.glob('./pages/*.ts')\nrun(pages)\n"),
+            ("src/run.ts", "export function run(pages: unknown) { return helper(pages) }\nfunction helper(p: unknown) { return p }\n"),
+            ("src/pages/a.ts", "export const a = 1\n"),
+        ]);
+        let filters = Filters { strict: false, only: &[], ignore: &[], allow: None };
+        let policy = Policy::load(&snapshot, &filters).unwrap();
+        super::passes::take();
+        let program = super::analyze(&snapshot, &policy).unwrap().program;
+        let ran: Vec<_> = super::passes::take().into_iter().collect();
+        assert_eq!(ran, [("demand", 1), ("globs", 1), ("imports", 1)]);
+        assert_eq!(program.frontier.closed.len(), program.calls.functions.len());
+        assert_eq!(program.imports.globs[program.file(&crate::model::RepoPath::new("src/index.ts")).unwrap()].len(), 1);
     }
 
     #[test]

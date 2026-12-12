@@ -1,7 +1,7 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Span, Witness};
 use crate::history::Commit;
-use crate::model::{FileKind, Program, RepoPath, Resolution};
+use crate::model::{FileKind, Program, RepoPath};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub static RULE: Rule = Rule {
@@ -72,10 +72,8 @@ fn is_sweep(subject: &str) -> bool {
 
 /// Whether either file imports the other, at runtime or for types.
 fn linked(program: &Program, a: &RepoPath, b: &RepoPath) -> bool {
-    let imports = |from: &RepoPath, to: &RepoPath| {
-        program.file(from).is_some_and(|f| program.resolutions[f].iter().any(|r| matches!(r, Resolution::File(t) if t == to)))
-    };
-    imports(a, b) || imports(b, a)
+    let id = |path| program.file(path).expect("a production file is in the program");
+    program.imports.imports(id(a), id(b)) || program.imports.imports(id(b), id(a))
 }
 
 /// Siblings that export the same names, like one locale table per language: one shape, kept in step by design.

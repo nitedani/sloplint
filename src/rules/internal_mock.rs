@@ -1,6 +1,6 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::Finding;
-use crate::model::{FileId, ImportKind, Program, Resolution};
+use crate::model::{EdgeKind, FileId, ImportKind, Program, Resolution};
 
 pub static RULE: Rule = Rule {
     id: "internal-mock",
@@ -18,13 +18,10 @@ pub static RULE: Rule = Rule {
 };
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
-    for (facts, resolutions) in program.files.iter().zip(&program.resolutions) {
-        for (import, resolution) in facts.imports.iter().zip(resolutions) {
-            if import.kind == ImportKind::Mock
-                && let Resolution::File(target) = resolution
-                && let Some(file) = program.file(target)
-                && !boundary(program, file)
-            {
+    for (file, facts) in program.files.iter().enumerate() {
+        for (index, target, kind) in program.imports.of(file) {
+            if kind == EdgeKind::Mock && !boundary(program, target) {
+                let import = &facts.imports[index];
                 let message = format!("`{}` is a module of this repository; mocking it replaces the code under test", import.specifier);
                 out.push(Finding::new(&RULE, &facts.path, import.span, &import.anchor, &import.specifier, message));
             }

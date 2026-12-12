@@ -1,6 +1,5 @@
 //! Directed graphs over nodes `0..n`, given as adjacency lists: strongly connected components,
 //! shortest cycles, reachability, and union-find.
-#![allow(dead_code, reason = "the cycle, package and reachability passes move onto it")]
 
 use std::collections::VecDeque;
 

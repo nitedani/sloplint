@@ -867,12 +867,26 @@ pub struct Delta {
 /// The program's shape as a graph: package cycles, call clusters per file, function slices.
 #[derive(Clone, Debug, Default)]
 pub struct Geometry {
-    /// Each cycle of workspace packages, as the import of each edge: importing file, index into its
-    /// `imports`, the import's span.
-    pub package_cycles: Vec<Vec<(FileId, usize, Span)>>,
+    /// In the order of their first crossing.
+    pub package_cycles: Vec<PackageCycle>,
     /// Per file, its top-level callables connected by calls or shared module bindings.
     pub clusters: Vec<Vec<Cluster>>,
     pub slices: Vec<Slice>,
+}
+
+/// An import from one workspace package into another: importing file, index into its `imports`,
+/// the import's span.
+pub type Crossing = (FileId, usize, Span);
+
+/// Workspace packages that import each other at runtime, directly or through each other.
+#[derive(Clone, Debug)]
+pub struct PackageCycle {
+    /// Indices into `Workspace::packages`, sorted.
+    pub packages: Vec<usize>,
+    /// The earliest crossing between two of them, by file and position.
+    pub first: Crossing,
+    /// The shortest cycle through them, one crossing per edge.
+    pub cycle: Vec<Crossing>,
 }
 
 #[derive(Clone, Debug)]
@@ -1337,6 +1351,47 @@ pub struct Edge {
     pub reexport: bool,
 }
 
+/// How an import of a program file reaches it. Each question about imports reads the kinds it is
+/// about: load order reads `Load`, a runtime dependency `Load` and `Dynamic`, reachability all but `Mock`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EdgeKind {
+    /// Runs the target when the importer loads: a value import, `require()`, a bare import, a
+    /// re-export that passes on a value, and under `verbatimModuleSyntax` every import without `type`.
+    Load,
+    /// `import()`: runs the target when the call does.
+    Dynamic,
+    /// Takes only types, which compile away.
+    Type,
+    /// `vi.mock()`, `jest.mock()`: names the target without running it.
+    Mock,
+}
+
+/// Every import of the program that names one of its files.
+#[derive(Clone, Debug, Default)]
+pub struct ImportGraph {
+    /// Per file, per import: the file of the program it names, and how; `None` outside the program.
+    pub edges: Vec<Vec<Option<(FileId, EdgeKind)>>>,
+    /// Per file, the files its `import.meta.glob` patterns match, with the pattern's position.
+    pub globs: Vec<Vec<(FileId, Span)>>,
+}
+
+impl ImportGraph {
+    /// The file of the program that import `import` of `file` names.
+    pub fn target(&self, file: FileId, import: usize) -> Option<FileId> {
+        self.edges[file][import].map(|(to, _)| to)
+    }
+
+    /// The imports of `file` that name a program file: index, target and kind.
+    pub fn of(&self, file: FileId) -> impl Iterator<Item = (usize, FileId, EdgeKind)> + '_ {
+        self.edges[file].iter().enumerate().filter_map(|(import, edge)| edge.map(|(to, kind)| (import, to, kind)))
+    }
+
+    /// Whether `from` imports `to`, in any way.
+    pub fn imports(&self, from: FileId, to: FileId) -> bool {
+        self.of(from).any(|(_, target, _)| target == to)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Liveness {
     /// Reachable from a production root.
@@ -1355,6 +1410,7 @@ pub struct Program {
     pub files: Vec<FileFacts>,
     /// Per file, per import, in the same order.
     pub resolutions: Vec<Vec<Resolution>>,
+    pub imports: ImportGraph,
     /// Files something outside the program loads; their exports are its interface.
     pub roots: BTreeSet<FileId>,
     /// Per declaring file and export index; re-export hops included.

@@ -18,16 +18,23 @@ pub static RULE: Rule = Rule {
 };
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
-    for details in program.package_cycle_details() {
-        let (file, index, span) = details.first;
-        let packages = &details.packages;
+    for cycle in &program.geometry.package_cycles {
+        let (file, index, span) = cycle.first;
+        let packages: Vec<&str> = cycle
+            .packages
+            .iter()
+            .map(|&id| {
+                let package = &program.workspace.packages[id];
+                package.name.as_deref().unwrap_or(if package.dir.is_empty() { "<root>" } else { &package.dir })
+            })
+            .collect();
         let facts = &program.files[file];
         let import = &facts.imports[index];
         let names = packages.join(", ");
         let message = format!("{} workspace packages import each other at runtime: {names}", packages.len());
         let mut finding = Finding::new(&RULE, &facts.path, span, &import.anchor, &names, message);
         finding.measure = packages.len() as u32;
-        finding.witness = details
+        finding.witness = cycle
             .cycle
             .iter()
             .map(|&(file, index, span)| {

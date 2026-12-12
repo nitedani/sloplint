@@ -1,17 +1,13 @@
 //! Cycles between workspace packages, callable clusters and single-use helper slices.
 
-use crate::finding::Span;
 use crate::front::local::low_cohesion_module::module_references;
-use crate::model::{Cluster, FileFacts, FileId, FileKind, FunctionId, Geometry, ImportKind, Program, Resolution, Slice};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
-type Crossing = (FileId, usize, Span);
-type PackageEdges = Vec<BTreeMap<usize, Crossing>>;
+use crate::graph::{self, UnionFind};
+use crate::model::{Cluster, Crossing, EdgeKind, FileFacts, FileId, FileKind, FunctionId, Geometry, PackageCycle, Program, Slice};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn measure(program: &Program) -> Geometry {
-    let edges = package_edges(program);
-    let package_cycles = components(&edges).iter().map(|group| shortest_cycle(&edges, group)).collect();
-    let mut geometry = Geometry { package_cycles, clusters: Vec::with_capacity(program.files.len()), slices: Vec::new() };
+    let mut geometry =
+        Geometry { package_cycles: package_cycles(program), clusters: Vec::with_capacity(program.files.len()), slices: Vec::new() };
     let mut first = 0;
     for (file, facts) in program.files.iter().enumerate() {
         let count = facts.functions.len();
@@ -28,39 +24,34 @@ pub fn measure(program: &Program) -> Geometry {
     geometry
 }
 
-pub struct PackageCycle<'a> {
-    pub first: Crossing,
-    pub packages: Vec<&'a str>,
-    pub cycle: &'a [Crossing],
-}
-
-impl Program {
-    pub fn package_cycle_details(&self) -> Vec<PackageCycle<'_>> {
-        if self.geometry.package_cycles.is_empty() {
-            return Vec::new();
-        }
-        let edges = package_edges(self);
-        let mut details = Vec::new();
-        for (group, cycle) in components(&edges).into_iter().zip(&self.geometry.package_cycles) {
-            let first = group
+/// Groups of packages whose source files import each other at load or on demand: a package that
+/// loads another later still needs it.
+fn package_cycles(program: &Program) -> Vec<PackageCycle> {
+    let crossings = package_edges(program);
+    let edges: Vec<Vec<usize>> = crossings.iter().map(|to| to.keys().copied().collect()).collect();
+    let mut cycles: Vec<PackageCycle> = graph::scc(&edges)
+        .into_iter()
+        .filter(|packages| packages.len() > 1)
+        .map(|packages| {
+            let inside = |package: usize| packages.binary_search(&package).is_ok();
+            let first = packages
                 .iter()
-                .flat_map(|&from| edges[from].iter())
-                .filter(|(to, _)| group.contains(to))
+                .flat_map(|&from| crossings[from].iter())
+                .filter(|(to, _)| inside(**to))
                 .map(|(_, site)| *site)
                 .min_by_key(|&(file, _, span)| (file, span))
                 .expect("a component has crossing imports");
-            let packages = group
+            let cycle = packages
                 .iter()
-                .map(|&id| {
-                    let package = &self.workspace.packages[id];
-                    package.name.as_deref().unwrap_or(if package.dir.is_empty() { "<root>" } else { &package.dir })
-                })
-                .collect();
-            details.push(PackageCycle { first, packages, cycle });
-        }
-        details.sort_by_key(|item| (item.first.0, item.first.2));
-        details
-    }
+                .filter_map(|&start| graph::shortest_cycle(&edges, start, inside))
+                .map(|nodes| (0..nodes.len()).map(|i| crossings[nodes[i]][&nodes[(i + 1) % nodes.len()]]).collect::<Vec<_>>())
+                .min_by(|a, b| (a.len(), a).cmp(&(b.len(), b)))
+                .expect("a component of several packages holds a cycle");
+            PackageCycle { packages, first, cycle }
+        })
+        .collect();
+    cycles.sort_by_key(|c| (c.first.0, c.first.2));
+    cycles
 }
 
 fn package(program: &Program, file: &FileFacts) -> Option<usize> {
@@ -68,126 +59,23 @@ fn package(program: &Program, file: &FileFacts) -> Option<usize> {
     program.workspace.packages.binary_search_by(|p| p.dir.cmp(&package.dir)).ok()
 }
 
-fn package_edges(program: &Program) -> PackageEdges {
+/// Per package, the packages its source files import at load or on demand, each through its
+/// earliest import.
+fn package_edges(program: &Program) -> Vec<BTreeMap<usize, Crossing>> {
     let packages: Vec<_> = program.files.iter().map(|f| package(program, f)).collect();
     let mut edges = vec![BTreeMap::new(); program.workspace.packages.len()];
     for (file, facts) in program.files.iter().enumerate().filter(|(_, f)| f.kind == FileKind::Source) {
         let Some(from) = packages[file] else { continue };
-        let mut add = |to: FileId, index: usize| {
-            let Some(to) = packages[to].filter(|&to| to != from) else { return };
+        for (index, to, _) in program.imports.of(file).filter(|(_, _, kind)| matches!(kind, EdgeKind::Load | EdgeKind::Dynamic)) {
+            let Some(to) = packages[to].filter(|&to| to != from) else { continue };
             let crossing = (file, index, facts.imports[index].span);
             let edge = edges[from].entry(to).or_insert(crossing);
             if (file, crossing.2) < (edge.0, edge.2) {
                 *edge = crossing;
             }
-        };
-        let indices: BTreeMap<_, _> = facts.imports.iter().enumerate().map(|(i, import)| (import.span, i)).collect();
-        for edge in &program.runtime_edges[file] {
-            add(edge.to, indices[&edge.span]);
-        }
-        for (index, _) in facts.imports.iter().enumerate().filter(|(_, import)| import.kind == ImportKind::Dynamic && !import.type_only) {
-            if let Resolution::File(path) = &program.resolutions[file][index]
-                && let Some(to) = program.file(path)
-            {
-                add(to, index);
-            }
         }
     }
     edges
-}
-
-fn components(edges: &PackageEdges) -> Vec<BTreeSet<usize>> {
-    struct Tarjan<'a> {
-        edges: &'a PackageEdges,
-        indices: Vec<Option<usize>>,
-        low: Vec<usize>,
-        stack: Vec<usize>,
-        on_stack: Vec<bool>,
-        next: usize,
-        groups: Vec<BTreeSet<usize>>,
-    }
-
-    impl Tarjan<'_> {
-        fn visit(&mut self, package: usize) {
-            let index = self.next;
-            self.next += 1;
-            self.indices[package] = Some(index);
-            self.low[package] = index;
-            self.stack.push(package);
-            self.on_stack[package] = true;
-            for &target in self.edges[package].keys() {
-                if let Some(target_index) = self.indices[target] {
-                    if self.on_stack[target] {
-                        self.low[package] = self.low[package].min(target_index);
-                    }
-                } else {
-                    self.visit(target);
-                    self.low[package] = self.low[package].min(self.low[target]);
-                }
-            }
-            if self.low[package] == index {
-                let mut group = BTreeSet::new();
-                while let Some(member) = self.stack.pop() {
-                    self.on_stack[member] = false;
-                    group.insert(member);
-                    if member == package {
-                        break;
-                    }
-                }
-                if group.len() > 1 {
-                    self.groups.push(group);
-                }
-            }
-        }
-    }
-
-    let count = edges.len();
-    let mut walk = Tarjan {
-        edges,
-        indices: vec![None; count],
-        low: vec![0; count],
-        stack: Vec::new(),
-        on_stack: vec![false; count],
-        next: 0,
-        groups: Vec::new(),
-    };
-    for start in 0..count {
-        if walk.indices[start].is_none() {
-            walk.visit(start);
-        }
-    }
-    walk.groups
-}
-
-fn shortest_cycle(edges: &PackageEdges, group: &BTreeSet<usize>) -> Vec<Crossing> {
-    let mut shortest: Option<Vec<Crossing>> = None;
-    for &start in group {
-        let mut queue = VecDeque::from([start]);
-        let mut previous = BTreeMap::from([(start, start)]);
-        'search: while let Some(from) = queue.pop_front() {
-            for &to in edges[from].keys().filter(|to| group.contains(to)) {
-                if to == start {
-                    let mut cycle = vec![edges[from][&start]];
-                    let mut at = from;
-                    while at != start {
-                        let before = previous[&at];
-                        cycle.push(edges[before][&at]);
-                        at = before;
-                    }
-                    cycle.reverse();
-                    if shortest.as_ref().is_none_or(|old| (cycle.len(), &cycle) < (old.len(), old)) {
-                        shortest = Some(cycle);
-                    }
-                    break 'search;
-                }
-                if let std::collections::btree_map::Entry::Vacant(entry) = previous.entry(to) {
-                    entry.insert(from);
-                    queue.push_back(to);
-                }
-            }
-        }
-    }
-    shortest.expect("a component with multiple packages contains a cycle")
 }
 
 fn clusters(facts: &FileFacts, first: FunctionId, targets: &[Vec<Option<FunctionId>>], state_users: &[Vec<usize>]) -> Vec<Cluster> {
@@ -215,11 +103,11 @@ fn clusters(facts: &FileFacts, first: FunctionId, targets: &[Vec<Option<Function
         }
     }
     let is_hub = |i: usize| callers[i].len() * 5 > top.len() * 2;
-    let mut groups: Vec<_> = (0..count).collect();
+    let mut groups = UnionFind::new(count);
     for &to in &top {
         if !is_hub(to) {
             for &from in callers[to].iter().filter(|&&from| !is_hub(from)) {
-                join(&mut groups, from, to);
+                groups.union(from, to);
             }
         }
     }
@@ -227,33 +115,24 @@ fn clusters(facts: &FileFacts, first: FunctionId, targets: &[Vec<Option<Function
         let mut members = users.iter().copied().filter(|&i| !is_hub(i));
         if let Some(first) = members.next() {
             for member in members {
-                join(&mut groups, first, member);
+                groups.union(first, member);
             }
         }
     }
+    // Clusters in the order of each group's smallest function.
+    let mut smallest = BTreeMap::new();
+    for i in 0..count {
+        smallest.entry(groups.find(i)).or_insert(i);
+    }
     let mut clusters = BTreeMap::new();
     for i in top {
-        let cluster = clusters.entry(root(&mut groups, i)).or_insert_with(|| Cluster { members: Vec::new(), size: 0 });
+        let cluster = clusters.entry(smallest[&groups.find(i)]).or_insert_with(|| Cluster { members: Vec::new(), size: 0 });
         cluster.size += 1;
         if cluster.members.len() < 5 {
             cluster.members.push(facts.functions[i].label().to_string());
         }
     }
     clusters.into_values().collect()
-}
-
-fn root(groups: &mut [usize], mut at: usize) -> usize {
-    while groups[at] != at {
-        groups[at] = groups[groups[at]];
-        at = groups[at];
-    }
-    at
-}
-
-fn join(groups: &mut [usize], left: usize, right: usize) {
-    let left = root(groups, left);
-    let right = root(groups, right);
-    groups[left.max(right)] = left.min(right);
 }
 
 fn slices(program: &Program, file: FileId, first: FunctionId, module_calls: &[usize], out: &mut Vec<Slice>) {

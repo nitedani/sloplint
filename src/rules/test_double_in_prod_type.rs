@@ -1,6 +1,6 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
-use crate::model::{FileFacts, FileId, FileKind, ProdTestDoubleFact, Program, RepoPath, Resolution};
+use crate::model::{FileFacts, FileId, FileKind, ProdTestDoubleFact, Program, RepoPath};
 use std::collections::BTreeMap;
 
 pub static RULE: Rule = Rule {
@@ -70,11 +70,8 @@ fn is_literal(text: &str, double: &ProdTestDoubleFact) -> bool {
 
 /// The reading file is the declaring one, imports it, or shares its package.
 fn sees(program: &Program, reader: FileId, declaring: FileId) -> bool {
-    let path = &program.files[declaring].path;
-    let package = |p: &RepoPath| program.workspace.package_of(p).map(|p| p.dir.as_str());
-    reader == declaring
-        || package(&program.files[reader].path) == package(path)
-        || program.resolutions[reader].iter().any(|r| matches!(r, Resolution::File(p) if p == path))
+    let package = |f: FileId| program.workspace.package_of(&program.files[f].path).map(|p| p.dir.as_str());
+    reader == declaring || package(reader) == package(declaring) || program.imports.imports(reader, declaring)
 }
 
 fn is_tooling(program: &Program, path: &RepoPath) -> bool {

@@ -21,6 +21,8 @@ mod flow;
 mod front;
 #[path = "../src/gate.rs"]
 mod gate;
+#[path = "../src/graph.rs"]
+mod graph;
 #[path = "../src/history.rs"]
 mod history;
 #[path = "../src/markdown.rs"]

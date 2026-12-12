@@ -1,11 +1,13 @@
-//! Links one snapshot's files at symbol level: where each imported name is declared, who reads
-//! each export, which imports run their target, and which files any root reaches.
+//! Links one snapshot's files: which program file each import names and how, where each imported
+//! name is declared, who reads each export, which imports run their target, and which files any root reaches.
 
 use crate::finding::Span;
+use crate::graph;
 use crate::model::{
-    Edge, Export, ExportSource, FileFacts, FileId, FileKind, ImportKind, Liveness, Referrer, Resolution, TypeKind, TypeRef, Uses,
+    Edge, EdgeKind, Export, ExportSource, FileFacts, FileId, FileKind, ImportGraph, ImportKind, Liveness, Program, Referrer, Resolution,
+    TypeKind, TypeRef, Uses,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Links {
     pub referrers: BTreeMap<(FileId, usize), Vec<Referrer>>,
@@ -24,35 +26,59 @@ enum Origin {
     Outside,
 }
 
+/// Follows imported names through the import graph to their declarations.
 pub struct Linker<'p> {
     files: &'p [FileFacts],
-    /// Per file, per import: the target file in the program.
-    targets: Vec<Vec<Option<FileId>>>,
+    imports: &'p ImportGraph,
 }
 
-/// The files each file's `import.meta.glob` patterns match, with the pattern's position.
-pub type GlobTargets = Vec<Vec<(FileId, Span)>>;
+/// The program's import graph. `globs` holds, per file, the files its `import.meta.glob` patterns
+/// match; `verbatim` says whether a file's package keeps every import without `type` as written.
+pub fn imports(
+    files: &[FileFacts],
+    resolutions: &[Vec<Resolution>],
+    globs: Vec<Vec<(FileId, Span)>>,
+    verbatim: impl Fn(FileId) -> bool,
+) -> ImportGraph {
+    #[cfg(test)]
+    super::passes::ran("imports");
+    let id_of = |path| files.binary_search_by(|f: &FileFacts| f.path.cmp(path)).ok();
+    let edges = resolutions
+        .iter()
+        .map(|rs| rs.iter().map(|r| if let Resolution::File(p) = r { id_of(p).map(|to| (to, EdgeKind::Type)) } else { None }).collect())
+        .collect();
+    let mut graph = ImportGraph { edges, globs };
+    // Whether a re-export passes on a value depends on where its names lead, so kinds follow the targets.
+    let linker = Linker::new(files, &graph);
+    let edges = (0..files.len())
+        .map(|file| {
+            let verbatim = verbatim(file);
+            let edges = graph.edges[file].iter().enumerate();
+            edges.map(|(import, edge)| edge.map(|(to, _)| (to, linker.kind(file, import, verbatim)))).collect()
+        })
+        .collect();
+    graph.edges = edges;
+    graph
+}
 
 /// `open` says whether an unreachable file may still be imported by something slopzero cannot read.
-pub fn link(
-    linker: &Linker,
-    globs: &GlobTargets,
-    roots: &BTreeSet<FileId>,
-    verbatim: impl Fn(FileId) -> bool,
-    open: impl Fn(FileId) -> bool,
-) -> Links {
-    let referrers = linker.referrers(globs, roots);
-    let runtime_edges = (0..linker.files.len()).map(|f| linker.runtime_edges(f, verbatim(f))).collect();
-    let liveness = linker.liveness(globs, roots, open);
+pub fn link(linker: &Linker, roots: &BTreeSet<FileId>, open: impl Fn(FileId) -> bool) -> Links {
+    let referrers = linker.referrers(roots);
+    let runtime_edges = (0..linker.files.len()).map(|f| linker.runtime_edges(f)).collect();
+    let liveness = linker.liveness(roots, open);
     Links { referrers, runtime_edges, liveness }
 }
 
+impl Program {
+    /// Follows this program's imported names to their declarations.
+    pub fn linker(&self) -> Linker<'_> {
+        Linker::new(&self.files, &self.imports)
+    }
+}
+
 impl<'p> Linker<'p> {
-    pub fn new(files: &'p [FileFacts], resolutions: &[Vec<Resolution>]) -> Self {
-        let id_of = |path| files.binary_search_by(|f: &FileFacts| f.path.cmp(path)).ok();
-        let targets =
-            resolutions.iter().map(|rs| rs.iter().map(|r| if let Resolution::File(p) = r { id_of(p) } else { None }).collect()).collect();
-        Linker { files, targets }
+    pub fn new(files: &'p [FileFacts], imports: &'p ImportGraph) -> Self {
+        Linker { files, imports }
     }
 
     /// The file that declares what import `import` of `file` names as `name`, and the name it
@@ -102,7 +128,26 @@ impl<'p> Linker<'p> {
 
     /// The file in the program that import `import` of `file` names.
     pub fn target(&self, file: FileId, import: usize) -> Option<FileId> {
-        self.targets[file][import]
+        self.imports.target(file, import)
+    }
+
+    /// How import `index` of `file` reaches its target, when it names a program file.
+    fn kind(&self, file: FileId, index: usize, verbatim: bool) -> EdgeKind {
+        let import = &self.files[file].imports[index];
+        let takes_a_value = || match &import.uses {
+            Uses::Nothing => true,
+            Uses::Names(uses) => uses.iter().any(|u| u.value),
+            Uses::All { type_only } => !type_only,
+        };
+        match import.kind {
+            ImportKind::Mock => EdgeKind::Mock,
+            _ if import.type_only => EdgeKind::Type,
+            ImportKind::Dynamic => EdgeKind::Dynamic,
+            ImportKind::Require => EdgeKind::Load,
+            ImportKind::Static if verbatim || takes_a_value() => EdgeKind::Load,
+            ImportKind::ReExport if verbatim || self.reexports_a_value(file, index) => EdgeKind::Load,
+            ImportKind::Static | ImportKind::ReExport => EdgeKind::Type,
+        }
     }
 
     /// Follows `name` from `file` to the declarations it names, recording each export it passes.
@@ -169,7 +214,7 @@ impl<'p> Linker<'p> {
     }
 
     /// Every import of a name, and every name a root exports to the world outside the program.
-    fn referrers(&self, globs: &GlobTargets, roots: &BTreeSet<FileId>) -> BTreeMap<(FileId, usize), Vec<Referrer>> {
+    fn referrers(&self, roots: &BTreeSet<FileId>) -> BTreeMap<(FileId, usize), Vec<Referrer>> {
         let mut out = BTreeMap::new();
         for root in roots.iter().copied() {
             let facts = &self.files[root];
@@ -191,7 +236,7 @@ impl<'p> Linker<'p> {
                     self.refer(target, &name, &Referrer { file, span, interface: false }, &mut out);
                 }
             }
-            for (target, span) in &globs[file] {
+            for (target, span) in &self.imports.globs[file] {
                 for name in self.names(*target, &mut BTreeSet::new()) {
                     self.refer(*target, &name, &Referrer { file, span: *span, interface: false }, &mut out);
                 }
@@ -204,31 +249,17 @@ impl<'p> Linker<'p> {
         out
     }
 
-    /// Imports that load their target when this file loads. Type-only imports, `import()` and
-    /// mocks do not; under `verbatimModuleSyntax` every import without `type` does.
-    fn runtime_edges(&self, file: FileId, verbatim: bool) -> Vec<Edge> {
-        let facts = &self.files[file];
-        let mut edges: Vec<Edge> = Vec::new();
-        for (index, import) in facts.imports.iter().enumerate() {
-            let Some(to) = self.target(file, index) else { continue };
-            let runtime = !import.type_only
-                && match import.kind {
-                    ImportKind::Static => {
-                        verbatim
-                            || match &import.uses {
-                                Uses::Nothing => true,
-                                Uses::Names(uses) => uses.iter().any(|u| u.value),
-                                Uses::All { type_only } => !type_only,
-                            }
-                    }
-                    ImportKind::Require => true,
-                    ImportKind::ReExport => verbatim || self.reexports_a_value(file, index),
-                    ImportKind::Dynamic | ImportKind::Mock => false,
-                };
-            if runtime {
-                edges.push(Edge { to, import: index, span: import.span, reexport: import.kind == ImportKind::ReExport });
-            }
-        }
+    /// The imports that load their target when this file loads, one per target.
+    fn runtime_edges(&self, file: FileId) -> Vec<Edge> {
+        let imports = &self.files[file].imports;
+        let mut edges: Vec<Edge> = (self.imports.of(file).filter(|(_, _, kind)| *kind == EdgeKind::Load))
+            .map(|(index, to, _)| Edge {
+                to,
+                import: index,
+                span: imports[index].span,
+                reexport: imports[index].kind == ImportKind::ReExport,
+            })
+            .collect();
         edges.sort_by_key(|e| (e.to, e.span));
         edges.dedup_by_key(|e| e.to);
         edges
@@ -264,19 +295,18 @@ impl<'p> Linker<'p> {
         }
     }
 
-    /// Reachability over every import, type-only ones included: first from production roots,
-    /// then from tests and stories.
-    fn liveness(&self, globs: &GlobTargets, roots: &BTreeSet<FileId>, open: impl Fn(FileId) -> bool) -> Vec<Liveness> {
-        let adjacent: Vec<BTreeSet<FileId>> = (0..self.files.len())
+    /// Reachability over every import but mocks, type-only ones included: first from production
+    /// roots, then from tests and stories.
+    fn liveness(&self, roots: &BTreeSet<FileId>, open: impl Fn(FileId) -> bool) -> Vec<Liveness> {
+        let adjacent: Vec<Vec<FileId>> = (0..self.files.len())
             .map(|file| {
-                let imports = self.files[file].imports.iter().enumerate();
-                let imported = imports.filter(|(_, i)| i.kind != ImportKind::Mock).filter_map(|(index, _)| self.target(file, index));
-                imported.chain(globs[file].iter().map(|(target, _)| *target)).collect()
+                let imported = self.imports.of(file).filter(|(_, _, kind)| *kind != EdgeKind::Mock).map(|(_, to, _)| to);
+                imported.chain(self.imports.globs[file].iter().map(|(target, _)| *target)).collect()
             })
             .collect();
         let is_test = |f: FileId| matches!(self.files[f].kind, FileKind::Test | FileKind::Story);
-        let production = reach(&adjacent, roots.iter().copied().filter(|f| !is_test(*f)));
-        let tested = reach(&adjacent, (0..self.files.len()).filter(|f| is_test(*f) || production[*f]));
+        let production = graph::reach(&adjacent, roots.iter().copied().filter(|f| !is_test(*f)), |_, _| true);
+        let tested = graph::reach(&adjacent, (0..self.files.len()).filter(|f| is_test(*f) || production[*f]), |_, _| true);
         (0..self.files.len())
             .map(|f| match (production[f], tested[f]) {
                 (true, _) => Liveness::Production,
@@ -288,19 +318,55 @@ impl<'p> Linker<'p> {
     }
 }
 
-fn reach(adjacent: &[BTreeSet<FileId>], starts: impl Iterator<Item = FileId>) -> Vec<bool> {
-    let mut seen = vec![false; adjacent.len()];
-    let mut queue: VecDeque<FileId> = starts.collect();
-    for f in &queue {
-        seen[*f] = true;
+#[cfg(test)]
+mod tests {
+    use crate::config::{Filters, Policy};
+    use crate::model::{EdgeKind, RepoPath};
+    use crate::snapshot::Snapshot;
+
+    #[test]
+    fn each_import_has_the_kind_of_what_it_takes() {
+        let main = "import { value } from './value'
+import { Shape } from './shape'
+import type { Other } from './other'
+import './side'
+const loaded = require('./required')
+export { value as again } from './value'
+export { Shape as Again } from './shape'
+export const later = () => import('./lazy')
+vi.mock('./mocked')
+export const use = (s: Shape, o: Other) => [value, loaded, s, o]
+";
+        let snapshot = Snapshot::from_texts(&[
+            ("package.json", r#"{ "name": "app", "private": true }"#),
+            ("src/index.ts", main),
+            ("src/value.ts", "export const value = 1\n"),
+            ("src/shape.ts", "export interface Shape { id: string }\n"),
+            ("src/other.ts", "export interface Other { id: string }\n"),
+            ("src/side.ts", "globalThis.x = 1\n"),
+            ("src/required.ts", "module.exports = 1\n"),
+            ("src/lazy.ts", "export const lazy = 1\n"),
+            ("src/mocked.ts", "export const mocked = 1\n"),
+        ]);
+        let filters = Filters { strict: false, only: &[], ignore: &[], allow: None };
+        let program = crate::program::analyze(&snapshot, &Policy::load(&snapshot, &filters).unwrap()).unwrap().program;
+        let index = program.file(&RepoPath::new("src/index.ts")).unwrap();
+        let kinds: Vec<(&str, EdgeKind)> =
+            program.imports.of(index).map(|(_, to, kind)| (program.files[to].path.file_name(), kind)).collect();
+        use EdgeKind::*;
+        assert_eq!(
+            kinds,
+            [
+                ("value.ts", Load),
+                ("shape.ts", Type),
+                ("other.ts", Type),
+                ("side.ts", Load),
+                ("required.ts", Load),
+                ("value.ts", Load),
+                ("shape.ts", Type),
+                ("lazy.ts", Dynamic),
+                ("mocked.ts", Mock),
+            ]
+        );
     }
-    while let Some(file) = queue.pop_front() {
-        for next in &adjacent[file] {
-            if !seen[*next] {
-                seen[*next] = true;
-                queue.push_back(*next);
-            }
-        }
-    }
-    seen
 }

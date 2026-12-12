@@ -52,12 +52,13 @@ fn unpassed_options<'p>(program: &'p Program, out: &mut Vec<Finding>) -> BTreeSe
     let mut unpassed = BTreeSet::new();
     for (id, &(file, index)) in program.calls.functions.iter().enumerate() {
         let facts = &program.files[file];
-        if facts.kind != FileKind::Source || !program.frontier.closed.get(id).copied().unwrap_or(false) {
+        if facts.kind != FileKind::Source || !program.frontier.closed[id] {
             continue;
         }
-        let mut sites: Vec<(&RepoPath, &Call)> = program.demand.callers.get(id).map_or_else(Vec::new, |callers| {
-            callers.iter().map(|&(caller, call)| (program.function_path(caller), &program.function(caller).calls[call])).collect()
-        });
+        let mut sites: Vec<(&RepoPath, &Call)> = program.demand.callers[id]
+            .iter()
+            .map(|&(caller, call)| (program.function_path(caller), &program.function(caller).calls[call]))
+            .collect();
         if sites.len() < MIN_SITES || sites.iter().any(|(_, call)| call.spreads) {
             continue;
         }
@@ -171,7 +172,7 @@ fn parsed_types<'n>(program: &Program, names: &BTreeSet<&'n str>) -> BTreeSet<&'
 /// The type names in the parameter annotations of open functions: a root's export, a callback.
 /// Their callers may be outside the program, and set the members there.
 fn open_param_types(program: &Program) -> BTreeSet<&str> {
-    let open = (0..program.calls.functions.len()).filter(|&id| !program.frontier.closed.get(id).copied().unwrap_or(false));
+    let open = (0..program.calls.functions.len()).filter(|&id| !program.frontier.closed[id]);
     let types = open.flat_map(|id| program.function(id).params.iter().filter_map(|p| p.type_text.as_deref()));
     types.flat_map(|t| t.split(|c: char| !is_ident(c))).filter(|w| !w.is_empty()).collect()
 }
