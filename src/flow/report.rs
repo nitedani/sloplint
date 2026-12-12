@@ -10,7 +10,14 @@ use crate::rules::Rule;
 pub fn report(program: &Program) -> FlowResults {
     let bodies = program.files.iter().flat_map(|f| f.flows.iter().flatten());
     let (lowered, opaque) = bodies.fold((0u32, 0u32), |(lowered, opaque), body| (lowered + 1, opaque + u32::from(body.opaque)));
-    FlowResults { findings: super::taint::analyze(program).flow, lowered, opaque }
+    let mut findings = super::value::findings(program);
+    let mut seen: std::collections::BTreeSet<_> = findings.iter().map(|f| (f.kind, f.function, f.span.start)).collect();
+    for found in super::taint::analyze(program).flow {
+        if seen.insert((found.kind, found.function, found.span.start)) {
+            findings.push(found);
+        }
+    }
+    FlowResults { findings, lowered, opaque }
 }
 
 /// The spans whose types the engines read from the checker. None of the engines asks yet, so the

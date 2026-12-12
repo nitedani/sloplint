@@ -33,7 +33,37 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         {
             continue;
         }
-        out.push(cx.finding(&RULE, node.id(), "`!` asserts this is present without checking".to_string()));
+        let message = match absent_when(&assertion.expression) {
+            Some(when) => format!("`!` asserts this is present without checking, and it is absent {when}"),
+            None => "`!` asserts this is present without checking".to_string(),
+        };
+        out.push(cx.finding(&RULE, node.id(), message));
+    }
+}
+
+/// When the platform gives `null` or `undefined` for the asserted expression: the source the
+/// assertion overrides.
+fn absent_when(expression: &Expression) -> Option<&'static str> {
+    match expression.get_inner_expression() {
+        Expression::ComputedMemberExpression(index) => match index.object.get_inner_expression() {
+            Expression::StaticMemberExpression(m)
+                if m.property.name == "argv"
+                    && matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name == "process") =>
+            {
+                Some("when the command line does not pass that argument")
+            }
+            _ => None,
+        },
+        Expression::CallExpression(call) => match call.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(m) => match m.property.name.as_str() {
+                "find" | "findLast" => Some("when no element matches"),
+                "pop" | "shift" | "at" => Some("when the array is empty"),
+                "exec" | "match" | "querySelector" | "getElementById" | "closest" => Some("when nothing matches"),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
     }
 }
 

@@ -1,7 +1,9 @@
 //! Engine 1, values: what the value domain proves about nullability, falsy sets, prototype keys,
 //! numbers, text shape and allocation origin. W22 fills the domain; each rule reports its `FlowKind`.
 
-use super::flow_rule;
+use super::{Category, Lane, Priority, Rule, Run, flow_rule};
+use crate::finding::Finding;
+use crate::model::{FlowKind, Program};
 
 flow_rule!(
     FALSY_CAUGHT_VALUE,
@@ -223,16 +225,26 @@ flow_rule!(
     "check the element first (`if (items.length > 0)`), or read it with `?.`"
 );
 
-flow_rule!(
-    ALIASED_INPUT_MUTATION,
-    "aliased-input-mutation",
-    AliasedInputMutation,
-    P2,
-    Contracts,
-    Shape,
-    "An exported function that deletes, assigns or reorders a field of an argument (`delete options.x`, `Object.assign(opts, …)`), or stores it and changes it later: the caller's object changes under it",
-    "copy the argument before changing it (`{ ...options }`, `value.slice()`)"
-);
+/// Written out rather than by `flow_rule!`: where it proves a caller relies on the object, it
+/// replaces `param-mutation`'s finding on the same write.
+pub static ALIASED_INPUT_MUTATION: Rule = Rule {
+    id: "aliased-input-mutation",
+    summary: "An exported function that deletes, assigns or reorders a field of an argument (`delete options.x`, `Object.assign(opts, …)`), or stores it and changes it later: the caller's object changes under it",
+    help: "copy the argument before changing it (`{ ...options }`, `value.slice()`)",
+    profile: None,
+    priority: Priority::P2,
+    category: Category::Contracts,
+    lane: Lane::Shape,
+    shadows: &["param-mutation"],
+    suppressible: true,
+    max: None,
+    run: Run::Program(aliased_input_mutation),
+    rewitness: None,
+};
+
+fn aliased_input_mutation(program: &Program, out: &mut Vec<Finding>) {
+    crate::flow::report::emit(program, FlowKind::AliasedInputMutation, &ALIASED_INPUT_MUTATION, out);
+}
 
 flow_rule!(
     NULLABLE_GUARD_GAP_ON_ANY,
