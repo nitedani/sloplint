@@ -186,24 +186,79 @@ fn repo_path(root: &Path, path: &Path) -> Option<RepoPath> {
     Some(RepoPath::new(parts?.join("/")))
 }
 
-/// Reads blobs in one `git cat-file --batch`; a writer thread keeps the pipes from deadlocking.
+/// Reads blobs in one `git cat-file --batch`; every one must exist.
 fn cat_blobs(root: &Path, blobs: &[(RepoPath, String)]) -> Result<Vec<Vec<u8>>, String> {
+    let objects: Vec<&str> = blobs.iter().map(|(_, object)| object.as_str()).collect();
+    let mut out = Vec::with_capacity(blobs.len());
+    let mut missing = None;
+    cat_file(root, &objects, |object, bytes| match bytes {
+        Some(bytes) => {
+            out.push(bytes);
+            true
+        }
+        None => {
+            missing = Some(object.to_string());
+            false
+        }
+    })?;
+    match missing {
+        Some(object) => Err(format!("git cat-file cannot find {object}")),
+        None => Ok(out),
+    }
+}
+
+/// History blobs the evolution pass may read, at most.
+const MAX_HISTORY_BLOBS: usize = 4_000;
+const MAX_HISTORY_BYTES: usize = 64 << 20;
+
+/// The UTF-8 text of each blob in `objects`, read in order in one `git cat-file --batch` until 4,000 blobs
+/// or 64 MiB; a missing blob, one over 1 MB or one that is not UTF-8 is left out.
+pub fn read_blobs(root: &Path, objects: &[String]) -> BTreeMap<String, String> {
+    let objects: Vec<&str> = objects.iter().take(MAX_HISTORY_BLOBS).map(String::as_str).collect();
+    let mut texts = BTreeMap::new();
+    let mut total = 0;
+    // A failing git leaves the blobs it did not print out of the window, as the budget does.
+    let _ = cat_file(root, &objects, |object, bytes| {
+        let Some(bytes) = bytes.filter(|b| b.len() as u64 <= MAX_FILE_BYTES) else { return true };
+        total += bytes.len();
+        if total > MAX_HISTORY_BYTES {
+            return false;
+        }
+        if let Ok(text) = String::from_utf8(bytes) {
+            texts.insert(object.to_string(), text);
+        }
+        true
+    });
+    texts
+}
+
+/// Streams each object to `each`, `None` for one git cannot find, until `each` returns false. A writer
+/// thread keeps the pipes from deadlocking.
+fn cat_file(root: &Path, objects: &[&str], mut each: impl FnMut(&str, Option<Vec<u8>>) -> bool) -> Result<(), String> {
     let mut child = Command::new("git")
         .args(["cat-file", "--batch"])
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to run git cat-file: {e}"))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    let request: String = blobs.iter().map(|(_, object)| format!("{object}\n")).collect();
+    let request: String = objects.iter().map(|object| format!("{object}\n")).collect();
     let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
     let mut reader = BufReader::new(child.stdout.take().expect("stdout is piped"));
-    let mut out = Vec::with_capacity(blobs.len());
     let mut header = String::new();
-    for _ in blobs {
+    let mut stopped = false;
+    for object in objects {
         header.clear();
         reader.read_line(&mut header).map_err(|e| format!("git cat-file failed: {e}"))?;
+        if header.trim_end().ends_with(" missing") {
+            if each(object, None) {
+                continue;
+            }
+            stopped = true;
+            break;
+        }
         let size: usize = header
             .split_whitespace()
             .nth(2)
@@ -212,11 +267,22 @@ fn cat_blobs(root: &Path, blobs: &[(RepoPath, String)]) -> Result<Vec<Vec<u8>>, 
         let mut bytes = vec![0; size + 1];
         reader.read_exact(&mut bytes).map_err(|e| format!("git cat-file failed: {e}"))?;
         bytes.pop();
-        out.push(bytes);
+        if !each(object, Some(bytes)) {
+            stopped = true;
+            break;
+        }
+    }
+    if stopped {
+        // The writer may be blocked on a full pipe; killing git ends it.
+        let _ = child.kill();
+        drop(reader);
+        let _ = writer.join();
+        let _ = child.wait();
+        return Ok(());
     }
     writer.join().expect("writer thread").map_err(|e| format!("git cat-file failed: {e}"))?;
     child.wait().map_err(|e| format!("git cat-file failed: {e}"))?;
-    Ok(out)
+    Ok(())
 }
 
 /// Where a scan path sits: the root every `RepoPath` is relative to, and the scan path under it.
