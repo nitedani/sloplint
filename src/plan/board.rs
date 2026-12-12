@@ -204,8 +204,8 @@ impl<'p> Board<'p> {
             }
             _ => u.via,
         };
-        // Only an import that names its own module loads it; a local use or a move into the user's module does not.
-        (to != from || (u.import.is_some() && u.via == from)).then_some(to)
+        // Only an import that originally named its own file loads it; a local use or a move into the imported module does not.
+        (to != from || (u.import.is_some() && u.via == file)).then_some(to)
     }
 
     /// How the unedited Board differs from the program: runtime edges, then `module-cycle`'s components.

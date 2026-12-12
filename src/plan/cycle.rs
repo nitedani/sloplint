@@ -279,7 +279,7 @@ impl<'b, 'p> Search<'b, 'p> {
 
     /// The module a use of `from` loads, as `Board::heads` counts it.
     fn loads(&self, pos: &Pos, user: Option<DeclId>, file: FileId, from: ModuleId, u: &Use) -> Option<ModuleId> {
-        self.lead(pos, user, file, from, u).filter(|to| *to != from || (u.import.is_some() && u.via == from))
+        self.lead(pos, user, file, from, u).filter(|to| *to != from || (u.import.is_some() && u.via == file))
     }
 
     /// The uses a module makes: its declarations' and, for a file, its own.
