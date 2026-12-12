@@ -22,4 +22,4 @@ jobs:
       - run: node scripts/prepare-npm.mjs --check-sync
       - run: cargo build --release
       - name: Self-lint
-        run: ./target/release/zeroslop .
+        run: ./target/release/slopzero .

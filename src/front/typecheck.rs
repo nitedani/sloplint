@@ -688,7 +688,7 @@ fn run(payload: &Payload, root: &str) -> Result<Vec<u8>, String> {
     let options = Options { suppress_program_diagnostics: true, ..Default::default() };
     std::thread::scope(|scope| {
         let checker = std::thread::Builder::new()
-            .name("zeroslop-typecheck".into())
+            .name("slopzero-typecheck".into())
             .stack_size(512 << 20)
             .spawn_scoped(scope, || {
                 let mut out = Vec::new();
@@ -766,7 +766,7 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
     let mut by_file: BTreeMap<RepoPath, Vec<(&'static Rule, Frame)>> = BTreeMap::new();
     for frame in decode(out)? {
         let Some(path) = frame.file_path.as_deref().and_then(|p| p.strip_prefix(root)?.strip_prefix('/')) else { continue };
-        match frame.rule.as_deref().and_then(zeroslop_rule) {
+        match frame.rule.as_deref().and_then(slopzero_rule) {
             Some(rule) => by_file.entry(RepoPath::new(path)).or_default().push((rule, frame)),
             None if MISSING_TYPES.contains(&frame.message.id.as_str()) => _ = missing.insert(RepoPath::new(path)),
             None => {}
@@ -873,7 +873,7 @@ fn ends_in_call(statement: &Statement) -> bool {
     }
 }
 
-fn zeroslop_rule(tsrs: &str) -> Option<&'static Rule> {
+fn slopzero_rule(tsrs: &str) -> Option<&'static Rule> {
     RULES.iter().copied().find(|rule| matches!(rule.run, Run::TypeAware(names) if names.contains(&tsrs)))
 }
 

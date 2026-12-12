@@ -1,6 +1,6 @@
 //! A finding's identity without positions: the declarations around it and a normalized hash of it.
 //!
-//! The hash reads zeroslop's own tag table, not the parser's type names, so a parser upgrade does
+//! The hash reads slopzero's own tag table, not the parser's type names, so a parser upgrade does
 //! not re-key allowlists.
 
 use crate::finding::MODULE_ANCHOR;
@@ -227,7 +227,7 @@ fn text(hasher: &mut Xxh3, s: &str) {
     hasher.update(&[0xff]);
 }
 
-/// zeroslop's own numbering of node kinds. Kinds not listed share tag 0; their structure still counts.
+/// slopzero's own numbering of node kinds. Kinds not listed share tag 0; their structure still counts.
 fn tag(kind: &AstKind) -> u8 {
     match kind {
         AstKind::IdentifierName(_) => 1,

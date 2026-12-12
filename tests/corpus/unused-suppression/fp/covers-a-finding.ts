@@ -1,5 +1,5 @@
 export function exists(stat: (p: string) => void, path: string) {
-  // zeroslop-ignore swallowed-error: a missing file means absent here
+  // slopzero-ignore swallowed-error: a missing file means absent here
   try {
     stat(path)
     return true

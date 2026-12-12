@@ -110,7 +110,7 @@ fn text(report: &Report) -> String {
     let [p1, p2, p3, p4] = by_priority;
     let _ = write!(
         out,
-        "zeroslop: {} finding(s) (P1: {p1}, P2: {p2}, P3: {p3}, P4: {p4}); {} files analyzed, {} generated, {} skipped, {} unparsed; {} suppression(s)",
+        "slopzero: {} finding(s) (P1: {p1}, P2: {p2}, P3: {p3}, P4: {p4}); {} files analyzed, {} generated, {} skipped, {} unparsed; {} suppression(s)",
         report.reported.len(),
         files.analyzed,
         files.generated,
@@ -134,7 +134,7 @@ fn text(report: &Report) -> String {
         );
     }
     if report.policy_changed {
-        out.push_str("note: this change edits .zeroslop.toml or .zeroslop.allow; the base's copy applies until it merges\n");
+        out.push_str("note: this change edits .slopzero.toml or .slopzero.allow; the base's copy applies until it merges\n");
     }
     out
 }
@@ -239,7 +239,7 @@ fn sarif(report: &Report) -> Value {
                 "message": { "text": f.message },
                 "locations": [location(&f.path, f.span)],
                 "relatedLocations": related,
-                "partialFingerprints": { "zeroslop/v1": f.key().as_str() },
+                "partialFingerprints": { "slopzero/v1": f.key().as_str() },
             })
         })
         .collect();
@@ -248,9 +248,9 @@ fn sarif(report: &Report) -> Value {
         "version": "2.1.0",
         "runs": [{
             "tool": { "driver": {
-                "name": "zeroslop",
+                "name": "slopzero",
                 "version": env!("CARGO_PKG_VERSION"),
-                "informationUri": "https://github.com/nitedani/zeroslop",
+                "informationUri": "https://github.com/nitedani/slopzero",
                 "rules": rules,
             } },
             "results": results,

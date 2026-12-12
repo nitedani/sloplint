@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 pub static RULE: Rule = Rule {
     id: "swallowed-error",
     summary: "A caught error is dropped: an empty `catch`, a `catch` path that never uses the error, or a rejection handler returning a constant",
-    help: "rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// zeroslop-ignore swallowed-error: <why>`",
+    help: "rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// slopzero-ignore swallowed-error: <why>`",
     profile: None,
     priority: Priority::P1,
     category: Category::Errors,

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "zeroslop", version, about = "TypeScript anti-slop linter that gates what a change adds")]
+#[command(name = "slopzero", version, about = "TypeScript anti-slop linter that gates what a change adds")]
 struct Cli {
     /// Directory to lint. The whole repository is analyzed; findings under this path are shown
     #[arg(default_value = ".")]
@@ -31,7 +31,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
 
-    /// Lowest priority that makes the exit code 1 [default: `fail_on` in .zeroslop.toml, else p1]
+    /// Lowest priority that makes the exit code 1 [default: `fail_on` in .slopzero.toml, else p1]
     #[arg(long, value_enum)]
     fail_on: Option<FailOn>,
 
@@ -47,7 +47,7 @@ struct Cli {
     #[arg(long, value_delimiter = ',')]
     only: Vec<String>,
 
-    /// Allowlist of finding keys to mute [default: .zeroslop.allow at the root]
+    /// Allowlist of finding keys to mute [default: .slopzero.allow at the root]
     #[arg(long)]
     allow: Option<PathBuf>,
 
@@ -77,7 +77,7 @@ pub fn run() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     lint(&cli).unwrap_or_else(|e| {
-        eprintln!("zeroslop: {e}");
+        eprintln!("slopzero: {e}");
         ExitCode::from(2)
     })
 }
@@ -149,7 +149,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     if let Some(target) = &cli.update_allow {
         let keys: BTreeSet<String> = reported.iter().filter(|r| mutable(r)).map(|r| r.finding.key().as_str().to_string()).collect();
         config::write_allowlist(target, &keys)?;
-        eprintln!("zeroslop: wrote {} keys to {}", keys.len(), target.display());
+        eprintln!("slopzero: wrote {} keys to {}", keys.len(), target.display());
         return Ok(ExitCode::SUCCESS);
     }
 

@@ -438,7 +438,7 @@ impl<'s, 'a> Cx<'s, 'a> {
         text[line_start..comment.span.start as usize].trim().is_empty()
     }
 
-    /// Each comment's text with zeroslop rule ids blanked out: naming `compat-shim` in a
+    /// Each comment's text with slopzero rule ids blanked out: naming `compat-shim` in a
     /// directive is not a compatibility shim.
     pub fn prose(&self) -> impl Iterator<Item = (&'s Comment, String)> + '_ {
         self.comments().map(|(comment, body)| {

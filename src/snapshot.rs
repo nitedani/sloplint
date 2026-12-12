@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 const MAX_FILE_BYTES: u64 = 1 << 20;
-const CONTROL_FILES: &[&str] = &[".zeroslop.toml", ".zeroslop.allow"];
+const CONTROL_FILES: &[&str] = &[".slopzero.toml", ".slopzero.allow"];
 const MANIFEST_NAMES: &[&str] = &["package.json", "pnpm-workspace.yaml", ".gitattributes", "index.html"];
 
 #[derive(Clone)]
@@ -21,11 +21,11 @@ pub struct Snapshot {
     pub root: Option<PathBuf>,
     /// Every file, read or not, outside `node_modules`.
     paths: BTreeSet<RepoPath>,
-    /// Sources, Markdown documents, manifests and zeroslop's own files.
+    /// Sources, Markdown documents, manifests and slopzero's own files.
     texts: BTreeMap<RepoPath, Arc<str>>,
-    /// Files zeroslop would read but did not: over 1 MB, or not UTF-8.
+    /// Files slopzero would read but did not: over 1 MB, or not UTF-8.
     pub skipped: Vec<RepoPath>,
-    /// Why a `.zeroslop.toml` or `.zeroslop.allow` that exists could not be read.
+    /// Why a `.slopzero.toml` or `.slopzero.allow` that exists could not be read.
     control_errors: BTreeMap<RepoPath, &'static str>,
     /// The latest commits up to this snapshot, newest first; empty outside git.
     pub history: Vec<Commit>,
@@ -162,7 +162,7 @@ impl Snapshot {
         }
     }
 
-    /// Why `path`, a `.zeroslop.toml` or `.zeroslop.allow` that exists, could not be read.
+    /// Why `path`, a `.slopzero.toml` or `.slopzero.allow` that exists, could not be read.
     pub fn control_error(&self, path: &RepoPath) -> Option<&'static str> {
         self.control_errors.get(path).copied()
     }

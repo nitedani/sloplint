@@ -31,7 +31,7 @@ pub struct Linker<'p> {
 /// The files each file's `import.meta.glob` patterns match, with the pattern's position.
 pub type GlobTargets = Vec<Vec<(FileId, Span)>>;
 
-/// `open` says whether an unreachable file may still be imported by something zeroslop cannot read.
+/// `open` says whether an unreachable file may still be imported by something slopzero cannot read.
 pub fn link(
     linker: &Linker,
     globs: &GlobTargets,

@@ -1,6 +1,6 @@
 # Install
 
-Ensure Node 20 is installed, then run `zeroslop --leverage`.
+Ensure Node 20 is installed, then run `slopzero --leverage`.
 
 The vendor calls it "a robust and seamless tool", see https://example.com/delve-into-it.
 
@@ -13,5 +13,5 @@ const robust = true
 
     leverage in indented code
 
-<!-- zeroslop-ignore ai-prose-comment: the product name holds the word -->
+<!-- slopzero-ignore ai-prose-comment: the product name holds the word -->
 Robust Cache is the name of the library.

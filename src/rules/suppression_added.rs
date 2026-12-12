@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 pub static RULE: Rule = Rule {
     id: "suppression-added",
-    summary: "The change adds a `zeroslop-ignore` directive",
+    summary: "The change adds a `slopzero-ignore` directive",
     help: "fix what the directive hides; when it must stay, the reviewer accepts it with its reason",
     profile: None,
     priority: Priority::P2,

@@ -38,7 +38,7 @@ const CONVENTIONS: &[Convention] = &[
     Convention { dependencies: &["vitest", "jest", "@playwright/test"], files: &["**/*{setup,Setup,teardown,Teardown}*"] },
 ];
 
-/// Frameworks whose file conventions zeroslop does not model: a package that uses one has
+/// Frameworks whose file conventions slopzero does not model: a package that uses one has
 /// entries nothing here can see.
 const UNMODELED_FRAMEWORKS: &[&str] = &[
     "@remix-run/dev",
@@ -71,12 +71,12 @@ const SCRIPT_DIRS: &[&str] = &["scripts", "bin"];
 /// Entry files a package that names none is likely run from.
 const FALLBACK_ENTRIES: &str = "{,src/}{index,main,server,app,cli}.{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
 
-/// Files that zeroslop cannot read but that import TypeScript modules.
+/// Files that slopzero cannot read but that import TypeScript modules.
 const OPAQUE_EXTENSIONS: &[&str] = &[".vue", ".svelte", ".astro", ".mdx"];
 
 pub struct Roots {
     pub files: BTreeSet<FileId>,
-    /// Per file: something zeroslop cannot read may import it, so being unreachable proves nothing.
+    /// Per file: something slopzero cannot read may import it, so being unreachable proves nothing.
     pub open: Vec<bool>,
     /// Per file: its package holds templates (`OPAQUE_EXTENSIONS`) that may import its exports.
     pub templated: Vec<bool>,

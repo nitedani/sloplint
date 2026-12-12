@@ -162,7 +162,7 @@ mod tests {
     fn cast_rules(config: &str) -> Vec<&'static str> {
         let snapshot = Snapshot::from_texts(&[
             ("src/load.ts", "export const load = (raw: string): number => raw as any\n"),
-            (".zeroslop.toml", config),
+            (".slopzero.toml", config),
         ]);
         let filters = Filters { strict: false, only: &[], ignore: &[], allow: None };
         let policy = Policy::load(&snapshot, &filters).unwrap();

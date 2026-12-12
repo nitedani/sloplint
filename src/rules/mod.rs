@@ -1,4 +1,4 @@
-//! The one list of what zeroslop checks. `--list-rules`, every rule-id validation, SARIF and severities read it.
+//! The one list of what slopzero checks. `--list-rules`, every rule-id validation, SARIF and severities read it.
 
 mod ai_markdown_slop;
 mod asymmetric_clone_edit;
@@ -77,9 +77,9 @@ pub struct Rule {
     pub category: Category,
     /// Rules whose finding this rule's finding replaces when it covers the other's span in the same file.
     pub shadows: &'static [&'static str],
-    /// False for findings about zeroslop's own inputs: no directive can hide them.
+    /// False for findings about slopzero's own inputs: no directive can hide them.
     pub suppressible: bool,
-    /// The default of the rule's configurable limit (`max` in `.zeroslop.toml`), if it has one.
+    /// The default of the rule's configurable limit (`max` in `.slopzero.toml`), if it has one.
     pub max: Option<u32>,
     pub run: Run,
     /// In diff mode, replaces the witness of a new or worsened finding with evidence from the base.
@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn readme_counts_rules_by_category() {
         let readme = include_str!("../../README.md");
-        assert!(readme.contains(&format!("zeroslop has {} rules", RULES.len())), "README.md must give the number of rules");
+        assert!(readme.contains(&format!("slopzero has {} rules", RULES.len())), "README.md must give the number of rules");
         let mut counted = std::collections::BTreeMap::new();
         for line in readme.lines() {
             let mut cells = line.split('|').map(str::trim).skip(1);

@@ -2,14 +2,14 @@
 //! `// ^ rule-id [rule-id…]` comment, or `<!-- ^ rule-id -->` in Markdown, expects one finding of
 //! each rule starting on the line above.
 //! A case is a file or a directory, copied alone into an empty root; a directory's own
-//! `.zeroslop.toml` becomes the root's.
+//! `.slopzero.toml` becomes the root's.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const CONFIG: &str = ".zeroslop.toml";
+const CONFIG: &str = ".slopzero.toml";
 
 fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
@@ -58,8 +58,8 @@ fn expected(root: &Path) -> FindingSet {
 }
 
 fn actual(root: &Path) -> FindingSet {
-    let out = Command::new(env!("CARGO_BIN_EXE_zeroslop")).arg(root).args(["--format", "json", "--fail-on", "none"]).output().unwrap();
-    assert!(out.status.success(), "zeroslop failed: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(env!("CARGO_BIN_EXE_slopzero")).arg(root).args(["--format", "json", "--fail-on", "none"]).output().unwrap();
+    assert!(out.status.success(), "slopzero failed: {}", String::from_utf8_lossy(&out.stderr));
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let mut set = FindingSet::new();
     for f in report["findings"].as_array().unwrap() {

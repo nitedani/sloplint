@@ -1,6 +1,6 @@
 # Rules
 
-Every rule zeroslop runs, grouped by what it reads. `zeroslop --list-rules` prints the same list. Priorities run from P1 (the program is or may be wrong) to P4 (polish); `[rules]` in `.zeroslop.toml` can turn a rule off or give it another priority.
+Every rule slopzero runs, grouped by what it reads. `slopzero --list-rules` prints the same list. Priorities run from P1 (the program is or may be wrong) to P4 (polish); `[rules]` in `.slopzero.toml` can turn a rule off or give it another priority.
 
 `monkey-patch`, `unload-listener` and `weak-boundary-type` check libraries only, and `barrel-bloat` apps only. A package is a library when its manifest has `exports`, `main`, `module` or `bin` and is not `private`.
 
@@ -40,7 +40,7 @@ What one file's syntax, scopes and control flow show.
 | `duplicate-store-factory` | P2 | duplication | Two components in a file calling the same `create*` store factory in `useMemo` |
 | `effect-fetch-setstate` | P2 | lifecycle | A `useEffect` that loads data through `.then` or an async function into a state setter |
 | `imported-state-mutation` | P2 | correctness | `items.push(x)`, `config.debug = true` or `cache.clear()` on state another module of the repository owns |
-| `invalid-suppression` | P2 | integrity | A `zeroslop-ignore` with an unknown rule or no reason |
+| `invalid-suppression` | P2 | integrity | A `slopzero-ignore` with an unknown rule or no reason |
 | `json-roundtrip-clone` | P2 | correctness | `JSON.parse(JSON.stringify(x))` in source, which drops `undefined`, functions and dates; use `structuredClone` |
 | `loose-equality` | P2 | correctness | `==` and `!=`; `x == null` and `typeof x == 'string'` aside |
 | `low-cohesion-module` | P2 | architecture | A file of more than 200 lines that holds three or more groups of exported code that never use each other |
@@ -106,7 +106,7 @@ What one file's syntax, scopes and control flow show.
 | `type-assertion` | P3 | types | `as T`, except `as const` |
 | `unused-binding` | P3 | architecture | A local, import or type nothing reads; `_`-prefixed names, parameters and exported names do not count |
 | `unused-parameter` | P3 | readability | A trailing parameter a non-exported function never reads; `_`-prefixed names and imposed signatures aside |
-| `unused-suppression` | P3 | integrity | A `zeroslop-ignore` that hides nothing |
+| `unused-suppression` | P3 | integrity | A `slopzero-ignore` that hides nothing |
 | `variable-shadowing` | P3 | readability | A block declares a variable of the same name as one of its function's, which is read before and after the block |
 | `wall-clock-assertion` | P3 | tests | `Date.now()` or `performance.now()` inside `expect(..)` |
 | `weak-assertions` | P3 | tests | A test whose every assertion is `toBeTruthy`, `toBeDefined`, `not.toThrow` or a bare `toHaveBeenCalled()` |
@@ -134,7 +134,7 @@ What one file's syntax, scopes and control flow show.
 
 ## Prose rules
 
-What comments and Markdown files say. zeroslop reads every `.md` file except changelogs, licenses and community files, and skips fenced and indented code, inline code, double-quoted text and URLs; `<!-- zeroslop-ignore <rule>: <reason> -->` covers the block after it.
+What comments and Markdown files say. slopzero reads every `.md` file except changelogs, licenses and community files, and skips fenced and indented code, inline code, double-quoted text and URLs; `<!-- slopzero-ignore <rule>: <reason> -->` covers the block after it.
 
 | Rule | Priority | Category | What it catches |
 |---|---|---|---|
@@ -193,7 +193,7 @@ How modules, packages and layers depend on each other.
 
 Imports resolve the way TypeScript does (tsconfig `paths` and `extends`, package `imports`, `.js` naming a `.ts` file) and workspace packages (`pnpm-workspace.yaml`, `workspaces`) resolve to their source through `exports`, `main` or `types`, all without `node_modules`. A relative import of a build output, such as a root shim's `require('./dist/x.js')`, resolves to its source too.
 
-`unused-export` and `unused-file` start from the entry points: a manifest's `exports`, `main`, `module`, `types` and `bin`, and the source files its `files` lists; files `package.json` scripts run; `index.html` module scripts; file paths written in tool configs such as `vite.config.ts`; Vike `+` files, Next `app/` and `pages/` files, Rakkas routes, Nest's `src/main` and decorated classes, Telefunc `.telefunc.` files and test setup files; anything under `scripts/` or `bin/`; files holding only `declare global` or `declare module` augmentations; and the globs under `[roots] entries`. An entry point's exports are its interface and are never reported. Where something zeroslop cannot read may import a file (a computed `import()` or `require()`, a `.vue`, `.svelte`, `.astro` or `.mdx` file, a framework zeroslop does not model, a package with no entry point), `unused-file` stays silent; in a package with a `.vue`, `.svelte`, `.astro` or `.mdx` file, `unused-export` does too.
+`unused-export` and `unused-file` start from the entry points: a manifest's `exports`, `main`, `module`, `types` and `bin`, and the source files its `files` lists; files `package.json` scripts run; `index.html` module scripts; file paths written in tool configs such as `vite.config.ts`; Vike `+` files, Next `app/` and `pages/` files, Rakkas routes, Nest's `src/main` and decorated classes, Telefunc `.telefunc.` files and test setup files; anything under `scripts/` or `bin/`; files holding only `declare global` or `declare module` augmentations; and the globs under `[roots] entries`. An entry point's exports are its interface and are never reported. Where something slopzero cannot read may import a file (a computed `import()` or `require()`, a `.vue`, `.svelte`, `.astro` or `.mdx` file, a framework slopzero does not model, a package with no entry point), `unused-file` stays silent; in a package with a `.vue`, `.svelte`, `.astro` or `.mdx` file, `unused-export` does too.
 
 Generated files are parsed but not linted: `@generated`, `auto-generated`, `do not edit` and similar in the leading comment, `*.gen.ts` and `*.generated.ts(x)`, files `.gitattributes` marks `linguist-generated`, files an `.openapi-generator/FILES` manifest lists, and the build output under a tsconfig `outDir`.
 
@@ -215,7 +215,7 @@ These compare the base with the head, so they run with `--diff` only.
 | `deleted-test` | P2 | tests | A deleted test file or removed tests, unless the same titles appear in another test file |
 | `optionality-regression` | P2 | contracts | An exported parameter or type property that was optional at base and is required now |
 | `stale-comment-reference` | P2 | comments | A comment naming in backticks a declaration the change removed |
-| `suppression-added` | P2 | integrity | A `zeroslop-ignore` directive the change adds (diff mode) |
+| `suppression-added` | P2 | integrity | A `slopzero-ignore` directive the change adds (diff mode) |
 | `surface-growth` | P2 | contracts | An exported type that gains four or more members, or a file that gains eight or more exports, in one change (diff mode) |
 | `sync-to-async` | P2 | contracts | An exported function that was synchronous at base and is `async` now |
 | `type-widening-regression` | P2 | contracts | An exported parameter or return type that was concrete at base and is `any`, `unknown`, `object` or `Function` now |

@@ -2,10 +2,10 @@
   "private": true,
   "packageManager": "pnpm@12.29.0",
   "scripts": {
-    "release": "pnpm --dir npm/zeroslop run release",
-    "release:minor": "pnpm --dir npm/zeroslop run release:minor",
-    "release:major": "pnpm --dir npm/zeroslop run release:major",
-    "release:commit": "pnpm --dir npm/zeroslop run release:commit"
+    "release": "pnpm --dir npm/slopzero run release",
+    "release:minor": "pnpm --dir npm/slopzero run release:minor",
+    "release:major": "pnpm --dir npm/slopzero run release:major",
+    "release:commit": "pnpm --dir npm/slopzero run release:commit"
   },
   "devDependencies": {
     "@brillout/release-me": "^0.5.16"

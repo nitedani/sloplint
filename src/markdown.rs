@@ -9,7 +9,7 @@ use crate::rules::Rule;
 /// Changelogs, licenses and community files hold other people's words and the project's history.
 const SKIPPED_PREFIXES: &[&str] = &["changelog", "history", "license", "licence", "contributing", "code_of_conduct"];
 
-/// Whether zeroslop reads `path` as a Markdown document.
+/// Whether slopzero reads `path` as a Markdown document.
 pub fn is_doc(path: &RepoPath) -> bool {
     let name = path.file_name().to_ascii_lowercase();
     name.ends_with(".md") && !SKIPPED_PREFIXES.iter().any(|p| name.starts_with(p))
@@ -82,7 +82,7 @@ impl<'t> Markdown<'t> {
         self.lines[..=index].iter().rev().find(|l| l.kind == Kind::Heading).map_or(MODULE_ANCHOR, |l| l.text.trim())
     }
 
-    /// The `<!-- zeroslop-ignore <rule>: <reason> -->` directives, each covering the block after it.
+    /// The `<!-- slopzero-ignore <rule>: <reason> -->` directives, each covering the block after it.
     pub fn directives(&self) -> Vec<Suppression> {
         let mut out = Vec::new();
         for (i, line) in self.lines.iter().enumerate() {

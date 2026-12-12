@@ -189,7 +189,7 @@ importers:
         specifier: ^0.5.16
         version: 0.5.16(conventional-commits-filter@5.0.0)
 
-  npm/zeroslop: {}
+  npm/slopzero: {}
 
 packages:
 

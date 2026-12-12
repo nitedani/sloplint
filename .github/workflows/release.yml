@@ -36,7 +36,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/zeroslop${{ contains(matrix.target, 'windows') && '.exe' || '' }}
+          path: target/${{ matrix.target }}/release/slopzero${{ contains(matrix.target, 'windows') && '.exe' || '' }}
           if-no-files-found: error
 
   publish:
@@ -57,16 +57,16 @@ jobs:
           mkdir release
           for dir in binaries/*/; do
             target=$(basename "$dir")
-            if [ -f "$dir/zeroslop.exe" ]; then
-              (cd "$dir" && zip -q "$GITHUB_WORKSPACE/release/zeroslop-$target.zip" zeroslop.exe)
+            if [ -f "$dir/slopzero.exe" ]; then
+              (cd "$dir" && zip -q "$GITHUB_WORKSPACE/release/slopzero-$target.zip" slopzero.exe)
             else
-              chmod +x "$dir/zeroslop"
-              tar -czf "release/zeroslop-$target.tar.gz" -C "$dir" zeroslop
+              chmod +x "$dir/slopzero"
+              tar -czf "release/slopzero-$target.tar.gz" -C "$dir" slopzero
             fi
           done
           (cd release && sha256sum * > SHA256SUMS)
       - run: node scripts/prepare-npm.mjs --binaries binaries --out npm-dist
-      # Publishes the 5 platform binary packages; `release-npm.yml` (@brillout/release-me) publishes `zeroslop` itself.
+      # Publishes the 5 platform binary packages; `release-npm.yml` (@brillout/release-me) publishes `slopzero` itself.
       # The first release needs an NPM_TOKEN secret: npm trusts a publisher only for a package that exists.
       # Once each package trusts this workflow, delete the secret and releases publish through OIDC.
       - name: Publish platform packages to npm
@@ -76,7 +76,7 @@ jobs:
           if [ -n "$NODE_AUTH_TOKEN" ]; then
             echo '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > ~/.npmrc
           fi
-          for package in npm-dist/zeroslop-*/; do
+          for package in npm-dist/slopzero-*/; do
             npm publish "$package" --provenance --access public
           done
       # `release-github.yml` (@brillout/release-me) manages the GitHub Release body from CHANGELOG.md.

@@ -1,6 +1,6 @@
 /target
 Cargo.lock
 node_modules
-npm/zeroslop/README.md
+npm/slopzero/README.md
 *.swp
 .DS_Store

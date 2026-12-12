@@ -1,16 +1,16 @@
-# zeroslop
+# slopzero
 
-zeroslop is a linter for TypeScript and JavaScript, with prose checks for Markdown. It is one Rust binary that parses with [oxc](https://oxc.rs) and type-checks with [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker, in process, so it needs no Node, no `typescript` package and no `node_modules`.
+slopzero is a linter for TypeScript and JavaScript, with prose checks for Markdown. It is one Rust binary that parses with [oxc](https://oxc.rs) and type-checks with [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker, in process, so it needs no Node, no `typescript` package and no `node_modules`.
 
 It analyzes the whole repository at once and ranks every finding from P1 (critical) to P4 (low). With `--diff` it reports only what a branch adds, which makes it a gate for pull requests.
 
 ## Install
 
 ```bash
-npx zeroslop                 # or: pnpm dlx zeroslop
-npx zeroslop --diff main     # only what this branch adds over main
-npx zeroslop --top 20        # the 20 findings that matter most
-cargo install --git https://github.com/nitedani/zeroslop   # from source: needs cmake and a C compiler
+npx slopzero                 # or: pnpm dlx slopzero
+npx slopzero --diff main     # only what this branch adds over main
+npx slopzero --top 20        # the 20 findings that matter most
+cargo install --git https://github.com/nitedani/slopzero   # from source: needs cmake and a C compiler
 ```
 
 The npm package runs a prebuilt binary for Linux (x64, arm64), macOS (arm64, x64) and Windows (x64).
@@ -18,7 +18,7 @@ The npm package runs a prebuilt binary for Linux (x64, arm64), macOS (arm64, x64
 ## Output
 
 ```text
-$ zeroslop
+$ slopzero
 == P1 critical (2) ==
 
 P1[floating-promise]: Promises must be awaited, add void operator to ignore.
@@ -30,7 +30,7 @@ P1[floating-promise]: Promises must be awaited, add void operator to ignore.
 P1[swallowed-error]: this `catch` has no binding and a path through it finishes normally
   --> src/cart.ts:10:5
    10 |   } catch {
-   = help: rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// zeroslop-ignore swallowed-error: <why>`
+   = help: rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// slopzero-ignore swallowed-error: <why>`
 
 == P2 high (1) ==
 
@@ -39,7 +39,7 @@ P2[unused-export]: no other module imports `Item`; this module uses it, so drop 
     3 | export interface Item {
    = help: delete it, or drop `export` when the module uses it itself
 
-zeroslop: 3 finding(s) (P1: 2, P2: 1, P3: 0, P4: 0); 2 files analyzed, 0 generated, 0 skipped, 0 unparsed; 0 suppression(s)
+slopzero: 3 finding(s) (P1: 2, P2: 1, P3: 0, P4: 0); 2 files analyzed, 0 generated, 0 skipped, 0 unparsed; 0 suppression(s)
 ```
 
 ## Priorities
@@ -56,12 +56,12 @@ The exit code is 1 when a finding is at or above `--fail-on`: `p1` by default, o
 ## Usage
 
 ```bash
-zeroslop packages/app           # analyze the whole repository, show findings under the path
-zeroslop --diff origin/main..HEAD
-zeroslop --fail-on p2           # exit 1 on P1 and P2 findings
-zeroslop --strict               # exit 1 on any finding, and allow one-line comments only
-zeroslop --only swallowed-error,floating-promise   # or --ignore
-zeroslop --format json          # or sarif; --sort path orders by file
+slopzero packages/app           # analyze the whole repository, show findings under the path
+slopzero --diff origin/main..HEAD
+slopzero --fail-on p2           # exit 1 on P1 and P2 findings
+slopzero --strict               # exit 1 on any finding, and allow one-line comments only
+slopzero --only swallowed-error,floating-promise   # or --ignore
+slopzero --format json          # or sarif; --sort path orders by file
 ```
 
 `--diff main` compares the worktree with its merge-base with `main`; `A..B` and `A...B` work as in git. Code that only moved is not new. `--top` shortens only the text output.
@@ -72,14 +72,14 @@ zeroslop --format json          # or sarif; --sort path orders by file
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- run: npx zeroslop --diff origin/${{ github.base_ref }}
+- run: npx slopzero --diff origin/${{ github.base_ref }}
 ```
 
-In diff mode `.zeroslop.toml` and `.zeroslop.allow` come from the base, so a pull request cannot lower its own bar.
+In diff mode `.slopzero.toml` and `.slopzero.allow` come from the base, so a pull request cannot lower its own bar.
 
 ## Rules
 
-zeroslop has 230 rules, all on by default. [docs/rules.md](docs/rules.md) lists each one with its priority and what it catches, and `zeroslop --list-rules` prints them.
+slopzero has 230 rules, all on by default. [docs/rules.md](docs/rules.md) lists each one with its priority and what it catches, and `slopzero --list-rules` prints them.
 
 | Category | Rules | For example |
 |---|---|---|
@@ -99,17 +99,17 @@ zeroslop has 230 rules, all on by default. [docs/rules.md](docs/rules.md) lists 
 ## Suppressions
 
 ```ts
-// zeroslop-ignore swallowed-error: a missing file means "absent" here
+// slopzero-ignore swallowed-error: a missing file means "absent" here
 try { statSync(path); return true } catch { return false }
 ```
 
-A directive covers the statement or declaration after it, names its rules and gives a reason of two or more words. In Markdown it is an HTML comment, `<!-- zeroslop-ignore <rule>: <reason> -->`, and covers the block after it. A directive without a reason is `invalid-suppression`, one that hides nothing is `unused-suppression`, and in diff mode each one a change adds is `suppression-added`.
+A directive covers the statement or declaration after it, names its rules and gives a reason of two or more words. In Markdown it is an HTML comment, `<!-- slopzero-ignore <rule>: <reason> -->`, and covers the block after it. A directive without a reason is `invalid-suppression`, one that hides nothing is `unused-suppression`, and in diff mode each one a change adds is `suppression-added`.
 
-`zeroslop --update-allow .zeroslop.allow` writes the key of every current finding to an allowlist, so a large codebase can adopt zeroslop and work through its backlog later.
+`slopzero --update-allow .slopzero.allow` writes the key of every current finding to an allowlist, so a large codebase can adopt slopzero and work through its backlog later.
 
 ## Configuration
 
-Nothing is required. A `.zeroslop.toml` at the repository root holds the exceptions:
+Nothing is required. A `.slopzero.toml` at the repository root holds the exceptions:
 
 ```toml
 fail_on = "p2"                   # p1 (default), p2, p3, p4 or none; --fail-on overrides it
@@ -137,7 +137,7 @@ paths = ["src/domain"]
 
 ## Architecture
 
-[docs/architecture.md](docs/architecture.md) describes how zeroslop models a repository and how to add a rule.
+[docs/architecture.md](docs/architecture.md) describes how slopzero models a repository and how to add a rule.
 
 ## License
 

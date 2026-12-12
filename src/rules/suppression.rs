@@ -1,4 +1,4 @@
-//! `// zeroslop-ignore <rule>[, <rule>]: <reason>` directives: what they hide, and when they are wrong.
+//! `// slopzero-ignore <rule>[, <rule>]: <reason>` directives: what they hide, and when they are wrong.
 
 use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, RuleId};
@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 pub static INVALID: Rule = Rule {
     id: "invalid-suppression",
-    summary: "A `zeroslop-ignore` directive names an unknown or unsuppressible rule, or gives no reason of two or more words",
-    help: "write `// zeroslop-ignore <rule>[, <rule>]: <reason>` with registered rule ids",
+    summary: "A `slopzero-ignore` directive names an unknown or unsuppressible rule, or gives no reason of two or more words",
+    help: "write `// slopzero-ignore <rule>[, <rule>]: <reason>` with registered rule ids",
     profile: None,
     priority: Priority::P2,
     category: Category::Integrity,
@@ -21,7 +21,7 @@ pub static INVALID: Rule = Rule {
 
 pub static UNUSED: Rule = Rule {
     id: "unused-suppression",
-    summary: "A `zeroslop-ignore` directive hides no finding",
+    summary: "A `slopzero-ignore` directive hides no finding",
     help: "delete the directive",
     profile: None,
     priority: Priority::P3,
@@ -85,7 +85,7 @@ fn validate(suppression: &Suppression) -> Result<Vec<RuleId>, String> {
         match RuleId::parse(id) {
             Some(rule) if rule.rule().suppressible => rules.push(rule),
             Some(_) => return Err(format!("`{id}` cannot be suppressed")),
-            None => return Err(format!("`{id}` is not a zeroslop rule")),
+            None => return Err(format!("`{id}` is not a slopzero rule")),
         }
     }
     if suppression.reason.is_none() {

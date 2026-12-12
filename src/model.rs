@@ -164,7 +164,7 @@ pub enum Resolution {
     Unresolved,
 }
 
-/// A `zeroslop-ignore` directive as written; the core decides whether it is valid.
+/// A `slopzero-ignore` directive as written; the core decides whether it is valid.
 #[derive(Clone, Debug)]
 pub struct Suppression {
     pub span: Span,
@@ -177,7 +177,7 @@ pub struct Suppression {
     pub text: String,
 }
 
-/// A Markdown file and its `<!-- zeroslop-ignore … -->` directives.
+/// A Markdown file and its `<!-- slopzero-ignore … -->` directives.
 pub struct Doc {
     pub path: RepoPath,
     pub suppressions: Vec<Suppression>,
@@ -561,7 +561,7 @@ pub struct Program {
     /// Per declaring file and export index; re-export hops included.
     pub referrers: BTreeMap<(FileId, usize), Vec<Referrer>>,
     pub liveness: Vec<Liveness>,
-    /// Per file: templates zeroslop cannot read may import its exports.
+    /// Per file: templates slopzero cannot read may import its exports.
     pub templated: Vec<bool>,
     /// Per file, sorted by target.
     pub runtime_edges: Vec<Vec<Edge>>,
@@ -596,7 +596,7 @@ impl Program {
         &self.files[self.calls.functions[id].0].path
     }
 
-    /// Each source and Markdown file's `zeroslop-ignore` directives.
+    /// Each source and Markdown file's `slopzero-ignore` directives.
     pub fn suppressions(&self) -> impl Iterator<Item = (&RepoPath, &[Suppression])> {
         let files = self.files.iter().map(|f| (&f.path, &f.suppressions[..]));
         files.chain(self.docs.iter().map(|d| (&d.path, &d.suppressions[..])))
