@@ -182,6 +182,42 @@ fn moving_and_renaming_slop_adds_nothing() {
     assert_eq!(report["inherited"], 1);
 }
 
+const APP: &str = "{ \"name\": \"app\", \"private\": true, \"main\": \"src/index.ts\" }\n";
+
+#[test]
+fn removing_the_last_importer_reports_the_export_with_its_base_importer() {
+    let index = "import { kept, dropped } from './lib'\n\nconsole.log(kept(), dropped())\n";
+    let lib = "export const kept = () => 1\nexport const dropped = () => 2\n";
+    let td = repo(&[("package.json", APP), ("src/index.ts", index), ("src/lib.ts", lib)]);
+    let dir = td.path();
+    write(dir, "src/index.ts", "import { kept } from './lib'\n\nconsole.log(kept())\n");
+    let (status, report) = json(dir, &["--diff", "main"]);
+    assert_eq!((status, rules(&report)), (1, vec!["unused-export".to_string()]), "{report}");
+    let finding = &report["findings"][0];
+    assert_eq!((finding["path"].as_str(), finding["span"]["line"].as_u64()), (Some("src/lib.ts"), Some(2)));
+    let witness = &finding["witness"][0];
+    assert_eq!(witness["path"], "src/index.ts");
+    assert_eq!(witness["note"], "imported `dropped` here at base");
+}
+
+#[test]
+fn an_import_that_closes_a_cycle_is_reported_with_that_import() {
+    let td = repo(&[
+        ("package.json", APP),
+        ("src/index.ts", "import { a } from './a'\n\na()\n"),
+        ("src/a.ts", "import { b } from './b'\n\nexport const a = () => b()\n"),
+        ("src/b.ts", "export const b = () => 1\n"),
+    ]);
+    let dir = td.path();
+    write(dir, "src/b.ts", "import { a } from './a'\n\nexport const b = () => a\n");
+    let (status, report) = json(dir, &["--diff", "main"]);
+    assert_eq!((status, rules(&report)), (1, vec!["module-cycle".to_string()]), "{report}");
+    let witness = report["findings"][0]["witness"].as_array().unwrap();
+    assert_eq!(witness[0]["path"], "src/b.ts");
+    assert!(witness[0]["note"].as_str().unwrap().starts_with("new import, closing this cycle"), "{witness:?}");
+    assert_eq!(witness.len(), 2);
+}
+
 #[test]
 fn a_second_copy_of_existing_slop_is_new() {
     let td = repo(&[("src/a.ts", SWALLOW)]);

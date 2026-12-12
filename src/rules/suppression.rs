@@ -12,6 +12,7 @@ pub static INVALID: Rule = Rule {
     default: Level::Error,
     suppressible: false,
     run: Run::Core,
+    rewitness: None,
 };
 
 pub static UNUSED: Rule = Rule {
@@ -21,6 +22,7 @@ pub static UNUSED: Rule = Rule {
     default: Level::Error,
     suppressible: false,
     run: Run::Core,
+    rewitness: None,
 };
 
 struct Directive<'f> {

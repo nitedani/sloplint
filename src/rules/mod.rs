@@ -1,8 +1,14 @@
 //! The one list of what sloplint checks. `--list-rules`, every rule-id validation, SARIF and severities read it.
 
 mod generated_marker_added;
+mod internal_mock;
+mod module_cycle;
 pub mod suppression;
+mod tangle;
+mod test_only_export;
 mod unresolved_import;
+mod unused_export;
+mod unused_file;
 
 use crate::finding::{Finding, Level};
 use crate::front;
@@ -17,6 +23,8 @@ pub struct Rule {
     /// False for findings about sloplint's own inputs: no directive can hide them.
     pub suppressible: bool,
     pub run: Run,
+    /// In diff mode, replaces the witness of a new or worsened finding with evidence from the base.
+    pub rewitness: Option<fn(head: &Program, base: &Program, &mut Finding)>,
 }
 
 pub enum Run {
@@ -33,12 +41,19 @@ pub enum Run {
 /// Sorted by id.
 pub static RULES: &[&Rule] = &[
     &generated_marker_added::RULE,
+    &internal_mock::RULE,
     &suppression::INVALID,
+    &module_cycle::RULE,
     &front::PARSE_ERROR,
     &front::local::side_effect_ternary::RULE,
     &front::local::swallowed_error::RULE,
+    &tangle::RULE,
+    &test_only_export::RULE,
     &front::local::then_truthiness::RULE,
     &unresolved_import::RULE,
+    &front::local::unused_binding::RULE,
+    &unused_export::RULE,
+    &unused_file::RULE,
     &suppression::UNUSED,
 ];
 

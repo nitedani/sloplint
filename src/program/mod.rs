@@ -1,12 +1,17 @@
 //! Builds one snapshot's program and runs every rule on it. Knows nothing of diffs.
 
+mod link;
+mod roots;
+
 use crate::config::Policy;
 use crate::finding::{Finding, Level};
 use crate::front::{self, FileAnalysis, FilePolicy, PARSE_ERROR, Resolver};
-use crate::model::{Program, Resolution};
+use crate::model::{FileFacts, FileId, JsxRuntime, Program, Resolution};
 use crate::rules::{RULES, Run, suppression};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Workspace};
+use globset::GlobBuilder;
+use link::GlobTargets;
 use rayon::prelude::*;
 
 pub struct Analysis {
@@ -23,7 +28,10 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
         .collect();
     let analyses: Vec<FileAnalysis> = inputs
         .par_iter()
-        .map(|(path, text)| front::analyze_file(path, text, &FilePolicy { kind: workspace.kind(path, text) }))
+        .map(|(path, text)| {
+            let jsx = workspace.package_of(path).map_or(JsxRuntime::Unknown, |p| p.jsx);
+            front::analyze_file(path, text, &FilePolicy { kind: workspace.kind(path, text), jsx })
+        })
         .collect();
     let mut files = Vec::with_capacity(analyses.len());
     let mut findings: Vec<Finding> = workspace
@@ -40,7 +48,18 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
         .par_iter()
         .map(|f| f.imports.iter().map(|i| resolver.resolve(&f.path, &i.specifier)).collect())
         .collect();
-    let program = Program { files, resolutions };
+    let globs = glob_targets(&files, &workspace);
+    let roots = roots::find(snapshot, &workspace, &resolver, &files, policy);
+    let verbatim = |f: FileId| workspace.package_of(&files[f].path).is_some_and(|p| p.verbatim);
+    let links = link::link(&files, &resolutions, &globs, &roots.files, verbatim, |f| roots.open[f]);
+    let program = Program {
+        files,
+        resolutions,
+        roots: roots.files,
+        referrers: links.referrers,
+        liveness: links.liveness,
+        runtime_edges: links.runtime_edges,
+    };
     for rule in RULES {
         if let Run::Program(run) = rule.run {
             run(&program, &mut findings);
@@ -51,4 +70,26 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
     let mut findings = suppression::apply(&program.files, findings, active);
     findings.retain(|f| active(f.rule));
     Analysis { program, findings }
+}
+
+/// The files each `import.meta.glob` pattern matches: relative to the importer, or to the
+/// importer's package when the pattern starts with `/`.
+fn glob_targets(files: &[FileFacts], workspace: &Workspace) -> GlobTargets {
+    files
+        .iter()
+        .map(|facts| {
+            let mut targets = Vec::new();
+            for glob in &facts.globs {
+                let dir = match glob.pattern.starts_with('/') {
+                    true => workspace.package_of(&facts.path).map_or("", |p| p.dir.as_str()),
+                    false => workspace::parent(facts.path.as_str()),
+                };
+                let Some(pattern) = workspace::join(dir, &glob.pattern) else { continue };
+                let Ok(matcher) = GlobBuilder::new(&pattern).literal_separator(true).build() else { continue };
+                let matcher = matcher.compile_matcher();
+                targets.extend((0..files.len()).filter(|f| matcher.is_match(files[*f].path.as_str())).map(|f| (f, glob.span)));
+            }
+            targets
+        })
+        .collect()
 }

@@ -3,10 +3,11 @@
 pub mod side_effect_ternary;
 pub mod swallowed_error;
 pub mod then_truthiness;
+pub mod unused_binding;
 
 use super::fingerprint;
 use crate::finding::{Finding, RuleId, Span};
-use crate::model::RepoPath;
+use crate::model::{JsxRuntime, RepoPath};
 use crate::rules::Rule;
 use oxc_ast::AstKind;
 use oxc_semantic::{AstNode, NodeId, Semantic};
@@ -18,11 +19,12 @@ pub struct Cx<'s, 'a> {
     pub semantic: &'s Semantic<'a>,
     path: &'s RepoPath,
     lines: &'s LineIndex<'s>,
+    pub jsx: JsxRuntime,
 }
 
 impl<'s, 'a> Cx<'s, 'a> {
-    pub fn new(semantic: &'s Semantic<'a>, path: &'s RepoPath, lines: &'s LineIndex<'s>) -> Self {
-        Cx { semantic, path, lines }
+    pub fn new(semantic: &'s Semantic<'a>, path: &'s RepoPath, lines: &'s LineIndex<'s>, jsx: JsxRuntime) -> Self {
+        Cx { semantic, path, lines, jsx }
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = &'s AstNode<'a>> {

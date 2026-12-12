@@ -63,6 +63,11 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
             r.status = Status::Inherited;
         }
     }
+    for r in reported.iter_mut().filter(|r| r.status != Status::Inherited) {
+        if let Some(rewitness) = r.finding.rule.rule().rewitness {
+            rewitness(&head.program, &base.program, &mut r.finding);
+        }
+    }
     for rule in RULES {
         if let Run::Delta(run) = rule.run {
             let mut findings = Vec::new();

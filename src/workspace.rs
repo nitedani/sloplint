@@ -1,6 +1,6 @@
 //! The repository's workspace packages and what kind of file each path is.
 
-use crate::model::{FileKind, RepoPath};
+use crate::model::{FileKind, JsxRuntime, RepoPath};
 use crate::snapshot::Snapshot;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
 const TEST_INFIXES: &[&str] = &[".test.", ".spec.", ".bench.", ".testRun."];
-const TEST_DIRS: &[&str] = &["__tests__", "e2e"];
+/// Directories of test code; any directory whose name starts with `e2e` too.
+const TEST_DIRS: &[&str] = &["__tests__", "__mocks__", "test", "tests"];
 const STORY_INFIXES: &[&str] = &[".stories.", ".story."];
 const GENERATED_SUFFIXES: &[&str] = &[".gen.ts", ".generated.ts", ".generated.tsx"];
 const GENERATED_MARKERS: &[&str] = &[
@@ -25,6 +26,9 @@ const OPENAPI_MANIFEST: &str = ".openapi-generator/FILES";
 const BANNER_BYTES: usize = 1024;
 const MAX_EXTENDS: usize = 16;
 
+/// Builds of one package side by side: `lib/esm` and `lib/cjs`.
+pub const BUILT_FLAVORS: &[&str] = &["esm", "cjs", "es", "types"];
+
 const DEPENDENCY_FIELDS: &[&str] = &["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
 
 #[derive(Clone)]
@@ -38,6 +42,9 @@ pub struct Package {
     /// The tsconfig `outDir` and `rootDir`, relative to the repository root.
     pub out_dir: Option<String>,
     pub root_dir: Option<String>,
+    pub jsx: JsxRuntime,
+    /// tsconfig `verbatimModuleSyntax`: every import without `type` is kept at runtime.
+    pub verbatim: bool,
 }
 
 pub struct Workspace {
@@ -80,13 +87,27 @@ impl Workspace {
                 (false, false) => snapshot.text(path).and_then(|t| parse_jsonc(t).ok()),
             };
             let Some(manifest) = manifest else { continue };
-            let (out_dir, root_dir) = tsconfig_dirs(snapshot, dir, &mut errors);
+            let tsconfig = tsconfig(snapshot, dir, &mut errors);
             let name = manifest["name"].as_str().map(String::from);
-            packages.push(Package { dir: dir.to_string(), name, member, manifest, out_dir, root_dir });
+            packages.push(Package {
+                dir: dir.to_string(),
+                name,
+                member,
+                manifest,
+                out_dir: tsconfig.out_dir,
+                root_dir: tsconfig.root_dir,
+                jsx: tsconfig.jsx,
+                verbatim: tsconfig.verbatim,
+            });
         }
         packages.sort_by(|a, b| a.dir.cmp(&b.dir));
         let (generated_globs, generated_files) = generated(snapshot);
         Workspace { packages, generated_globs, generated_files, errors }
+    }
+
+    /// The package whose directory is the nearest above `path`.
+    pub fn package_of(&self, path: &RepoPath) -> Option<&Package> {
+        self.packages.iter().filter(|p| path.is_under(&p.dir)).max_by_key(|p| p.dir.len())
     }
 
     pub fn kind(&self, path: &RepoPath, text: &str) -> FileKind {
@@ -94,13 +115,14 @@ impl Workspace {
         let generated = self.generated_files.contains(path)
             || self.generated_globs.is_match(path.as_str())
             || GENERATED_SUFFIXES.iter().any(|s| name.ends_with(s))
+            || self.packages.iter().filter_map(|p| p.out_dir.as_deref()).any(|out| path.is_under(build_root(out)))
             || has_generated_banner(text);
         if generated {
             FileKind::Generated
         } else if DECLARATION_SUFFIXES.iter().any(|s| name.ends_with(s)) {
             FileKind::Declaration
         } else if TEST_INFIXES.iter().any(|i| name.contains(i))
-            || path.as_str().split('/').any(|segment| TEST_DIRS.contains(&segment))
+            || path.as_str().split('/').rev().skip(1).any(|dir| TEST_DIRS.contains(&dir) || dir.starts_with("e2e"))
         {
             FileKind::Test
         } else if STORY_INFIXES.iter().any(|i| name.contains(i)) {
@@ -110,6 +132,14 @@ impl Workspace {
         } else {
             FileKind::Source
         }
+    }
+}
+
+/// The directory holding every build of a package: `lib` for an `outDir` of `lib/esm`.
+fn build_root(out_dir: &str) -> &str {
+    match out_dir.rsplit_once('/') {
+        Some((root, flavor)) if BUILT_FLAVORS.contains(&flavor) => root,
+        _ => out_dir,
     }
 }
 
@@ -168,9 +198,17 @@ fn member_globs(patterns: &[String]) -> (GlobSet, GlobSet) {
     (glob_set(&include), glob_set(&exclude))
 }
 
-/// `outDir` and `rootDir` from `dir/tsconfig.json`, following relative `extends`.
-fn tsconfig_dirs(snapshot: &Snapshot, dir: &str, errors: &mut Vec<(RepoPath, String)>) -> (Option<String>, Option<String>) {
-    let (mut out_dir, mut root_dir) = (None, None);
+/// The compiler options sloplint reads from one package's tsconfig.
+struct Tsconfig {
+    out_dir: Option<String>,
+    root_dir: Option<String>,
+    jsx: JsxRuntime,
+    verbatim: bool,
+}
+
+/// The options of `dir/tsconfig.json`, following relative `extends`; the nearest file wins.
+fn tsconfig(snapshot: &Snapshot, dir: &str, errors: &mut Vec<(RepoPath, String)>) -> Tsconfig {
+    let (mut out_dir, mut root_dir, mut jsx, mut verbatim) = (None, None, None, None);
     let mut next = join(dir, "tsconfig.json");
     for _ in 0..MAX_EXTENDS {
         let Some(path) = next.take().map(RepoPath::new) else { break };
@@ -184,15 +222,23 @@ fn tsconfig_dirs(snapshot: &Snapshot, dir: &str, errors: &mut Vec<(RepoPath, Str
         };
         let here = parent(path.as_str());
         let option = |key: &str| config["compilerOptions"][key].as_str().and_then(|p| join(here, p));
+        let options = &config["compilerOptions"];
         out_dir = out_dir.or_else(|| option("outDir"));
         root_dir = root_dir.or_else(|| option("rootDir"));
+        jsx = jsx.or_else(|| options["jsx"].as_str().map(str::to_ascii_lowercase));
+        verbatim = verbatim.or_else(|| options["verbatimModuleSyntax"].as_bool());
         let extends = config["extends"].as_str().or_else(|| config["extends"].as_array().and_then(|a| a.first()?.as_str()));
         next = extends.filter(|e| e.starts_with('.')).and_then(|e| {
             let file = if e.ends_with(".json") { e.to_string() } else { format!("{e}.json") };
             join(here, &file)
         });
     }
-    (out_dir, root_dir)
+    let jsx = match jsx.as_deref() {
+        Some("react") => JsxRuntime::Classic,
+        Some("react-jsx" | "react-jsxdev") => JsxRuntime::Automatic,
+        _ => JsxRuntime::Unknown,
+    };
+    Tsconfig { out_dir, root_dir, jsx, verbatim: verbatim.unwrap_or(false) }
 }
 
 /// Files `.gitattributes` marks `linguist-generated`, and files a generator manifest lists.
@@ -329,6 +375,8 @@ mod tests {
         let ws = workspace(&[
             (".gitattributes", "*.pb.ts linguist-generated\nclient/ linguist-generated=true\nother.ts linguist-generated=false\n"),
             ("api/.openapi-generator/FILES", ".gitignore\napis/PetApi.ts\nindex.ts\n"),
+            ("packages/log/package.json", "{}"),
+            ("packages/log/tsconfig.json", r#"{ "compilerOptions": { "outDir": "lib/esm" } }"#),
         ]);
         let openapi = "/* tslint:disable */\n/**\n * This class is auto generated by OpenAPI Generator.\n * Do not edit the class manually.\n */\nexport class A {}\n";
         for (path, text) in [
@@ -338,6 +386,8 @@ mod tests {
             ("src/deep/msg.pb.ts", "x()"),
             ("client/index.ts", "x()"),
             ("api/apis/PetApi.ts", "x()"),
+            ("packages/log/lib/esm/index.js", "x()"),
+            ("packages/log/lib/cjs/index.js", "x()"),
         ] {
             assert_eq!(kind_of(&ws, path, text), FileKind::Generated, "{path}");
         }
@@ -346,6 +396,7 @@ mod tests {
             ("src/b.ts", "// a normal header\nexport const x = 1\n"),
             ("other.ts", "x()"),
             ("api/apis/Extra.ts", "x()"),
+            ("packages/log/src/index.ts", "x()"),
         ] {
             assert_eq!(kind_of(&ws, path, text), FileKind::Source, "{path}");
         }

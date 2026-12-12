@@ -10,6 +10,7 @@ pub static RULE: Rule = Rule {
     default: Level::Error,
     suppressible: false,
     run: Run::Delta(run),
+    rewitness: None,
 };
 
 fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {

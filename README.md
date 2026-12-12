@@ -46,6 +46,13 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `swallowed-error` | error | An empty `catch`, a `catch` path that ends without using the error (`void e` and `_ = e` do not count), `.catch(() => {})`, `.catch(noop)`, `.then(ok, () => null)` |
 | `side-effect-ternary` | error | `ok ? resolve() : reject()` as a statement |
 | `then-truthiness` | error | `if (x.then)`, `x && x.then`, `!!x?.then` on a value typed `any`, `unknown` or generic, instead of `typeof x.then === 'function'` |
+| `unused-export` | error | An export no other module imports, types and re-exports included, in a module that is not an entry point |
+| `unused-file` | error | A file no entry point, framework convention, script or test reaches |
+| `unused-binding` | error | A local, import or type nothing reads; `_`-prefixed names, parameters and exported names do not count |
+| `module-cycle` | error | Modules that import each other at runtime; `import type`, type-only uses and `import()` do not count |
+| `internal-mock` | error | `vi.mock` or `jest.mock` of a module of this repository |
+| `test-only-export` | warn | An export of production code that only tests import |
+| `tangle` | warn | A directory and its subdirectory that import each other at runtime, barrel re-exports aside |
 | `unresolved-import` | warn | A relative, absolute or alias import that reaches no file |
 | `parse-error` | error | A file or workspace manifest the parser rejects; it cannot be turned off |
 | `invalid-suppression` | error | A `sloplint-ignore` with an unknown rule or no reason |
@@ -54,7 +61,9 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 
 Imports resolve the way TypeScript does (tsconfig `paths` and `extends`, package `imports`, `.js` naming a `.ts` file) and workspace packages (`pnpm-workspace.yaml`, `workspaces`) resolve to their source through `exports`, `main` or `types`, all without `node_modules`.
 
-Generated files are parsed but not linted: `@generated`, `auto-generated`, `do not edit` and similar in the leading comment, `*.gen.ts` and `*.generated.ts(x)`, files `.gitattributes` marks `linguist-generated`, and files an `.openapi-generator/FILES` manifest lists.
+`unused-export` and `unused-file` start from the entry points: a manifest's `exports`, `main`, `module`, `types` and `bin`; files `package.json` scripts run; `index.html` module scripts; file paths written in tool configs such as `vite.config.ts`; Vike `+` files, Next `app/` and `pages/` files, Rakkas routes, Nest's `src/main` and decorated classes, Telefunc `.telefunc.` files and test setup files; anything under `scripts/` or `bin/`; and the globs under `[roots] entries`. An entry point's exports are its interface and are never reported. Where something sloplint cannot read may import a file (a computed `import()` or `require()`, a `.vue`, `.svelte`, `.astro` or `.mdx` file, a framework sloplint does not model, a package with no entry point), `unused-file` stays silent.
+
+Generated files are parsed but not linted: `@generated`, `auto-generated`, `do not edit` and similar in the leading comment, `*.gen.ts` and `*.generated.ts(x)`, files `.gitattributes` marks `linguist-generated`, files an `.openapi-generator/FILES` manifest lists, and the build output under a tsconfig `outDir`.
 
 ## Suppressions
 
@@ -73,6 +82,9 @@ exclude = ["scripts/**"]     # added to node_modules, dist, build and the other 
 
 [rules]
 "side-effect-ternary" = "warn"   # off | warn | error
+
+[roots]
+entries = ["src/plugins/*.ts"]   # files something outside the repository loads
 ```
 
 Unknown keys and rule ids are errors. In diff mode `.sloplint.toml` and `.sloplint.allow` are read from the base, so a PR cannot lower its own bar; its edits apply once it merges.

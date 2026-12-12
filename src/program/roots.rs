@@ -1,0 +1,223 @@
+//! The files something outside the program loads: a package's consumers, a framework, a tool,
+//! a script, an HTML page. Their exports are the program's interface.
+
+use crate::config::Policy;
+use crate::front::{Entry, Resolver};
+use crate::model::{FileFacts, FileId, FileKind, RepoPath};
+use crate::snapshot::Snapshot;
+use crate::workspace::{self, Package, Workspace};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use std::collections::BTreeSet;
+
+/// A framework's file conventions, active in packages that depend on it.
+struct Convention {
+    dependencies: &'static [&'static str],
+    /// Relative to the package directory.
+    files: &'static [&'static str],
+}
+
+const CONVENTIONS: &[Convention] = &[
+    Convention { dependencies: &["vike", "vike-react", "vike-vue", "vike-solid"], files: &["**/+*"] },
+    Convention { dependencies: &["telefunc"], files: &["**/*.telefunc.*"] },
+    Convention {
+        dependencies: &["next"],
+        files: &[
+            "app/**/{page,layout,template,head,loading,error,global-error,not-found,forbidden,unauthorized,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*",
+            "src/app/**/{page,layout,template,head,loading,error,global-error,not-found,forbidden,unauthorized,default,route,opengraph-image,twitter-image,icon,apple-icon,sitemap,robots,manifest}.*",
+            "pages/**",
+            "src/pages/**",
+            "{middleware,proxy,instrumentation,instrumentation-client}.*",
+            "src/{middleware,proxy,instrumentation,instrumentation-client}.*",
+        ],
+    },
+    Convention {
+        dependencies: &["rakkasjs"],
+        files: &["src/routes/**", "src/entry-*", "src/common-hooks.*", "src/client.*", "src/server.*"],
+    },
+    Convention { dependencies: &["@nestjs/core"], files: &["src/main.*"] },
+    Convention {
+        dependencies: &["vitest", "jest", "@playwright/test"],
+        files: &["**/*{setup,Setup,teardown,Teardown}*"],
+    },
+];
+
+/// Frameworks whose file conventions sloplint does not model: a package that uses one has
+/// entries nothing here can see.
+const UNMODELED_FRAMEWORKS: &[&str] = &[
+    "@remix-run/dev",
+    "@react-router/dev",
+    "astro",
+    "@sveltejs/kit",
+    "nuxt",
+    "@solidjs/start",
+    "@tanstack/react-start",
+    "@tanstack/start",
+    "waku",
+    "gatsby",
+    "expo",
+    "react-native",
+    "electron",
+    "@docusaurus/core",
+    "vitepress",
+    "@redwoodjs/core",
+    "wrangler",
+    "@builder.io/qwik-city",
+    "@analogjs/platform",
+];
+
+/// Decorators that make a Nest class something the framework instantiates by reflection.
+const NEST_DECORATORS: &[&str] = &["Module", "Controller", "Injectable", "Resolver", "Catch", "WebSocketGateway"];
+
+/// Directories of scripts run by hand or by CI, each its own entry.
+const SCRIPT_DIRS: &[&str] = &["scripts", "bin"];
+
+/// Entry files a package that names none is likely run from.
+const FALLBACK_ENTRIES: &str = "{,src/}{index,main,server,app,cli}.{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
+
+/// Files that sloplint cannot read but that import TypeScript modules.
+const OPAQUE_EXTENSIONS: &[&str] = &[".vue", ".svelte", ".astro", ".mdx"];
+
+pub struct Roots {
+    pub files: BTreeSet<FileId>,
+    /// Per file: something sloplint cannot read may import it, so being unreachable proves nothing.
+    pub open: Vec<bool>,
+}
+
+struct Builder<'a> {
+    files: &'a [FileFacts],
+    roots: BTreeSet<FileId>,
+}
+
+impl Builder<'_> {
+    fn add_path(&mut self, path: &RepoPath) {
+        if let Ok(file) = self.files.binary_search_by(|f| f.path.cmp(path)) {
+            self.roots.insert(file);
+        }
+    }
+
+    fn add_where(&mut self, root: impl Fn(&FileFacts) -> bool) {
+        self.roots.extend((0..self.files.len()).filter(|f| root(&self.files[*f])));
+    }
+}
+
+pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, files: &[FileFacts], policy: &Policy) -> Roots {
+    let mut roots = Builder { files, roots: BTreeSet::new() };
+    roots.add_where(|facts| {
+        matches!(facts.kind, FileKind::Config | FileKind::Declaration | FileKind::Generated)
+            || facts.path.as_str().split('/').rev().skip(1).any(|dir| dir.starts_with('.') || SCRIPT_DIRS.contains(&dir))
+            || policy.entries.is_match(facts.path.as_str())
+    });
+    // Packages, by directory, whose files something unreadable may import; `None` holds the files under no package.
+    let mut open: BTreeSet<Option<&str>> = BTreeSet::from([None]);
+    let root_package = workspace.packages.iter().find(|p| p.dir.is_empty());
+    for package in &workspace.packages {
+        for entry in resolver.entries(package) {
+            match entry {
+                Entry::File(path) => roots.add_path(&path),
+                Entry::Prefix(prefix) => roots.add_where(|f| f.path.as_str().starts_with(&prefix)),
+            }
+        }
+        for script in package.manifest["scripts"].as_object().into_iter().flat_map(|s| s.values()) {
+            for token in script.as_str().unwrap_or_default().split(|c: char| c.is_whitespace() || "&|;'\"`=".contains(c)) {
+                if workspace::is_source(&RepoPath::new(token))
+                    && let Some(path) = resolver.source_of(package, token)
+                {
+                    roots.add_path(&path);
+                }
+            }
+        }
+        let depends = |name: &str| package.dependency(name).or_else(|| root_package?.dependency(name)).is_some();
+        for convention in CONVENTIONS.iter().filter(|c| c.dependencies.iter().any(|d| depends(d))) {
+            let globs = package_globs(package, convention.files);
+            roots.add_where(|f| globs.is_match(f.path.as_str()));
+        }
+        if UNMODELED_FRAMEWORKS.iter().any(|f| depends(f)) {
+            open.insert(Some(package.dir.as_str()));
+        }
+        if depends("@nestjs/core") {
+            let nest = |f: &FileFacts| f.exports.iter().any(|e| e.decorators.iter().any(|d| NEST_DECORATORS.contains(&d.as_str())));
+            roots.add_where(|f| f.path.is_under(&package.dir) && nest(f));
+        }
+    }
+    for facts in files.iter().filter(|f| !f.config_paths.is_empty()) {
+        let Some(package) = workspace.package_of(&facts.path) else { continue };
+        let config_dir = workspace::parent(facts.path.as_str());
+        for literal in &facts.config_paths {
+            for base in [config_dir, package.dir.as_str()] {
+                let found = workspace::join(base, literal).and_then(|path| {
+                    let in_package = if package.dir.is_empty() { path.as_str() } else { path.strip_prefix(&format!("{}/", package.dir))? };
+                    resolver.source_of(package, in_package)
+                });
+                if let Some(path) = found {
+                    roots.add_path(&path);
+                }
+            }
+        }
+    }
+    for (path, text) in snapshot.texts().filter(|(p, _)| p.file_name() == "index.html") {
+        for src in module_scripts(text) {
+            if let Some(script) = workspace::join(workspace::parent(path.as_str()), src.trim_start_matches('/')) {
+                roots.add_path(&RepoPath::new(script));
+            }
+        }
+    }
+    for facts in files {
+        for dir in &facts.open_imports {
+            let importer_dir = workspace::parent(facts.path.as_str());
+            match dir.as_deref().filter(|d| d.starts_with('.')).and_then(|d| workspace::join(importer_dir, d)) {
+                Some(under) => roots.add_where(|f| f.path.is_under(&under)),
+                None => {
+                    open.insert(workspace.package_of(&facts.path).map(|p| p.dir.as_str()));
+                }
+            }
+        }
+    }
+    for path in snapshot.paths().iter().filter(|p| OPAQUE_EXTENSIONS.iter().any(|e| p.as_str().ends_with(e))) {
+        open.insert(workspace.package_of(path).map(|p| p.dir.as_str()));
+    }
+    // A package with no known entry runs in ways nothing declares.
+    for package in &workspace.packages {
+        let owned = |f: &FileFacts| workspace.package_of(&f.path).is_some_and(|p| p.dir == package.dir);
+        let has_entry = |roots: &Builder| roots.roots.iter().any(|f| owned(&files[*f]) && files[*f].kind == FileKind::Source);
+        if !has_entry(&roots) {
+            let globs = package_globs(package, &[FALLBACK_ENTRIES]);
+            roots.add_where(|f| owned(f) && globs.is_match(f.path.as_str()));
+        }
+        if !has_entry(&roots) {
+            open.insert(Some(package.dir.as_str()));
+        }
+    }
+    let open = files.iter().map(|f| open.contains(&workspace.package_of(&f.path).map(|p| p.dir.as_str()))).collect();
+    Roots { files: roots.roots, open }
+}
+
+
+fn package_globs(package: &Package, patterns: &[&str]) -> GlobSet {
+    let mut set = GlobSetBuilder::new();
+    for pattern in patterns {
+        let full = if package.dir.is_empty() { pattern.to_string() } else { format!("{}/{pattern}", package.dir) };
+        set.add(GlobBuilder::new(&full).literal_separator(true).build().expect("convention globs are valid"));
+    }
+    set.build().expect("a set of valid globs builds")
+}
+
+/// The `src` of every `<script type="module">` in an HTML page.
+fn module_scripts(html: &str) -> Vec<&str> {
+    let mut sources = Vec::new();
+    for tag in html.split("<script").skip(1) {
+        let tag = tag.split_once('>').map_or(tag, |(attributes, _)| attributes);
+        if !tag.contains("module") {
+            continue;
+        }
+        let Some(rest) = tag.split_once("src=").map(|(_, r)| r) else { continue };
+        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'');
+        let value = match quote {
+            Some(q) => rest[1..].split(q).next(),
+            None => rest.split_whitespace().next(),
+        };
+        if let Some(value) = value.map(|v| v.split(['?', '#']).next().unwrap_or(v)).filter(|v| !v.contains("://")) {
+            sources.push(value);
+        }
+    }
+    sources
+}

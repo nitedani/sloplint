@@ -40,6 +40,16 @@ struct ConfigFile {
     exclude: Vec<String>,
     #[serde(default)]
     rules: BTreeMap<String, Level>,
+    #[serde(default)]
+    roots: RootsConfig,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RootsConfig {
+    /// Globs of files something outside the repository loads, all of whose exports count as used.
+    #[serde(default)]
+    entries: Vec<String>,
 }
 
 /// The rule filters given on the command line.
@@ -56,6 +66,7 @@ pub struct Policy {
     ignore: BTreeSet<RuleId>,
     /// `strict = true`: fail on warnings, like `--strict`.
     pub strict: bool,
+    pub entries: GlobSet,
     pub allow: BTreeSet<String>,
     /// A hash of everything above, so a report says which policy produced it.
     pub digest: u64,
@@ -78,6 +89,11 @@ impl Policy {
             exclude.add(Glob::new(pattern).map_err(|e| format!("{CONFIG_FILE}: bad exclude `{pattern}`: {e}"))?);
         }
         let exclude = exclude.build().map_err(|e| format!("{CONFIG_FILE}: {e}"))?;
+        let mut entries = GlobSetBuilder::new();
+        for pattern in &config.roots.entries {
+            entries.add(Glob::new(pattern).map_err(|e| format!("{CONFIG_FILE}: bad root entry `{pattern}`: {e}"))?);
+        }
+        let entries = entries.build().map_err(|e| format!("{CONFIG_FILE}: {e}"))?;
         let only = rule_set(filters.only, "--only")?;
         let ignore = rule_set(filters.ignore, "--ignore")?;
         if ignore.iter().any(|r| is_parse_error(*r)) {
@@ -98,7 +114,16 @@ impl Policy {
             digest.update(part.as_bytes());
             digest.update(&[0]);
         }
-        Ok(Policy { exclude, levels, only, ignore, strict: config.strict, allow, digest: digest.digest() })
+        Ok(Policy {
+            exclude,
+            levels,
+            only,
+            ignore,
+            strict: config.strict,
+            entries,
+            allow,
+            digest: digest.digest(),
+        })
     }
 
     pub fn level(&self, rule: RuleId) -> Level {

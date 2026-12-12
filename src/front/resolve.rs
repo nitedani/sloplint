@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const BUILT_DIRS: &[&str] = &["dist", "build", "lib", "out"];
-const BUILT_FLAVORS: &[&str] = &["esm", "cjs", "es", "types"];
 const BUILT_EXTENSIONS: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".jsx"];
 const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"];
 const CONDITIONS: &[&str] = &["types", "import", "default", "require"];
@@ -85,6 +84,13 @@ impl FileSystem for SnapshotFs {
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         self.0.metadata(path).map(|_| path.to_path_buf())
     }
+}
+
+/// A file a package manifest makes public, or a pattern of them.
+pub enum Entry {
+    File(RepoPath),
+    /// An `exports` subpath pattern (`./icons/*`): every file whose path starts with this.
+    Prefix(String),
 }
 
 pub struct Resolver {
@@ -167,6 +173,30 @@ impl Resolver {
         self.files.files.contains_key(&format!("/{path}"))
     }
 
+    /// Every file a manifest names as an entry: `exports`, `main`, `module`, `types`, `browser`, `bin`.
+    pub fn entries(&self, package: &Package) -> Vec<Entry> {
+        let manifest = &package.manifest;
+        let mut targets = Vec::new();
+        for field in ["exports", "main", "module", "types", "typings", "browser", "bin"] {
+            strings(&manifest[field], &mut targets);
+        }
+        let mut entries = Vec::new();
+        for target in targets {
+            match target.split_once('*') {
+                Some((prefix, _)) => {
+                    let Some(path) = workspace::join(&package.dir, prefix) else { continue };
+                    let stems = match prefix.ends_with('/') {
+                        true => self.source_stems(package, &format!("{path}/")).into_iter().map(|s| format!("{}/", s.trim_end_matches('/'))).collect(),
+                        false => self.source_stems(package, &path),
+                    };
+                    entries.extend(stems.into_iter().map(Entry::Prefix));
+                }
+                None => entries.extend(self.source_of(package, &target).map(Entry::File)),
+            }
+        }
+        entries
+    }
+
     /// The source file behind a workspace package's entry for `subpath` (`.` or `./button`).
     fn entry(&self, package: &Package, subpath: &str) -> Option<RepoPath> {
         let exports = &package.manifest["exports"];
@@ -178,19 +208,38 @@ impl Resolver {
         } else {
             vec![subpath.to_string()]
         };
-        targets.iter().find_map(|t| self.built_to_source(package, t))
+        targets.iter().find_map(|t| self.source_of(package, t))
     }
 
-    /// The target itself when it is a source file; otherwise the build directory swapped for the
-    /// source directory and the built extension for a source one.
-    fn built_to_source(&self, package: &Package, target: &str) -> Option<RepoPath> {
+    /// The source a target is built from: the build directory swapped for the source directory
+    /// and the built extension for a source one. Failing that, the target itself when it is a
+    /// source file, then the target with a source extension.
+    pub fn source_of(&self, package: &Package, target: &str) -> Option<RepoPath> {
         let path = workspace::join(&package.dir, target)?;
-        if self.exists(&path) && workspace::is_source(&RepoPath::new(path.as_str())) {
-            return Some(RepoPath::new(path));
-        }
-        let stem = BUILT_EXTENSIONS.iter().find_map(|e| path.strip_suffix(e)).unwrap_or(&path);
+        let mut stems = self.source_stems(package, &path);
+        let own_stem = stems.remove(0);
+        let with_extensions = |stem: &str| {
+            let files = SOURCE_EXTENSIONS.iter().map(move |e| format!("{stem}{e}"));
+            files.chain(SOURCE_EXTENSIONS.iter().map(move |e| format!("{stem}/index{e}"))).collect::<Vec<_>>()
+        };
+        let swapped = stems.iter().flat_map(|stem| with_extensions(stem));
+        let itself = std::iter::once(path.clone()).filter(|p| workspace::is_source(&RepoPath::new(p.as_str())));
+        let candidates = swapped.chain(itself).chain(with_extensions(&own_stem));
+        candidates.into_iter().find(|c| self.exists(c)).map(RepoPath::new)
+    }
+
+    /// `path` without a built extension, and the same with the build directory swapped for the source one.
+    fn source_stems(&self, package: &Package, path: &str) -> Vec<String> {
+        let stem = BUILT_EXTENSIONS.iter().find_map(|e| path.strip_suffix(e)).unwrap_or(path);
         let mut stems = vec![stem.to_string()];
-        let in_package = if package.dir.is_empty() { stem } else { stem.strip_prefix(&format!("{}/", package.dir))? };
+        let in_package = if package.dir.is_empty() {
+            stem
+        } else {
+            match stem.strip_prefix(&format!("{}/", package.dir)) {
+                Some(rest) => rest,
+                None => return stems,
+            }
+        };
         let source_dir = package.root_dir.clone().unwrap_or_else(|| {
             let src = workspace::join(&package.dir, "src").unwrap_or_default();
             if self.files.dirs.contains(&format!("/{src}")) { src } else { package.dir.clone() }
@@ -202,20 +251,17 @@ impl Resolver {
         let built = out_dir.or_else(|| {
             let (first, rest) = in_package.split_once('/')?;
             BUILT_DIRS.contains(&first).then(|| match rest.split_once('/') {
-                Some((flavor, inner)) if BUILT_FLAVORS.contains(&flavor) => inner,
+                Some((flavor, inner)) if workspace::BUILT_FLAVORS.contains(&flavor) => inner,
                 _ => rest,
             })
         });
         if let Some(inner) = built {
             stems.extend(workspace::join(&source_dir, inner));
+            if source_dir != package.dir {
+                stems.extend(workspace::join(&package.dir, inner));
+            }
         }
-        let candidates = stems.iter().flat_map(|stem| {
-            SOURCE_EXTENSIONS
-                .iter()
-                .map(move |e| format!("{stem}{e}"))
-                .chain(SOURCE_EXTENSIONS.iter().map(move |e| format!("{stem}/index{e}")))
-        });
-        candidates.into_iter().find(|c| self.exists(c)).map(RepoPath::new)
+        stems
     }
 }
 
@@ -260,6 +306,16 @@ fn export_targets(exports: &Value, subpath: &str) -> Vec<String> {
     best.map_or_else(Vec::new, |(_, star, value)| {
         condition_targets(value).into_iter().map(|t| t.replace('*', star)).collect()
     })
+}
+
+/// Every string in a manifest field, in document order.
+fn strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+        Value::Object(map) => map.values().for_each(|v| strings(v, out)),
+        _ => {}
+    }
 }
 
 fn condition_targets(value: &Value) -> Vec<String> {

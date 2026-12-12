@@ -9,6 +9,7 @@ pub static RULE: Rule = Rule {
     default: Level::Warn,
     suppressible: true,
     run: Run::Program(run),
+    rewitness: None,
 };
 
 fn run(program: &Program, out: &mut Vec<Finding>) {

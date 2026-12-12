@@ -10,6 +10,7 @@ pub static RULE: Rule = Rule {
     default: Level::Error,
     suppressible: true,
     run: Run::Local(check),
+    rewitness: None,
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {

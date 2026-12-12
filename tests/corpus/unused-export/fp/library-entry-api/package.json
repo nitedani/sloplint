@@ -1,0 +1,8 @@
+{
+  "name": "app",
+  "private": false,
+  "main": "dist/index.js",
+  "exports": {
+    ".": "./dist/index.js"
+  }
+}

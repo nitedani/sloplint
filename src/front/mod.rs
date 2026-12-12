@@ -7,7 +7,7 @@ mod resolve;
 mod suppress;
 
 use crate::finding::{Finding, Level, MODULE_ANCHOR};
-use crate::model::{FileFacts, FileKind, RepoPath};
+use crate::model::{FileFacts, FileKind, JsxRuntime, RepoPath};
 use crate::rules::{RULES, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -15,7 +15,7 @@ use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
 pub use local::LocalCheck;
-pub use resolve::Resolver;
+pub use resolve::{Entry, Resolver};
 
 pub static PARSE_ERROR: Rule = Rule {
     id: "parse-error",
@@ -24,16 +24,23 @@ pub static PARSE_ERROR: Rule = Rule {
     default: Level::Error,
     suppressible: false,
     run: Run::Core,
+    rewitness: None,
 };
 
 /// What the edge needs to know about a file beyond its text.
 pub struct FilePolicy {
     pub kind: FileKind,
+    pub jsx: JsxRuntime,
 }
 
 pub struct FileAnalysis {
     pub facts: FileFacts,
     pub findings: Vec<Finding>,
+}
+
+/// A tool's config, or a Vike `+config` file: the files whose path strings may name entries.
+fn is_tool_config(path: &RepoPath, kind: FileKind) -> bool {
+    kind == FileKind::Config || path.file_name().starts_with("+config.")
 }
 
 pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAnalysis {
@@ -51,21 +58,32 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             kind: policy.kind,
             parsed: false,
             imports: Vec::new(),
+            exports: Vec::new(),
+            stars: Vec::new(),
+            globs: Vec::new(),
+            open_imports: Vec::new(),
+            config_paths: Vec::new(),
             suppressions: Vec::new(),
         };
         return FileAnalysis { facts, findings: vec![finding] };
     }
     let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
-    let cx = local::Cx::new(&semantic, path, &lines);
+    let cx = local::Cx::new(&semantic, path, &lines, policy.jsx);
     let kind = match policy.kind {
         FileKind::Source if extract::has_module_level_tests(&cx) => FileKind::Test,
         kind => kind,
     };
+    let module = extract::module(&cx);
     let facts = FileFacts {
         path: path.clone(),
         kind,
         parsed: true,
-        imports: extract::imports(&cx),
+        imports: module.imports,
+        exports: module.exports,
+        stars: module.stars,
+        globs: module.globs,
+        open_imports: module.open_imports,
+        config_paths: if is_tool_config(path, kind) { extract::path_literals(&cx) } else { Vec::new() },
         suppressions: suppress::directives(&cx),
     };
     let mut findings = Vec::new();
