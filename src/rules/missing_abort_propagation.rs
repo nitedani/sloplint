@@ -1,6 +1,6 @@
 use super::{Category, Lane, Priority, Rule, Run};
-use crate::finding::{Finding, Witness};
-use crate::model::Program;
+use crate::finding::{Finding, Span, Witness};
+use crate::model::{DecisionKind, Program};
 
 pub static RULE: Rule = Rule {
     id: "missing-abort-propagation",
@@ -27,7 +27,22 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         }
         let Some(trace) = facts.async_traces.iter().find(|t| t.function == index && t.has_signal_param) else { continue };
         let function = &facts.functions[index];
+        let text = program.snapshot.text(&facts.path).map_or("", |t| &t[..]);
+        let aborted: Vec<Span> = facts
+            .decisions
+            .iter()
+            .filter(|d| {
+                d.kind == DecisionKind::Guard
+                    && d.anchor == function.anchor
+                    && tests_aborted(&text[d.span.start as usize..d.span.end as usize])
+            })
+            .map(|d| d.span)
+            .collect();
         for event in trace.events.iter().filter(|e| e.kind == (AsyncEventKind::SignalCall { passes_signal: false })) {
+            // Under `if (signal.aborted) return …` the signal has already fired: there is nothing left to forward.
+            if aborted.iter().any(|guard| guard.contains(event.span)) {
+                continue;
+            }
             let Some(call_index) = event.call else { continue };
             let call = &function.calls[call_index];
             let fetch = call.name == "fetch"
@@ -57,4 +72,23 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             out.push(finding);
         }
     }
+}
+
+/// `if (signal.aborted) …` or `if (options.signal?.aborted) …`: an `if` whose whole condition is an abort check.
+fn tests_aborted(statement: &str) -> bool {
+    let Some(open) = statement.strip_prefix("if").map(str::trim_start).and_then(|rest| rest.strip_prefix('(')) else { return false };
+    let mut depth = 1;
+    let Some(end) = open.char_indices().find_map(|(i, c)| {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        (depth == 0).then_some(i)
+    }) else {
+        return false;
+    };
+    let condition = open[..end].trim();
+    let reads = |c: char| c.is_alphanumeric() || "_$.?".contains(c);
+    condition.ends_with(".aborted") && condition.chars().all(reads)
 }

@@ -12,11 +12,11 @@ use super::{fingerprint, narrowing};
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR, RuleId, Witness};
 use crate::markdown;
-use crate::model::{ExportSource, FileId, FileKind, Program, RepoPath, Resolution};
+use crate::model::{ExportSource, FileId, FileKind, Owner, Program, RepoPath, Resolution};
 use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
-use oxc_ast::ast::{ArrowFunctionBody, BinaryOperator, Expression, Statement};
+use oxc_ast::ast::{Argument, ArrowFunctionBody, BinaryOperator, CallExpression, Expression, Statement};
 use oxc_parser::Parser;
 use oxc_semantic::{AstNode, NodeId, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
@@ -855,6 +855,17 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
             if std::ptr::eq(rule, &MIXED_PLUS_OPERANDS) && node.is_some_and(|n| never_runs(&semantic, n)) {
                 continue;
             }
+            if std::ptr::eq(rule, &FLOATING_PROMISE)
+                && outermost_call(&semantic, range).is_some_and(|c| returns_argument(c) || handled_by_callee(program, &path, &lines, c))
+            {
+                continue;
+            }
+            if std::ptr::eq(rule, &MISUSED_PROMISE) && node.is_some_and(|n| rejection_handled(&semantic, n)) {
+                continue;
+            }
+            if std::ptr::eq(rule, &REJECT_NON_ERROR) && outermost_call(&semantic, range).is_some_and(|c| rejects_caught(&semantic, c)) {
+                continue;
+            }
             let message = if std::ptr::eq(rule, &FLOATING_PROMISE) {
                 floating_message(&semantic, range, &frame.message.id)
             } else {
@@ -907,6 +918,96 @@ fn floating_message(semantic: &Semantic, range: Range, id: &str) -> String {
     format!(
         "{promise} is neither awaited nor caught, so if it rejects, {unhandled}; `await` it, add `.catch(..)`, or mark a deliberate fire-and-forget with `void`"
     )
+}
+
+/// Methods of `Object` that hand back the object they were given, so they make no promise of their own.
+const RETURNS_ARGUMENT: &[&str] = &["defineProperty", "defineProperties", "assign", "freeze", "seal", "preventExtensions"];
+
+/// The outermost call inside `range`.
+fn outermost_call<'a>(semantic: &Semantic<'a>, range: Range) -> Option<&'a CallExpression<'a>> {
+    semantic.nodes().iter().find_map(|n| match n.kind() {
+        AstKind::CallExpression(c) if range.pos <= c.span.start && c.span.end <= range.end => Some(c),
+        _ => None,
+    })
+}
+
+/// `Object.defineProperty(query, …)`: the value is the thenable it was given, not a new promise.
+fn returns_argument(call: &CallExpression) -> bool {
+    matches!(call.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
+        if m.object.is_specific_id("Object") && RETURNS_ARGUMENT.contains(&m.property.name.as_str()))
+}
+
+/// A call to a function of this program that attaches a rejection handler to a promise it is passed:
+/// `markHandled(promise)`.
+fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call: &CallExpression) -> bool {
+    let span = lines.span(call.span.start, call.span.end);
+    let Some(caller) = program.function_at(path, span) else { return false };
+    let calls = &program.function(caller).calls;
+    let Some(index) = calls.iter().position(|c| c.span.start == span.start && c.span.end == span.end) else { return false };
+    let Some(callee) = program.calls.targets[caller][index] else { return false };
+    program.calls.inner[callee]
+        .iter()
+        .flat_map(|f| &program.function(*f).calls)
+        .any(|c| c.receiver == Owner::Param && (c.name == "catch" && !c.args.is_empty() || c.name == "then" && c.args.len() >= 2))
+}
+
+/// A callback whose returned promise already handles its rejection: `(task) => remove(task).catch(report)`.
+/// The checker marks the callback's `=>`, or its `function` keyword, so the callback is the
+/// innermost function around the finding.
+fn rejection_handled(semantic: &Semantic, node: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let returned = std::iter::once(node).chain(nodes.ancestor_ids(node)).find_map(|id| match nodes.kind(id) {
+        AstKind::ArrowFunctionExpression(f) => Some(match &f.body {
+            ArrowFunctionBody::FunctionBody(b) => returned(&b.statements),
+            body => body.as_expression(),
+        }),
+        AstKind::Function(f) => Some(f.body.as_ref().and_then(|b| returned(&b.statements))),
+        _ => None,
+    });
+    returned.flatten().is_some_and(|e| {
+        matches!(e.get_inner_expression(), Expression::CallExpression(c)
+        if matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
+            if m.property.name == "catch" && !c.arguments.is_empty() || m.property.name == "then" && c.arguments.len() >= 2))
+    })
+}
+
+/// What a body of one statement returns or evaluates.
+fn returned<'b, 'a>(statements: &'b [Statement<'a>]) -> Option<&'b Expression<'a>> {
+    match statements {
+        [Statement::ExpressionStatement(s)] => Some(&s.expression),
+        [Statement::ReturnStatement(r)] => r.argument.as_ref(),
+        _ => None,
+    }
+}
+
+/// `Promise.reject(error)` or `reject(error)` passing on what a `catch` caught: the value was never
+/// this code's to choose.
+fn rejects_caught(semantic: &Semantic, call: &CallExpression) -> bool {
+    let Some(Expression::Identifier(id)) = call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression)
+    else {
+        return false;
+    };
+    let scoping = semantic.scoping();
+    let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+    let nodes = semantic.nodes();
+    let declaration = scoping.symbol_declaration(symbol);
+    let mut around = std::iter::once(declaration).chain(nodes.ancestor_ids(declaration)).map(|id| (id, nodes.kind(id)));
+    around.find_map(|(id, kind)| match kind {
+        AstKind::CatchParameter(_) => Some(true),
+        AstKind::ArrowFunctionExpression(_) | AstKind::Function(_) => Some(is_rejection_handler(semantic, id)),
+        _ => None,
+    }) == Some(true)
+}
+
+/// A function passed as `.catch(handler)` or as the second argument of `.then(…, handler)`.
+fn is_rejection_handler(semantic: &Semantic, function: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let span = nodes.kind(function).span();
+    let call = nodes.ancestor_ids(function).map(|id| nodes.kind(id)).find(|k| !matches!(k, AstKind::ParenthesizedExpression(_)));
+    let Some(AstKind::CallExpression(call)) = call else { return false };
+    let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return false };
+    let position = call.arguments.iter().position(|a| a.as_expression().is_some_and(|e| e.get_inner_expression().span() == span));
+    matches!((m.property.name.as_str(), position), ("catch", Some(0)) | ("then", Some(1)))
 }
 
 /// Code in the branch of an `if` that a constant condition never takes, such as

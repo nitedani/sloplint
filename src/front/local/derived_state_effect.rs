@@ -18,12 +18,25 @@ pub static RULE: Rule = Rule {
     run: Run::Local(check),
     rewitness: None,
 };
-use oxc_ast::ast::{ArrowFunctionBody, Expression, Statement};
+use oxc_ast::ast::{Argument, ArrowFunctionBody, Expression, Statement};
 use oxc_span::GetSpan;
 
 /// Names whose use makes an effect synchronize with something outside React.
-const OUTSIDE: &[&str] =
-    &["window", "document", "localStorage", "sessionStorage", "navigator", "fetch", "Date", "Math", "setTimeout", "setInterval", "current"];
+const OUTSIDE: &[&str] = &[
+    "window",
+    "document",
+    "location",
+    "matchMedia",
+    "localStorage",
+    "sessionStorage",
+    "navigator",
+    "fetch",
+    "Date",
+    "Math",
+    "setTimeout",
+    "setInterval",
+    "current",
+];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let hooks = Hooks::new(cx);
@@ -53,8 +66,22 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let updater = set.arguments.first().and_then(|a| a.as_expression()).is_some_and(|e| {
             matches!(e.get_inner_expression(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
         });
-        if setter && set.arguments.len() == 1 && !outside && !updater {
+        // `setHydrated(true)` once after mount marks that the page now runs in a browser: nothing it derives from.
+        let mount_flag =
+            is_empty_array(&call.arguments[1]) && set.arguments.first().and_then(|a| a.as_expression()).is_some_and(is_literal);
+        if setter && set.arguments.len() == 1 && !outside && !updater && !mount_flag {
             out.push(cx.finding(&RULE, node.id(), "this effect only derives state from other state".to_string()));
         }
     }
+}
+
+fn is_empty_array(argument: &Argument) -> bool {
+    matches!(argument.as_expression().map(Expression::get_inner_expression), Some(Expression::ArrayExpression(a)) if a.elements.is_empty())
+}
+
+fn is_literal(e: &Expression) -> bool {
+    matches!(
+        e.get_inner_expression(),
+        Expression::BooleanLiteral(_) | Expression::NumericLiteral(_) | Expression::StringLiteral(_) | Expression::NullLiteral(_)
+    )
 }

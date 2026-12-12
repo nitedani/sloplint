@@ -1,11 +1,14 @@
 //! A caught error that never surfaces: an empty `catch`, a `catch` path that leaves without using
-//! the error, or a promise rejection handler which does nothing.
+//! the error, or a promise rejection handler which does nothing. A catch that says why in a comment
+//! of its own, or that guards best-effort cleanup such as `close()` or `cancel()`, is deliberate.
 
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CatchClause, Expression, ObjectPropertyKind, Statement};
+use oxc_ast::ast::{
+    Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CatchClause, ChainElement, Expression, ObjectPropertyKind, Statement,
+};
 use oxc_cfg::graph::Direction;
 use oxc_cfg::graph::visit::EdgeRef;
 use oxc_cfg::{BlockNodeId, EdgeType, InstructionKind};
@@ -35,6 +38,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
     for node in cx.nodes() {
         let message = match node.kind() {
+            AstKind::CatchClause(clause) if explained(cx, clause.body.span) || cleans_up_try(cx, clause) => continue,
             AstKind::CatchClause(clause) => catch_message(cx, clause),
             AstKind::CallExpression(call) => {
                 let Expression::StaticMemberExpression(callee) = &call.callee else { continue };
@@ -42,6 +46,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                     ("catch", [handler]) | ("then", [_, handler]) => handler,
                     _ => continue,
                 };
+                if explained(cx, handler.span()) || commented_above(cx, call.span) || is_cleanup(&callee.object) {
+                    continue;
+                }
                 (discarded(cx, node.id()) && is_empty_handler(handler))
                     .then(|| format!("this `.{}` handler drops the rejection", callee.property.name))
             }
@@ -51,6 +58,77 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             out.push(cx.finding(&RULE, node.id(), message));
         }
     }
+}
+
+/// Words a comment needs to say why, beyond a bare `// ignore`.
+const REASON_WORDS: usize = 4;
+/// Leading words of tool directives, which explain nothing.
+const DIRECTIVES: &[&str] = &["eslint", "biome-ignore", "@ts-", "istanbul", "c8", "prettier", "slopzero-ignore"];
+/// Leading words of calls that release or stop something, whose failure leaves nothing to handle.
+const CLEANUP: &[&str] = &[
+    "close",
+    "cancel",
+    "dispose",
+    "abort",
+    "destroy",
+    "terminate",
+    "release",
+    "unsubscribe",
+    "disconnect",
+    "end",
+    "return",
+    "teardown",
+    "cleanup",
+    "stop",
+    "unlink",
+    "unregister",
+    "remove",
+    "revoke",
+    "kill",
+    "shutdown",
+];
+
+/// A comment inside `span` that says why, in a sentence rather than a word or a tool directive.
+fn explained(cx: &Cx, span: oxc_span::Span) -> bool {
+    cx.comments().any(|(comment, body)| span.contains_inclusive(comment.span) && is_reason(body))
+}
+
+/// A reason on the line above `span`, or after it on its last line: `// …\n job.catch(() => {})`.
+fn commented_above(cx: &Cx, span: oxc_span::Span) -> bool {
+    let (first, last) = (cx.span(span.start, span.start).line, cx.span(span.end, span.end).line);
+    cx.comments().any(|(comment, body)| {
+        let (start, end) = (cx.span(comment.span.start, comment.span.start).line, cx.span(comment.span.end, comment.span.end).line);
+        (end + 1 == first || start == last && comment.span.start >= span.end) && is_reason(body)
+    })
+}
+
+fn is_reason(body: &str) -> bool {
+    let body = body.trim();
+    body.split_whitespace().count() >= REASON_WORDS && !DIRECTIVES.iter().any(|d| body.starts_with(d))
+}
+
+/// The `try` this clause belongs to only releases or stops things: `try { socket.close() } catch {}`.
+fn cleans_up_try(cx: &Cx, clause: &CatchClause) -> bool {
+    let AstKind::TryStatement(t) = cx.parent(clause.node_id.get()).1 else { return false };
+    !t.block.body.is_empty()
+        && t.block.body.iter().all(|statement| matches!(statement, Statement::ExpressionStatement(s) if is_cleanup(&s.expression)))
+}
+
+/// A call, awaited or not, whose name starts with a cleanup verb: `ws.close()`, `await reader.cancel()`.
+fn is_cleanup(e: &Expression) -> bool {
+    let e = match e.get_inner_expression() {
+        Expression::AwaitExpression(a) => a.argument.get_inner_expression(),
+        other => other,
+    };
+    match e {
+        Expression::CallExpression(c) => cleanup_callee(&c.callee),
+        Expression::ChainExpression(c) => matches!(&c.expression, ChainElement::CallExpression(c) if cleanup_callee(&c.callee)),
+        _ => false,
+    }
+}
+
+fn cleanup_callee(callee: &Expression) -> bool {
+    super::callee_name(callee).and_then(|name| super::words(name).into_iter().next()).is_some_and(|verb| CLEANUP.contains(&verb.as_str()))
 }
 
 fn catch_message(cx: &Cx, clause: &CatchClause) -> Option<String> {

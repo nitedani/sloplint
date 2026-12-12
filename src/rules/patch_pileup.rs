@@ -161,8 +161,8 @@ fn kind_name(kind: DecisionKind) -> &'static str {
     }
 }
 
-/// Files whose commits name them patched again and again, or that one branch keeps changing, and
-/// that carry the marks of patching, where no function of theirs is reported above.
+/// Files whose commits name them patched again and again and that carry the marks of patching,
+/// where no function of theirs is reported above.
 fn scarred_files(program: &Program, findings: &[Finding], reported: &BTreeSet<&RepoPath>, out: &mut Vec<Finding>) {
     let mut touched: BTreeMap<&RepoPath, Vec<&Commit>> = BTreeMap::new();
     for commit in &program.snapshot.history.commits {
@@ -177,8 +177,7 @@ fn scarred_files(program: &Program, findings: &[Finding], reported: &BTreeSet<&R
     for facts in program.files.iter().filter(|f| f.kind == FileKind::Source && !reported.contains(&f.path)) {
         let Some(commits) = touched.get(&facts.path) else { continue };
         let patches: Vec<&Commit> = commits.iter().copied().filter(|c| lexicon::patches(&c.subject)).collect();
-        let on_branch = commits.iter().filter(|c| c.branch).count();
-        let piled_up = patches.len() >= 5 || commits.len() >= 7 && patches.len() * 2 >= commits.len() || on_branch >= 4;
+        let piled_up = patches.len() >= 5 || commits.len() >= 7 && patches.len() * 2 >= commits.len();
         let complexity = facts.functions.iter().map(|f| f.cognitive).max().unwrap_or(0);
         let scars = scars.get(&facts.path).copied().unwrap_or(0);
         if !piled_up || complexity < COMPLEX && scars < 2 {

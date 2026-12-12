@@ -7,6 +7,7 @@ use crate::model::{FileFacts, FileId, FileKind, RepoPath};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Package, Workspace};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 /// A framework's file conventions, active in packages that depend on it.
@@ -116,6 +117,13 @@ pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, fil
                 Entry::Prefix(prefix) => roots.add_where(|f| f.path.as_str().starts_with(&prefix)),
             }
         }
+        // The runtime loads the target of whichever condition of an `imports` entry it matches
+        // (`workerd`, `browser`, `node`, `default`), so each of them is an entry.
+        for target in condition_targets(&package.manifest["imports"]) {
+            if let Some(path) = resolver.source_of(package, target) {
+                roots.add_path(&path);
+            }
+        }
         // npm publishes each file `files` names, so a consumer can import it.
         for listed in package.manifest["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
             if let Some(path) = workspace::join(&package.dir, listed).map(RepoPath::new).filter(workspace::is_source) {
@@ -200,6 +208,16 @@ pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, fil
     let open = files.iter().map(|f| open.contains(&package(f))).collect();
     let templated = files.iter().map(|f| templated.contains(&package(f))).collect();
     Roots { files: roots.roots, open, templated }
+}
+
+/// The file targets of a `package.json` `imports` or `exports` map, under every condition however nested.
+fn condition_targets(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(target) if target.starts_with("./") => vec![target.as_str()],
+        Value::Array(items) => items.iter().flat_map(condition_targets).collect(),
+        Value::Object(map) => map.values().flat_map(condition_targets).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn package_globs(package: &Package, patterns: &[&str]) -> GlobSet {

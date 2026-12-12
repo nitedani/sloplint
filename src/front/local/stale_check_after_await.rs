@@ -21,6 +21,10 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    // A test runs its steps one after another, so no other call interleaves at its `await`s.
+    if cx.is_test() {
+        return;
+    }
     for node in cx.nodes() {
         let AstKind::IfStatement(s) = node.kind() else { continue };
         let Some(subject) = checked(&s.test).filter(|e| shared(cx, e)) else { continue };

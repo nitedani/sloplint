@@ -46,19 +46,22 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 if marked(&call.arguments) {
                     continue;
                 }
-                match (prototype_of_foreign(cx, target), owner(cx, target)) {
-                    (true, _) => "this defines a property on another class's prototype",
-                    (_, Owner::Module) => continue,
+                match (prototype_of_foreign(cx, target), owner(cx, target), plain_value(&call.arguments)) {
+                    (true, ..) => "this defines a property on another class's prototype",
+                    (_, Owner::Module, _) => continue,
+                    // A descriptor that only sets an ordinary value is an assignment, judged as one.
+                    (_, Owner::Parameter | Owner::Import, Some(value)) if !is_function_value(value) => continue,
+                    (_, Owner::Parameter | Owner::Import, Some(_)) => "this replaces a method of an object the module does not own",
                     _ => "this defines a property on an object the module does not own",
                 }
             }
             AstKind::AssignmentExpression(e) => {
-                let (object, computed_symbol) = match &e.left {
-                    AssignmentTarget::StaticMemberExpression(m) => (&m.object, false),
-                    AssignmentTarget::ComputedMemberExpression(m) => (&m.object, is_symbol_for(&m.expression)),
+                let (object, computed_symbol, slot) = match &e.left {
+                    AssignmentTarget::StaticMemberExpression(m) => (&m.object, false, is_handler_slot(&m.property.name)),
+                    AssignmentTarget::ComputedMemberExpression(m) => (&m.object, is_symbol_for(&m.expression), false),
                     _ => continue,
                 };
-                if computed_symbol || initializes_lazily(cx, e) {
+                if computed_symbol || initializes_lazily(cx, e) || slot && owner(cx, object) != Owner::Global {
                     continue;
                 }
                 let behavior = is_function_value(&e.right);
@@ -100,6 +103,34 @@ fn marked(arguments: &[Argument]) -> bool {
         Some(Expression::ObjectExpression(o)) if o.properties.iter().any(|p| matches!(p,
             ObjectPropertyKind::ObjectProperty(p) if super::key_name(&p.key) == Some("configurable") && matches!(p.value, Expression::BooleanLiteral(ref b) if b.value))));
     key && configurable
+}
+
+/// The `value` of a descriptor that defines an ordinary property, writable, enumerable and
+/// configurable, with no accessor: what an assignment would create.
+fn plain_value<'b, 'a>(arguments: &'b [Argument<'a>]) -> Option<&'b Expression<'a>> {
+    let Some(Expression::ObjectExpression(o)) = arguments.get(2).and_then(Argument::as_expression).map(|e| e.get_inner_expression()) else {
+        return None;
+    };
+    let mut value = None;
+    let mut flags = 0;
+    for property in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = property else { return None };
+        match super::key_name(&p.key) {
+            Some("value") => value = Some(&p.value),
+            Some("writable" | "enumerable" | "configurable") if matches!(p.value, Expression::BooleanLiteral(ref b) if b.value) => {
+                flags += 1
+            }
+            _ => return None,
+        }
+    }
+    value.filter(|_| flags == 3)
+}
+
+/// `onclose`, `onBytes`: a property that holds a callback for its owner to call, there to be assigned.
+fn is_handler_slot(name: &str) -> bool {
+    name.strip_prefix("on").is_some_and(|event| {
+        event.starts_with(|c: char| c.is_ascii_uppercase()) || event.len() >= 3 && event.chars().all(|c| c.is_ascii_lowercase())
+    })
 }
 
 fn is_symbol_for(e: &Expression) -> bool {

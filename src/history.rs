@@ -32,8 +32,6 @@ pub struct Commit {
     /// Committer time, in seconds since the epoch.
     pub time: i64,
     pub changes: Vec<Change>,
-    /// Part of the change under review in diff mode.
-    pub branch: bool,
 }
 
 #[derive(Clone)]
@@ -52,15 +50,15 @@ impl Commit {
     }
 }
 
-/// The latest commits up to `rev`, those after `base` marked as the branch's.
+/// The latest commits up to `rev`. In diff mode the commits after `base` are the change under
+/// review, which merges as one: they are read as one commit, the newest one's, holding what they
+/// changed in all and named by the first.
 pub fn load(root: &Path, rev: &str, base: Option<&str>) -> History {
     let format = "--format=%x1e%H%x1f%P%x1f%ct%x1f%s";
     let args = ["log", "-n", DEPTH, "--no-merges", "-M", "--raw", "--no-abbrev", format, rev, "--"];
     let Ok(log) = git(root, &args) else { return History::default() };
     let shallow = git(root, &["rev-parse", "--is-shallow-repository"]).is_ok_and(|out| out.trim() == "true");
-    let branch = base.map(|base| git(root, &["log", "--no-merges", "--format=%H", &format!("{base}..{rev}"), "--"]));
-    let branch: BTreeSet<&str> = branch.as_ref().and_then(|b| b.as_deref().ok()).unwrap_or("").lines().collect();
-    let commits = log
+    let mut commits: Vec<Commit> = log
         .split('\x1e')
         .filter_map(|entry| {
             let (header, raw) = entry.split_once('\n').unwrap_or((entry, ""));
@@ -75,11 +73,29 @@ pub fn load(root: &Path, rev: &str, base: Option<&str>) -> History {
                 subject: subject.to_string(),
                 time: time.parse().ok()?,
                 changes: raw.lines().filter_map(change).collect(),
-                branch: branch.contains(sha),
             })
         })
         .collect();
+    let branch = base.map(|base| {
+        let listed = git(root, &["log", "--no-merges", "--format=%H%x1f%s", &format!("{base}..{rev}"), "--"]);
+        (listed, git(root, &["diff", "--raw", "-M", "--no-abbrev", &format!("{base}...{rev}"), "--"]))
+    });
+    if let Some((Ok(listed), Ok(changed))) = &branch {
+        squash(&mut commits, listed, changed);
+    }
     History { commits, state: if shallow { HistoryState::Shallow } else { HistoryState::Complete } }
+}
+
+/// Replaces the commits `branch` lists, newest first, by one commit holding the `changed` lines of
+/// `git diff --raw`, at the place of the newest.
+fn squash(commits: &mut Vec<Commit>, branch: &str, changed: &str) {
+    let listed: Vec<(&str, &str)> = branch.lines().filter_map(|line| line.split_once('\x1f')).collect();
+    let shas: BTreeSet<&str> = listed.iter().map(|(sha, _)| *sha).collect();
+    let Some(at) = commits.iter().position(|c| shas.contains(c.sha.as_str())) else { return };
+    let subject = listed.last().map_or("", |(_, s)| s).to_string();
+    commits[at] = Commit { subject, changes: changed.lines().filter_map(change).collect(), ..commits[at].clone() };
+    let newest = commits[at].sha.clone();
+    commits.retain(|c| c.sha == newest || !shas.contains(c.sha.as_str()));
 }
 
 /// One `--raw` line: `:100644 100644 <old blob> <new blob> M\t<path>`, or `R086\t<old path>\t<path>`.

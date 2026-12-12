@@ -50,6 +50,10 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if !same || !super::is_pure(cx, left) {
             continue;
         }
+        // A test that reads a property twice and compares the reads is testing that its getter is stable.
+        if operator.is_equality() && cx.is_test() && is_member_read(left) {
+            continue;
+        }
         let text = left.span().source_text(cx.text());
         let message = match operator {
             BinaryOperator::StrictInequality | BinaryOperator::Inequality => {
@@ -63,4 +67,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 
 fn is_number(e: &Expression) -> bool {
     matches!(e, Expression::NumericLiteral(_))
+}
+
+fn is_member_read(e: &Expression) -> bool {
+    match e {
+        Expression::ChainExpression(c) => c.expression.as_member_expression().is_some(),
+        _ => e.as_member_expression().is_some(),
+    }
 }
