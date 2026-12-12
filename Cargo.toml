@@ -1,0 +1,31 @@
+[package]
+name = "sloplint"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, multi-language anti-slop structural linter combining Ousterhout architecture checks, dead surface & clone detection, fail-visible hygiene, and diff-scoped PR gating"
+license = "MIT"
+repository = "https://github.com/nitedani/sloplint"
+keywords = ["linter", "static-analysis", "anti-slop", "tree-sitter", "architecture"]
+categories = ["development-tools", "command-line-utilities"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ignore = "0.4"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tree-sitter = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
