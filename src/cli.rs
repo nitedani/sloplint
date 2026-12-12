@@ -36,7 +36,7 @@ const RECIPES: &str = concat!(
 #[derive(Parser)]
 #[command(
     name = "slopzero",
-    version,
+    version = env!("SLOPZERO_VERSION"),
     about = "Find bugs and plan refactors across TypeScript and JavaScript files.",
     max_term_width = 100,
     styles = Styles::styled()

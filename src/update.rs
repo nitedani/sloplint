@@ -75,7 +75,10 @@ pub fn run(quiet: bool) -> Result<(), String> {
     #[cfg(unix)]
     fs::set_permissions(&binary, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())?;
     let probe = Command::new(&binary).arg("--version").output().map_err(|e| format!("cannot run the downloaded binary: {e}"))?;
-    if String::from_utf8_lossy(&probe.stdout).trim() != format!("slopzero {version}") {
+    let printed = String::from_utf8_lossy(&probe.stdout);
+    // A build from a git checkout adds its commit: `slopzero 0.1.0 (c737f2f)`.
+    let printed = printed.trim().split(" (").next().unwrap_or("");
+    if printed != format!("slopzero {version}") {
         return Err(format!("the downloaded binary is not slopzero {version}"));
     }
 
