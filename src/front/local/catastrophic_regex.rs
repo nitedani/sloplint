@@ -1,15 +1,22 @@
-//! A regex that can backtrack exponentially: a repeated group whose body can match the same text
-//! in many ways, so a near-miss input like `aaaaaaaaaaaaaaaaaaaaaaaa!` hangs the thread.
+//! A regex with an input that makes a backtracking match take over a million steps, proved on the
+//! pattern's automaton; and the walk the regex rules share: every regex a file builds, where it is
+//! kept and how it is used.
 
 use super::Cx;
 use crate::finding::Finding;
+use crate::flow::regex::{Growth, Regex};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Argument, Expression};
+use oxc_ast::ast::{
+    Argument, AssignmentExpression, AssignmentTarget, BinaryOperator, Expression, PropertyKey, SimpleAssignmentTarget, UpdateExpression,
+};
+use oxc_semantic::{NodeId, SymbolId};
+use oxc_span::{GetSpan, Span};
+use std::collections::HashMap;
 
 pub static RULE: Rule = Rule {
     id: "catastrophic-regex",
-    summary: "`(a+)+`, `(\\w+\\s?)*`, `(.*)*`, `(\\w|\\d)+`, `(a|aa)+`: a repeated group whose body can match the same text in many ways, so a failing match takes exponential time",
+    summary: "`(a+)+$`, `(\\w+\\s?)*$`, `(\\w|\\d)+!`, `(a|aa)+b`: a regex with an input on which a failing match takes over a million steps, exponential in its length, or polynomial of degree 3 or more when the regex reads a parameter's text",
     help: "remove the inner repetition (`a+` for `(a+)+`), or make the alternatives exclusive, so each character can be matched one way only",
     profile: None,
     priority: Priority::P2,
@@ -23,441 +30,346 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
-        let pattern = match node.kind() {
-            AstKind::RegExpLiteral(r) => r.regex.pattern.text.as_str().to_string(),
-            AstKind::NewExpression(n) if matches!(&n.callee, Expression::Identifier(id) if id.name == "RegExp") => {
-                match n.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression) {
-                    Some(Expression::StringLiteral(s)) => match s.value.as_str() {
-                        Some(text) => text.to_string(),
-                        None => continue,
-                    },
-                    _ => continue,
-                }
+    for site in sites(cx) {
+        let Some(attack) = site.regex().and_then(|r| r.attack()) else { continue };
+        let message = match attack.growth {
+            Growth::Exponential => {
+                format!("`{}` backtracks exponentially: a failing match on `{}` takes over a million steps", site.shown(), attack.input())
             }
-            _ => continue,
+            // Cubic backtracking takes a million steps on about a hundred characters; quadratic needs
+            // over a thousand and stays within milliseconds, so it waits for text known to be external.
+            Growth::Polynomial(degree) if degree >= 3 && site.uses.iter().any(|u| u.subject == Subject::Input) => {
+                let power = ["", "", "²", "³", "⁴"][degree as usize];
+                format!(
+                    "`{}` backtracks in O(n{power}) time on a parameter's text: a failing match on `{}` takes over a million steps",
+                    site.shown(),
+                    attack.input()
+                )
+            }
+            Growth::Polynomial(_) => continue,
         };
-        if let Some(group) = ambiguous_repetition(&pattern) {
-            let message =
-                format!("`{group}` repeats a group that can match the same text in many ways; a failing match backtracks exponentially");
-            out.push(cx.finding(&RULE, node.id(), message));
-        }
+        out.push(cx.finding(&RULE, site.node, message));
     }
 }
 
-/// The source of the first repeated group whose body is ambiguous, if any.
-fn ambiguous_repetition(pattern: &str) -> Option<String> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut parser = Parser { chars: &chars, at: 0, opaque: false };
-    let alternatives = parser.alternatives();
-    if parser.opaque || parser.at != chars.len() {
-        return None;
-    }
-    find(&alternatives).map(|(start, end)| chars[start..end].iter().collect())
+/// A regex the file builds: a literal, or `new RegExp(…)` / `RegExp(…)`.
+pub struct Site {
+    /// The literal or the constructor call.
+    pub node: NodeId,
+    /// `None` when the pattern or the flags are not constant.
+    pub pattern: Option<String>,
+    pub flags: Option<String>,
+    /// For `RegExp(…)`, the source of each string piece the pattern is built from, quotes removed.
+    pub pieces: Vec<String>,
+    pub held: Held,
+    pub uses: Vec<Use>,
 }
 
-/// One set of characters an atom matches.
-#[derive(Clone, Debug)]
-enum Set {
-    Any,
-    Char(char),
-    Class {
-        parts: Vec<Part>,
-        negated: bool,
-    },
-    /// A character the sample set cannot stand for (`\u{2028}`, `\p{L}`): overlaps nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// Used where it is built.
+    Inline,
+    /// A binding inside a function.
+    Local,
+    /// A module-level binding: one regex for every call.
+    Module,
+    /// A class field: one regex per instance, for every call of its methods.
+    Field,
+}
+
+/// A call that runs the regex.
+pub struct Use {
+    pub node: NodeId,
+    pub method: &'static str,
+    /// The string the regex runs on.
+    pub subject: Subject,
+    /// Inside a function, so it may run more than once.
+    pub in_function: bool,
+    /// Inside a `while`, `do` or `for (;;)` loop of its function.
+    pub looped: bool,
+    /// In the test of such a loop, whose body never stores to the regex's `lastIndex`.
+    pub drives_loop: bool,
+    /// Its function stores to the regex's `lastIndex` in its block or an enclosing one.
+    pub reset: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Subject {
+    Constant,
+    /// Text that comes from a parameter: the regex runs on what callers pass.
+    Input,
     Unknown,
 }
 
-#[derive(Clone, Debug)]
-enum Part {
-    Char(char),
-    Range(char, char),
-    Class(char),
-}
-
-#[derive(Debug)]
-enum Atom {
-    Set(Set),
-    /// A group's alternatives and its source range, quantifier included.
-    Group(Vec<Vec<Item>>, usize, usize),
-    /// An anchor, a word boundary or a lookaround: matches no characters.
-    Empty,
-}
-
-#[derive(Debug)]
-struct Item {
-    atom: Atom,
-    min: u32,
-    max: Option<u32>,
-}
-
-struct Parser<'c> {
-    chars: &'c [char],
-    at: usize,
-    /// Backreferences make the analysis unsound, so a pattern with one is skipped.
-    opaque: bool,
-}
-
-impl Parser<'_> {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.at).copied()
+impl Site {
+    pub fn regex(&self) -> Option<Regex> {
+        Regex::parse(self.pattern.as_deref()?, self.flags.as_deref()?)
     }
 
-    fn eat(&mut self, c: char) -> bool {
-        let found = self.peek() == Some(c);
-        if found {
-            self.at += 1;
-        }
-        found
+    /// The regex as a literal, its pattern shortened.
+    pub fn shown(&self) -> String {
+        let pattern = self.pattern.as_deref().unwrap_or("…");
+        let pattern =
+            if pattern.chars().count() > 60 { format!("{}…", pattern.chars().take(59).collect::<String>()) } else { pattern.to_string() };
+        format!("/{pattern}/{}", self.flags.as_deref().unwrap_or(""))
     }
+}
 
-    fn alternatives(&mut self) -> Vec<Vec<Item>> {
-        let mut out = vec![self.sequence()];
-        while self.eat('|') {
-            out.push(self.sequence());
-        }
-        out
+/// Where a use's regex expression points: a site, by its index.
+#[derive(Default)]
+struct Index {
+    by_span: HashMap<(u32, u32), usize>,
+    by_symbol: HashMap<SymbolId, usize>,
+    by_field: HashMap<(NodeId, String), usize>,
+}
+
+/// Every regex the file builds, with its uses.
+pub fn sites(cx: &Cx) -> Vec<Site> {
+    let mut sites = Vec::new();
+    let mut index = Index::default();
+    for node in cx.nodes() {
+        let (pattern, flags, pieces) = match node.kind() {
+            AstKind::RegExpLiteral(r) => (Some(r.regex.pattern.text.to_string()), Some(r.regex.flags.to_string()), Vec::new()),
+            AstKind::NewExpression(n) if is_constructor(cx, &n.callee) => built(cx, &n.arguments),
+            AstKind::CallExpression(c) if is_constructor(cx, &c.callee) => built(cx, &c.arguments),
+            _ => continue,
+        };
+        let held = held(cx, node.id(), sites.len(), &mut index);
+        sites.push(Site { node: node.id(), pattern, flags, pieces, held, uses: Vec::new() });
     }
-
-    fn sequence(&mut self) -> Vec<Item> {
-        let mut items = Vec::new();
-        while let Some(c) = self.peek() {
-            if c == '|' || c == ')' {
-                break;
-            }
-            let start = self.at;
-            self.at += 1;
-            let atom = match c {
-                '(' => self.group(start),
-                '[' => Atom::Set(self.class()),
-                '\\' => self.escape(),
-                '^' | '$' => Atom::Empty,
-                '.' => Atom::Set(Set::Any),
-                c => Atom::Set(Set::Char(c)),
-            };
-            let (min, max) = self.quantifier();
-            let atom = match atom {
-                Atom::Group(alternatives, start, _) => Atom::Group(alternatives, start, self.at),
-                atom => atom,
-            };
-            items.push(Item { atom, min, max });
-        }
-        items
+    if sites.is_empty() {
+        return sites;
     }
-
-    fn group(&mut self, start: usize) -> Atom {
-        let mut zero_width = false;
-        if self.eat('?') {
-            match self.peek() {
-                Some(':') => self.at += 1,
-                Some('=' | '!') => {
-                    self.at += 1;
-                    zero_width = true;
+    let mut stores: Vec<Vec<NodeId>> = vec![Vec::new(); sites.len()];
+    let mut calls = Vec::new();
+    for node in cx.nodes() {
+        match node.kind() {
+            AstKind::AssignmentExpression(AssignmentExpression { left: AssignmentTarget::StaticMemberExpression(m), .. })
+            | AstKind::UpdateExpression(UpdateExpression { argument: SimpleAssignmentTarget::StaticMemberExpression(m), .. }) => {
+                if m.property.name == "lastIndex"
+                    && let Some(site) = resolve(cx, &index, node.id(), &m.object)
+                {
+                    stores[site].push(node.id());
                 }
-                Some('<') => {
-                    self.at += 1;
-                    if self.eat('=') || self.eat('!') {
-                        zero_width = true;
-                    } else {
-                        while self.peek().is_some_and(|c| c != '>') {
-                            self.at += 1;
-                        }
-                        self.at += 1;
-                    }
+            }
+            AstKind::CallExpression(c) => {
+                let Expression::StaticMemberExpression(callee) = c.callee.get_inner_expression() else { continue };
+                let Some(method) = METHODS.into_iter().find(|m| *m == callee.property.name.as_str()) else { continue };
+                let first = c.arguments.first().and_then(Argument::as_expression);
+                let (regex, subject) =
+                    if matches!(method, "test" | "exec") { (Some(&callee.object), first) } else { (first, Some(&callee.object)) };
+                if let Some(site) = regex.and_then(|r| resolve(cx, &index, node.id(), r)) {
+                    calls.push((site, node.id(), method, subject.map_or(Subject::Unknown, |s| subject_of(cx, s, 2))));
                 }
-                _ => self.opaque = true,
             }
+            _ => {}
         }
-        let alternatives = self.alternatives();
-        if !self.eat(')') {
-            self.opaque = true;
-        }
-        if zero_width { Atom::Empty } else { Atom::Group(alternatives, start, self.at) }
     }
+    for (site, node, method, subject) in calls {
+        let found = usage(cx, node, method, subject, &stores[site]);
+        sites[site].uses.push(found);
+    }
+    sites
+}
 
-    fn class(&mut self) -> Set {
-        let negated = self.eat('^');
-        let mut parts = Vec::new();
-        let mut unknown = false;
-        while let Some(c) = self.peek() {
-            self.at += 1;
-            let part = match c {
-                ']' if unknown => return Set::Unknown,
-                ']' => return Set::Class { parts, negated },
-                '\\' => match self.class_escape() {
-                    Some(part) => part,
-                    None => {
-                        unknown = true;
-                        continue;
-                    }
-                },
-                c => Part::Char(c),
+/// How the regex built at `node`, site `id`, is kept; a kept one is added to `index`.
+fn held(cx: &Cx, node: NodeId, id: usize, index: &mut Index) -> Held {
+    let span = span_of(cx, node);
+    index.by_span.insert((span.start, span.end), id);
+    match cx.parent(node) {
+        (_, AstKind::VariableDeclarator(d)) if d.init.as_ref().is_some_and(|e| e.get_inner_expression().span() == span) => {
+            let Some(symbol) = d.id.get_binding_identifier().and_then(|b| b.symbol_id.get()).filter(|s| !written(cx, *s)) else {
+                return Held::Inline;
             };
-            if let Part::Char(low) = part
-                && self.peek() == Some('-')
-                && self.chars.get(self.at + 1).is_some_and(|c| *c != ']')
-            {
-                self.at += 1;
-                let high = match self.peek() {
-                    Some('\\') => {
-                        self.at += 1;
-                        match self.class_escape() {
-                            Some(Part::Char(h)) => h,
-                            _ => {
-                                unknown = true;
-                                continue;
-                            }
-                        }
-                    }
-                    Some(h) => {
-                        self.at += 1;
-                        h
-                    }
-                    None => break,
-                };
-                parts.push(Part::Range(low, high));
-            } else {
-                parts.push(part);
-            }
+            index.by_symbol.insert(symbol, id);
+            let scoping = cx.semantic.scoping();
+            if scoping.symbol_scope_id(symbol) == scoping.root_scope_id() { Held::Module } else { Held::Local }
         }
-        self.opaque = true;
-        Set::Class { parts, negated }
-    }
-
-    /// The escape after a `\` inside a class; `None` for one the samples cannot stand for.
-    fn class_escape(&mut self) -> Option<Part> {
-        let c = self.peek()?;
-        self.at += 1;
-        Some(match c {
-            'd' | 'D' | 'w' | 'W' | 's' | 'S' => Part::Class(c),
-            'n' => Part::Char('\n'),
-            't' => Part::Char('\t'),
-            'r' => Part::Char('\r'),
-            'u' | 'x' | 'p' | 'P' | 'c' => {
-                self.skip_code(c);
-                return None;
+        (_, AstKind::PropertyDefinition(p)) => match (&p.key, class_of(cx, node)) {
+            (PropertyKey::StaticIdentifier(key), Some(class)) => {
+                index.by_field.insert((class, key.name.to_string()), id);
+                Held::Field
             }
-            c => Part::Char(c),
-        })
-    }
-
-    fn escape(&mut self) -> Atom {
-        let Some(c) = self.peek() else {
-            self.opaque = true;
-            return Atom::Empty;
-        };
-        self.at += 1;
-        match c {
-            'b' | 'B' => Atom::Empty,
-            '1'..='9' | 'k' => {
-                self.opaque = true;
-                Atom::Empty
+            _ => Held::Inline,
+        },
+        (_, AstKind::AssignmentExpression(a)) => match (this_field(&a.left), class_of(cx, node)) {
+            (Some(name), Some(class)) => {
+                index.by_field.insert((class, name.to_string()), id);
+                Held::Field
             }
-            'd' | 'D' | 'w' | 'W' | 's' | 'S' => Atom::Set(Set::Class { parts: vec![Part::Class(c)], negated: false }),
-            'n' => Atom::Set(Set::Char('\n')),
-            't' => Atom::Set(Set::Char('\t')),
-            'r' => Atom::Set(Set::Char('\r')),
-            'u' | 'x' | 'p' | 'P' | 'c' => {
-                self.skip_code(c);
-                Atom::Set(Set::Unknown)
-            }
-            c => Atom::Set(Set::Char(c)),
-        }
-    }
-
-    /// Skips the digits or braces of `\u{…}`, `\uXXXX`, `\xXX`, `\p{…}`, `\cX`.
-    fn skip_code(&mut self, kind: char) {
-        if self.eat('{') {
-            while self.peek().is_some_and(|c| c != '}') {
-                self.at += 1;
-            }
-            self.at += 1;
-            return;
-        }
-        let digits = match kind {
-            'u' => 4,
-            'x' => 2,
-            'c' => 1,
-            _ => 0,
-        };
-        self.at = (self.at + digits).min(self.chars.len());
-    }
-
-    fn quantifier(&mut self) -> (u32, Option<u32>) {
-        let bounds = match self.peek() {
-            Some('*') => (0, None),
-            Some('+') => (1, None),
-            Some('?') => (0, Some(1)),
-            Some('{') => match self.braces() {
-                Some(bounds) => return self.lazy(bounds),
-                None => return (1, Some(1)),
-            },
-            _ => return (1, Some(1)),
-        };
-        self.at += 1;
-        self.lazy(bounds)
-    }
-
-    fn lazy(&mut self, bounds: (u32, Option<u32>)) -> (u32, Option<u32>) {
-        self.eat('?');
-        bounds
-    }
-
-    /// `{n}`, `{n,}` or `{n,m}`; a `{` that starts none of them is a literal.
-    fn braces(&mut self) -> Option<(u32, Option<u32>)> {
-        let rest: String = self.chars[self.at + 1..].iter().take_while(|c| **c != '}').collect();
-        if self.chars.get(self.at + 1 + rest.chars().count()) != Some(&'}') {
-            return None;
-        }
-        let (min, max) = match rest.split_once(',') {
-            Some((min, "")) => (min.parse().ok()?, None),
-            Some((min, max)) => (min.parse().ok()?, Some(max.parse().ok()?)),
-            None => {
-                let n = rest.parse().ok()?;
-                (n, Some(n))
-            }
-        };
-        self.at += rest.chars().count() + 2;
-        Some((min, max))
+            _ => Held::Inline,
+        },
+        _ => Held::Inline,
     }
 }
 
-/// The source range of the first unbounded repetition of an ambiguous group.
-fn find(alternatives: &[Vec<Item>]) -> Option<(usize, usize)> {
-    for item in alternatives.iter().flatten() {
-        let Atom::Group(inner, start, end) = &item.atom else { continue };
-        if item.max.is_none() && ambiguous(inner) {
-            return Some((*start, *end));
-        }
-        if let Some(found) = find(inner) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// A body that one repetition can match in several ways: one unbounded repetition and nothing else
-/// required (`a+`, `\w+\s?`), two alternatives that start with the same character, or one
-/// alternative that is another repeated (`a|aa`).
-fn ambiguous(alternatives: &[Vec<Item>]) -> bool {
-    let nested = alternatives.iter().any(|sequence| {
-        sequence.iter().enumerate().any(|(i, item)| {
-            item.max.is_none() && !matches_empty_only(&item.atom) && sequence.iter().enumerate().all(|(j, other)| i == j || nullable(other))
-        })
+/// The use of a regex by the call at `node`, given the regex's stores to `lastIndex`.
+fn usage(cx: &Cx, node: NodeId, method: &'static str, subject: Subject, stores: &[NodeId]) -> Use {
+    let function = cx.enclosing_function(node);
+    let loops: Vec<NodeId> = cx
+        .ancestors(node)
+        .take_while(|(id, _)| Some(*id) != function)
+        .filter(|(_, k)| matches!(k, AstKind::WhileStatement(_) | AstKind::DoWhileStatement(_) | AstKind::ForStatement(_)))
+        .map(|(id, _)| id)
+        .collect();
+    let call = span_of(cx, node);
+    let drives_loop = loops.first().is_some_and(|l| {
+        let (test, body) = match cx.semantic.nodes().kind(*l) {
+            AstKind::WhileStatement(w) => (w.test.span(), w.body.span()),
+            AstKind::DoWhileStatement(w) => (w.test.span(), w.body.span()),
+            AstKind::ForStatement(f) => (f.test.as_ref().map_or(Span::default(), GetSpan::span), f.body.span()),
+            _ => return false,
+        };
+        contains(test, call) && !stores.iter().any(|s| contains(body, span_of(cx, *s)))
     });
-    let overlapping = alternatives.iter().enumerate().any(|(i, a)| {
-        alternatives[i + 1..].iter().any(|b| match (single_set(a), single_set(b)) {
-            (Some(x), Some(y)) => overlap(x, y),
-            _ => repeats(a, b) || repeats(b, a),
-        })
+    let reset = stores.iter().any(|store| {
+        cx.enclosing_function(*store) == function
+            && cx
+                .ancestors(*store)
+                .find(|(_, k)| matches!(k, AstKind::ExpressionStatement(_)))
+                .is_some_and(|(statement, _)| contains(span_of(cx, cx.parent(statement).0), call))
     });
-    nested || overlapping
+    Use { node, method, subject, in_function: function.is_some(), looped: !loops.is_empty(), drives_loop, reset }
 }
 
-fn nullable(item: &Item) -> bool {
-    item.min == 0
-        || match &item.atom {
-            Atom::Empty => true,
-            Atom::Set(_) => false,
-            Atom::Group(alternatives, ..) => alternatives.iter().any(|s| s.iter().all(nullable)),
-        }
+const METHODS: [&str; 8] = ["test", "exec", "match", "matchAll", "replace", "replaceAll", "split", "search"];
+
+fn span_of(cx: &Cx, node: NodeId) -> Span {
+    cx.semantic.nodes().kind(node).span()
 }
 
-fn matches_empty_only(atom: &Atom) -> bool {
-    match atom {
-        Atom::Empty => true,
-        Atom::Set(_) => false,
-        Atom::Group(alternatives, ..) => alternatives.iter().all(|s| s.iter().all(|i| matches_empty_only(&i.atom))),
+fn contains(outer: Span, inner: Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end && outer.end > outer.start
+}
+
+/// `RegExp`, the global.
+fn is_constructor(cx: &Cx, callee: &Expression) -> bool {
+    matches!(callee.get_inner_expression(), Expression::Identifier(id) if id.name == "RegExp" && symbol(cx, id).is_none())
+}
+
+fn symbol(cx: &Cx, id: &oxc_ast::ast::IdentifierReference) -> Option<SymbolId> {
+    cx.semantic.scoping().get_reference(id.reference_id.get()?).symbol_id()
+}
+
+fn written(cx: &Cx, symbol: SymbolId) -> bool {
+    cx.semantic.scoping().get_resolved_references(symbol).any(|r| r.is_write())
+}
+
+/// The pattern, the flags and the string pieces of `RegExp(pattern, flags)`.
+fn built(cx: &Cx, arguments: &[Argument]) -> (Option<String>, Option<String>, Vec<String>) {
+    let pattern = arguments.first().and_then(Argument::as_expression);
+    let flags = match arguments.get(1).and_then(Argument::as_expression).map(Expression::get_inner_expression) {
+        None if arguments.len() < 2 => Some(String::new()),
+        Some(Expression::StringLiteral(s)) => s.value.as_str().map(String::from),
+        _ => None,
+    };
+    let mut pieces = Vec::new();
+    if let Some(pattern) = pattern {
+        string_pieces(cx, pattern, &mut pieces, 2);
     }
+    (pattern.and_then(|p| constant(cx, p, 2)), flags, pieces)
 }
 
-/// The set of an alternative that is one character exactly.
-fn single_set(sequence: &[Item]) -> Option<&Set> {
-    match sequence {
-        [Item { atom: Atom::Set(set), min: 1, max: Some(1) }] => Some(set),
+/// The value of a constant string expression: a literal, a template without holes, or a `const`
+/// bound to one.
+fn constant(cx: &Cx, expression: &Expression, depth: u8) -> Option<String> {
+    match expression.get_inner_expression() {
+        Expression::StringLiteral(s) => s.value.as_str().map(String::from),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => t.quasis.first()?.value.cooked.as_ref()?.as_str().map(String::from),
+        Expression::Identifier(id) if depth > 0 => constant(cx, initializer(cx, id)?, depth - 1),
         _ => None,
     }
 }
 
-/// The literal text of an alternative made only of single characters.
-fn literal(sequence: &[Item]) -> Option<String> {
-    sequence
-        .iter()
-        .map(|item| match item {
-            Item { atom: Atom::Set(Set::Char(c)), min: 1, max: Some(1) } => Some(*c),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Whether `long` is `short` written two or more times: `aa` and `a`.
-fn repeats(short: &[Item], long: &[Item]) -> bool {
-    match (literal(short), literal(long)) {
-        (Some(short), Some(long)) => {
-            !short.is_empty() && long.len() > short.len() && long.len() % short.len() == 0 && long == short.repeat(long.len() / short.len())
+/// The source of every string literal and template piece `expression` concatenates.
+fn string_pieces(cx: &Cx, expression: &Expression, out: &mut Vec<String>, depth: u8) {
+    match expression.get_inner_expression() {
+        Expression::StringLiteral(s) => {
+            let raw = &cx.text()[s.span.start as usize..s.span.end as usize];
+            out.push(raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default().to_string());
         }
-        _ => false,
+        Expression::TemplateLiteral(t) => out.extend(t.quasis.iter().map(|q| q.value.raw.to_string())),
+        Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+            string_pieces(cx, &b.left, out, depth);
+            string_pieces(cx, &b.right, out, depth);
+        }
+        Expression::Identifier(id) if depth > 0 => {
+            if let Some(init) = initializer(cx, id) {
+                string_pieces(cx, init, out, depth - 1);
+            }
+        }
+        _ => {}
     }
 }
 
-/// Whether some character matches both sets, judged on printable ASCII and a few others.
-fn overlap(a: &Set, b: &Set) -> bool {
-    (' '..='~').chain(['\n', '\t', 'é']).any(|c| contains(a, c) && contains(b, c))
-}
-
-fn contains(set: &Set, c: char) -> bool {
-    match set {
-        Set::Any => c != '\n',
-        Set::Char(x) => *x == c,
-        Set::Unknown => false,
-        Set::Class { parts, negated } => {
-            let hit = parts.iter().any(|p| match p {
-                Part::Char(x) => *x == c,
-                Part::Range(low, high) => (*low..=*high).contains(&c),
-                Part::Class(k) => class(*k, c),
-            });
-            hit != *negated
-        }
+/// The initializer of the never-reassigned variable `id` names.
+fn initializer<'a>(cx: &Cx<'_, 'a>, id: &oxc_ast::ast::IdentifierReference) -> Option<&'a Expression<'a>> {
+    let symbol = symbol(cx, id).filter(|s| !written(cx, *s))?;
+    match cx.semantic.nodes().kind(cx.semantic.scoping().symbol_declaration(symbol)) {
+        AstKind::VariableDeclarator(d) => d.init.as_ref(),
+        _ => None,
     }
 }
 
-fn class(kind: char, c: char) -> bool {
-    match kind {
-        'd' => c.is_ascii_digit(),
-        'D' => !c.is_ascii_digit(),
-        'w' => c.is_ascii_alphanumeric() || c == '_',
-        'W' => !(c.is_ascii_alphanumeric() || c == '_'),
-        's' => c.is_whitespace(),
-        'S' => !c.is_whitespace(),
-        _ => false,
+/// What the regex expression of a call at `at` refers to.
+fn resolve(cx: &Cx, index: &Index, at: NodeId, expression: &Expression) -> Option<usize> {
+    match expression.get_inner_expression() {
+        Expression::Identifier(id) => index.by_symbol.get(&symbol(cx, id)?).copied(),
+        Expression::StaticMemberExpression(m) if matches!(m.object.get_inner_expression(), Expression::ThisExpression(_)) => {
+            index.by_field.get(&(class_of(cx, at)?, m.property.name.to_string())).copied()
+        }
+        e => index.by_span.get(&(e.span().start, e.span().end)).copied(),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::ambiguous_repetition;
-
-    #[test]
-    fn finds_ambiguous_repetitions_only() {
-        for pattern in ["(a+)+$", "^(\\w+\\s?)*$", "(.*)*x", "(\\w|\\d)+!", "(a|aa)+b", "(?:[a-z]+)*;", "x(?:\\s*\\w+){2,}"] {
-            assert!(ambiguous_repetition(pattern).is_some(), "{pattern} should be flagged");
+/// `name` of `this.name = …`.
+fn this_field<'a>(target: &'a AssignmentTarget) -> Option<&'a str> {
+    match target {
+        AssignmentTarget::StaticMemberExpression(m) if matches!(m.object.get_inner_expression(), Expression::ThisExpression(_)) => {
+            Some(m.property.name.as_str())
         }
-        for pattern in [
-            "^\\d+$",
-            "(?:\\.\\w+)*",
-            "\"(?:[^\"\\\\]|\\\\.)*\"",
-            "(?:\\s*,\\s*[a-z]+)*",
-            "(a|b)+",
-            "(\\d+)?",
-            "(.|\\n)*",
-            "(?:\\\\[0-9a-f]{1,6} ?|\\\\.|[\\w-]|[^\\x00-\\x7f])+",
-            "^(\\w+)\\1+$",
-            "[(+)]+",
-            "a{2,3}",
-            "x{",
-        ] {
-            assert!(ambiguous_repetition(pattern).is_none(), "{pattern} should pass");
-        }
+        _ => None,
     }
+}
+
+fn class_of(cx: &Cx, node: NodeId) -> Option<NodeId> {
+    cx.ancestors(node).find(|(_, k)| matches!(k, AstKind::Class(_))).map(|(id, _)| id)
+}
+
+/// Where the string a regex runs on comes from.
+fn subject_of(cx: &Cx, expression: &Expression, depth: u8) -> Subject {
+    match expression.get_inner_expression() {
+        Expression::StringLiteral(_) | Expression::NumericLiteral(_) => Subject::Constant,
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => Subject::Constant,
+        Expression::Identifier(id) => {
+            let Some(symbol) = symbol(cx, id) else { return Subject::Unknown };
+            let declaration = cx.semantic.scoping().symbol_declaration(symbol);
+            match cx.semantic.nodes().kind(declaration) {
+                AstKind::FormalParameter(_) => Subject::Input,
+                _ if cx
+                    .ancestors(declaration)
+                    .take_while(|(_, k)| !super::is_function(k))
+                    .any(|(_, k)| matches!(k, AstKind::FormalParameter(_))) =>
+                {
+                    Subject::Input
+                }
+                AstKind::VariableDeclarator(_) if depth > 0 => {
+                    initializer(cx, id).map_or(Subject::Unknown, |init| subject_of(cx, init, depth - 1))
+                }
+                _ => Subject::Unknown,
+            }
+        }
+        Expression::StaticMemberExpression(m) => input_or_unknown(subject_of(cx, &m.object, depth)),
+        Expression::ComputedMemberExpression(m) => input_or_unknown(subject_of(cx, &m.object, depth)),
+        Expression::CallExpression(c) => match c.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(m) => input_or_unknown(subject_of(cx, &m.object, depth)),
+            _ => Subject::Unknown,
+        },
+        _ => Subject::Unknown,
+    }
+}
+
+/// A member or method result of a parameter's text is the parameter's; of anything else, unknown.
+fn input_or_unknown(subject: Subject) -> Subject {
+    if subject == Subject::Input { Subject::Input } else { Subject::Unknown }
 }
