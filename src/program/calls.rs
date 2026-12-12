@@ -4,7 +4,7 @@
 
 use super::link::Linker;
 use crate::finding::Span;
-use crate::model::{BodyShape, Call, CallGraph, Callee, Effects, FileFacts, FileId, FunctionId, Owner, Summary};
+use crate::model::{BodyShape, Call, CallGraph, Callee, Effects, FileFacts, FileId, FunctionId, Owner};
 use crate::rules::lexicon;
 use std::collections::BTreeMap;
 
@@ -57,12 +57,18 @@ pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
         }
         graph.inner.push(inner);
     }
+    graph
+}
+
+/// Per function, what it and the callbacks that run as part of it do, joined over every function
+/// they call: the call graph's own reading of effects, before any body is interpreted.
+pub fn effects(files: &[FileFacts], graph: &CallGraph) -> Vec<Effects> {
     // Per file, the innermost function around each environment read; functions are in source order.
     let env_readers: Vec<Vec<usize>> = files
         .iter()
         .map(|f| f.env_reads.iter().filter_map(|read| f.functions.iter().rposition(|g| g.span.contains(read.span))).collect())
         .collect();
-    let own: Vec<Effects> = (0..graph.functions.len()).map(|id| own_effects(files, &graph, &env_readers, id)).collect();
+    let own: Vec<Effects> = (0..graph.functions.len()).map(|id| own_effects(files, graph, &env_readers, id)).collect();
     let callees: Vec<Vec<FunctionId>> = (0..graph.functions.len())
         .map(|id| graph.inner[id].iter().flat_map(|g| graph.targets[*g].iter().flatten().copied()).collect())
         .collect();
@@ -84,9 +90,7 @@ pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
             }
         }
     }
-    graph.summaries =
-        (0..graph.functions.len()).map(|id| Summary { effects: effects[id], forwards_to: forwards_to(files, &graph, id) }).collect();
-    graph
+    effects
 }
 
 /// Method `name` of a class, or of the classes it extends.
@@ -378,7 +382,7 @@ pub fn nonlocal_writes(files: &[FileFacts], graph: &CallGraph, id: FunctionId) -
 }
 
 /// Where a chain of forwarders that pass their parameters on unchanged ends.
-fn forwards_to(files: &[FileFacts], graph: &CallGraph, id: FunctionId) -> Option<FunctionId> {
+pub fn forwards_to(files: &[FileFacts], graph: &CallGraph, id: FunctionId) -> Option<FunctionId> {
     let verbatim = |f: FunctionId| {
         let (file, index) = graph.functions[f];
         matches!(files[file].functions[index].body, BodyShape::Forward { args_verbatim: true, .. })
@@ -413,7 +417,7 @@ mod tests {
     fn effects(text: &str) -> Vec<(String, Effects)> {
         let program = program(&[("src/a.ts", text)]);
         let named = (0..program.calls.functions.len()).filter_map(|id| Some((program.function(id).name.clone()?, id)));
-        named.map(|(name, id)| (name, program.calls.summaries[id].effects)).collect()
+        named.map(|(name, id)| (name, program.summaries[id].effects.only(Effects::LEGACY))).collect()
     }
 
     fn of(bits: &[Effects]) -> Effects {

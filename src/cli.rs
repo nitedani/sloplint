@@ -117,6 +117,10 @@ struct Cli {
     /// Print nothing while updating; the background check passes it
     #[arg(long, hide = true)]
     quiet: bool,
+
+    /// Print the lowering counts and the lowered bodies of the files whose path ends with PATH, and exit
+    #[arg(long, hide = true, value_name = "PATH")]
+    dump_flow: Option<String>,
 }
 
 pub fn run() -> ExitCode {
@@ -202,6 +206,10 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     let (head, base) =
         rayon::join(|| program::analyze(&head_snapshot, &policy), || base_snapshot.as_ref().map(|s| program::analyze(s, &policy)));
     let (head, base) = (head?, base.transpose()?);
+    if let Some(path) = &cli.dump_flow {
+        print!("{}", crate::flow::dump::dump(&head.program, path));
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let shown = |path: &RepoPath| path.is_under(&location.prefix);
     let files = file_counts(&head.program, &head_snapshot, &shown);

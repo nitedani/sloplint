@@ -654,10 +654,7 @@ static NEED_EVERY_TYPE: [&Rule; 16] = [
 /// Each type-aware rule's findings in the program's `Source` files, where the policy turns it on.
 pub fn check(program: &Program, policy: &Policy) -> Result<Vec<Finding>, String> {
     let snapshot = &program.snapshot;
-    let root = match snapshot.root.as_deref().and_then(|r| r.to_str()) {
-        Some(root) => root.replace('\\', "/").trim_end_matches('/').to_string(),
-        None => VIRTUAL_ROOT.to_string(),
-    };
+    let root = root(program);
     // Every file is checked, for the types it cannot find; only `Source` files are linted.
     let mut configs: BTreeMap<Vec<&'static str>, Vec<String>> = BTreeMap::new();
     for facts in program.files.iter().filter(|f| f.parsed) {
@@ -727,23 +724,37 @@ fn default_tsconfig(program: &Program) -> String {
     format!(r#"{{"compilerOptions":{DEFAULT_OPTIONS},"files":{}}}"#, serde_json::to_string(&files).expect("strings serialize"))
 }
 
+/// Where the snapshot's files are, as tsrs reads them.
+pub(super) fn root(program: &Program) -> String {
+    match program.snapshot.root.as_deref().and_then(|r| r.to_str()) {
+        Some(root) => root.replace('\\', "/").trim_end_matches('/').to_string(),
+        None => VIRTUAL_ROOT.to_string(),
+    }
+}
+
 /// Runs the checker on a thread with the deep stack it recurses into, and returns its framed output.
 fn run(payload: &Payload, root: &str) -> Result<Vec<u8>, String> {
+    let options = Options { suppress_program_diagnostics: true, ..Default::default() };
+    on_checker_thread(|| {
+        let mut out = Vec::new();
+        engine::run(payload, options, root, &mut out).map(|()| out)
+    })?
+    .map_err(|e| format!("the type checker failed: {e}"))
+}
+
+/// Runs `work` with the checker on a thread of its own with the deep stack tsrs recurses into, one
+/// run at a time.
+pub(super) fn on_checker_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, String> {
     let _turn = CHECKER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     tsrs_core::fast::set_enabled(true);
-    let options = Options { suppress_program_diagnostics: true, ..Default::default() };
     std::thread::scope(|scope| {
         let checker = std::thread::Builder::new()
             .name("slopzero-typecheck".into())
             .stack_size(512 << 20)
-            .spawn_scoped(scope, || {
-                let mut out = Vec::new();
-                engine::run(payload, options, root, &mut out).map(|()| out)
-            })
+            .spawn_scoped(scope, work)
             .map_err(|e| format!("cannot start the type checker: {e}"))?;
-        checker.join().map_err(|_| "the type checker crashed".to_string())?
+        checker.join().map_err(|_| "the type checker crashed".to_string())
     })
-    .map_err(|e| format!("the type checker failed: {e}"))
 }
 
 #[derive(Deserialize)]
@@ -888,6 +899,7 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
                     .into_iter()
                     .map(|l| Witness { path: path.clone(), span: lines.span(l.range.pos, l.range.end), note: l.label })
                     .collect(),
+                trace: Vec::new(),
             });
         }
     }

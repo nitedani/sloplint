@@ -277,6 +277,9 @@ fn target_block(out: &mut String, report: &Report, t: usize, target: &RefactorTa
         for w in &f.witness {
             let _ = writeln!(out, "      = note: {}:{}:{}: {}", w.path, w.span.line, w.span.column, w.note);
         }
+        for (step, t) in f.trace.iter().enumerate() {
+            let _ = writeln!(out, "      = trace {}: {}:{}:{}: {}", step + 1, t.path, t.span.line, t.span.column, t.note);
+        }
     }
     let inside = target.inside_total();
     if inside > 0 {
@@ -564,6 +567,9 @@ fn finding(out: &mut String, report: &Report, r: &Reported) {
     }
     for w in &f.witness {
         let _ = writeln!(out, "   = note: {}:{}:{}: {}", w.path, w.span.line, w.span.column, w.note);
+    }
+    for (step, t) in f.trace.iter().enumerate() {
+        let _ = writeln!(out, "   = trace {}: {}:{}:{}: {}", step + 1, t.path, t.span.line, t.span.column, t.note);
     }
     let _ = writeln!(out, "   = help: {}\n", f.rule.rule().help);
 }
@@ -1071,14 +1077,21 @@ fn html_targets(out: &mut String, report: &Report) {
 }
 
 fn html_witness(out: &mut String, f: &crate::finding::Finding) {
-    if f.witness.is_empty() {
-        return;
+    if !f.witness.is_empty() {
+        out.push_str("<ul class=\"notes\">");
+        for w in &f.witness {
+            let _ = write!(out, "<li><code>{}:{}:{}</code> {}</li>", esc(w.path.as_str()), w.span.line, w.span.column, prose(&w.note));
+        }
+        out.push_str("</ul>");
     }
-    out.push_str("<ul class=\"notes\">");
-    for w in &f.witness {
-        let _ = write!(out, "<li><code>{}:{}:{}</code> {}</li>", esc(w.path.as_str()), w.span.line, w.span.column, prose(&w.note));
+    // The path that proves a flow finding, step by step.
+    if !f.trace.is_empty() {
+        out.push_str("<ol class=\"notes trace\">");
+        for t in &f.trace {
+            let _ = write!(out, "<li><code>{}:{}:{}</code> {}</li>", esc(t.path.as_str()), t.span.line, t.span.column, prose(&t.note));
+        }
+        out.push_str("</ol>");
     }
-    out.push_str("</ul>");
 }
 
 /// The local findings outside the targets, with a search box and priority and rule filters.
@@ -1241,7 +1254,7 @@ fn json_report(report: &Report) -> Value {
             let witness: Vec<Value> =
                 f.witness.iter().map(|w| json!({ "path": w.path.as_str(), "span": position(w.span), "note": w.note })).collect();
             let rule = f.rule.rule();
-            json!({
+            let mut finding = json!({
                 "rule": f.rule.name(),
                 "priority": r.priority.as_str(),
                 "lane": rule.lane.as_str(),
@@ -1258,7 +1271,13 @@ fn json_report(report: &Report) -> Value {
                 "help": rule.help,
                 "witness": witness,
                 "links": links.get(&i).cloned().unwrap_or_default(),
-            })
+            });
+            if !f.trace.is_empty() {
+                let trace: Vec<Value> =
+                    f.trace.iter().map(|t| json!({ "path": t.path.as_str(), "span": position(t.span), "note": t.note })).collect();
+                finding["trace"] = json!(trace);
+            }
+            finding
         })
         .collect();
     let skipped: Vec<&str> = report.files.skipped.iter().map(RepoPath::as_str).collect();
@@ -1349,7 +1368,7 @@ fn json_report(report: &Report) -> Value {
         HistoryState::Complete => "complete",
     };
     json!({
-        "schema": 4,
+        "schema": 5,
         "version": env!("CARGO_PKG_VERSION"),
         "base": report.base.map(rev_name),
         "head": report.head.rev.as_deref().or(report.commit.as_deref()).unwrap_or("worktree"),
@@ -1509,7 +1528,7 @@ fn sarif(report: &Report) -> Value {
             if let Some(target) = report.target_id(i) {
                 properties["target"] = json!(target);
             }
-            json!({
+            let mut result = json!({
                 "ruleId": f.rule.name(),
                 "ruleIndex": RULES.iter().position(|rule| rule.id == f.rule.name()),
                 "level": sarif_level(r.priority),
@@ -1519,7 +1538,20 @@ fn sarif(report: &Report) -> Value {
                 "locations": [location(&f.path, f.span)],
                 "relatedLocations": related,
                 "partialFingerprints": { "slopzero/v1": f.key().as_str() },
-            })
+            });
+            if !f.trace.is_empty() {
+                let steps: Vec<Value> = f
+                    .trace
+                    .iter()
+                    .map(|t| {
+                        let mut l = location(&t.path, t.span);
+                        l["message"] = json!({ "text": t.note });
+                        json!({ "location": l })
+                    })
+                    .collect();
+                result["codeFlows"] = json!([{ "threadFlows": [{ "locations": steps }] }]);
+            }
+            result
         })
         .collect();
     json!({

@@ -71,6 +71,12 @@ pub mod nested_ternary;
 pub mod non_null_assertion;
 pub mod over_mocked_test;
 pub mod overlapping_cleanup;
+pub mod pack_bindings;
+pub mod pack_modules;
+pub mod pack_operators;
+pub mod pack_react;
+pub mod pack_tests;
+pub mod pack_text;
 pub mod param_mutation;
 pub mod predicate_returns_non_boolean;
 pub mod promise_constructor_antipattern;
@@ -147,6 +153,32 @@ use oxc_semantic::{AstNode, NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
 
 pub type LocalCheck = fn(&Cx<'_, '_>, &mut Vec<Finding>);
+
+/// A syntax pack: one walk over a file's nodes, each of its rules an arm of the walk's `match`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pack {
+    Bindings,
+    Operators,
+    Modules,
+    React,
+    Text,
+    Tests,
+}
+
+impl Pack {
+    pub const ALL: [Pack; 6] = [Pack::Bindings, Pack::Operators, Pack::Modules, Pack::React, Pack::Text, Pack::Tests];
+
+    pub fn walk(self) -> LocalCheck {
+        match self {
+            Pack::Bindings => pack_bindings::walk,
+            Pack::Operators => pack_operators::walk,
+            Pack::Modules => pack_modules::walk,
+            Pack::React => pack_react::walk,
+            Pack::Text => pack_text::walk,
+            Pack::Tests => pack_tests::walk,
+        }
+    }
+}
 
 pub struct Cx<'s, 'a> {
     pub semantic: &'s Semantic<'a>,
@@ -255,6 +287,7 @@ impl<'s, 'a> Cx<'s, 'a> {
             measure: 1,
             message,
             witness: Vec::new(),
+            trace: Vec::new(),
         }
     }
 }

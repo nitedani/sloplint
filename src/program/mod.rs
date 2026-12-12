@@ -4,10 +4,12 @@ pub mod calls;
 pub mod clones;
 mod demand;
 mod evolution;
+mod externals;
 mod frontier;
 mod geometry;
 mod link;
 mod roots;
+mod summaries;
 mod symbols;
 
 use crate::config::Policy;
@@ -89,7 +91,15 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
         frontier: Frontier::default(),
         demand: Demand::default(),
         symbols,
+        summaries: Vec::new(),
+        library: Default::default(),
+        flow: Default::default(),
     };
+    program.summaries = summaries::compute(&program);
+    for (file, types) in front::oracle::types(&program, &crate::flow::report::oracle_queries(&program))? {
+        program.files[file].oracle_types = types;
+    }
+    program.flow = crate::flow::report::report(&program);
     program.evolution = evolution::trace(&program, policy);
     program.geometry = geometry::measure(&program);
     program.frontier = frontier::find(&program);

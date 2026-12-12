@@ -106,6 +106,14 @@ pub struct Witness {
     pub note: String,
 }
 
+/// One step of the path a flow finding proves, in source order of execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceStep {
+    pub path: RepoPath,
+    pub span: Span,
+    pub note: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Finding {
     pub rule: RuleId,
@@ -119,6 +127,8 @@ pub struct Finding {
     pub measure: u32,
     pub message: String,
     pub witness: Vec<Witness>,
+    /// The path a flow finding proves; empty for every other finding.
+    pub trace: Vec<TraceStep>,
 }
 
 impl Finding {
@@ -133,6 +143,7 @@ impl Finding {
             measure: 1,
             message,
             witness: Vec::new(),
+            trace: Vec::new(),
         }
     }
 

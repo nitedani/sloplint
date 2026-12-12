@@ -227,7 +227,7 @@ impl<'p> At<'_, 'p> {
         let sites = program.demand.callers[head].len();
         let end = match self.finding.rule.name() {
             "pure-forwarder" => program.calls.forwards[head]?,
-            _ => program.calls.summaries[head].forwards_to?,
+            _ => program.summaries[head].forwards_to?,
         };
         let mut hops = vec![head];
         while let Some(next) = program.calls.forwards[*hops.last()?].filter(|n| *n != end && !hops.contains(n)) {

@@ -160,7 +160,7 @@ Exit **1** means a finding reached the `--fail-on` threshold. The default is `p1
 
 ## Rules
 
-slopzero has 278 rules, all on by default. The [rule reference](docs/rules.md) lists the priority, lane and behavior of each one.
+slopzero has 406 rules, all on by default. The [rule reference](docs/rules.md) lists the priority, lane and behavior of each one.
 
 Markdown checks catch broken tables, citation markers left by chat assistants and repetitive generated prose. The prose checks also cover source comments. They work in repositories without TypeScript.
 
@@ -169,18 +169,18 @@ Markdown checks catch broken tables, citation markers left by chat assistants an
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 41 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
-| errors | 17 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
-| async | 18 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
-| lifecycle | 13 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
-| types | 35 | `any-type`, `double-cast`, `unnecessary-condition` |
-| tests | 16 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
-| architecture | 37 | `module-cycle`, `unused-export`, `layer-inversion` |
+| correctness | 115 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
+| async | 29 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
+| types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
+| tests | 24 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
+| architecture | 43 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 8 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
-| contracts | 31 | `flag-parameter`, `optionality-regression`, `speculative-option` |
-| readability | 37 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
+| contracts | 32 | `flag-parameter`, `optionality-regression`, `speculative-option` |
+| readability | 38 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
-| integrity | 14 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
+| integrity | 17 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
 
 </details>
 

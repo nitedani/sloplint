@@ -574,15 +574,22 @@ mod tests {
     use crate::config::{Filters, Policy};
     use crate::diff::Reported;
     use crate::finding::{Span, Status};
-    use crate::model::{Batch, MachineKind, Program, Slot, SlotDomain, SlotValue, StateMachine};
+    use crate::model::{Batch, MachineKind, Program, SlotDomain, SlotValue, StateMachine, StateSlot};
     use crate::plan::{Board, PlanCx, Proof};
     use crate::rules::{Priority, RULES, Run};
     use crate::snapshot::Snapshot;
     use crate::targets::Targets;
     use SlotValue::{Any, False, Null, Set, True};
 
-    fn slot(name: &str, domain: SlotDomain, start: SlotValue, type_text: &str) -> Slot {
-        Slot { name: name.to_string(), domain, start: vec![start], type_text: type_text.to_string(), span: Span::default(), open: false }
+    fn slot(name: &str, domain: SlotDomain, start: SlotValue, type_text: &str) -> StateSlot {
+        StateSlot {
+            name: name.to_string(),
+            domain,
+            start: vec![start],
+            type_text: type_text.to_string(),
+            span: Span::default(),
+            open: false,
+        }
     }
 
     /// `loading`, `error` and `data` of a fetch: started, then succeeded or failed.

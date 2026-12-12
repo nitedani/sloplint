@@ -36,7 +36,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         if forwarders < MIN_FORWARDERS {
             continue;
         }
-        let end = program.calls.summaries[head].forwards_to.map_or("its target", |f| program.function(f).label());
+        let end = program.summaries[head].forwards_to.map_or("its target", |f| program.function(f).label());
         let message = format!("{forwarders} functions in a row only pass their parameters on before `{end}` runs");
         let mut finding = at_function(&RULE, program, head, message);
         finding.measure = forwarders as u32;

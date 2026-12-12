@@ -24,13 +24,14 @@ use oxc_syntax::operator::{LogicalOperator, UnaryOperator};
 use std::collections::BTreeMap;
 
 /// The function each node belongs to, nested functions aside, by node index.
-struct Owners {
+pub(super) struct Owners {
     function_of: Vec<Option<usize>>,
-    nodes: Vec<NodeId>,
+    /// Each function's node, in the order of the file's `functions`.
+    pub(super) nodes: Vec<NodeId>,
 }
 
 impl Owners {
-    fn new(cx: &Cx) -> Owners {
+    pub(super) fn new(cx: &Cx) -> Owners {
         let semantic_nodes = cx.semantic.nodes();
         let mut function_of: Vec<Option<usize>> = vec![None; semantic_nodes.len()];
         let mut nodes = Vec::new();
@@ -50,7 +51,7 @@ impl Owners {
         Owners { function_of, nodes }
     }
 
-    fn of(&self, node: NodeId) -> Option<usize> {
+    pub(super) fn of(&self, node: NodeId) -> Option<usize> {
         self.function_of[node.index()]
     }
 }

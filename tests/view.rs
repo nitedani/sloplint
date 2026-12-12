@@ -72,7 +72,7 @@ fn a_refactor_target_prints_before_local_findings_and_holds_the_ones_inside_it()
 fn json_schema_4_carries_lanes_targets_history_health_and_the_plan() {
     let td = targets_fixture();
     let (_, report) = json(td.path(), &[]);
-    assert_eq!(report["schema"], 4);
+    assert_eq!(report["schema"], 5);
     let plan = serde_json::json!({ "lines": [], "stats": { "positions": 0, "blunders": 0, "rejected": {}, "capped": false } });
     assert_eq!((&report["moves"], &report["plan"], &report["clusters"]), (&serde_json::json!([]), &plan, &serde_json::json!([])));
     for t in report["targets"].as_array().unwrap() {

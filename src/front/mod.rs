@@ -8,11 +8,14 @@ mod decls;
 mod elements;
 mod extract;
 mod fingerprint;
+mod flow;
 mod functions;
+mod library;
 pub mod local;
 mod machines;
 mod names;
 mod narrowing;
+pub mod oracle;
 mod react;
 mod renders;
 mod resolve;
@@ -108,12 +111,17 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             decls: Vec::new(),
             machines: Vec::new(),
             casts: Vec::new(),
+            flows: Vec::new(),
+            atoms: Vec::new(),
+            regexes: Vec::new(),
+            pending: Vec::new(),
+            oracle_types: Default::default(),
         };
         return FileAnalysis { facts, findings: vec![finding] };
     }
     let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
     let cx = local::Cx::new(&semantic, path, &lines, kind(&semantic, policy.kind), policy);
-    let facts = extract(&cx);
+    let facts = extract(&cx, true);
     let mut findings = Vec::new();
     if cx.kind != FileKind::Generated {
         for rule in RULES {
@@ -121,12 +129,16 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
                 check(&cx, &mut findings);
             }
         }
+        // One walk per pack, for the packs the registry has rules of.
+        for pack in local::Pack::ALL.into_iter().filter(|p| RULES.iter().any(|r| matches!(r.run, Run::Pack(q) if q == *p))) {
+            pack.walk()(&cx, &mut findings);
+        }
     }
     FileAnalysis { facts, findings }
 }
 
-/// The facts of one file's text without running any rule, or `None` when the parser rejects it.
-/// Reads old revisions as well as the head.
+/// The facts of one file's text without running any rule or lowering its bodies, or `None` when
+/// the parser rejects it. Reads old revisions as well as the head.
 pub fn facts(path: &RepoPath, text: &str, policy: &FilePolicy) -> Option<FileFacts> {
     let allocator = Allocator::default();
     let parsed = parse(&allocator, path, text);
@@ -135,7 +147,7 @@ pub fn facts(path: &RepoPath, text: &str, policy: &FilePolicy) -> Option<FileFac
     }
     let lines = local::LineIndex::new(text);
     let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
-    Some(extract(&local::Cx::new(&semantic, path, &lines, kind(&semantic, policy.kind), policy)))
+    Some(extract(&local::Cx::new(&semantic, path, &lines, kind(&semantic, policy.kind), policy), false))
 }
 
 fn parse<'a>(allocator: &'a Allocator, path: &RepoPath, text: &'a str) -> ParserReturn<'a> {
@@ -152,12 +164,14 @@ fn kind(semantic: &Semantic, kind: FileKind) -> FileKind {
     }
 }
 
-fn extract(cx: &local::Cx) -> FileFacts {
+/// The file's facts; with `lower`, each function body lowered for the flow engines too.
+fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
     let path = cx.path();
     let module = extract::module(cx);
     let functions = functions::functions(cx, &module.bindings);
     let types = functions::types(cx, &module.bindings);
     let decls = decls::decls(cx, &module, &functions, &types);
+    let lowered = if lower { flow::lower(cx, &functions, &module.bindings) } else { flow::Lowered::default() };
     FileFacts {
         path: path.clone(),
         kind: cx.kind,
@@ -181,6 +195,11 @@ fn extract(cx: &local::Cx) -> FileFacts {
         literal_tests: unions::literal_tests(cx, &functions),
         machines: machines::machines(cx, &module.bindings, &functions),
         casts: casts::casts(cx, &module.bindings, &functions),
+        flows: lowered.flows,
+        atoms: lowered.atoms,
+        regexes: lowered.regexes,
+        pending: Vec::new(),
+        oracle_types: Default::default(),
         decls,
         functions,
         imports: module.imports,

@@ -488,25 +488,32 @@ fn list_rules_prints_the_registry() {
     }
 }
 
-/// Only `src/front/` may name the parser and type checker crates, so an upgrade touches one directory.
+/// Only `src/front/` may name the parser and type checker crates, so an upgrade touches one directory:
+/// the flow engines in `src/flow/` read only the `FlowBody`s it lowers.
 #[test]
 fn only_the_front_end_names_oxc_or_tsrs() {
-    fn scan(dir: &Path, offenders: &mut Vec<String>) {
+    fn scan(dir: &Path, scanned: &mut Vec<String>, offenders: &mut Vec<String>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.ends_with("src/front") {
                 continue;
             }
             if path.is_dir() {
-                scan(&path, offenders);
+                scan(&path, scanned, offenders);
             } else if fs::read_to_string(&path).map(|text| text.contains("oxc_") || text.contains("tsrs_")).unwrap() {
                 offenders.push(path.display().to_string());
+            } else {
+                scanned.push(path.display().to_string());
             }
         }
     }
-    let mut offenders = Vec::new();
-    scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut offenders);
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut scanned, mut offenders) = (Vec::new(), Vec::new());
+    scan(&src, &mut scanned, &mut offenders);
     assert!(offenders.is_empty(), "outside src/front: {offenders:?}");
+    for engine in ["flow/interp.rs", "flow/effects.rs", "flow/platform.rs"] {
+        assert!(scanned.contains(&src.join(engine).display().to_string()), "{engine} was not scanned");
+    }
 }
 
 const ROUTE: &str = "export function route(kind: string, n: number) {\n  if (kind === 'a') {\n    return n\n  }\n  if (kind === 'b') {\n    for (let i = 0; i < n; i++) {\n      if (i > 3) return i\n    }\n  }\n  return 0\n}\n";

@@ -23,7 +23,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     for id in 0..program.calls.functions.len() {
         let function = program.function(id);
         let Some(title) = &function.test else { continue };
-        if function.statements < MIN_STATEMENTS || program.calls.summaries[id].effects.has(Effects::ASSERTS) {
+        if function.statements < MIN_STATEMENTS || program.summaries[id].effects.has(Effects::ASSERTS) {
             continue;
         }
         let message = format!("the test {title} runs {} statements and asserts nothing", function.statements);

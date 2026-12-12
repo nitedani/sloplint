@@ -7,6 +7,11 @@ use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+// The path keeps `tests/plan_search.rs`, which mounts this file by path, from resolving `src/flow`.
+#[path = "model/flow.rs"]
+mod flow;
+pub use flow::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -241,6 +246,20 @@ pub struct FileFacts {
     pub machines: Vec<StateMachine>,
     #[allow(dead_code, reason = "the v4 streams read it")]
     pub casts: Vec<CastFact>,
+    /// Per function, in the order of `functions`: its body lowered for the flow engines, or `None`
+    /// where it was not lowered (a library function no demanded export reaches).
+    pub flows: Vec<Option<FlowBody>>,
+    /// The strings `Atom`s index: names, keys, string literals, template pieces.
+    pub atoms: Vec<String>,
+    /// Regex literals, in source order; `AllocKind::Regex` indexes them.
+    #[allow(dead_code, reason = "read by the Wave-5 streams")]
+    pub regexes: Vec<RegexLiteral>,
+    /// Findings a syntax pack cannot decide without summaries.
+    #[allow(dead_code, reason = "read by the Wave-5 streams")]
+    pub pending: Vec<Pending>,
+    /// By byte offset of an expression or binding: what the TypeScript checker infers for it.
+    #[allow(dead_code, reason = "read by the Wave-5 streams")]
+    pub oracle_types: BTreeMap<u32, OracleType>,
 }
 
 /// A top-level declaration of a module, or a bare top-level statement.
@@ -313,7 +332,7 @@ pub enum RefTarget {
 /// One piece of state with a small domain.
 #[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
-pub struct Slot {
+pub struct StateSlot {
     pub name: String,
     pub domain: SlotDomain,
     /// The values it may hold when the machine starts.
@@ -362,7 +381,7 @@ pub struct StateMachine {
     pub name: String,
     pub anchor: String,
     pub span: Span,
-    pub slots: Vec<Slot>,
+    pub slots: Vec<StateSlot>,
     pub batches: Vec<Batch>,
     /// For `ObjectType`: each construction site's state. No batches.
     pub constructed: Vec<Vec<SlotValue>>,
@@ -1084,42 +1103,103 @@ pub struct MemberRead {
 pub type FunctionId = usize;
 
 /// Effects a function has itself or through a function it calls.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Effects(u8);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Effects(u32);
 
+#[allow(dead_code, reason = "the Wave-5 streams read the bits the core interpreter does not")]
 impl Effects {
+    pub const NONE: Effects = Effects(0);
     pub const ASSERTS: Effects = Effects(1);
-    pub const RETRIES: Effects = Effects(2);
+    pub const RETRIES: Effects = Effects(1 << 1);
     /// Assigns or mutates what it did not create: module state, `this`, a parameter.
-    #[allow(dead_code, reason = "the v4 streams read it")]
-    pub const WRITES_OUTER: Effects = Effects(4);
+    pub const WRITES_OUTER: Effects = Effects(1 << 2);
     /// Reads time, randomness, the environment, the network, the DOM or the console.
-    #[allow(dead_code, reason = "the v4 streams read it")]
-    pub const IO: Effects = Effects(8);
+    pub const IO: Effects = Effects(1 << 3);
     /// Awaits or yields.
-    #[allow(dead_code, reason = "the v4 streams read it")]
-    pub const AWAITS: Effects = Effects(16);
+    pub const AWAITS: Effects = Effects(1 << 4);
     /// Calls something the call graph does not resolve and no allowlist names.
-    #[allow(dead_code, reason = "the v4 streams read it")]
-    pub const UNKNOWN: Effects = Effects(32);
-    #[allow(dead_code, reason = "the v4 streams read it")]
-    pub const THROWS: Effects = Effects(64);
+    pub const UNKNOWN: Effects = Effects(1 << 5);
+    pub const THROWS: Effects = Effects(1 << 6);
+    /// Calls a platform function that blocks the thread: `readFileSync`, `execSync`.
+    pub const BLOCKS: Effects = Effects(1 << 7);
+    /// Returns a promise that may reject.
+    pub const REJECTS: Effects = Effects(1 << 8);
+    /// Registers a callback that runs later: a timer, a listener, a `.then`.
+    pub const SCHEDULES: Effects = Effects(1 << 9);
+    /// Returns, or stores in outer state, a handle it must release.
+    pub const ACQUIRES: Effects = Effects(1 << 10);
+    /// Calls a React hook, directly or through a function that does.
+    pub const HOOKS: Effects = Effects(1 << 11);
+    /// Writes a module-level or captured variable: a call clobbers the slots it names.
+    pub const WRITES_SLOT: Effects = Effects(1 << 12);
+    /// Writes a field or element of an object it did not allocate: a parameter, `this`, outer state.
+    pub const WRITES_ELEM: Effects = Effects(1 << 13);
+    /// Writes a global: `globalThis`, `window`, an undeclared name.
+    pub const WRITES_GLOBAL: Effects = Effects(1 << 14);
+    /// Suspends at an `await` or `yield` before it settles: other code may run in between.
+    pub const EPOCH_AWAIT: Effects = Effects(1 << 15);
+    /// Returns an object it allocated on every path: the caller owns the result.
+    pub const OWNED_RETURN: Effects = Effects(1 << 16);
+    /// Awaits, or attaches a rejection handler to, a promise a parameter passes in.
+    pub const HANDLES_PROMISE: Effects = Effects(1 << 17);
+    /// Returns one of its parameters, unchanged.
+    pub const RETURNS_ARG: Effects = Effects(1 << 18);
 
-    pub fn has(self, other: Effects) -> bool {
+    /// What a call may change in the caller's state: the facts an analysis must drop across it.
+    pub const CLOBBERS: Effects = Effects(Self::WRITES_SLOT.0 | Self::WRITES_ELEM.0 | Self::WRITES_GLOBAL.0 | Self::EPOCH_AWAIT.0);
+    /// What a caller does because it calls the function: the bits a call passes up. A callee's
+    /// suspension is not the caller's: the caller suspends at its own `await`.
+    pub const TRANSITIVE: Effects = Effects(
+        Self::IO.0
+            | Self::BLOCKS.0
+            | Self::SCHEDULES.0
+            | Self::ACQUIRES.0
+            | Self::HOOKS.0
+            | Self::WRITES_SLOT.0
+            | Self::WRITES_GLOBAL.0
+            | Self::UNKNOWN.0
+            | Self::THROWS.0,
+    );
+    /// The bits the call graph computes from each function's facts (`program::calls::effects`); the
+    /// interpreter computes the others.
+    pub const LEGACY: Effects =
+        Effects(Self::ASSERTS.0 | Self::RETRIES.0 | Self::WRITES_OUTER.0 | Self::IO.0 | Self::AWAITS.0 | Self::UNKNOWN.0 | Self::THROWS.0);
+
+    pub const fn has(self, other: Effects) -> bool {
         self.0 & other.0 == other.0
     }
 
-    pub fn with(self, other: Effects) -> Effects {
+    pub const fn any(self, other: Effects) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    pub const fn with(self, other: Effects) -> Effects {
         Effects(self.0 | other.0)
     }
-}
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Summary {
-    /// What the function, the functions written inside it and every function they call do.
-    pub effects: Effects,
-    /// For a function whose body only forwards its parameters: where the chain of forwarders ends.
-    pub forwards_to: Option<FunctionId>,
+    pub const fn without(self, other: Effects) -> Effects {
+        Effects(self.0 & !other.0)
+    }
+
+    /// The bits of `self` that `mask` names.
+    pub const fn only(self, mask: Effects) -> Effects {
+        Effects(self.0 & mask.0)
+    }
+
+    /// Changes nothing the caller can see: no write outside its own objects, no I/O, no suspension,
+    /// no callback kept, no handle, nothing unknown. It may throw.
+    pub fn is_pure(self) -> bool {
+        !self.any(Effects(
+            Self::WRITES_OUTER.0
+                | Self::IO.0
+                | Self::BLOCKS.0
+                | Self::AWAITS.0
+                | Self::SCHEDULES.0
+                | Self::ACQUIRES.0
+                | Self::UNKNOWN.0
+                | Self::CLOBBERS.0,
+        ))
+    }
 }
 
 /// Every function of the program, its statically resolved calls and their transitive effects.
@@ -1133,7 +1213,6 @@ pub struct CallGraph {
     pub inner: Vec<Vec<FunctionId>>,
     /// Per function, the function its `BodyShape::Forward` calls.
     pub forwards: Vec<Option<FunctionId>>,
-    pub summaries: Vec<Summary>,
 }
 
 /// Code that appears in several places in the same shape, up to a one-to-one renaming of locals.
@@ -1221,6 +1300,13 @@ pub struct Program {
     pub frontier: Frontier,
     pub demand: Demand,
     pub symbols: SymbolGraph,
+    /// Per function of `calls.functions`: what calling it does, in terms of its parameters.
+    pub summaries: Vec<Summary>,
+    /// The `node_modules` files the program's calls reach, and their summaries.
+    #[allow(dead_code, reason = "read by the Wave-5 streams")]
+    pub library: LibrarySummaries,
+    /// What the flow engines proved.
+    pub flow: FlowResults,
 }
 
 /// An index into `SymbolGraph::decls`.

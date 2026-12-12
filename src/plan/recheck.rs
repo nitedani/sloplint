@@ -53,7 +53,7 @@ pub fn recheck(board: &Board, finding: &Finding) -> Option<Verdict> {
     if let Some((_, recheck)) = RECHECKS.iter().find(|(rule, _)| *rule == finding.rule.name()) {
         return Some(recheck(board, finding));
     }
-    matches!(finding.rule.rule().run, Run::Local(_) | Run::LocalAndMarkdown(..)).then(|| rewritten(board, finding))
+    matches!(finding.rule.rule().run, Run::Local(_) | Run::LocalAndMarkdown(..) | Run::Pack(_)).then(|| rewritten(board, finding))
 }
 
 fn verdict(before: u32, after: Option<u32>) -> Verdict {
@@ -293,7 +293,7 @@ fn united(board: &Board, finding: &Finding) -> Verdict {
         .collect();
     if merged.is_empty() {
         return match finding.rule.rule().run {
-            Run::Local(_) => rewritten(board, finding),
+            Run::Local(_) | Run::Pack(_) => rewritten(board, finding),
             _ => Verdict::Stays(finding.measure),
         };
     }

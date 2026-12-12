@@ -13,6 +13,8 @@ mod config;
 mod diff;
 #[path = "../src/finding.rs"]
 mod finding;
+#[path = "../src/flow/mod.rs"]
+mod flow;
 #[path = "../src/front/mod.rs"]
 mod front;
 #[path = "../src/history.rs"]
@@ -264,7 +266,7 @@ fn the_plan_prints_by_default_in_text_json_and_html() {
     assert!(text.find("== Plan").unwrap() < text.find("== Shape").unwrap(), "{text}");
 
     let json: serde_json::Value = serde_json::from_str(&output::render(Format::Json, &report)).unwrap();
-    assert_eq!(json["schema"], 4);
+    assert_eq!(json["schema"], 5);
     assert_eq!(json["moves"][0]["kind"], "break-cycle");
     assert_eq!(json["moves"][1]["clears"].as_array().unwrap().len(), 2);
     assert_eq!(json["plan"]["lines"][0]["moves"], serde_json::json!([0, 1]));
@@ -514,4 +516,42 @@ fn the_shipped_generators_run_through_plan_run() {
     let plan = plan::run(&fx.program, &fx.reported, &fx.targets);
     assert_eq!((plan.best.len(), plan.blocked.len()), (fx.targets.list.len(), fx.targets.list.len()));
     assert!(plan.lines.iter().flat_map(|l| &l.moves).chain(plan.best.iter().flatten()).all(|&m| m < plan.moves.len()));
+}
+
+/// A flow finding's trace: a numbered note per step in text, `trace` in JSON, `codeFlows` in SARIF
+/// and an ordered list in HTML; a finding without one renders as before.
+#[test]
+fn a_trace_prints_in_every_format_and_only_when_present() {
+    let mut fx = fixture(&[PACKAGE, ("src/main.ts", "export function main(a: unknown, b: unknown) {\n  return a == b\n}\n")]);
+    let plan = plan::Plan::default();
+    let before = output::render(Format::Text, &fx.report(&plan));
+    assert!(!before.contains("= trace"), "{before}");
+    let json: serde_json::Value = serde_json::from_str(&output::render(Format::Json, &fx.report(&plan))).unwrap();
+    assert!(json["findings"].as_array().unwrap().iter().all(|f| f.get("trace").is_none()), "{json}");
+
+    let i = fx.finding("loose-equality");
+    let step = |line, note: &str| finding::TraceStep {
+        path: RepoPath::new("src/main.ts"),
+        span: Span { start: 0, end: 0, line, column: 3 },
+        note: note.to_string(),
+    };
+    fx.reported[i].finding.trace = vec![step(1, "`a` enters"), step(2, "compared loosely")];
+    let report = fx.report(&plan);
+    let text = output::render(Format::Text, &report);
+    assert!(text.contains("   = trace 1: src/main.ts:1:3: `a` enters\n   = trace 2: src/main.ts:2:3: compared loosely\n"), "{text}");
+
+    let json: serde_json::Value = serde_json::from_str(&output::render(Format::Json, &report)).unwrap();
+    let found = json["findings"].as_array().unwrap().iter().find(|f| f["rule"] == "loose-equality").unwrap();
+    assert_eq!(found["trace"][1]["note"], "compared loosely");
+    assert_eq!(found["trace"][1]["span"]["line"], 2);
+
+    let sarif: serde_json::Value = serde_json::from_str(&output::render(Format::Sarif, &report)).unwrap();
+    let result = sarif["runs"][0]["results"].as_array().unwrap().iter().find(|r| r["ruleId"] == "loose-equality").unwrap();
+    let steps = &result["codeFlows"][0]["threadFlows"][0]["locations"];
+    assert_eq!(steps.as_array().unwrap().len(), 2);
+    assert_eq!(steps[0]["location"]["message"]["text"], "`a` enters");
+    assert_eq!(steps[1]["location"]["physicalLocation"]["region"]["startLine"], 2);
+
+    let html = output::render(Format::Html, &report);
+    assert!(html.contains("<ol class=\"notes trace\"><li><code>src/main.ts:1:3</code>"), "{html}");
 }

@@ -307,6 +307,148 @@ These compare the base with the head, so they run with `--diff` only.
 | `moved-and-modified` | P3 | local | integrity | A function moved to another file and rewritten in the same change |
 | `pr-oversized` | P3 | local | integrity | A change over 100 source files or 2,500 lines of production code (diff mode) |
 
+## Flow rules
+
+What an abstract interpreter proves over each function's lowered body, on every path, and through the summaries of the functions it calls: values and where they were allocated, text from outside reaching a sink, handles and promises, render and effect timing, and regex automata. A finding names the path that proves it. A call nothing knows can only silence a finding, never cause one.
+
+| Rule | Priority | Lane | Category | What it catches |
+|---|---|---|---|---|
+| `ambient-state-across-await` | P1 | local | async | A request's value stored in module state and restored only after an `await`, a timer or a callback: another request running in between reads it |
+| `broken-regex` | P1 | local | correctness | A regex that cannot work as written: an empty class `[]`, a backreference to a group that cannot have matched, a surrogate pair split without the `u` flag, or `new RegExp('\d')` whose escape the string ate |
+| `broken-sort-comparator` | P1 | local | correctness | `xs.sort((a, b) => a > b)` or a comparator that never returns a negative number or ignores a parameter: the order depends on the engine |
+| `direct-state-or-prop-mutation` | P1 | local | lifecycle | `state.items.push(x); setState(state)` or a prop changed in place: React compares by identity and skips the update |
+| `eval-or-script-url` | P1 | local | correctness | `eval`, `new Function` or a script string reached by a value that is not a constant, or a literal `javascript:` URL in `href` or `src` |
+| `invalid-dom-event-usage` | P1 | local | lifecycle | `removeEventListener(type, () => …)` with a new function, or `event.currentTarget` read after an `await`: nothing is removed, or the target is `null` |
+| `invalid-loop-direction` | P1 | local | correctness | `for (let i = 0; i < n; i--)`: the step moves the counter away from the only bound, so the loop never ends or never runs |
+| `loop-mutation-index-skip` | P1 | local | correctness | `for (let i = 0; i < xs.length; i++) if (bad(xs[i])) xs.splice(i, 1)`: removing an element shifts the next one into `i`, and the loop skips it |
+| `non-global-regex-in-all-method` | P1 | local | correctness | `s.matchAll(/x/)` or `s.replaceAll(/x/, y)` with a regex without the `g` flag: it throws a `TypeError` |
+| `null-deref-on-feasible-path` | P1 | local | correctness | `if (x == null) log(…)` that neither returns nor assigns, then `x.y`: the function's own test shows the value can be absent where it is dereferenced |
+| `path-traversal-fs-sink` | P1 | local | correctness | A file-system call given a path built from a request or a URL with no `basename` or containment check: `../` reads outside the directory |
+| `reentrant-acquire` | P1 | local | async | A call that takes a non-reentrant lock while this function already holds it: the second acquire waits for itself |
+| `render-phase-impurity-or-ref-access` | P1 | local | lifecycle | A component body that writes outer state, reads `ref.current` or does I/O while rendering: renders can run twice or be thrown away |
+| `request-forgery` | P1 | local | correctness | A server-side `fetch` whose host comes from a request or a URL parameter: the caller picks which server this one calls |
+| `shared-constant-mutation` | P1 | local | correctness | `DEFAULTS.list.push(x)` or `CONFIG.mode = m` inside a function, on an object a module-level literal allocated: every later call sees the change |
+| `unassigned-variable-read` | P1 | local | correctness | `let total; for (…) total += x`: a variable read on a path where nothing has assigned it, so it is `undefined` |
+| `unconditional-recursion` | P1 | local | correctness | A function that calls itself, or a getter that reads its own property, on every path from its start: it overflows the stack |
+| `unescaped-template-context` | P1 | local | correctness | `<script>${JSON.stringify(data)}</script>`, an attribute or a URL attribute of built HTML with a value its context does not escape: a `</script>` in the value ends the script |
+| `unmodified-loop-condition` | P1 | local | correctness | `while (node)` whose body never writes `node` or anything a call in it could change, and has no exit: the loop never ends |
+| `unsettled-promise` | P1 | local | async | `new Promise((resolve, reject) => …)` with a path that calls neither, or a stored resolver that a throw skips while the promise is awaited elsewhere: the waiter hangs |
+| `unstable-dep-effect-loop` | P1 | local | lifecycle | An effect that depends on an object or function created during render and sets state on every run: each render makes a new dependency, so it loops |
+| `use-after-close` | P1 | local | lifecycle | A second `response.json()` without `clone()`, a header set after `res.end()`, or a read after `close()`: a use of a handle every path has already released |
+| `weak-crypto` | P1 | local | correctness | An ECB cipher, a constant IV, `algorithms: ['none']`, a JWT decoded and used without verify, or `Math.random()` used for a key, an IV, a salt or a session token |
+| `aliased-input-mutation` | P2 | shape | contracts | An exported function that deletes, assigns or reorders a field of an argument (`delete options.x`, `Object.assign(opts, …)`), or stores it and changes it later: the caller's object changes under it |
+| `delayed-rejection` | P2 | local | async | `const p = load(); await other(); await p`: if `p` rejects while the function waits on `other`, the rejection is unhandled |
+| `dropped-callback-promise` | P2 | local | async | An `async` function passed where the callee calls it and drops the result: its rejection is never handled |
+| `dropped-disposer` | P2 | local | lifecycle | `subscribe(listener)`, `store.watch(f)` or `on(event, f)` as a statement whose returned unsubscribe function is thrown away |
+| `error-enumeration-loss` | P2 | local | errors | `JSON.stringify(err)`, `{ ...err }` or `Object.assign({}, err)` on an `Error`: `message`, `stack` and `cause` are not enumerable and are lost |
+| `falsy-caught-value` | P2 | local | errors | `catch (e) { … }` then `if (e)`, or `.catch((e) => e && …)`: a thrown `null`, `0` or `''` takes the branch meant for "nothing was thrown" |
+| `incomplete-url-host-check` | P2 | local | correctness | `url.includes('example.com')`, `startsWith('https://example.com')` without the trailing `/`, or `endsWith('example.com')` without the leading `.`, guarding a redirect or a fetch |
+| `lossy-json-stringify` | P2 | local | correctness | `JSON.stringify(value)` without a replacer on a value holding a `Map`, `Set` or `bigint`: maps and sets become `{}` and a `bigint` throws |
+| `nullable-guard-gap-on-any` | P2 | local | correctness | `typeof data === 'object'` or `if (data)` used as a guard on an `any` value from `JSON.parse` or a request, then `data.x`: `typeof null` is `'object'` |
+| `numeric-contract-violation` | P2 | local | correctness | A value that can be `NaN`, `0`, negative or fractional on some path reaching an argument that requires otherwise: `process.kill(pid)` with `pid = Number('')`, `setTimeout(f, NaN)`, `new Array(-1)` |
+| `partial-function-on-external-text` | P2 | local | errors | `decodeURIComponent(param)`, `new URL(value)` or `atob(header)` on text from a request, a URL or a file, with no handler between the throw and an exported entry point: one `%` crashes it |
+| `prototype-chain-lookup` | P2 | local | correctness | `table[key]`, `key in table` or `table.hasOwnProperty(k)` on a plain object used as a dictionary, with a key from input: `constructor` and `__proto__` read as present |
+| `resource-leak-on-error-path` | P2 | local | lifecycle | A handle the function releases on its normal path but not when a call between the acquire and the release throws |
+| `single-iteration-loop` | P2 | local | correctness | A loop whose body returns, throws or breaks on every path, so it never reaches its second iteration |
+| `stale-state-in-deferred-callback` | P2 | local | lifecycle | An effect's timer, listener or `.then` callback that sets a state cell from its value while the effect's dependencies omit the cell: it reads the value of the render that created it |
+| `stateful-regex-lastindex` | P2 | local | correctness | A `g` or `y` regex kept in a module or a field and used with `test` or `exec` without resetting `lastIndex`: each call starts where the last one stopped |
+| `timing-unsafe-secret-compare` | P2 | local | correctness | `token === expected` on a secret: the comparison returns at the first differing byte, so its timing leaks the secret |
+| `unchecked-fetch-status` | P2 | local | errors | `await (await fetch(url)).json()` with no read of `ok` or `status`: an error page is parsed as data |
+| `unchecked-index-deref` | P2 | local | correctness | `items[0].name`, `map.get(k).value` or `match(s)[1].trim()` with no length, `has` or `undefined` check on the path: the read can be `undefined` where it is dereferenced |
+| `unhandled-node-callback-error` | P2 | local | errors | A callback that the API calls with an error first, `(err, value) => …`, that never reads `err` |
+| `unsafe-dynamic-regexp` | P2 | local | correctness | `new RegExp(input)` with text from a request, a URL or a file that no escaper passed: the text runs as a pattern |
+| `unvalidated-postmessage-origin` | P2 | local | correctness | A `message` listener that reads `event.data` with no check of `event.origin`, or `postMessage(data, '*')` to `parent`, `top` or `opener` |
+| `url-authority-injection` | P2 | local | correctness | `origin + path` or `` `${base}${path}` `` where `path` is not proved to start with `/`: a value like `@evil.example` changes the host |
+| `dead-overwrite-before-read` | P3 | local | correctness | `let x = compute(); x = other()`: a value assigned and overwritten on every path before anything reads it |
+| `explicit-undefined-override` | P3 | local | correctness | `{ ...stored, ...patch }` where `patch` writes a field as `undefined` on some path: the stored value is erased, not kept |
+| `glob-pattern-injection` | P3 | local | correctness | A glob or pattern-matching call given a path from input: `*` and `**` in the path match files the caller did not name |
+| `lossy-split-index` | P3 | local | correctness | `url.split('#')[1]`, `path.split('.').pop()` or `.at(-1)` on text whose grammar allows the separator zero times or more than once: `'#a#b'` gives `'a'`, not `'a#b'` |
+| `meaningful-falsy-conflation` | P3 | local | correctness | `if (!value)` on a value the code sets to two different falsy constants on purpose (`null` for absent, `''` or `0` for empty), so both take one branch |
+| `prefix-containment-without-boundary` | P3 | local | correctness | `file.startsWith(dir)` as a containment check where `dir` has no trailing separator: `/data-other` passes a check for `/data` |
+| `stream-pipe-unhandled-error` | P3 | local | errors | `readable.pipe(writable)` with no `'error'` listener on the source: an error is unhandled and the destination stays open |
+| `sync-io-in-async-handler` | P3 | local | async | `readFileSync`, `execSync` or another blocking call inside an `async` function that also awaits: it stalls every request while it runs |
+| `unbounded-retention-chain` | P3 | local | lifecycle | `node.prev = last; last = node` on module state with nothing ever cutting the link: every call keeps every earlier object alive |
+
+## Pack rules
+
+One walk per pack over a file's syntax, a rule per node kind; `type-only-import-export-leak`, `self-import`, `missing-or-invalid-named-import`, `undeclared-package-dependency` and `mutable-esm-export` read the linked modules. Rules that restate a TypeScript compiler error (`immutable-binding-reassignment`, `undeclared-variable`, `invalid-super-usage`, `invalid-constructor-or-setter-return`, `invalid-builtin-call-or-new`, `unbound-this-in-function`, `missing-or-invalid-named-import`, `invalid-promise-combinator-args`) check only files the checker does not: JavaScript without `checkJs`, and files under `@ts-nocheck`.
+
+| Rule | Priority | Lane | Category | What it catches |
+|---|---|---|---|---|
+| `accidental-thenable-property` | P1 | shape | async | An object or class with a `then` method that is not a promise: `await` and `resolve` call it |
+| `array-callback-extra-args` | P1 | local | correctness | `xs.map(parseInt)` or `xs.forEach(fn)` where `fn` takes a second parameter that means something else: the index is passed as it |
+| `array-fill-shared-reference` | P1 | local | correctness | `new Array(n).fill([])` or `.fill({})`: every element is the same object |
+| `assignment-in-condition` | P1 | local | correctness | `if (x = y)` with no extra parentheses: an assignment where a comparison was meant |
+| `bad-bitwise-or-xor-power` | P1 | local | correctness | `2 ^ 8` meant as a power, `a \| b` on booleans, a shift count outside 0 to 31, or a mask that can never match |
+| `broken-comparison-chain-or-range` | P1 | local | correctness | `a < b < c`, or a range test that can never hold (`x > 5 && x < 3`) |
+| `broken-date-or-buffer-api` | P1 | local | correctness | `new Date(2024, 12, 1)` (months count from 0), `new Date(2024)` (milliseconds, not a year) or `new Buffer(n)` |
+| `collection-misuse` | P1 | local | correctness | `map[key]` or `map.key` on a `Map`, `set.has(obj)` with a freshly created object, or `Object.keys(map)`: a lookup that never finds what was stored |
+| `concurrent-snapshot-without-local-context` | P1 | local | tests | `toMatchSnapshot` in a `test.concurrent` with the global `expect`: concurrent tests write each other's snapshots |
+| `conditional-expect-in-test` | P1 | local | tests | An `expect` inside an `if`, a `catch` or a callback that may not run: the test passes without checking it |
+| `debugger-statement` | P1 | local | integrity | A `debugger` statement or `page.pause()` left in committed code: it stops execution when a debugger is attached |
+| `duplicate-enum-value` | P1 | local | types | Two members of one enum with the same value: a value maps back to one name only |
+| `duplicate-jsx-prop` | P1 | local | correctness | Two props with one name on an element, or a prop followed by a spread that overrides it |
+| `duplicate-object-or-class-member` | P1 | local | correctness | Two members of one object literal or class with the same key: the later one silently replaces the first |
+| `hardcoded-secret` | P1 | local | integrity | A provider token in an exact known format (`ghp_…`, `AKIA…`, `sk_live_…`) or a PEM private key in source |
+| `immutable-binding-reassignment` | P1 | local | correctness | An assignment to a `const`, an import or a class name, in a file the TypeScript checker does not check: it throws at runtime |
+| `invalid-builtin-call-or-new` | P1 | local | correctness | `Math()`, `JSON()`, `new Symbol()` or `new BigInt()`, in a file the checker does not check: it throws a `TypeError` |
+| `invalid-constructor-or-setter-return` | P1 | local | correctness | `return value` in a setter or a constructor, in a file the checker does not check: the value is ignored or replaces the instance |
+| `invalid-describe-callback` | P1 | local | tests | An `async` `describe` callback or one that returns a value: its tests are collected after the suite closes |
+| `invalid-expect-call` | P1 | local | tests | `expect(x)` with no matcher, `expect()` with no value, or a matcher that is not called (`.toBeTruthy`) |
+| `invalid-fetch-options` | P1 | local | correctness | `fetch(url, { method: 'GET', body })`, a `body` that is an object, or `headers` that are not strings: the request throws or sends `[object Object]` |
+| `invalid-nan-or-neg-zero-check` | P1 | local | correctness | `x === NaN`, `case NaN`, `xs.indexOf(NaN)` or `x === -0`: comparisons that never tell `NaN` or `-0` apart |
+| `invalid-promise-combinator-args` | P1 | local | async | `Promise.all(a, b)` or `Promise.race(p)` with arguments that are not one iterable of promises, in a file the checker does not check |
+| `invalid-super-usage` | P1 | local | correctness | `this` before `super()` in a derived constructor, `super()` missing or called twice, or `super` outside a method, in a file the checker does not check |
+| `leaked-jsx-render-value` | P1 | local | correctness | `{count && <List />}` with a number or string on the left: `0` or `''` is rendered |
+| `misrefactored-assign-op` | P1 | local | correctness | `a += a + b` or `a -= a - b`: the target repeated inside a compound assignment |
+| `missing-getter-return` | P1 | local | correctness | A getter with a path that ends without `return`: the property reads as `undefined` there |
+| `missing-or-invalid-named-import` | P1 | shape | architecture | An import of a name the target module does not export, in a file the checker does not check: the binding is `undefined` |
+| `non-null-asserted-chain-or-coalesce` | P1 | local | types | `a?.b!` or `(x ?? y)!`: a `!` that asserts away the `undefined` the chain or the default was written to handle |
+| `numeric-precision-loss` | P1 | local | correctness | An integer literal above `2 ** 53` or a decimal literal with more digits than a double keeps: the value in the program differs from the one written |
+| `promise-executor-return` | P1 | local | async | `new Promise((resolve) => value)` returning a value from the executor: the value is ignored |
+| `promise-finally-return-value` | P1 | local | async | `.finally(() => value)`: the callback's return value is ignored, and the promise keeps the earlier result |
+| `react-broken-or-deprecated-api` | P1 | local | lifecycle | `ReactDOM.render`, `findDOMNode`, string refs, `componentWillMount` or a `setState` call during render |
+| `self-assignment` | P1 | local | correctness | `x = x` or `obj.a = obj.a`: an assignment that changes nothing, usually a typo for another name |
+| `self-import` | P1 | shape | architecture | A module importing itself |
+| `shadowed-restricted-name` | P1 | local | correctness | A variable, parameter or function named `undefined`, `NaN`, `Infinity`, `eval` or `arguments` |
+| `standalone-expect-outside-test` | P1 | local | tests | An `expect` outside any `it` or `test`, or in a `describe` body: it runs at collection time, not as a test |
+| `string-case-or-char-mismatch` | P1 | local | correctness | `s.toLowerCase() === 'Foo'` or `s.charAt(0) === 'ab'`: a comparison that can never be true |
+| `temporal-dead-zone-read` | P1 | local | correctness | A `let`, `const` or `class` read before its declaration runs, or a `case` declaration read from another case: a `ReferenceError` |
+| `trojan-bidi-or-invisible-char` | P1 | local | integrity | A bidirectional control or an invisible character in source: the code a reviewer sees is not the code that runs |
+| `unbound-this-in-function` | P1 | local | correctness | `this` inside a plain function that is not a method, in a file the checker does not check: `undefined` in strict code |
+| `undeclared-package-dependency` | P1 | shape | architecture | An import of a package the importing package's `package.json` does not list: it works only while another package installs it |
+| `undeclared-variable` | P1 | local | correctness | A read of a name no scope declares and no global provides, in a file the checker does not check: a `ReferenceError` at runtime |
+| `unexpected-multiline-call` | P1 | local | correctness | A line starting with `(` or `` ` `` right after an expression with no semicolon: it calls the previous line's value |
+| `unsafe-declaration-merging` | P1 | shape | types | An interface and a class with the same name: the interface's members are assumed on instances the class never initializes |
+| `unsafe-iframe-sandbox` | P1 | local | correctness | `<iframe sandbox="allow-scripts allow-same-origin">`: together they let the framed page remove its own sandbox |
+| `unsafe-optional-chaining` | P1 | local | correctness | `a?.b + 1`, `const { x } = a?.b` or `new a?.B()`: the chain yields `undefined` where a value is required |
+| `unstable-nested-component` | P1 | local | lifecycle | A component defined inside another component's body: each render creates a new type, so React remounts it and loses its state |
+| `var-closure-in-loop` | P1 | local | correctness | A closure created in a loop that captures a `var` the loop changes: every closure sees the last value |
+| `void-dom-element-with-children` | P1 | local | correctness | `<img>`, `<input>` or `<br>` with children or `dangerouslySetInnerHTML`: React throws |
+| `accumulating-spread-in-loop` | P2 | local | readability | `acc = { ...acc, [k]: v }` or `acc = [...acc, x]` in a loop or `reduce`: each step copies everything so far, quadratic time |
+| `array-index-as-jsx-key` | P2 | local | lifecycle | `key={index}` on a list that is reordered, filtered or prepended: React keeps the wrong item's state |
+| `await-inside-promise-combinator` | P2 | local | async | `Promise.all([await a(), await b()])`: the awaits run one after the other before `all` sees them |
+| `boxed-primitive-wrapper` | P2 | local | correctness | `new String(s)`, `new Number(n)` or `new Boolean(b)`: an object that is always truthy and never `===` the primitive |
+| `broken-accessibility-markup` | P2 | local | correctness | An `aria-*` attribute that does not exist, a `role` that is not a role, or a role without its required properties |
+| `coercing-global-isnan-isfinite` | P2 | local | correctness | `isNaN(value)` or `isFinite(value)` on a value that is not a number: it coerces first, so `isNaN('')` is `false` |
+| `const-enum-hazard` | P2 | shape | types | An exported `const enum`: under `isolatedModules` and other compilers its members are not inlined and the import fails at runtime |
+| `controlled-input-without-handler` | P2 | local | correctness | `<input value={v} />` or `checked={c}` without `onChange` or `readOnly`: the field cannot be edited |
+| `deprecated-js-construct` | P2 | local | correctness | `__proto__`, `arguments.callee`, octal literals or other forms strict mode rejects, in a script |
+| `duplicate-test-title-or-hook` | P2 | local | tests | Two tests with one title in a suite, or the same hook twice: reports cannot tell them apart |
+| `empty-destructuring-pattern` | P2 | local | correctness | `const {} = value` or `function f({ a: {} })`: a pattern that binds nothing, usually a default `{ a = {} }` written as a nested pattern |
+| `export-or-hoisting-bug-in-test` | P2 | local | tests | An `export` from a test file, or a variable read inside a hoisted `vi.mock` factory before its declaration |
+| `generator-without-yield` | P2 | local | correctness | A `function*` with no `yield`: it returns an iterator that is done at once |
+| `library-process-exit` | P2 | shape | lifecycle | `process.exit()` in a library: it kills the program that imported it |
+| `mutable-esm-export` | P2 | shape | architecture | An exported `let` that the module reassigns after load while an importer copied it at load: the copy keeps the old value |
+| `sparse-array-hole` | P2 | local | correctness | `[a, , b]` or `Array(n).map(f)`: holes that `map`, `forEach` and `filter` skip |
+| `test-return-and-done-antipattern` | P2 | local | tests | A test that takes `done` and also returns a promise: the runner fails it or waits on one of them only |
+| `type-only-import-export-leak` | P2 | shape | architecture | An import or export of types only, written as a value import, where the value import loads a module inside a cycle or a module with load-time effects |
+| `unstable-memo-or-context-prop` | P2 | shape | lifecycle | An object, array or function created during render passed to a memoized component or a context provider: every render invalidates it |
+| `unused-expression-statement` | P2 | local | correctness | An expression statement whose value is thrown away and that changes nothing: `a === b;`, `x.y;`, `f;` |
+| `unused-or-shadowed-label` | P2 | local | correctness | A label no `break` or `continue` names, or `() => { key: value }`: a body with a labeled statement, not an object |
+| `empty-control-block` | P3 | local | correctness | `if (x) {}`, `for (…) {}` or `while (x) {}` with an empty body: the code that belonged there is missing |
+| `unused-private-class-member` | P3 | local | architecture | A `#private` or `private` field or method that nothing in the class reads |
+
 ## Type-aware rules
 
 These read the types TypeScript infers, through tsrs, the TypeScript 7.1 checker built into the binary. Each snapshot is checked as committed, with the repository's `tsconfig.json` (a strict one when there is none) and the types of installed packages when `node_modules` is there. They run on production source files.

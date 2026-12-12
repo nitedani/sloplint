@@ -5,6 +5,7 @@ mod closure;
 mod config;
 mod diff;
 mod finding;
+mod flow;
 mod front;
 mod history;
 mod markdown;

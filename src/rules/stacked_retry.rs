@@ -32,7 +32,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
 /// or in a callback handed to `retry(…)`.
 fn retried(program: &Program, id: FunctionId) -> Option<FunctionId> {
     let calls = &program.calls;
-    let retries = |f: FunctionId| calls.summaries[f].effects.has(Effects::RETRIES);
+    let retries = |f: FunctionId| program.summaries[f].effects.has(Effects::RETRIES);
     let function = program.function(id);
     let resolved = || function.calls.iter().zip(&calls.targets[id]).filter_map(|(c, t)| t.map(|t| (c, t)));
     if function.retry_loop

@@ -11,7 +11,7 @@ use super::fingerprint;
 use super::local::{Cx, callee_chain, key_name};
 use super::react::Hooks;
 use crate::finding::MODULE_ANCHOR;
-use crate::model::{Batch, FileKind, Function, MachineKind, Slot, SlotDomain, SlotValue, StateMachine};
+use crate::model::{Batch, FileKind, Function, MachineKind, SlotDomain, SlotValue, StateMachine, StateSlot};
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 use oxc_semantic::{NodeId, SymbolId};
@@ -404,7 +404,7 @@ fn object_types(cx: &Cx) -> Vec<StateMachine> {
         let assigned = assigned.get_or_insert_with(|| member_writes(cx).into_iter().map(|w| w.name).collect());
         let slots = domains
             .iter()
-            .map(|(d, domain)| Slot {
+            .map(|(d, domain)| StateSlot {
                 name: d.name.clone(),
                 domain: domain.clone(),
                 start: Vec::new(),
@@ -988,7 +988,7 @@ fn build<'a>(
     let slots = kept
         .iter()
         .zip(start)
-        .map(|((d, domain), start)| Slot {
+        .map(|((d, domain), start)| StateSlot {
             name: d.name.clone(),
             domain: domain.clone(),
             start: start.into_iter().collect::<BTreeSet<_>>().into_iter().collect(),
