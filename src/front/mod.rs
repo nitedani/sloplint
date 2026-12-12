@@ -118,6 +118,10 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             pending: Vec::new(),
             oracle_types: Default::default(),
             imported_sites: Vec::new(),
+            type_exposers: Vec::new(),
+            references: Default::default(),
+            lines: (0, 0),
+            rewrites: Default::default(),
         };
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -153,6 +157,8 @@ pub fn facts(path: &RepoPath, text: &str, policy: &FilePolicy) -> Option<FileFac
 }
 
 fn parse<'a>(allocator: &'a Allocator, path: &RepoPath, text: &'a str) -> ParserReturn<'a> {
+    #[cfg(test)]
+    tests::count_parse(path);
     let source_type = SourceType::from_path(path.as_str()).unwrap_or_default();
     Parser::new(allocator, text, source_type).parse()
 }
@@ -174,6 +180,8 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
     let types = functions::types(cx, &module.bindings);
     let decls = decls::decls(cx, &module, &functions, &types);
     let lowered = if lower { flow::lower(cx, &functions, &module.bindings) } else { flow::Lowered::default() };
+    let source = cx.kind == FileKind::Source;
+    let references = if source { local::low_cohesion_module::module_references(cx, &functions) } else { Default::default() };
     FileFacts {
         path: path.clone(),
         kind: cx.kind,
@@ -203,6 +211,10 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         pending: Vec::new(),
         oracle_types: Default::default(),
         imported_sites: machines::imported_sites(cx, &module.bindings),
+        type_exposers: if source { extract::type_exposers(cx, &module.exports) } else { Vec::new() },
+        references,
+        lines: if source { local::low_cohesion_module::lines(cx.semantic) } else { (0, 0) },
+        rewrites: local::redundant_array_pass::candidates(cx),
         decls,
         functions,
         imports: module.imports,
@@ -210,5 +222,55 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         stars: module.stars,
         globs: module.globs,
         open_imports: module.open_imports,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::{Filters, Policy};
+    use crate::model::RepoPath;
+    use crate::snapshot::Snapshot;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// Parses by file path, for tests that count them; each test names files of its own.
+    static PARSES: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn count_parse(path: &RepoPath) {
+        *PARSES.lock().unwrap().entry(path.to_string()).or_default() += 1;
+    }
+
+    /// Module references, exposed types and line counts are facts of the one parse: the program's
+    /// rules read them without parsing a file again.
+    #[test]
+    fn analysis_parses_each_file_once() {
+        let big: String =
+            (0..30).map(|i| format!("export function f{i}(a: number) {{\n{}  return a\n}}\n", "  a = a + 1\n".repeat(19))).collect();
+        let texts = [
+            ("parse-count/package.json", r#"{ "name": "app", "private": true }"#),
+            (
+                "parse-count/src/options.ts",
+                "interface Options { depth: number }\nexport type { Options }\nlet runs = 0\n\
+                 export function run(options: Options) { runs += 1; return options.depth + runs }\n\
+                 export const spare = 1\nrun({ depth: 1 })\n",
+            ),
+            (
+                "parse-count/src/main.ts",
+                "import { run } from './options'\nimport { f0 } from './big'\nconsole.info(run({ depth: 2 }), f0(1))\n",
+            ),
+            ("parse-count/src/big.ts", &big),
+        ];
+        let snapshot = Snapshot::from_texts(&texts);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = crate::program::analyze(&snapshot, &policy).unwrap();
+
+        let rules: Vec<(&str, &str)> = analysis.findings.iter().map(|f| (f.rule.name(), f.path.as_str())).collect();
+        assert!(rules.contains(&("god-module", "parse-count/src/big.ts")), "{rules:?}");
+        let unused: Vec<&str> = analysis.findings.iter().filter(|f| f.rule.name() == "unused-export").map(|f| f.message.as_str()).collect();
+        assert!(unused.iter().any(|m| m.contains("`spare`")) && !unused.iter().any(|m| m.contains("`Options`")), "{unused:?}");
+        let parses = PARSES.lock().unwrap();
+        for (path, _) in texts.iter().filter(|(path, _)| path.ends_with(".ts")) {
+            assert_eq!(parses.get(*path), Some(&1), "{path}");
+        }
     }
 }

@@ -55,7 +55,7 @@ pub fn decls(cx: &Cx, module: &ModuleFacts, functions: &[Function], types: &[Typ
         let Statement::ExportNamedDeclaration(d) = statement else { continue };
         for specifier in &d.specifiers {
             let ModuleExportName::IdentifierReference(local) = &specifier.local else { continue };
-            let symbol = local.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id());
+            let symbol = cx.index().symbol(local);
             if let Some(decl) = symbol.and_then(decl_of) {
                 listed.insert(specifier.exported.span().start, decl);
             }

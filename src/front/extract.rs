@@ -4,13 +4,12 @@ use super::fingerprint;
 use super::local::Cx;
 use crate::model::{Export, ExportSource, FileFacts, FileId, Glob, Import, ImportKind, Mention, NameUse, Program, RepoPath, Uses};
 use crate::workspace;
-use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, BindingIdentifier, BindingPattern, CallExpression, Class, Declaration, ExportDefaultDeclarationKind, Expression,
     ImportDeclarationSpecifier, ImportOrExportKind, ModuleDeclaration, ModuleExportName, Statement, StringLiteral, TSModuleReference,
 };
-use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
+use oxc_semantic::{NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -317,10 +316,7 @@ fn exports(cx: &Cx, bindings: &ImportBindings, out: &mut Vec<Export>) {
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => (true, false, Vec::new(), None),
                     expression => {
                         let imported = expression.as_expression().and_then(|e| match e.get_inner_expression() {
-                            Expression::Identifier(id) => {
-                                let r = id.reference_id.get()?;
-                                bindings.get(&cx.semantic.scoping().get_reference(r).symbol_id()?)
-                            }
+                            Expression::Identifier(id) => bindings.get(&cx.index().symbol(id)?),
                             _ => None,
                         });
                         (false, false, Vec::new(), imported)
@@ -337,14 +333,10 @@ fn exports(cx: &Cx, bindings: &ImportBindings, out: &mut Vec<Export>) {
             }
             ModuleDeclaration::ExportNamedDeclaration(d) => {
                 for s in &d.specifiers {
-                    let symbol = s
-                        .local
-                        .identifier_name()
-                        .and_then(|_| match &s.local {
-                            oxc_ast::ast::ModuleExportName::IdentifierReference(r) => r.reference_id.get(),
-                            _ => None,
-                        })
-                        .and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id());
+                    let symbol = match &s.local {
+                        ModuleExportName::IdentifierReference(r) => cx.index().symbol(r),
+                        _ => None,
+                    };
                     let flags = symbol.map(|s| cx.semantic.scoping().symbol_flags(s));
                     let type_only = d.export_kind == ImportOrExportKind::Type
                         || s.export_kind == ImportOrExportKind::Type
@@ -413,27 +405,38 @@ fn symbol_is_read(cx: &Cx, symbol: SymbolId) -> bool {
 
 /// A type used in a live export's signature is part of that export's interface.
 pub fn exposed_types(program: &Program, file: FileId, facts: &FileFacts) -> BTreeSet<usize> {
-    let exported_type = |e: &Export| e.type_only && matches!(e.source, ExportSource::Local { used_locally: true });
-    if !facts.exports.iter().any(exported_type)
-        || !facts.exports.iter().enumerate().any(|(i, _)| program.referrers.contains_key(&(file, i)))
-    {
-        return BTreeSet::new();
+    let referenced = |index: &usize| program.referrers.contains_key(&(file, *index));
+    let mut exposed = BTreeSet::new();
+    loop {
+        let before = exposed.len();
+        for (index, exposers) in facts.type_exposers.iter().enumerate() {
+            if !referenced(&index) && exposers.iter().any(|e| referenced(e) || exposed.contains(e)) {
+                exposed.insert(index);
+            }
+        }
+        if exposed.len() == before {
+            return exposed;
+        }
     }
-    let Some(text) = program.snapshot.text(&facts.path) else { return BTreeSet::new() };
-    let allocator = Allocator::default();
-    let parsed = super::parse(&allocator, &facts.path, text);
-    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
-    let nodes = semantic.nodes();
-    let scoping = semantic.scoping();
+}
+
+/// Per export, in the order of `exports`: for a type-only export the module uses itself, the
+/// exports whose declaration names it as a type outside any body or initializer.
+pub fn type_exposers(cx: &Cx, exports: &[Export]) -> Vec<Vec<usize>> {
+    let exported_type = |e: &Export| e.type_only && matches!(e.source, ExportSource::Local { used_locally: true });
+    if !exports.iter().any(exported_type) {
+        return Vec::new();
+    }
+    let scoping = cx.semantic.scoping();
     let mut by_span = BTreeMap::new();
     let mut defaults = BTreeMap::new();
-    for node in nodes.iter() {
+    for node in cx.nodes() {
         let span = node.kind().span();
         match node.kind() {
             AstKind::BindingIdentifier(b) => by_span.extend(b.symbol_id.get().map(|s| ((span.start, span.end), s))),
             AstKind::ExportSpecifier(s) => {
                 if let ModuleExportName::IdentifierReference(local) = &s.local
-                    && let Some(symbol) = local.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id())
+                    && let Some(symbol) = cx.index().symbol(local)
                 {
                     let span = s.exported.span();
                     by_span.insert((span.start, span.end), symbol);
@@ -447,9 +450,7 @@ pub fn exposed_types(program: &Program, file: FileId, facts: &FileFacts) -> BTre
                     ExportDefaultDeclarationKind::ClassDeclaration(c) => (c.id.as_ref().and_then(|id| id.symbol_id.get()), c.node_id.get()),
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => (i.id.symbol_id.get(), i.node_id.get()),
                     e => match e.as_expression().map(Expression::get_inner_expression) {
-                        Some(Expression::Identifier(id)) => {
-                            (id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()), node.id())
-                        }
+                        Some(Expression::Identifier(id)) => (cx.index().symbol(id), node.id()),
                         _ => (None, node.id()),
                     },
                 };
@@ -459,60 +460,43 @@ pub fn exposed_types(program: &Program, file: FileId, facts: &FileFacts) -> BTre
             _ => {}
         }
     }
-    let mut owners = BTreeSet::new();
-    let mut candidates = Vec::new();
-    for (index, export) in facts.exports.iter().enumerate() {
-        let span = (export.span.start, export.span.end);
-        let symbol = by_span.get(&span).copied();
-        if program.referrers.contains_key(&(file, index)) {
-            owners.extend(symbol.map(|s| scoping.symbol_declaration(s)).or_else(|| defaults.get(&span).copied()));
-        } else if exported_type(export) {
-            candidates.extend(symbol.map(|s| (index, s)));
+    let span = |export: &Export| (export.span.start, export.span.end);
+    let mut declared: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+    for (index, export) in exports.iter().enumerate() {
+        let declaration =
+            by_span.get(&span(export)).map(|s| scoping.symbol_declaration(*s)).or_else(|| defaults.get(&span(export)).copied());
+        if let Some(d) = declaration {
+            declared.entry(d).or_default().push(index);
         }
     }
-    let mut exposed = BTreeSet::new();
-    loop {
-        let before = exposed.len();
-        candidates.retain(|(index, symbol)| {
-            if is_exposed(&semantic, *symbol, &owners) {
-                exposed.insert(*index);
-                owners.insert(scoping.symbol_declaration(*symbol));
-                false
-            } else {
-                true
+    exports
+        .iter()
+        .map(|export| {
+            let Some(symbol) = by_span.get(&span(export)).filter(|_| exported_type(export)) else { return Vec::new() };
+            let mut exposers: BTreeSet<usize> = BTreeSet::new();
+            for reference in scoping.get_resolved_references(*symbol).filter(|r| r.flags().is_type()) {
+                let signature = signature_of(cx.semantic, reference.node_id());
+                exposers.extend(signature.filter_map(|id| declared.get(&id)).flatten());
             }
-        });
-        if exposed.len() == before {
-            return exposed;
-        }
-    }
+            exposers.into_iter().collect()
+        })
+        .collect()
 }
 
-fn is_exposed(semantic: &Semantic, symbol: SymbolId, owners: &BTreeSet<NodeId>) -> bool {
+/// The ancestors of a type reference up to the first body or initializer that holds it.
+fn signature_of<'s>(semantic: &'s Semantic, reference: NodeId) -> impl Iterator<Item = NodeId> + 's {
     let nodes = semantic.nodes();
-    semantic.scoping().get_resolved_references(symbol).filter(|r| r.flags().is_type()).any(|reference| {
-        let span = nodes.kind(reference.node_id()).span();
-        for id in nodes.ancestor_ids(reference.node_id()) {
-            match nodes.kind(id) {
-                AstKind::FunctionBody(_) | AstKind::StaticBlock(_) => return false,
-                AstKind::ArrowFunctionExpression(f) if f.body.span().contains_inclusive(span) => return false,
-                AstKind::VariableDeclarator(d)
-                    if d.init.as_ref().is_some_and(|e| e.span().contains_inclusive(span) && !e.get_inner_expression().is_function()) =>
-                {
-                    return false;
-                }
-                AstKind::PropertyDefinition(d)
-                    if d.value.as_ref().is_some_and(|e| e.span().contains_inclusive(span) && !e.get_inner_expression().is_function()) =>
-                {
-                    return false;
-                }
-                _ => {}
-            }
-            if owners.contains(&id) {
-                return true;
-            }
+    let span = nodes.kind(reference).span();
+    nodes.ancestor_ids(reference).take_while(move |id| match nodes.kind(*id) {
+        AstKind::FunctionBody(_) | AstKind::StaticBlock(_) => false,
+        AstKind::ArrowFunctionExpression(f) => !f.body.span().contains_inclusive(span),
+        AstKind::VariableDeclarator(d) => {
+            !d.init.as_ref().is_some_and(|e| e.span().contains_inclusive(span) && !e.get_inner_expression().is_function())
         }
-        false
+        AstKind::PropertyDefinition(d) => {
+            !d.value.as_ref().is_some_and(|e| e.span().contains_inclusive(span) && !e.get_inner_expression().is_function())
+        }
+        _ => true,
     })
 }
 
@@ -558,7 +542,7 @@ fn callee_root<'a>(callee: &'a Expression<'a>) -> Option<&'a str> {
 /// A call of `name` that no declaration in the file shadows.
 fn is_global_call(cx: &Cx, call: &CallExpression, name: &str) -> bool {
     let Expression::Identifier(id) = &call.callee else { return false };
-    id.name == name && id.reference_id.get().is_none_or(|r| cx.semantic.scoping().get_reference(r).symbol_id().is_none())
+    id.name == name && cx.index().is_global(id)
 }
 
 /// Every `process.env.KEY` and `import.meta.env.KEY` read.

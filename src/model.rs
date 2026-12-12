@@ -263,6 +263,24 @@ pub struct FileFacts {
     /// Types imported from another file whose every value here the file follows to the object
     /// literals that build it. A type named here in a way the walk cannot follow has no entry.
     pub imported_sites: Vec<ImportedSites>,
+    /// Per export, in the order of `exports`: for a type-only export the module uses itself, the
+    /// exports whose declaration names it as a type outside any body or initializer.
+    pub type_exposers: Vec<Vec<usize>>,
+    /// How the module's top-level functions and state are used from module level.
+    pub references: ModuleReferences,
+    /// Code lines, blank and comment-only lines aside, and the subset that holds literal data only.
+    pub lines: (usize, usize),
+    /// By byte span, the text that replaces an expression `redundant-array-pass` or `filter-first`
+    /// reports, when the callback only computes its answer.
+    pub rewrites: BTreeMap<(u32, u32), String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModuleReferences {
+    /// Per module-level state binding, the top-level or exported functions that use it.
+    pub state_users: Vec<Vec<usize>>,
+    /// Per function, how many calls of it run at module level.
+    pub module_calls: Vec<usize>,
 }
 
 /// A top-level declaration of a module, or a bare top-level statement.

@@ -1,6 +1,5 @@
 //! Cycles between workspace packages, callable clusters and single-use helper slices.
 
-use crate::front::local::low_cohesion_module::module_references;
 use crate::graph::{self, UnionFind};
 use crate::model::{Cluster, Crossing, EdgeKind, FileFacts, FileId, FileKind, FunctionId, Geometry, PackageCycle, Program, Slice};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,8 +11,7 @@ pub fn measure(program: &Program) -> Geometry {
     for (file, facts) in program.files.iter().enumerate() {
         let count = facts.functions.len();
         if facts.kind == FileKind::Source && count > 0 {
-            let text = program.snapshot.text(&facts.path).map_or("", AsRef::as_ref);
-            let references = module_references(facts, text);
+            let references = &facts.references;
             geometry.clusters.push(clusters(facts, first, &program.calls.targets, &references.state_users));
             slices(program, file, first, &references.module_calls, &mut geometry.slices);
         } else {

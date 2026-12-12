@@ -1,11 +1,11 @@
 use super::Cx;
 use crate::finding::{Finding, Witness};
-use crate::model::FileFacts;
+use crate::model::{FileFacts, Function, ModuleReferences};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind, Expression, Statement, VariableDeclarationKind};
-use oxc_semantic::{SemanticBuilder, SymbolId};
+use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -112,10 +112,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         i
     }
-    let scoping = cx.semantic.scoping();
     for node in cx.nodes() {
         let AstKind::IdentifierReference(reference) = node.kind() else { continue };
-        let Some(symbol) = reference.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { continue };
+        let Some(symbol) = cx.index().symbol(reference) else { continue };
         let (Some(target), Some(from)) = (owner.get(&symbol), parts.iter().position(|p| p.span.contains_inclusive(reference.span))) else {
             continue;
         };
@@ -163,21 +162,13 @@ fn code_lines(text: &str) -> usize {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("/*") && !l.starts_with('*')).count()
 }
 
-pub struct ModuleReferences {
-    pub state_users: Vec<Vec<usize>>,
-    pub module_calls: Vec<usize>,
-}
-
-/// Recover symbol references that FileFacts doesn't retain.
-pub fn module_references(file: &FileFacts, text: &str) -> ModuleReferences {
-    let allocator = Allocator::default();
-    let parsed = super::super::parse(&allocator, &file.path, text);
-    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
-    let scoping = semantic.scoping();
-    let nodes = semantic.nodes();
-    let by_span: BTreeMap<_, _> = file.functions.iter().enumerate().map(|(i, f)| ((f.span.start, f.span.end), i)).collect();
+/// How the module's top-level functions and state are used from module level.
+pub fn module_references(cx: &Cx, functions: &[Function]) -> ModuleReferences {
+    let scoping = cx.semantic.scoping();
+    let nodes = cx.semantic.nodes();
+    let by_span: BTreeMap<_, _> = functions.iter().enumerate().map(|(i, f)| ((f.span.start, f.span.end), i)).collect();
     let index = |span: Span| by_span.get(&(span.start, span.end)).copied();
-    let mut references = ModuleReferences { state_users: Vec::new(), module_calls: vec![0; file.functions.len()] };
+    let mut references = ModuleReferences { state_users: Vec::new(), module_calls: vec![0; functions.len()] };
     for symbol in scoping.symbol_ids().filter(|&s| scoping.symbol_scope_id(s) == scoping.root_scope_id()) {
         let declaration = nodes.kind(scoping.symbol_declaration(symbol));
         let callable = match declaration {
@@ -207,7 +198,7 @@ pub fn module_references(file: &FileFacts, text: &str) -> ModuleReferences {
                         nodes
                             .ancestor_ids(r.node_id())
                             .filter_map(|a| index(nodes.kind(a).span()))
-                            .find(|&i| file.functions[i].top_level || !file.functions[i].exported_as.is_empty())
+                            .find(|&i| functions[i].top_level || !functions[i].exported_as.is_empty())
                     })
                     .collect();
                 references.state_users.push(users.into_iter().collect());
@@ -217,18 +208,24 @@ pub fn module_references(file: &FileFacts, text: &str) -> ModuleReferences {
     references
 }
 
-/// Code lines and the subset occupied by literal data.
+/// Code lines of a module's text that is no file of the program, and the subset occupied by
+/// literal data.
 pub fn module_lines(file: &FileFacts, text: &str) -> (usize, usize) {
     let allocator = Allocator::default();
     let parsed = super::super::parse(&allocator, &file.path, text);
-    let code = parsed.program.comments.iter().fold((0, String::with_capacity(text.len())), |(start, mut code), c| {
+    lines(&SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic)
+}
+
+/// Code lines and the subset occupied by literal data.
+pub fn lines(semantic: &Semantic) -> (usize, usize) {
+    let text = semantic.source_text();
+    let code = semantic.comments().iter().fold((0, String::with_capacity(text.len())), |(start, mut code), c| {
         code.push_str(&text[start..c.span.start as usize]);
         code.extend(c.span.source_text(text).bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }));
         (c.span.end as usize, code)
     });
     let (end, mut code) = code;
     code.push_str(&text[end..]);
-    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
     let mut literal_ranges = Vec::new();
     for node in semantic.nodes().iter() {
         let span = match node.kind() {

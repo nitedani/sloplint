@@ -35,7 +35,7 @@ const MARKERS: &[&str] = &["FIXME", "XXX"];
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for (index, (comment, body)) in cx.prose().enumerate() {
         let lower = body.to_lowercase();
-        let found = WORDS.iter().find(|w| has_phrase(&lower, w)).or_else(|| MARKERS.iter().find(|m| has_phrase(&body, m)));
+        let found = WORDS.iter().find(|w| has_phrase(&lower, w)).or_else(|| MARKERS.iter().find(|m| has_phrase(body, m)));
         if let Some(found) = found
             && !cx.links_nearby(index)
         {

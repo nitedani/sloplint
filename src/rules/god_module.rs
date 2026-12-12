@@ -18,7 +18,6 @@ pub static RULE: Rule = Rule {
 };
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
-    use crate::front::local::low_cohesion_module::module_lines;
     use crate::model::FileKind;
 
     for (facts, clusters) in program.files.iter().zip(&program.geometry.clusters) {
@@ -35,7 +34,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         if text.lines().count() < 600 {
             continue;
         }
-        let (lines, literals) = module_lines(facts, text);
+        let (lines, literals) = facts.lines;
         if lines < 600 || literals > lines / 2 {
             continue;
         }

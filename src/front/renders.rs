@@ -125,7 +125,7 @@ impl Sites<'_, '_, '_> {
 
     /// A component a JSX tag names: a function of this file or an imported name.
     fn callee(&self, id: &IdentifierReference) -> Option<Callee> {
-        let symbol = self.symbol(id)?;
+        let symbol = self.cx.index().symbol(id)?;
         match self.bindings.get(&symbol) {
             Some((_, name)) if name == "*" => None,
             Some((import, name)) => Some(Callee::Import { import: *import, name: name.clone() }),
@@ -146,10 +146,6 @@ impl Sites<'_, '_, '_> {
             _ => return None,
         };
         self.by_start.get(&start).copied()
-    }
-
-    fn symbol(&self, id: &IdentifierReference) -> Option<SymbolId> {
-        id.reference_id.get().and_then(|r| self.cx.semantic.scoping().get_reference(r).symbol_id())
     }
 
     /// The innermost function around `span`, by index.

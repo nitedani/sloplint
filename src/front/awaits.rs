@@ -3,7 +3,7 @@
 use super::local::{self, Cx};
 use crate::model::{AsyncEvent, AsyncEventKind, AsyncTrace, Callee, FileKind, Function, Owner, Param};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{AssignmentTarget, CallExpression, Expression, FormalParameters, IdentifierReference, ObjectPropertyKind};
+use oxc_ast::ast::{AssignmentTarget, CallExpression, Expression, FormalParameters, ObjectPropertyKind};
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::GetSpan;
 use oxc_syntax::operator::UnaryOperator;
@@ -144,7 +144,7 @@ impl<'c, 's, 'a> Trace<'c, 's, 'a> {
                 }
                 AstKind::AssignmentExpression(e) => {
                     if let AssignmentTarget::AssignmentTargetIdentifier(id) = &e.left
-                        && let Some(symbol) = symbol(self.cx, id)
+                        && let Some(symbol) = self.cx.index().symbol(id)
                     {
                         let mut value = self.value(&e.right);
                         if !e.operator.is_assign()
@@ -189,7 +189,7 @@ impl<'c, 's, 'a> Trace<'c, 's, 'a> {
         };
         let global_fetch = name == "fetch"
             && match call.callee.get_inner_expression() {
-                Expression::Identifier(id) => symbol(self.cx, id).is_none(),
+                Expression::Identifier(id) => self.cx.index().symbol(id).is_none(),
                 Expression::StaticMemberExpression(m) => {
                     local::root_name(&m.object).is_some_and(|root| matches!(root, "globalThis" | "window"))
                 }
@@ -268,7 +268,7 @@ impl<'c, 's, 'a> Trace<'c, 's, 'a> {
                 break;
             }
             if let AstKind::IdentifierReference(reference) = kind
-                && let Some(value) = symbol(self.cx, reference).and_then(|s| self.arguments.get(&s))
+                && let Some(value) = self.cx.index().symbol(reference).and_then(|s| self.arguments.get(&s))
             {
                 reads.extend(value.reads.iter().cloned());
             }
@@ -281,12 +281,13 @@ impl<'c, 's, 'a> Trace<'c, 's, 'a> {
         let mut value = Value { reads, signal: self.forwards_signal(expression), ..Value::default() };
         match expression {
             Expression::Identifier(id) => {
-                if let Some(previous) = symbol(self.cx, id).and_then(|s| self.arguments.get(&s)) {
+                if let Some(previous) = self.cx.index().symbol(id).and_then(|s| self.arguments.get(&s)) {
                     value.signal |= previous.signal;
                     value.promise = previous.promise;
                     value.callback = previous.callback;
                 }
-                if let Some(declaration) = symbol(self.cx, id).map(|s| nodes.kind(self.cx.semantic.scoping().symbol_declaration(s))) {
+                if let Some(declaration) = self.cx.index().symbol(id).map(|s| nodes.kind(self.cx.semantic.scoping().symbol_declaration(s)))
+                {
                     value.callback |= matches!(declaration, AstKind::Function(_))
                         || matches!(declaration, AstKind::VariableDeclarator(d) if matches!(
                             d.init.as_ref().map(Expression::get_inner_expression),
@@ -312,7 +313,10 @@ impl<'c, 's, 'a> Trace<'c, 's, 'a> {
         match expression.get_inner_expression() {
             Expression::Identifier(id) => {
                 id.name == "signal"
-                    || symbol(self.cx, id)
+                    || self
+                        .cx
+                        .index()
+                        .symbol(id)
                         .is_some_and(|s| self.signal_options.contains(&s) || self.arguments.get(&s).is_some_and(|v| v.signal))
             }
             e if e.get_member_expr().is_some_and(|m| m.static_property_name().is_some_and(|name| name == "signal")) => true,
@@ -375,13 +379,9 @@ fn normalized_expression(span: oxc_span::Span, source: &str, comments: &[oxc_ast
     key
 }
 
-fn symbol(cx: &Cx, id: &IdentifierReference) -> Option<SymbolId> {
-    id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id())
-}
-
 fn expression_symbol(cx: &Cx, e: &Expression) -> Option<SymbolId> {
     match e.get_inner_expression() {
-        Expression::Identifier(id) => symbol(cx, id),
+        Expression::Identifier(id) => cx.index().symbol(id),
         _ => None,
     }
 }

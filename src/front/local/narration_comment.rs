@@ -36,7 +36,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let opener = OPENERS.iter().find(|o| lower.starts_with(*o));
         let message = match opener {
             Some(opener) => Some(format!("this comment narrates (`{opener}`…)")),
-            None if !body.contains('\n') => restates(&body, next_line(text, comment.span.end as usize))
+            None if !body.contains('\n') => restates(body, next_line(text, comment.span.end as usize))
                 .then(|| "this comment repeats the next line in words".to_string()),
             None => None,
         };

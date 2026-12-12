@@ -89,10 +89,10 @@ const CODE_OPENERS: &[&str] =
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for (comment, body) in cx.prose() {
-        if comment.is_legal() || is_code(&body) {
+        if comment.is_legal() || is_code(body) {
             continue;
         }
-        if let Some((_, witness)) = generated(&markdown::prose(&body).to_ascii_lowercase()) {
+        if let Some((_, witness)) = generated(&markdown::prose(body).to_ascii_lowercase()) {
             out.push(cx.comment_finding(&RULE, comment, format!("this comment reads as generated prose ({witness})")));
         }
     }

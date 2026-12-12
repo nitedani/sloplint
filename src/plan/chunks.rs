@@ -31,7 +31,7 @@ impl Generator for ReplaceChunk {
                 aims.iter().map(|&aim| (cx.reported[aim].finding.span.start, cx.reported[aim].finding.span.end)).collect();
             let mut chunks: Vec<(Span, usize, String)> = aims
                 .iter()
-                .zip(redundant_array_pass::rewrites(path, text, &spans))
+                .zip(redundant_array_pass::rewrites(&program.files[file], text, &spans))
                 .filter_map(|(&aim, replaced)| Some((cx.reported[aim].finding.span, aim, replaced?)))
                 .collect();
             // Of two findings on one chunk, or nested ones, the outer is rewritten: the text of an

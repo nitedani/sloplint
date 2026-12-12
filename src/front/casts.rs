@@ -4,8 +4,8 @@ use super::extract::ImportBindings;
 use super::local::Cx;
 use crate::model::{CastFact, Function, TypeRef};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{IdentifierReference, TSType, TSTypeName};
-use oxc_syntax::symbol::{SymbolFlags, SymbolId};
+use oxc_ast::ast::{TSType, TSTypeName};
+use oxc_syntax::symbol::SymbolFlags;
 
 /// Every `x as T` and `<T>x` whose `T` names a type this file declares or imports, once per type
 /// it names; `as const`, keywords and global types such as `Record` name none themselves, but
@@ -48,7 +48,7 @@ fn named(cx: &Cx, bindings: &ImportBindings, ty: &TSType, out: &mut Vec<TypeRef>
 fn reference(cx: &Cx, bindings: &ImportBindings, name: &TSTypeName) -> Option<TypeRef> {
     match name {
         TSTypeName::IdentifierReference(id) => {
-            let symbol = symbol(cx, id)?;
+            let symbol = cx.index().symbol(id)?;
             if cx.semantic.scoping().symbol_flags(symbol).contains(SymbolFlags::TypeParameter) {
                 return None;
             }
@@ -57,16 +57,12 @@ fn reference(cx: &Cx, bindings: &ImportBindings, name: &TSTypeName) -> Option<Ty
         }
         TSTypeName::QualifiedName(q) => {
             let TSTypeName::IdentifierReference(ns) = &q.left else { return None };
-            let (import, _) = bindings.get(&symbol(cx, ns)?).filter(|(_, n)| n == "*")?;
+            let (import, _) = bindings.get(&cx.index().symbol(ns)?).filter(|(_, n)| n == "*")?;
             let name = q.right.name.to_string();
             Some(TypeRef { name: name.clone(), import: Some((*import, name)) })
         }
         TSTypeName::ThisExpression(_) => None,
     }
-}
-
-fn symbol(cx: &Cx, id: &IdentifierReference) -> Option<SymbolId> {
-    cx.semantic.scoping().get_reference(id.reference_id.get()?).symbol_id()
 }
 
 #[cfg(test)]

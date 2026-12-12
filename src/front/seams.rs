@@ -3,7 +3,6 @@
 
 use super::extract::ImportBindings;
 use super::fingerprint;
-use super::functions::exported_symbols;
 use super::local::Cx;
 use crate::model::{
     Callee, CastProbeFact, DepsBagFact, DtoStripFact, EscapeFact, EscapeKind, FileKind, Function, MutableReturnFact, OptionalSpreadFact,
@@ -16,7 +15,7 @@ use oxc_ast::ast::{
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Union members and property names that only a test double needs.
 const DOUBLE_LITERALS: &[&str] = &["fake", "mock", "stub", "dummy", "test"];
@@ -28,25 +27,22 @@ pub fn seams(cx: &Cx, functions: &[Function], bindings: &ImportBindings) -> Seam
     if cx.kind != FileKind::Source {
         return Seams::default();
     }
-    let exported = exported_symbols(cx);
-    let names = Names { cx, bindings, exported: &exported };
-    let owners = Owners::new(cx);
-    debug_assert_eq!(owners.nodes.len(), functions.len(), "seams and functions number the same nodes");
+    let index = cx.index();
+    let names = Names { cx, bindings };
     let scan = Scan {
         cx,
         functions,
-        decoders: owners.nodes.iter().map(|n| returns_predicate(&cx.semantic.nodes().kind(*n))).collect(),
-        owners,
+        decoders: index.functions().iter().map(|n| returns_predicate(&cx.semantic.nodes().kind(*n))).collect(),
         references: names.references(),
         containers: module_containers(cx),
     };
     let mut seams = Seams::default();
-    for (index, node) in scan.owners.nodes.iter().enumerate() {
-        deps_bags(cx, functions, index, *node, &mut seams.deps_bags);
+    for (function, node) in index.functions().iter().enumerate() {
+        deps_bags(cx, functions, function, *node, &mut seams.deps_bags);
         if let AstKind::ArrowFunctionExpression(f) = cx.semantic.nodes().kind(*node)
             && let Some(body) = f.body.as_expression()
         {
-            scan.mutable_return(index, body, *node, &mut seams.mutable_returns);
+            scan.mutable_return(function, body, *node, &mut seams.mutable_returns);
         }
     }
     for node in cx.nodes() {
@@ -55,8 +51,8 @@ pub fn seams(cx: &Cx, functions: &[Function], bindings: &ImportBindings) -> Seam
             AstKind::TSAsExpression(e) => scan.cast(id, &e.expression, &e.type_annotation, &mut seams),
             AstKind::TSTypeAssertion(e) => scan.cast(id, &e.expression, &e.type_annotation, &mut seams),
             AstKind::ReturnStatement(r) => {
-                if let (Some(index), Some(argument)) = (scan.owners.of(cx, id), &r.argument) {
-                    scan.mutable_return(index, argument, id, &mut seams.mutable_returns);
+                if let (Some(function), Some(argument)) = (index.owner(id), &r.argument) {
+                    scan.mutable_return(function, argument, id, &mut seams.mutable_returns);
                 }
             }
             AstKind::SpreadElement(s) => {
@@ -79,13 +75,13 @@ pub fn seams(cx: &Cx, functions: &[Function], bindings: &ImportBindings) -> Seam
                 }
             }
             AstKind::TSLiteralType(t) => {
-                if let Some(fact) = double_literal(cx, &exported, id, &t.literal) {
+                if let Some(fact) = double_literal(cx, id, &t.literal) {
                     seams.test_doubles.push(fact);
                 }
             }
             AstKind::TSPropertySignature(p) => {
                 let Some(name) = key(&p.key).filter(|n| DOUBLE_PROPERTIES.contains(&n.as_str())) else { continue };
-                if let Some(declared_in) = exported_type_around(cx, &exported, id) {
+                if let Some(declared_in) = exported_type_around(cx, id) {
                     let span = cx.span(p.span.start, p.span.end);
                     let anchor = fingerprint::anchor(cx.semantic, id);
                     seams.test_doubles.push(ProdTestDoubleFact { name, declared_in: Some(declared_in), span, anchor });
@@ -97,7 +93,7 @@ pub fn seams(cx: &Cx, functions: &[Function], bindings: &ImportBindings) -> Seam
                 seams.test_doubles.push(ProdTestDoubleFact { name: m.property.name.to_string(), declared_in: None, span, anchor });
             }
             AstKind::CallExpression(call) => {
-                let Some(function) = scan.owners.of(cx, id) else { continue };
+                let Some(function) = index.owner(id) else { continue };
                 let at = cx.span(call.span.start, call.span.end);
                 let Some(index) = functions[function].calls.iter().position(|c| c.span == at) else { continue };
                 if functions[function].calls[index].callee != Callee::Unknown {
@@ -112,41 +108,10 @@ pub fn seams(cx: &Cx, functions: &[Function], bindings: &ImportBindings) -> Seam
     seams
 }
 
-/// The function-like nodes with a body, in the order of the file's `functions`.
-struct Owners {
-    nodes: Vec<NodeId>,
-    index: Vec<Option<usize>>,
-}
-
-impl Owners {
-    fn new(cx: &Cx) -> Owners {
-        let mut index = vec![None; cx.semantic.nodes().len()];
-        let mut nodes = Vec::new();
-        for node in cx.nodes() {
-            let has_body = match node.kind() {
-                AstKind::Function(f) => f.body.is_some(),
-                AstKind::ArrowFunctionExpression(_) => true,
-                _ => false,
-            };
-            if has_body && node.id().index() != 0 {
-                index[node.id().index()] = Some(nodes.len());
-                nodes.push(node.id());
-            }
-        }
-        Owners { nodes, index }
-    }
-
-    /// The innermost function around `node`, not counting `node` itself.
-    fn of(&self, cx: &Cx, node: NodeId) -> Option<usize> {
-        cx.ancestors(node).find_map(|(id, _)| self.index[id.index()])
-    }
-}
-
 /// What every pass over one file shares.
 struct Scan<'r, 's, 'a> {
     cx: &'r Cx<'s, 'a>,
     functions: &'r [Function],
-    owners: Owners,
     /// Per function, whether it returns a type predicate or `asserts`: a hand-written decoder.
     decoders: Vec<bool>,
     /// The references that lead out of the file, by start offset.
@@ -159,18 +124,12 @@ struct Scan<'r, 's, 'a> {
 struct Names<'n, 's, 'a> {
     cx: &'n Cx<'s, 'a>,
     bindings: &'n ImportBindings,
-    exported: &'n BTreeMap<SymbolId, Vec<String>>,
 }
 
 impl Names<'_, '_, '_> {
-    fn symbol(&self, id: &IdentifierReference) -> Option<SymbolId> {
-        let scoping = self.cx.semantic.scoping();
-        id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id())
-    }
-
     /// What a reference names across files, or `None` for a name that stays in this file.
     fn type_ref(&self, node: NodeId, id: &IdentifierReference) -> Option<TypeRef> {
-        let symbol = self.symbol(id)?;
+        let symbol = self.cx.index().symbol(id)?;
         if let Some((import, imported)) = self.bindings.get(&symbol) {
             if imported != "*" {
                 return Some(TypeRef { name: id.name.to_string(), import: Some((*import, imported.clone())) });
@@ -182,7 +141,7 @@ impl Names<'_, '_, '_> {
             };
             return Some(TypeRef { name: member.clone(), import: Some((*import, member)) });
         }
-        let name = self.exported.get(&symbol)?.first()?;
+        let name = self.cx.index().exported(symbol).first()?;
         Some(TypeRef { name: name.clone(), import: None })
     }
 
@@ -209,7 +168,7 @@ impl Names<'_, '_, '_> {
         };
         let TSType::TSTypeReference(reference) = &annotation.type_annotation else { return None };
         let TSTypeName::IdentifierReference(id) = &reference.type_name else { return None };
-        let symbol = self.symbol(id);
+        let symbol = self.cx.index().symbol(id);
         let import = symbol.and_then(|s| self.bindings.get(&s)).filter(|(_, name)| name != "*").cloned();
         Some(TypeRef { name: id.name.to_string(), import })
     }
@@ -382,7 +341,7 @@ impl Scan<'_, '_, '_> {
         if !is_loose(ty) {
             return;
         }
-        let function = self.owners.of(cx, node);
+        let function = cx.index().owner(node);
         let decoder = std::iter::successors(function, |f| self.functions[*f].parent).any(|f| self.decoders[f]);
         if decoder {
             return;
@@ -421,8 +380,7 @@ impl Scan<'_, '_, '_> {
             return;
         }
         let Expression::Identifier(id) = argument.without_parentheses() else { return };
-        let scoping = self.cx.semantic.scoping();
-        let symbol = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id());
+        let symbol = self.cx.index().symbol(id);
         if symbol.is_some_and(|s| self.containers.contains(&s)) {
             let span = self.cx.semantic.nodes().kind(at).span();
             let span = self.cx.span(span.start, span.end);
@@ -494,17 +452,17 @@ fn optional_spread(cx: &Cx, argument: &Expression) -> Option<String> {
 }
 
 /// The exported interface or type alias around a type node, by name.
-fn exported_type_around(cx: &Cx, exported: &BTreeMap<SymbolId, Vec<String>>, node: NodeId) -> Option<String> {
+fn exported_type_around(cx: &Cx, node: NodeId) -> Option<String> {
     let declared = cx.ancestors(node).find_map(|(_, kind)| match kind {
         AstKind::TSTypeAliasDeclaration(t) => Some(&t.id),
         AstKind::TSInterfaceDeclaration(i) => Some(&i.id),
         _ => None,
     })?;
-    exported.get(&declared.symbol_id.get()?).map(|_| declared.name.to_string())
+    (!cx.index().exported(declared.symbol_id.get()?).is_empty()).then(|| declared.name.to_string())
 }
 
 /// A `'fake'`-like member of a union in an exported type; a `'test'` beside `'production'` names a build mode.
-fn double_literal(cx: &Cx, exported: &BTreeMap<SymbolId, Vec<String>>, node: NodeId, literal: &TSLiteral) -> Option<ProdTestDoubleFact> {
+fn double_literal(cx: &Cx, node: NodeId, literal: &TSLiteral) -> Option<ProdTestDoubleFact> {
     let TSLiteral::StringLiteral(s) = literal else { return None };
     let name = s.value.as_str().filter(|n| DOUBLE_LITERALS.contains(n))?;
     let AstKind::TSUnionType(union) = cx.parent(node).1 else { return None };
@@ -514,7 +472,7 @@ fn double_literal(cx: &Cx, exported: &BTreeMap<SymbolId, Vec<String>>, node: Nod
     if name == "test" && modes {
         return None;
     }
-    let declared_in = exported_type_around(cx, exported, node)?;
+    let declared_in = exported_type_around(cx, node)?;
     let span = cx.span(s.span.start, s.span.end);
     Some(ProdTestDoubleFact {
         name: name.to_string(),

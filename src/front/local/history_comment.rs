@@ -24,7 +24,7 @@ const NARRATIVE: &[&str] = &["was wrong", "was too narrow", "was too wide", "sto
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let mut comments = cx.prose().peekable();
     while let Some((first, body)) = comments.next() {
-        if first.is_legal() || super::has_url(&body) {
+        if first.is_legal() || super::has_url(body) {
             continue;
         }
         let mut group = vec![(first, body)];

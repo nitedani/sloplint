@@ -6,6 +6,7 @@ use super::args;
 use super::elements;
 use super::extract::ImportBindings;
 use super::fingerprint;
+pub(super) use super::index::Owners;
 use super::local::{self, Cx, cognitive_complexity};
 use crate::model::{
     AssertCall, BodyShape, Call, Callee, Field, FileKind, Function, Member, MemberRead, Owner, Param, TypeDecl, TypeKind, TypeRef,
@@ -14,68 +15,26 @@ use crate::model::{
 use crate::rules::lexicon;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentTarget, BindingPattern, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression,
-    FormalParameters, IdentifierReference, MethodDefinitionKind, ModuleExportName, SimpleAssignmentTarget, Statement, TSAccessibility,
-    TSSignature, TSType, TSTypeAnnotation, TSTypeName,
+    Argument, AssignmentExpression, AssignmentTarget, BindingPattern, ClassElement, Expression, FormalParameters, IdentifierReference,
+    MethodDefinitionKind, SimpleAssignmentTarget, Statement, TSAccessibility, TSSignature, TSType, TSTypeAnnotation, TSTypeName,
 };
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{LogicalOperator, UnaryOperator};
 use std::collections::BTreeMap;
 
-/// The function each node belongs to, nested functions aside, by node index.
-pub(super) struct Owners {
-    function_of: Vec<Option<usize>>,
-    /// Each function's node, in the order of the file's `functions`.
-    pub(super) nodes: Vec<NodeId>,
-}
-
-impl Owners {
-    pub(super) fn new(cx: &Cx) -> Owners {
-        let semantic_nodes = cx.semantic.nodes();
-        let mut function_of: Vec<Option<usize>> = vec![None; semantic_nodes.len()];
-        let mut nodes = Vec::new();
-        let mut index_of: BTreeMap<usize, usize> = BTreeMap::new();
-        for node in cx.nodes() {
-            let id = node.id();
-            if id.index() == 0 {
-                continue;
-            }
-            let parent = semantic_nodes.parent_id(id).index();
-            function_of[id.index()] = index_of.get(&parent).copied().or(function_of[parent]);
-            if has_body(&node.kind()) {
-                index_of.insert(id.index(), nodes.len());
-                nodes.push(id);
-            }
-        }
-        Owners { function_of, nodes }
-    }
-
-    pub(super) fn of(&self, node: NodeId) -> Option<usize> {
-        self.function_of[node.index()]
-    }
-}
-
-fn has_body(kind: &AstKind) -> bool {
-    match kind {
-        AstKind::Function(f) => f.body.is_some(),
-        AstKind::ArrowFunctionExpression(_) => true,
-        _ => false,
-    }
-}
-
 pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
-    let owners = Owners::new(cx);
-    let exported = exported_symbols(cx);
-    let by_symbol: BTreeMap<SymbolId, usize> = owners.nodes.iter().enumerate().filter_map(|(i, n)| Some((binding(cx, *n)?, i))).collect();
-    let resolve = Resolve { cx, owners: &owners, by_symbol: &by_symbol, bindings };
-    let mut functions: Vec<Function> = owners.nodes.iter().map(|n| function(cx, *n, &owners, &exported)).collect();
+    let index = cx.index();
+    let by_symbol: BTreeMap<SymbolId, usize> =
+        index.functions().iter().enumerate().filter_map(|(i, n)| Some((binding(cx, *n)?, i))).collect();
+    let resolve = Resolve { cx, by_symbol: &by_symbol, bindings };
+    let mut functions: Vec<Function> = index.functions().iter().map(|n| function(cx, *n)).collect();
     // Per function, what a lazy cache checks before filling itself: the tests of `if (…) return`,
     // the targets of `??=` and `||=`, and the objects of `.get(…)` and `.has(…)` lookups so far.
     let mut guards: Vec<Vec<&str>> = vec![Vec::new(); functions.len()];
     let parents: Vec<Option<usize>> = functions.iter().map(|f| f.parent).collect();
     for node in cx.nodes() {
-        let Some(owner) = owners.of(node.id()) else { continue };
+        let Some(owner) = index.owner(node.id()) else { continue };
         let guarded = |target: &str| {
             let mut checked = std::iter::successors(Some(owner), |f| parents[*f]).flat_map(|f| &guards[f]);
             checked.any(|g| g.contains(target)) || memo_guarded(cx, node.id(), target)
@@ -150,7 +109,7 @@ pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
                 }
             }
             AstKind::CatchClause(clause) => {
-                let mut enclosing = cx.ancestors(node.id()).take_while(|(id, _)| *id != owners.nodes[owner]);
+                let mut enclosing = cx.ancestors(node.id()).take_while(|(id, _)| *id != index.functions()[owner]);
                 let in_loop = enclosing.any(|(_, k)| {
                     matches!(
                         k,
@@ -166,9 +125,9 @@ pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
             _ => {}
         }
     }
-    for (index, node) in owners.nodes.iter().enumerate() {
-        functions[index].body = body_shape(cx, *node, &functions[index].params, &resolve);
-        forwarded(cx, *node, &mut functions[index]);
+    for (i, node) in index.functions().iter().enumerate() {
+        functions[i].body = body_shape(cx, *node, &functions[i].params, &resolve);
+        forwarded(cx, *node, &mut functions[i]);
     }
     functions
 }
@@ -302,12 +261,12 @@ fn is_chain_head(cx: &Cx, call: NodeId) -> bool {
     matches!(cx.parent(call).1, AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_))
 }
 
-fn function(cx: &Cx, node: NodeId, owners: &Owners, exported: &BTreeMap<SymbolId, Vec<String>>) -> Function {
+fn function(cx: &Cx, node: NodeId) -> Function {
     let kind = cx.semantic.nodes().kind(node);
     let span = kind.span();
     let scoping = cx.semantic.scoping();
     let symbol = binding(cx, node);
-    let mut exported_as = symbol.and_then(|s| exported.get(&s)).cloned().unwrap_or_default();
+    let mut exported_as = symbol.map_or_else(Vec::new, |s| cx.index().exported(s).to_vec());
     if matches!(cx.parent(node).1, AstKind::ExportDefaultDeclaration(_)) {
         exported_as.push("default".to_string());
     }
@@ -348,7 +307,7 @@ fn function(cx: &Cx, node: NodeId, owners: &Owners, exported: &BTreeMap<SymbolId
         span: cx.span(span.start, span.end),
         content: fingerprint::content(cx.semantic, node),
         class,
-        parent: owners.of(node),
+        parent: cx.index().owner(node),
         inline: matches!(cx.parent(node).1, AstKind::CallExpression(_) | AstKind::NewExpression(_)),
         top_level: symbol.is_some_and(|s| scoping.symbol_scope_id(s) == scoping.root_scope_id()),
         exported_as,
@@ -420,60 +379,15 @@ fn binding(cx: &Cx, node: NodeId) -> Option<SymbolId> {
     }
 }
 
-/// Symbols the file exports, with the names they go by outside.
-pub fn exported_symbols(cx: &Cx) -> BTreeMap<SymbolId, Vec<String>> {
-    let mut out: BTreeMap<SymbolId, Vec<String>> = BTreeMap::new();
-    let mut add = |symbol: Option<SymbolId>, name: &str| {
-        if let Some(symbol) = symbol {
-            out.entry(symbol).or_default().push(name.to_string());
-        }
-    };
-    for statement in &cx.semantic.nodes().program().body {
-        match statement {
-            Statement::ExportDeclaration(d) => match &d.declaration {
-                Declaration::VariableDeclaration(v) => {
-                    for id in v.declarations.iter().flat_map(|d| d.id.get_binding_identifiers()) {
-                        add(id.symbol_id.get(), &id.name);
-                    }
-                }
-                Declaration::FunctionDeclaration(f) => f.id.iter().for_each(|id| add(id.symbol_id.get(), &id.name)),
-                Declaration::ClassDeclaration(c) => c.id.iter().for_each(|id| add(id.symbol_id.get(), &id.name)),
-                Declaration::TSInterfaceDeclaration(i) => add(i.id.symbol_id.get(), &i.id.name),
-                Declaration::TSTypeAliasDeclaration(t) => add(t.id.symbol_id.get(), &t.id.name),
-                _ => {}
-            },
-            Statement::ExportDefaultDeclaration(d) => match &d.declaration {
-                ExportDefaultDeclarationKind::FunctionDeclaration(f) => f.id.iter().for_each(|id| add(id.symbol_id.get(), "default")),
-                ExportDefaultDeclarationKind::ClassDeclaration(c) => c.id.iter().for_each(|id| add(id.symbol_id.get(), "default")),
-                kind => {
-                    if let Some(Expression::Identifier(id)) = kind.as_expression().map(|e| e.get_inner_expression()) {
-                        add(symbol(cx, id), "default");
-                    }
-                }
-            },
-            Statement::ExportNamedDeclaration(d) => {
-                for s in &d.specifiers {
-                    if let ModuleExportName::IdentifierReference(local) = &s.local {
-                        add(symbol(cx, local), &s.exported.name());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
 struct Resolve<'r, 's, 'a> {
     cx: &'r Cx<'s, 'a>,
-    owners: &'r Owners,
     by_symbol: &'r BTreeMap<SymbolId, usize>,
     bindings: &'r ImportBindings,
 }
 
 impl Resolve<'_, '_, '_> {
     fn symbol(&self, id: &IdentifierReference) -> Option<SymbolId> {
-        symbol(self.cx, id)
+        self.cx.index().symbol(id)
     }
 
     /// A call's static target: a function of this file, an imported name, or `this.method`.
@@ -537,12 +451,13 @@ impl Resolve<'_, '_, '_> {
             return Owner::Module;
         }
         let declaration = scoping.symbol_declaration(symbol);
-        match self.owners.of(declaration) {
+        let index = self.cx.index();
+        match index.owner(declaration) {
             Some(f) if f == owner => {
                 let is_param = self
                     .cx
                     .ancestors(declaration)
-                    .take_while(|(id, _)| *id != self.owners.nodes[owner])
+                    .take_while(|(id, _)| *id != index.functions()[owner])
                     .any(|(_, k)| matches!(k, AstKind::FormalParameters(_)))
                     || matches!(self.cx.semantic.nodes().kind(declaration), AstKind::FormalParameter(_) | AstKind::FormalParameters(_));
                 if is_param { Owner::Param } else { Owner::Local }
@@ -629,17 +544,11 @@ pub fn shapes(cx: &Cx) -> Vec<TypeShape> {
 
 /// A reference to a class or type by name, with the import it comes through.
 fn type_ref(cx: &Cx, bindings: &ImportBindings, id: &IdentifierReference) -> TypeRef {
-    let import = symbol(cx, id).and_then(|s| bindings.get(&s)).filter(|(_, n)| n != "*").cloned();
+    let import = cx.index().symbol(id).and_then(|s| bindings.get(&s)).filter(|(_, n)| n != "*").cloned();
     TypeRef { name: id.name.to_string(), import }
 }
 
-/// The binding a name reads; `None` for a global.
-fn symbol(cx: &Cx, id: &IdentifierReference) -> Option<SymbolId> {
-    id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id())
-}
-
 pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
-    let exported = exported_symbols(cx);
     let expression_reference = |e: &Expression| -> Option<TypeRef> {
         match e.get_inner_expression() {
             Expression::Identifier(id) => Some(type_ref(cx, bindings, id)),
@@ -700,7 +609,7 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
             kind,
             span: cx.span(span.start, span.end),
             anchor: fingerprint::anchor(cx.semantic, node.id()),
-            exported_as: id.symbol_id.get().and_then(|s| exported.get(&s)).cloned().unwrap_or_default(),
+            exported_as: id.symbol_id.get().map_or_else(Vec::new, |s| cx.index().exported(s).to_vec()),
             implements,
             extends,
             members,
@@ -769,7 +678,7 @@ pub fn member_reads(cx: &Cx, bindings: &ImportBindings) -> Vec<MemberRead> {
 
 /// The type an identifier's declaration names, or the imported class it is.
 fn receiver_type(cx: &Cx, bindings: &ImportBindings, id: &IdentifierReference) -> Option<TypeRef> {
-    let symbol = symbol(cx, id)?;
+    let symbol = cx.index().symbol(id)?;
     if bindings.get(&symbol).is_some_and(|(_, name)| name != "*") {
         return Some(type_ref(cx, bindings, id));
     }
@@ -804,7 +713,7 @@ fn type_name_ref(cx: &Cx, bindings: &ImportBindings, name: &TSTypeName) -> Optio
         TSTypeName::IdentifierReference(id) => Some(type_ref(cx, bindings, id)),
         TSTypeName::QualifiedName(q) => {
             let TSTypeName::IdentifierReference(ns) = &q.left else { return None };
-            let namespace = symbol(cx, ns).and_then(|s| bindings.get(&s)).filter(|(_, n)| n == "*");
+            let namespace = cx.index().symbol(ns).and_then(|s| bindings.get(&s)).filter(|(_, n)| n == "*");
             let import = namespace.map(|(i, _)| (*i, q.right.name.to_string()));
             Some(TypeRef { name: q.right.name.to_string(), import })
         }

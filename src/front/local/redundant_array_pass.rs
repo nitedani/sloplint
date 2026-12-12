@@ -4,7 +4,7 @@
 
 use super::{Cx, callee_chain};
 use crate::finding::Finding;
-use crate::model::RepoPath;
+use crate::model::FileFacts;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
@@ -12,7 +12,7 @@ use oxc_ast::ast::{
     Argument, AssignmentTarget, BinaryExpression, BinaryOperator, CallExpression, ComputedMemberExpression, Expression,
     IdentifierReference, SimpleAssignmentTarget, UnaryOperator,
 };
-use oxc_semantic::{NodeId, Semantic, SemanticBuilder};
+use oxc_semantic::{NodeId, Semantic};
 use oxc_span::{GetSpan, Span};
 use std::collections::BTreeMap;
 
@@ -92,7 +92,7 @@ const FOREIGN_ROOTS: &[&str] = &["$", "jQuery", "cy", "_"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
-        let Some(hit) = hit(cx.semantic, node.id()).filter(|h| h.pass != Pass::Find) else { continue };
+        let Some(hit) = hit(cx, node.id()).filter(|h| h.pass != Pass::Find) else { continue };
         let message = match hit.pass {
             Pass::FlatMap => "`.map(…).flat()` builds an array only to flatten it; `.flatMap(…)` does both in one pass",
             _ => "`.filter(…).length` compared with 0 keeps every match to count them; `.some(…)` stops at the first",
@@ -101,23 +101,14 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
-/// Per span of `text`, the file at `path`, its replacement when the span is an expression this rule
-/// or `filter-first` reports and the callback only computes its answer: `find`, `some`, `!…some` or
-/// `flatMap` with the receiver and arguments as written, in a file that still parses.
-pub fn rewrites(path: &RepoPath, text: &str, spans: &[(u32, u32)]) -> Vec<Option<String>> {
-    let allocator = Allocator::default();
-    let parsed = super::super::parse(&allocator, path, text);
-    if !parsed.diagnostics.is_empty() {
-        return vec![None; spans.len()];
-    }
-    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
-    let mut found: BTreeMap<(u32, u32), String> = BTreeMap::new();
-    for node in semantic.nodes().iter() {
-        let span = node.kind().span();
-        if !spans.contains(&(span.start, span.end)) {
-            continue;
-        }
-        let Some(hit) = hit(&semantic, node.id()) else { continue };
+/// By span, the replacement of each expression this rule or `filter-first` reports where the
+/// callback only computes its answer: `find`, `some`, `!…some` or `flatMap` with the receiver and
+/// arguments as written.
+pub fn candidates(cx: &Cx) -> BTreeMap<(u32, u32), String> {
+    let text = cx.text();
+    let mut found = BTreeMap::new();
+    for node in cx.nodes() {
+        let Some(hit) = hit(cx, node.id()) else { continue };
         let (not, name) = match hit.pass {
             Pass::Find => ("", "find"),
             Pass::Some => ("", "some"),
@@ -125,17 +116,30 @@ pub fn rewrites(path: &RepoPath, text: &str, spans: &[(u32, u32)]) -> Vec<Option
             Pass::FlatMap => ("", "flatMap"),
         };
         let piece = |from: u32, to: u32| &text[from as usize..to as usize];
-        let replaced = format!("{not}{}{name}{}", piece(hit.call.start, hit.method.start), piece(hit.method.end, hit.call.end));
-        let edited = format!("{}{replaced}{}", piece(0, span.start), &text[span.end as usize..]);
-        if super::super::parse(&Allocator::default(), path, &edited).diagnostics.is_empty() {
-            found.insert((span.start, span.end), replaced);
-        }
+        let span = node.kind().span();
+        found.insert(
+            (span.start, span.end),
+            format!("{not}{}{name}{}", piece(hit.call.start, hit.method.start), piece(hit.method.end, hit.call.end)),
+        );
     }
-    spans.iter().map(|s| found.get(s).cloned()).collect()
+    found
 }
 
-fn hit(semantic: &Semantic, node: NodeId) -> Option<Hit> {
-    let (pass, inner, outer) = match semantic.nodes().kind(node) {
+/// Per span of `text`, the text of `file`, its replacement from `candidates`, when the file still
+/// parses with it.
+pub fn rewrites(file: &FileFacts, text: &str, spans: &[(u32, u32)]) -> Vec<Option<String>> {
+    spans
+        .iter()
+        .map(|&(start, end)| {
+            let replaced = file.rewrites.get(&(start, end))?;
+            let edited = format!("{}{replaced}{}", &text[..start as usize], &text[end as usize..]);
+            super::super::parse(&Allocator::default(), &file.path, &edited).diagnostics.is_empty().then(|| replaced.clone())
+        })
+        .collect()
+}
+
+fn hit(cx: &Cx, node: NodeId) -> Option<Hit> {
+    let (pass, inner, outer) = match cx.semantic.nodes().kind(node) {
         AstKind::ComputedMemberExpression(m) => (Pass::Find, first_index(m)?, m.span),
         AstKind::CallExpression(c) => {
             let (pass, inner) = call_reads(c)?;
@@ -157,10 +161,10 @@ fn hit(semantic: &Semantic, node: NodeId) -> Option<Hit> {
         (_, [callback]) => callback.as_expression()?,
         _ => return None,
     };
-    if pass != Pass::FlatMap && !answers_only(semantic, callback) {
+    if pass != Pass::FlatMap && !answers_only(cx, callback) {
         return None;
     }
-    read_as_value(semantic, node, outer).then_some(Hit { pass, call: inner.span, method: callee.property.span })
+    read_as_value(cx.semantic, node, outer).then_some(Hit { pass, call: inner.span, method: callee.property.span })
 }
 
 /// `x.filter(f)[0]`.
@@ -226,19 +230,19 @@ fn optional_chain(e: &Expression) -> bool {
 
 /// `Boolean`, or a synchronous function literal that only computes its answer: no write outside
 /// itself, no `await`, `yield`, `throw`, `new` or `delete`, and only calls that read.
-fn answers_only(semantic: &Semantic, callback: &Expression) -> bool {
+fn answers_only(cx: &Cx, callback: &Expression) -> bool {
     let span = match callback.get_inner_expression() {
         Expression::Identifier(id) => return id.name == "Boolean",
         Expression::ArrowFunctionExpression(f) if !f.r#async => f.span,
         Expression::FunctionExpression(f) if !f.r#async && !f.generator => f.span,
         _ => return false,
     };
-    let scoping = semantic.scoping();
+    let scoping = cx.semantic.scoping();
     let local = |id: &IdentifierReference| {
-        let symbol = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id());
+        let symbol = cx.index().symbol(id);
         symbol.is_some_and(|s| span.contains_inclusive(scoping.symbol_span(s)))
     };
-    !semantic.nodes().iter().filter(|n| span.contains_inclusive(n.kind().span())).any(|n| match n.kind() {
+    !cx.nodes().filter(|n| span.contains_inclusive(n.kind().span())).any(|n| match n.kind() {
         AstKind::AwaitExpression(_)
         | AstKind::YieldExpression(_)
         | AstKind::ThrowStatement(_)

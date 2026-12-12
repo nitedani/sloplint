@@ -144,6 +144,7 @@ pub mod zombie_branch;
 
 use super::FilePolicy;
 use super::fingerprint;
+use super::index::{Index, Tables};
 use crate::finding::{Finding, RuleId, Span};
 use crate::model::{FileKind, JsxRuntime, RepoPath};
 use crate::rules::Rule;
@@ -151,6 +152,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, CallExpression, Comment, Expression, PropertyKey, Statement, TSAccessibility};
 use oxc_semantic::{AstNode, NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
+use std::cell::OnceCell;
 
 pub type LocalCheck = fn(&Cx<'_, '_>, &mut Vec<Finding>);
 
@@ -187,6 +189,7 @@ pub struct Cx<'s, 'a> {
     pub kind: FileKind,
     pub jsx: JsxRuntime,
     policy: &'s FilePolicy<'s>,
+    tables: OnceCell<Tables>,
 }
 
 impl<'s, 'a> Cx<'s, 'a> {
@@ -197,7 +200,12 @@ impl<'s, 'a> Cx<'s, 'a> {
         kind: FileKind,
         policy: &'s FilePolicy<'s>,
     ) -> Self {
-        Cx { semantic, path, lines, kind, jsx: policy.jsx, policy }
+        Cx { semantic, path, lines, kind, jsx: policy.jsx, policy, tables: OnceCell::new() }
+    }
+
+    /// The file's shared lookups, built on first use and once per file.
+    pub fn index(&self) -> Index<'_> {
+        Index::new(self.semantic, self.tables.get_or_init(|| Tables::new(self)))
     }
 
     pub fn path(&self) -> &'s RepoPath {
@@ -589,14 +597,8 @@ impl<'s, 'a> Cx<'s, 'a> {
 
     /// Each comment's text with slopzero rule ids blanked out: naming `compat-shim` in a
     /// directive is not a compatibility shim.
-    pub fn prose(&self) -> impl Iterator<Item = (&'s Comment, String)> + '_ {
-        self.comments().map(|(comment, body)| {
-            let mut text = body.to_string();
-            for rule in crate::rules::RULES {
-                text = text.replace(rule.id, "");
-            }
-            (comment, text)
-        })
+    pub fn prose(&self) -> impl Iterator<Item = (&Comment, &str)> {
+        self.index().prose()
     }
 
     pub fn comment_finding(&self, rule: &'static Rule, comment: &Comment, message: String) -> Finding {
