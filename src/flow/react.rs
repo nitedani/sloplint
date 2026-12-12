@@ -551,8 +551,11 @@ impl<'p> Tree<'p> {
                         }
                     }
                     Target::Function { id, summary } => {
-                        let label = self.program.function(id).label();
                         let inside = |span: Option<Span>| -> Vec<TraceStep> {
+                            if id >= self.program.calls.functions.len() {
+                                return Vec::new();
+                            }
+                            let label = self.program.function(id).label();
                             let path = self.program.function_path(id);
                             span.map(|span| TraceStep { path: path.clone(), span, note: format!("`{label}` changes it here") })
                                 .into_iter()

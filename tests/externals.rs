@@ -126,7 +126,7 @@ fn esm_and_commonjs_exports_reach_their_declarations() {
     for expected in [
         "summary assignImpl #0 Exact params [writes none] returns Mixed throws never",
         "summary clone #0 Exact params [none] returns Fresh throws never",
-        "summary fill #2 Exact params [none none] returns Param(0) throws never",
+        "summary fill #2 Exact params [appends none] returns Param(0) throws never",
         "summary touch #0 Exact params [writes] returns Mixed throws never",
         "summary subscribe #0 Exact params [none] returns Fresh throws never",
     ] {

@@ -289,7 +289,7 @@ mod tests {
             ("clock", Effects::IO),
             ("env", Effects::IO),
             ("log", Effects::IO),
-            ("read", of(&[Effects::IO, Effects::UNKNOWN])),
+            ("read", of(&[Effects::IO, Effects::THROWS])),
             ("viaClock", Effects::IO),
             ("bump", Effects::WRITES_OUTER),
             ("viaBump", Effects::WRITES_OUTER),

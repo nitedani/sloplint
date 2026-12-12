@@ -7,8 +7,8 @@
 //! a local, and is the caller's.
 
 use super::words;
-use crate::finding::{Finding, Span};
-use crate::model::{FileFacts, FileKind, Function, MutationKind, Program};
+use crate::finding::{Finding, Span, TraceStep};
+use crate::model::{Callee, FileFacts, FileId, FileKind, Function, MutationKind, Program};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
@@ -120,7 +120,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 (None, None) => format!("`{name}` changes part of a parameter it destructures, which its caller still holds"),
             };
             let subject = format!("{name}:{i}");
-            out.push(Finding::new(&RULE, &facts.path, span, &function.anchor, &subject, message));
+            let mut finding = Finding::new(&RULE, &facts.path, span, &function.anchor, &subject, message);
+            finding.trace = library_trace(program, file, function, span);
+            out.push(finding);
         }
     }
 }
@@ -145,4 +147,25 @@ fn receiver(text: &str, span: Span) -> Option<&str> {
         true => path.rsplit_once('.').map(|(object, _)| object),
         false => Some(path).filter(|p| !p.is_empty()),
     }
+}
+
+/// When `span` calls a summarized `node_modules` export that mutates an argument, return the
+/// two-step trace through that library call so callers can see why the parameter changes.
+fn library_trace(program: &Program, file: FileId, function: &Function, span: Span) -> Vec<TraceStep> {
+    let Some(call) = function.calls.iter().find(|c| c.span == span) else { return Vec::new() };
+    let Callee::Import { import, name } = &call.callee else { return Vec::new() };
+    let Some(&lib_id) = program.library.entries.get(&(file, *import)).and_then(|m| m.get(name)) else { return Vec::new() };
+    let Some(&(lib_file, lib_index)) = program.library.functions.get(lib_id) else { return Vec::new() };
+    let Some(lib_facts) = program.library.files.get(lib_file) else { return Vec::new() };
+    let Some(lib_fn) = lib_facts.functions.get(lib_index) else { return Vec::new() };
+    let lib_span = program
+        .library
+        .summaries
+        .get(lib_id)
+        .and_then(|s| s.params.iter().find_map(|p| (p.mutates.kind != MutationKind::None).then_some(p.mutates.span).flatten()))
+        .unwrap_or(lib_fn.span);
+    vec![
+        TraceStep { path: program.files[file].path.clone(), span, note: "passed to the library call here".to_string() },
+        TraceStep { path: lib_facts.path.clone(), span: lib_span, note: format!("`{}` changes it here", lib_fn.label()) },
+    ]
 }

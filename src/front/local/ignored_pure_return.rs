@@ -4,7 +4,7 @@
 
 use crate::finding::{Finding, Span};
 use crate::flow::interp::{self, Target};
-use crate::model::{CalleeRef, Const, FunctionId, Op, Program, Term, Test, Trust};
+use crate::model::{CalleeRef, Const, FileFacts, Function, FunctionId, Op, Program, Term, Test, Trust};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
@@ -69,13 +69,11 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             let message = match interp::resolve(&cx, at as u32) {
                 Target::Function { id: target, summary } => {
                     let changes = summary.trust != Trust::Exact || !summary.effects.is_pure() || summary.throws.may();
-                    if changes || program.function(target).is_async || !returns_value(program, target) {
+                    let Some((func, has_value)) = callee_info(program, target) else { continue };
+                    if changes || func.is_async || !has_value {
                         continue;
                     }
-                    format!(
-                        "`{}(…)` only computes a value and changes nothing; this statement throws the result away",
-                        program.function(target).label()
-                    )
+                    format!("`{}(…)` only computes a value and changes nothing; this statement throws the result away", func.label())
                 }
                 _ => {
                     let method = match callee {
@@ -102,10 +100,21 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     }
 }
 
-/// Whether some `return` of function `id` gives a value other than `undefined`.
-fn returns_value(program: &Program, id: FunctionId) -> bool {
-    let (file, index) = program.calls.functions[id];
-    let Some(Some(body)) = program.files[file].flows.get(index) else { return false };
+/// The callee's function metadata and whether some `return` gives a value other than `undefined`,
+/// supporting both program functions and demand-loaded library functions.
+fn callee_info(program: &Program, id: FunctionId) -> Option<(&Function, bool)> {
+    let (files, (file, index)) = if let Some(&loc) = program.calls.functions.get(id) {
+        (program.files.as_slice(), loc)
+    } else {
+        let &loc = program.library.functions.get(id.checked_sub(program.calls.functions.len())?)?;
+        (program.library.files.as_slice(), loc)
+    };
+    Some((&files[file].functions[index], returns_value(&files[file], index)))
+}
+
+/// Whether some `return` of function `index` in `facts` gives a value other than `undefined`.
+fn returns_value(facts: &FileFacts, index: usize) -> bool {
+    let Some(Some(body)) = facts.flows.get(index) else { return false };
     let undefined = |local: u32| {
         let defs = body.ops.iter().filter(|op| op.defines() == Some(local));
         defs.clone().count() == 1 && defs.into_iter().all(|op| matches!(op, Op::Const { value: Const::Undefined, .. }))
