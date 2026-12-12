@@ -1,12 +1,15 @@
 use super::{Cx, has_phrase};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "ai-prose-comment",
     summary: "A comment in generated-sounding prose: `ensure`, `robust`, `seamless`, `comprehensive`, `leverage`, `Note that`",
     help: "say the constraint plainly in one line, or delete the comment",
     default: [Level::Warn; 2],
+    priority: Priority::P4,
+    category: Category::Comments,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

@@ -1,5 +1,5 @@
 use super::lexicon;
-use super::{Rule, Run, at_function, function_witness};
+use super::{Category, Priority, Rule, Run, at_function, function_witness};
 use crate::finding::{Finding, Level};
 use crate::model::{Effects, FunctionId, Program};
 
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "A retry around a call that already retries, multiplying the attempts",
     help: "retry in one place",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Errors,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, BindingPattern, Expression, ObjectPropertyKind};
 
@@ -9,6 +9,9 @@ pub static RULE: Rule = Rule {
     summary: "A `catch` throws a new error that neither carries `{ cause }` nor mentions the caught one",
     help: "pass the caught error as `{ cause }` so its stack and message survive",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Errors,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

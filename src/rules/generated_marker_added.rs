@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level};
 use crate::model::{FileKind, Program, RepoPath};
 use std::collections::BTreeMap;
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "A hand-written file gains a generated-code marker, which hides it from every rule",
     help: "remove the marker; only a generator's output carries one",
     default: [Level::Error; 2],
+    priority: Priority::P1,
+    category: Category::Integrity,
+    shadows: &[],
     suppressible: false,
     max: None,
     run: Run::Delta(run),

@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level, Witness};
 use crate::model::{CloneMember, Program, RepoPath};
 
@@ -7,6 +7,9 @@ pub static RULE: Rule = Rule {
     summary: "The same code in several places: two whole function bodies, or a run of statements three times",
     help: "keep one copy and call it from every place",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Duplication,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

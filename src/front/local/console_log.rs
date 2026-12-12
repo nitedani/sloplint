@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Expression;
 
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "`console.log(…)` in source code (`[policy] no_console_log`)",
     help: "use the project's logger, or remove the debugging output",
     default: [Level::Off; 2],
+    priority: Priority::P4,
+    category: Category::Policy,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

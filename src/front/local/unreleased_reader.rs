@@ -4,7 +4,7 @@
 
 use super::{Cx, is_function};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Expression, TSType};
 use oxc_cfg::graph::Direction;
@@ -19,6 +19,9 @@ pub static RULE: Rule = Rule {
     summary: "A `getReader()`, `tee()` or `Request`/`Response` `clone()` with a normal exit path that never releases or reads it",
     help: "release it in a `finally` (`releaseLock()` or `cancel()`), or read the branch on every path",
     default: [Level::Warn; 2],
+    priority: Priority::P1,
+    category: Category::Lifecycle,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{CallExpression, Expression};
 use oxc_syntax::operator::BinaryOperator;
@@ -11,6 +11,9 @@ pub static RULE: Rule = Rule {
     summary: "An assertion on elapsed wall-clock time, `Date.now()` or `performance.now()`, which flakes under load",
     help: "assert the order or the outcome, or control time with fake timers",
     default: [Level::Error; 2],
+    priority: Priority::P3,
+    category: Category::Tests,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, FormalParameters};
 
@@ -9,6 +9,9 @@ pub static RULE: Rule = Rule {
     summary: "An options-object parameter followed by another parameter: `(a, { b }, c)`",
     help: "put every optional input in the options object, last",
     default: [Level::Error; 2],
+    priority: Priority::P3,
+    category: Category::Contracts,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

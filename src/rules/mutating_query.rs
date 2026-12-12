@@ -1,4 +1,4 @@
-use super::{Rule, Run, at_function};
+use super::{Category, Priority, Rule, Run, at_function};
 use crate::finding::{Finding, Level, Witness};
 use crate::model::{FileFacts, FileKind, Function, Program};
 use crate::program::calls::nonlocal_writes;
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "A function named as a query (`get*`, `is*`, `has*`, `find*`…) that changes state it does not own",
     help: "split the write out, or name the function for what it changes",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Contracts,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

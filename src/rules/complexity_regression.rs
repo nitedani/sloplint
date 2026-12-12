@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level, Witness};
 use crate::model::{FileKind, Function, Program, RepoPath};
 use std::collections::BTreeMap;
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "A function whose cognitive complexity rose by 5 or more, to 10 or more",
     help: "move the new branches into functions of their own",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Delta(run),

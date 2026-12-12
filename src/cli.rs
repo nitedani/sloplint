@@ -6,11 +6,12 @@ use crate::diff::{self, Reported};
 use crate::finding::{Level, Status};
 use crate::front::PARSE_ERROR;
 use crate::model::{FileKind, Program, RepoPath};
-use crate::output::{self, FileCounts, Format, Report};
+use crate::output::{self, FileCounts, Format, Report, Sort};
 use crate::program;
 use crate::rules::RULES;
 use crate::snapshot::{self, Snapshot};
 use clap::{Parser, ValueEnum};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -61,6 +62,14 @@ struct Cli {
     #[arg(long, conflicts_with = "diff")]
     update_allow: Option<PathBuf>,
 
+    /// Order of the findings: errors first, then by priority and rule; or by file
+    #[arg(long, value_enum, default_value_t = Sort::Priority)]
+    sort: Sort,
+
+    /// Print only the first N findings in text output; the exit code, counts, JSON and SARIF keep all
+    #[arg(long)]
+    top: Option<usize>,
+
     /// Print every rule and exit
     #[arg(long)]
     list_rules: bool,
@@ -72,7 +81,7 @@ pub fn run() -> ExitCode {
         for rule in RULES {
             let [app, library] = rule.default;
             let level = if app == library { app.as_str().to_string() } else { format!("{}/{}", app.as_str(), library.as_str()) };
-            println!("{:<32} {:<10} {}", rule.id, level, rule.summary);
+            println!("{:<32} {:<10} {:<3} {:<13} {}", rule.id, level, rule.priority.as_str(), rule.category.as_str(), rule.summary);
         }
         return ExitCode::SUCCESS;
     }
@@ -138,10 +147,13 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         .filter(|r| r.status != Status::Inherited && shown(&r.finding.path))
         .filter(|r| !mutable(r) || !policy.allow.contains(r.finding.key().as_str()))
         .collect();
-    reported.sort_by(|a, b| {
-        let (a, b) = (&a.finding, &b.finding);
-        (&a.path, a.span, a.rule).cmp(&(&b.path, b.span, b.rule))
-    });
+    match cli.sort {
+        Sort::Priority => reported.sort_by(|a, b| priority_key(a).cmp(&priority_key(b))),
+        Sort::Path => reported.sort_by(|a, b| {
+            let (a, b) = (&a.finding, &b.finding);
+            (&a.path, a.span, a.rule).cmp(&(&b.path, b.span, b.rule))
+        }),
+    }
 
     if let Some(target) = &cli.update_allow {
         let keys: BTreeSet<String> = reported.iter().filter(|r| mutable(r)).map(|r| r.finding.key().as_str().to_string()).collect();
@@ -160,6 +172,8 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         suppressions: suppressions.values().sum(),
         suppressions_added,
         policy_changed,
+        sort: cli.sort,
+        top: cli.top,
     };
     print!("{}", output::render(cli.format, &report));
 
@@ -170,6 +184,16 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     };
     let failed = reported.iter().any(|r| r.level >= threshold);
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+/// What fails the run first, then the most critical rules, each rule's findings worst first.
+fn priority_key(r: &Reported) -> impl Ord + '_ {
+    let f = &r.finding;
+    let status = match r.status {
+        Status::New => 0,
+        _ => 1,
+    };
+    (Reverse(r.level), f.rule.rule().priority, f.rule, status, Reverse(f.measure), &f.path, f.span, f.content)
 }
 
 fn file_counts(program: &Program, snapshot: &Snapshot, shown: &impl Fn(&RepoPath) -> bool) -> FileCounts {

@@ -41,6 +41,11 @@ pub struct Rule {
     pub help: &'static str,
     /// Per profile: `[app, library]`.
     pub default: [Level; 2],
+    /// How much a true finding matters; orders the output and never changes the exit code.
+    pub priority: Priority,
+    pub category: Category,
+    /// Rules whose finding this rule's finding replaces when it covers the other's span in the same file.
+    pub shadows: &'static [&'static str],
     /// False for findings about zeroslop's own inputs: no directive can hide them.
     pub suppressible: bool,
     /// The default of the rule's configurable limit (`max` in `.zeroslop.toml`), if it has one.
@@ -48,6 +53,87 @@ pub struct Rule {
     pub run: Run,
     /// In diff mode, replaces the witness of a new or worsened finding with evidence from the base.
     pub rewitness: Option<fn(head: &Program, base: &Program, &mut Finding)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Priority {
+    /// The program is or may be wrong at runtime, an error is lost, a test proves nothing, or a check is defeated.
+    P1,
+    /// Rot that makes the next changes harder or less safe: coupling, duplication, type erosion.
+    P2,
+    /// One function or file harder to read than it must be.
+    P3,
+    /// Polish.
+    P4,
+}
+
+impl Priority {
+    pub const ALL: [Priority; 4] = [Priority::P1, Priority::P2, Priority::P3, Priority::P4];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::P1 => "P1",
+            Priority::P2 => "P2",
+            Priority::P3 => "P3",
+            Priority::P4 => "P4",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::P1 => "critical",
+            Priority::P2 => "high",
+            Priority::P3 => "medium",
+            Priority::P4 => "low",
+        }
+    }
+
+    /// SARIF's `rank`, from 0 to 100.
+    pub fn sarif_rank(self) -> f64 {
+        match self {
+            Priority::P1 => 100.0,
+            Priority::P2 => 75.0,
+            Priority::P3 => 50.0,
+            Priority::P4 => 25.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Category {
+    Correctness,
+    Errors,
+    Async,
+    Lifecycle,
+    Types,
+    Tests,
+    Architecture,
+    Duplication,
+    Contracts,
+    Readability,
+    Comments,
+    Integrity,
+    Policy,
+}
+
+impl Category {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Category::Correctness => "correctness",
+            Category::Errors => "errors",
+            Category::Async => "async",
+            Category::Lifecycle => "lifecycle",
+            Category::Types => "types",
+            Category::Tests => "tests",
+            Category::Architecture => "architecture",
+            Category::Duplication => "duplication",
+            Category::Contracts => "contracts",
+            Category::Readability => "readability",
+            Category::Comments => "comments",
+            Category::Integrity => "integrity",
+            Category::Policy => "policy",
+        }
+    }
 }
 
 pub enum Run {
@@ -60,8 +146,8 @@ pub enum Run {
     Findings(fn(&Program, &[Finding], &mut Vec<Finding>)),
     /// Compares the head program with the base; runs in diff mode only.
     Delta(fn(&Program, &Program, &mut Vec<Finding>)),
-    /// A rule of the TypeScript type checker inside `front`, by its tsrs name.
-    TypeAware(&'static str),
+    /// Rules of the TypeScript type checker inside `front`, by their tsrs names.
+    TypeAware(&'static [&'static str]),
     /// Emitted by the pipeline itself.
     Core,
 }
@@ -209,6 +295,9 @@ mod tests {
                 rule.id
             );
             assert!(!rule.summary.is_empty() && !rule.help.is_empty(), "{} needs a summary and help", rule.id);
+            for shadowed in rule.shadows {
+                assert!(RULES.iter().any(|r| r.id == *shadowed && r.id != rule.id), "{} shadows unknown rule {shadowed}", rule.id);
+            }
         }
     }
 
@@ -217,14 +306,15 @@ mod tests {
         let mut listed = std::collections::BTreeMap::new();
         for line in include_str!("../../README.md").lines() {
             let mut cells = line.split('|').map(str::trim).skip(1);
-            let (Some(id), Some(level)) = (cells.next(), cells.next()) else { continue };
+            let (Some(id), Some(priority), Some(level)) = (cells.next(), cells.next(), cells.next()) else { continue };
             let Some(id) = id.strip_prefix('`').and_then(|id| id.strip_suffix('`')) else { continue };
-            assert!(listed.insert(id, level).is_none(), "README.md lists `{id}` twice");
+            assert!(listed.insert(id, (priority, level)).is_none(), "README.md lists `{id}` twice");
         }
         for rule in RULES {
             let [app, library] = rule.default;
             let level = if app == library { app.as_str().to_string() } else { format!("{} / {}", app.as_str(), library.as_str()) };
-            assert_eq!(listed.remove(rule.id), Some(level.as_str()), "README.md must list `{}` as {level}", rule.id);
+            let expected = (rule.priority.as_str(), level.as_str());
+            assert_eq!(listed.remove(rule.id), Some(expected), "README.md must list `{}` as {expected:?}", rule.id);
         }
         assert!(listed.is_empty(), "README.md lists rules that do not exist: {listed:?}");
     }

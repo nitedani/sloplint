@@ -1,6 +1,6 @@
 use super::{Cx, has_phrase};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Comment;
 use oxc_span::GetSpan;
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "A guard, `catch` or fallback excused as \"just in case\", \"to be safe\" or \"defensive\"",
     help: "name the case that reaches it, or replace the guard with an assertion",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Comments,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

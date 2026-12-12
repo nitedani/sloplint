@@ -4,7 +4,7 @@
 use super::{Cx, assertion, callee_chain, is_test_call, root_name};
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, CallExpression, Expression};
 use oxc_semantic::NodeId;
@@ -16,6 +16,9 @@ pub static RULE: Rule = Rule {
     summary: "A test that asserts but calls nothing it imports or shares: it checks values it built itself",
     help: "call the code the test is about, or delete the test",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Tests,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

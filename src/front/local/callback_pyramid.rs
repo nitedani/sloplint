@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_semantic::NodeId;
 
@@ -9,6 +9,9 @@ pub static RULE: Rule = Rule {
     summary: "Function literals passed as arguments, nested three deep",
     help: "flatten it: name the inner steps, use `await`, or a plain `for` loop",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

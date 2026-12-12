@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Expression;
 use std::collections::BTreeMap;
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "Two components in one file each building a store with the same `create*` factory inside `useMemo`",
     help: "create the store once, in the component that owns it, and pass it down",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Duplication,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

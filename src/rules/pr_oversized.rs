@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level};
 use crate::model::{FileKind, Program, RepoPath};
 use std::collections::BTreeMap;
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "A change too large to review: over 100 source files, or over 2,500 lines of production code",
     help: "split the change into pull requests that each do one thing",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Integrity,
+    shadows: &[],
     suppressible: false,
     max: None,
     run: Run::Delta(run),

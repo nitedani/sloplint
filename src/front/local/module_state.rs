@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run, lexicon};
+use crate::rules::{Category, Priority, Rule, Run, lexicon};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Declaration, Expression, Statement, VariableDeclarationKind};
 use oxc_semantic::NodeId;
@@ -11,6 +11,9 @@ pub static RULE: Rule = Rule {
     summary: "Mutable state at module level: a reassigned `let`, or a `Map`, `Set`, array or object the file changes (`[policy] global_state`)",
     help: "keep the state on the object `getGlobalObject()` returns, so every copy of the module shares it",
     default: [Level::Off; 2],
+    priority: Priority::P2,
+    category: Category::Policy,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

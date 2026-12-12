@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{TSType, TSTypeName};
 use oxc_semantic::NodeId;
@@ -11,6 +11,9 @@ pub static RULE: Rule = Rule {
     summary: "An explicit `any`, which turns type checking off for everything it touches",
     help: "use `unknown` and narrow it, or write the real type",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Types,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),
@@ -35,10 +38,6 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 /// `T extends Record<string, any>`, and the signature of an overload implementation.
 fn exempt(cx: &Cx, any: NodeId, overloaded: &std::collections::BTreeSet<&str>) -> bool {
     let span = cx.semantic.nodes().kind(any).span();
-    // `as any` and `<any>x` are double-cast findings.
-    if matches!(cx.parent(any).1, AstKind::TSAsExpression(_) | AstKind::TSTypeAssertion(_)) {
-        return true;
-    }
     cx.ancestors(any).any(|(id, kind)| match kind {
         AstKind::CatchParameter(_) => true,
         AstKind::TSTypeParameter(p) => p.constraint.as_ref().is_some_and(|c| {

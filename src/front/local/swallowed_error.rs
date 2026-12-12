@@ -3,7 +3,7 @@
 
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CatchClause, Expression, Statement};
 use oxc_cfg::graph::Direction;
@@ -19,6 +19,9 @@ pub static RULE: Rule = Rule {
     summary: "A caught error is dropped: an empty `catch`, a `catch` path that never uses the error, or a rejection handler returning a constant",
     help: "rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// zeroslop-ignore swallowed-error: <why>`",
     default: [Level::Error; 2],
+    priority: Priority::P1,
+    category: Category::Errors,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

@@ -3,7 +3,7 @@
 
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, AssignmentTarget, Expression, ObjectPropertyKind};
 use oxc_span::GetSpan;
@@ -13,6 +13,9 @@ pub static RULE: Rule = Rule {
     summary: "A patch on an object the module does not own: a parameter's or import's method, a global, another class's prototype",
     help: "wrap or compose instead; a shared marker goes on a `Symbol.for(..)` key with `configurable: true`",
     default: [Level::Off, Level::Error],
+    priority: Priority::P2,
+    category: Category::Correctness,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

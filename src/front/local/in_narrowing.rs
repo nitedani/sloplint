@@ -5,7 +5,7 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, TSType, TSTypeAnnotation, TSTypeName};
 use oxc_semantic::NodeId;
@@ -16,6 +16,9 @@ pub static RULE: Rule = Rule {
     summary: "`'prop' in x` in a condition, where `x` is typed with a union or a type of this repository",
     help: "give the types a discriminant such as `kind`, and switch on it",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Types,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

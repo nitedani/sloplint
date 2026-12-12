@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level};
 use crate::model::{FileKind, Program, Resolution};
 
@@ -7,6 +7,9 @@ pub static RULE: Rule = Rule {
     summary: "A relative, absolute or alias import that reaches no file in the repository",
     help: "fix the specifier, or add the file it names",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Architecture,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

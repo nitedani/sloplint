@@ -1,7 +1,7 @@
 use super::{Cx, assertion};
 use crate::finding::{Finding, Level};
 use crate::front::fingerprint;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
 use oxc_span::GetSpan;
@@ -11,6 +11,9 @@ pub static RULE: Rule = Rule {
     summary: "An assertion that cannot fail or cannot pass: `expect(x).toBe(x)`, or a literal against a literal",
     help: "assert the value the code under test produces",
     default: [Level::Error; 2],
+    priority: Priority::P1,
+    category: Category::Tests,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

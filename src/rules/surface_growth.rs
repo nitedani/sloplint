@@ -1,7 +1,7 @@
 //! A change that widens a module's surface at once: an exported options type that gains four
 //! members, or a file that gains eight exports. Each one is API someone must learn and keep.
 
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level};
 use crate::model::{FileKind, Program};
 
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "An exported interface or object type that gains four or more members, or a file that gains eight or more exports, in one change",
     help: "add only the members and exports a caller needs today, or split the change",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Contracts,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Delta(run),

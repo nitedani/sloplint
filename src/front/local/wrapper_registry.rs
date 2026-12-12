@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Expression, ModuleExportName, Statement};
 use oxc_semantic::SymbolId;
@@ -12,6 +12,9 @@ pub static RULE: Rule = Rule {
     summary: "A public wrapper factory that keeps a module `WeakMap`/`WeakSet` to detect what it already wrapped",
     help: "wrapping twice is caller misuse: drop the registry, or fail fast with a usage error",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Architecture,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

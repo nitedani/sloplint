@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Expression;
 
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "`throw new Error(…)` or `throw new TypeError(…)` in source code (`[policy] require_assert_usage`)",
     help: "state the invariant with the project's `assert`/`assertUsage` helpers",
     default: [Level::Off; 2],
+    priority: Priority::P3,
+    category: Category::Policy,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

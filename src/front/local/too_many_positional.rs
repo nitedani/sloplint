@@ -1,13 +1,16 @@
 use super::Cx;
 use super::mixed_positional_options::own_params;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "too-many-positional",
     summary: "A function with more than three positional parameters",
     help: "take an options object for everything past the essential inputs",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Contracts,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level};
 use crate::model::{Program, Suppression};
 use std::collections::BTreeMap;
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "The change adds a `zeroslop-ignore` directive",
     help: "fix what the directive hides; when it must stay, the reviewer accepts it with its reason",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Integrity,
+    shadows: &[],
     suppressible: false,
     max: None,
     run: Run::Delta(run),

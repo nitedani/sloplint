@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, TSType, TSTypeName};
 use oxc_span::{GetSpan, Span};
@@ -11,6 +11,9 @@ pub static RULE: Rule = Rule {
     summary: "`x.then` tested for truthiness to detect a promise, on a value whose type allows anything",
     help: "check `typeof x.then === 'function'`",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Correctness,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

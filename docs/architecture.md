@@ -24,8 +24,9 @@ Only `src/front/` names `oxc_*` and `tsrs_*` crates; a test fails if any other f
 5. **Resolve every import** the way TypeScript does, with `oxc_resolver` over an in-memory view of the snapshot. Workspace packages resolve to their source through `exports`, `main` or `types`, and an import of a build output resolves to the file it is built from, so nothing needs `node_modules`.
 6. **Link** (`src/program/`): find the entry points, trace each imported name through re-exports and `export *` to its declaration, record who reads each export as a value or a type, mark which files a production entry point, only tests, or nothing reaches, and keep the runtime import edges. Then resolve calls, summarize each function's effects through what it calls, find clone classes, and resolve the type of each typed member read.
 7. **Type-check** the snapshot and run the `TypeAware` rules (see below).
-8. **Run the program rules**: `Program` rules read the linked program, then `Findings` rules read it together with the other rules' findings. Suppressions apply, and rules the policy turns off drop out.
-9. **Subtract.** In diff mode each head finding is matched to the base by key: more instances or a larger measure under a key is new or worsened, the rest inherited. A finding whose key vanished but whose content reappears elsewhere only moved. `Delta` rules compare the two programs directly. Then the report renders as text, JSON or SARIF.
+8. **Run the program rules**: `Program` rules read the linked program, then `Findings` rules read it together with the other rules' findings. Rules the policy turns off drop out, a finding drops when an active rule's finding that lists its rule in `shadows` covers its span, and then suppressions apply.
+9. **Subtract.** In diff mode each head finding is matched to the base by key: more instances or a larger measure under a key is new or worsened, the rest inherited. A finding whose key vanished but whose content reappears elsewhere only moved. `Delta` rules compare the two programs directly.
+10. **Order and render.** By default findings sort by level, then by their rule's priority (P1 to P4) and rule, then worst measure first; `--sort path` sorts by file. The report renders as text, grouped by priority, JSON or SARIF; `--top` shortens only the text.
 
 ## Linking at symbol level
 
@@ -35,10 +36,10 @@ An import names symbols, not files. `Linker::trace` follows a name through `expo
 
 `src/front/typecheck.rs` runs [tsrs](https://github.com/oxc-project/tsrs), a Rust port of the TypeScript 7.1 checker, in process: no Node and no `typescript` install. Every parsed file of the snapshot goes to tsrs through `source_overrides`, under the repository's root, so the base and the head of a diff are each checked as committed. The TypeScript `lib.*.d.ts` files are bundled in the binary; only what the snapshot lacks, such as `node_modules`, is read from disk. The repository's `tsconfig.json` files apply; a repository without one is checked with a strict default (`strict`, `noUncheckedIndexedAccess`, bundler resolution), and files no tsconfig includes go to an inferred program.
 
-A `TypeAware` rule is a tsrs lint rule by its tsrs name; tsrs reports its findings as byte ranges, which become zeroslop findings keyed on the innermost node oxc finds there. Two filters keep them to what the checker can know:
+A `TypeAware` rule is one or more tsrs lint rules by their tsrs names, each with the options `options` gives it; tsrs reports its findings as byte ranges, which become zeroslop findings keyed on the innermost node oxc finds there. Two filters keep them to what the checker can know:
 
 - **Missing types.** A file whose imports or globals do not resolve (`TS2307`, `TS2304`, and their kin), or that imports such a file, is partly typed `any`. There the rules that need every type, such as `unnecessary-type-assertion` and `redundant-type-constituent`, stay silent.
-- **Blind spots.** `unnecessary-condition` drops a verdict on a member or a reassigned variable that narrowing decided, a check on a global, and every finding of a file compiled without `strictNullChecks`.
+- **Blind spots.** `unnecessary-condition` drops a verdict on a member or a reassigned variable that narrowing decided and a check on a global. A rule that says it needs `strictNullChecks` reports nothing in a file compiled without it.
 
 The checker runs one snapshot at a time on a thread with a 512 MiB stack.
 
@@ -56,7 +57,7 @@ In diff mode `.zeroslop.toml` and `.zeroslop.allow` come from the base: a change
 
 ## Adding a rule
 
-1. Pick how it runs. A rule that reads one file's syntax is `Run::Local` and lives in `src/front/local/`; one that needs other files is `Run::Program` in `src/rules/`, reading only `Program`; one that compares base and head is `Run::Delta`; a rule of the type checker is `Run::TypeAware` with its tsrs name and lives in `src/front/typecheck.rs`.
-2. Declare a `pub static RULE: Rule` with a kebab-case id that names the defect, a summary, a help line and a default per profile. A rule a repository opts into defaults to `[Level::Off; 2]` and gets a key in the `[policy]` table and in `POLICY_RULES`.
-3. Add it to `RULES` in id order, and to the README table with its default.
+1. Pick how it runs. A rule that reads one file's syntax is `Run::Local` and lives in `src/front/local/`; one that needs other files is `Run::Program` in `src/rules/`, reading only `Program`; one that compares base and head is `Run::Delta`; a rule of the type checker is `Run::TypeAware` with its tsrs names and lives in `src/front/typecheck.rs`.
+2. Declare a `pub static RULE: Rule` with a kebab-case id that names the defect, a summary, a help line, a default per profile, a priority and a category, and the more generic rules its finding replaces on the same span (`shadows`). A rule a repository opts into defaults to `[Level::Off; 2]` and gets a key in the `[policy]` table and in `POLICY_RULES`.
+3. Add it to `RULES` in id order, and to the README table with its priority and default.
 4. Add corpus cases in `tests/corpus/<id>/tp/` and `fp/`: a file or a directory, where `// ^ <id>` expects a finding starting on the line above and a directory's own `.zeroslop.toml` applies. Diff-mode behavior gets a test in `tests/cli.rs`.

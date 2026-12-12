@@ -4,7 +4,7 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{ArrayExpressionElement, Expression, NewExpression};
 use oxc_semantic::NodeId;
@@ -15,6 +15,9 @@ pub static RULE: Rule = Rule {
     summary: "A loop that builds the same `Intl` formatter, `TextEncoder`/`TextDecoder` or literal `Set`/`Map` on every pass",
     help: "build it once before the loop",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

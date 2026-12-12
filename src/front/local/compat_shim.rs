@@ -3,7 +3,7 @@
 
 use super::{Cx, words};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Declaration, Expression, ModuleExportName, TSType};
 use oxc_semantic::SymbolId;
@@ -16,6 +16,9 @@ pub static RULE: Rule = Rule {
     summary: "Compatibility code for an old form: a `legacy`/`compat`/`shim` name or comment, an export alias, `@deprecated` before 1.0, or two argument orders",
     help: "remove the old form and document the migration; unreleased code carries no shims",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Architecture,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

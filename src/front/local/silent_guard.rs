@@ -3,7 +3,7 @@
 
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, IfStatement, Statement, TSType};
 use oxc_semantic::NodeId;
@@ -14,6 +14,9 @@ pub static RULE: Rule = Rule {
     summary: "A bare `return`, `return null` or `continue` under a nullish or `typeof` test, with no comment saying why the case happens",
     help: "assert the invariant, or say in a comment which caller reaches this case",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Errors,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

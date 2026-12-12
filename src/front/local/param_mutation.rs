@@ -4,7 +4,7 @@
 use super::{Cx, callee_chain, words};
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, BindingIdentifier, BindingPattern, FormalParameters, PropertyKey, TSAccessibility};
 use oxc_semantic::{NodeId, SymbolId};
@@ -17,6 +17,9 @@ pub static RULE: Rule = Rule {
     summary: "A function that changes a parameter's properties or elements, under a name that does not say it changes anything",
     help: "return a changed copy, or name the function for the change it makes (`apply*`, `update*`, `register*`)",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Contracts,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

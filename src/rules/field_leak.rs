@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level, Witness};
 use crate::model::{FileId, FileKind, Program};
 
@@ -7,6 +7,9 @@ pub static RULE: Rule = Rule {
     summary: "Another module reads a `private`, `protected` or `_`-prefixed member of a class or interface declared in this repository",
     help: "give the type a method that does what the reader needs, or make the member part of its public surface",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Architecture,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

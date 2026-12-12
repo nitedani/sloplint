@@ -12,6 +12,10 @@ mod rules;
 mod snapshot;
 mod workspace;
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+
 fn main() -> std::process::ExitCode {
     cli::run()
 }

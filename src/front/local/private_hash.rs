@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::PropertyKey;
 
@@ -9,6 +9,9 @@ pub static RULE: Rule = Rule {
     summary: "A `#private` class member (`[policy] no_private_hash`)",
     help: "use a TypeScript `private` member",
     default: [Level::Off; 2],
+    priority: Priority::P4,
+    category: Category::Policy,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
 use oxc_span::GetSpan;
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "A `useEffect` that fetches through a promise chain or async function and ends in a state setter",
     help: "use the framework's data loading or a query library; an effect fetch races and never cancels",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Lifecycle,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

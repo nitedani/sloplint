@@ -4,7 +4,7 @@
 use super::Cx;
 use crate::finding::{Finding, Level, Witness};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, TSLiteral};
 use oxc_semantic::NodeId;
@@ -17,6 +17,9 @@ pub static RULE: Rule = Rule {
     summary: "A string of eight or more characters written five or more times in one file's functions",
     help: "name it once as a constant, or make it a member of a union type",
     default: [Level::Warn; 2],
+    priority: Priority::P4,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

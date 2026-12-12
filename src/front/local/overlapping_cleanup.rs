@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "Two or more cleanup mechanisms (registry, `WeakMap`, abort listener, close list) for the same object in one function",
     help: "keep one owner of the object's lifetime",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Lifecycle,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

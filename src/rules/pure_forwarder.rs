@@ -1,4 +1,4 @@
-use super::{Rule, Run, at_function, function_witness};
+use super::{Category, Priority, Rule, Run, at_function, function_witness};
 use crate::finding::{Finding, Level};
 use crate::model::{BodyShape, FileKind, FunctionId, Program};
 
@@ -7,6 +7,9 @@ pub static RULE: Rule = Rule {
     summary: "A function whose body only returns a call of another function with its own parameters, unchanged",
     help: "call the target directly, or export it under this name with `export { target as name }`",
     default: [Level::Error; 2],
+    priority: Priority::P3,
+    category: Category::Architecture,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

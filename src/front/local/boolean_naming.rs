@@ -4,7 +4,7 @@
 use super::{Cx, key_name, words};
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Expression};
 use oxc_syntax::operator::UnaryOperator;
@@ -14,6 +14,9 @@ pub static RULE: Rule = Rule {
     summary: "A double-negative name (`isNotReady`, `hasNoItems`, `notDisabled`, `dontSkip`) or a negated negative (`!noCache`)",
     help: "name the flag for what is true (`isReady`, `hasItems`, `enabled`) and flip the conditions that read it",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

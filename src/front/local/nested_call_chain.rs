@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_span::GetSpan;
 use std::collections::BTreeSet;
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "A call argument that is itself a call with three or more arguments containing calls",
     help: "compute the inner call into a named `const` first",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

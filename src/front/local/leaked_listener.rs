@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run, lexicon};
+use crate::rules::{Category, Priority, Rule, Run, lexicon};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression, ObjectPropertyKind};
 use oxc_semantic::NodeId;
@@ -11,6 +11,9 @@ pub static RULE: Rule = Rule {
     summary: "A listener added with an inline handler inside a function, with no `signal`, no `once` and no returned disposer",
     help: "pass `{ signal }` or `{ once: true }`, or return a function that removes it",
     default: [Level::Warn; 2],
+    priority: Priority::P1,
+    category: Category::Lifecycle,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

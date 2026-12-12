@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::JSXAttributeName;
 use oxc_span::GetSpan;
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "A Tailwind arbitrary pixel value such as `w-[13px]` in a JSX `className` (`[policy] no_arbitrary_px`)",
     help: "use a value from the design scale (`w-3`), or add the size to the theme",
     default: [Level::Off; 2],
+    priority: Priority::P4,
+    category: Category::Policy,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

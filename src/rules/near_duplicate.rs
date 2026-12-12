@@ -1,4 +1,4 @@
-use super::{Rule, Run, at_function, function_witness};
+use super::{Category, Priority, Rule, Run, at_function, function_witness};
 use crate::finding::{Finding, Level};
 use crate::model::{FunctionId, Program};
 use crate::program::clones::near_duplicates;
@@ -9,6 +9,9 @@ pub static RULE: Rule = Rule {
     summary: "Functions that are copies of one another with a few statements changed",
     help: "keep one function and pass in what differs",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Duplication,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

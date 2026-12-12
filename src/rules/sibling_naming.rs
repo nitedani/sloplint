@@ -1,7 +1,7 @@
 //! One module's exported functions that say the same act with different verbs: `getUser`,
 //! `fetchPosts`, `loadComments`. A reader expects a different verb to mean a different act.
 
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level, MODULE_ANCHOR, Witness};
 use crate::front::local::words;
 use crate::model::{FileKind, Function, Program};
@@ -12,6 +12,9 @@ pub static RULE: Rule = Rule {
     summary: "Exported functions of one file using three or more verbs for the same act: `get`/`fetch`/`load`, `create`/`make`/`build`",
     help: "pick one verb for the act and use it in every name",
     default: [Level::Warn; 2],
+    priority: Priority::P4,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

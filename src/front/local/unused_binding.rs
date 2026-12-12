@@ -2,7 +2,7 @@ use super::Cx;
 use crate::finding::{Finding, Level};
 use crate::front::fingerprint;
 use crate::model::JsxRuntime;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::BindingPattern;
 use oxc_semantic::NodeId;
@@ -13,6 +13,9 @@ pub static RULE: Rule = Rule {
     summary: "A local variable, function, class, import or type that nothing reads",
     help: "delete it, or prefix its name with `_` when it has to exist",
     default: [Level::Error; 2],
+    priority: Priority::P3,
+    category: Category::Architecture,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

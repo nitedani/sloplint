@@ -1,5 +1,5 @@
 use super::pure_forwarder::forwards;
-use super::{Rule, Run, at_function, function_witness};
+use super::{Category, Priority, Rule, Run, at_function, function_witness};
 use crate::finding::{Finding, Level};
 use crate::model::Program;
 
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "Three or more functions in a row that each only pass their parameters on",
     help: "call the function at the end of the chain directly",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Architecture,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

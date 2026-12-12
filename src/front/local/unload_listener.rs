@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{AssignmentTarget, Expression};
 
@@ -9,6 +9,9 @@ pub static RULE: Rule = Rule {
     summary: "A `pagehide`, `beforeunload` or `unload` listener: a page-lifetime hook a library cannot own",
     help: "release resources where they are acquired; let the app own page lifecycle",
     default: [Level::Off, Level::Error],
+    priority: Priority::P2,
+    category: Category::Lifecycle,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

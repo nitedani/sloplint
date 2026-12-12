@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
 pub static RULE: Rule = Rule {
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "A conditional expression used as a statement, run only for its side effects",
     help: "write an `if`/`else`",
     default: [Level::Error; 2],
+    priority: Priority::P3,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

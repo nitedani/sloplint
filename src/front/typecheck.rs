@@ -2,14 +2,16 @@
 //!
 //! tsrs reads the snapshot's own texts through `source_overrides`, so a base and a head are each
 //! checked as committed; only what the snapshot lacks, such as `node_modules`, comes from disk, and
-//! the TypeScript `lib.*.d.ts` files are bundled in the binary.
+//! the TypeScript `lib.*.d.ts` files are bundled in the binary. `engine::run` takes no file system of
+//! ours, so a path a snapshot lacks but the disk has, such as a file only the worktree adds, can
+//! still join that snapshot's program through a tsconfig `include` glob or an import.
 
 use super::local::LineIndex;
 use super::{fingerprint, narrowing};
 use crate::config::Policy;
 use crate::finding::{Finding, Level, MODULE_ANCHOR, RuleId, Witness};
 use crate::model::{FileId, FileKind, Program, RepoPath, Resolution};
-use crate::rules::{RULES, Rule, Run};
+use crate::rules::{Category, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_semantic::{AstNode, NodeId, Semantic, SemanticBuilder};
@@ -23,129 +25,162 @@ use tsrs_lint::engine::{self, Options};
 use tsrs_lint::payload::{Config, ConfiguredRule, Payload};
 
 macro_rules! type_rule {
-    ($name:ident, $id:literal, $tsrs:literal, $level:ident, $summary:literal, $help:literal) => {
+    ($name:ident, $id:literal, [$($tsrs:literal),+], $level:ident, $priority:ident, $category:ident, $summary:literal, $help:literal $(, shadows: $shadows:expr)?) => {
         pub static $name: Rule = Rule {
             id: $id,
             summary: $summary,
             help: $help,
             default: [Level::$level; 2],
+            priority: Priority::$priority,
+            category: Category::$category,
+            shadows: type_rule!(@shadows $($shadows)?),
             suppressible: true,
             max: None,
-            run: Run::TypeAware($tsrs),
+            run: Run::TypeAware(&[$($tsrs),+]),
             rewitness: None,
         };
     };
+    (@shadows) => { &[] };
+    (@shadows $shadows:expr) => { $shadows };
 }
 
 type_rule!(
     AWAIT_NON_PROMISE,
     "await-non-promise",
-    "await-thenable",
+    ["await-thenable"],
     Warn,
+    P3,
+    Async,
     "`await` on a value whose type is not Promise-like",
     "drop the `await`, or await the promise the value was meant to be"
 );
 type_rule!(
     DUPLICATE_TYPE_CONSTITUENT,
     "duplicate-type-constituent",
-    "no-duplicate-type-constituents",
+    ["no-duplicate-type-constituents"],
     Warn,
+    P4,
+    Types,
     "A union or intersection that repeats a member",
     "remove the repeated member"
 );
 type_rule!(
     EXHAUSTIVE_UNION,
     "exhaustive-union",
-    "switch-exhaustiveness-check",
+    ["switch-exhaustiveness-check"],
     Warn,
+    P2,
+    Types,
     "A `switch` on a union or enum that misses some of its members",
     "add a `case` for each missing member, or a `default` that asserts `never`"
 );
 type_rule!(
     FLOATING_PROMISE,
     "floating-promise",
-    "no-floating-promises",
+    ["no-floating-promises"],
     Warn,
+    P1,
+    Async,
     "A promise that is neither awaited, returned, voided nor caught",
     "await it, return it, or handle its rejection with `.catch`"
 );
 type_rule!(
     FOR_IN_ARRAY,
     "for-in-array",
-    "no-for-in-array",
+    ["no-for-in-array"],
     Warn,
+    P2,
+    Correctness,
     "`for..in` over an array, which walks string keys and inherited properties",
     "use `for..of`, or `.entries()` when the index matters"
 );
 type_rule!(
     IMPLIED_EVAL,
     "implied-eval",
-    "no-implied-eval",
+    ["no-implied-eval"],
     Error,
+    P1,
+    Correctness,
     "A string of code run by `setTimeout`, `setInterval` or `new Function`",
     "pass a function instead of a string of code"
 );
 type_rule!(
     MISUSED_PROMISE,
     "misused-promise",
-    "no-misused-promises",
+    ["no-misused-promises"],
     Warn,
+    P1,
+    Async,
     "A promise used as a condition, or an async function where a void callback is expected",
     "await the promise first, or wrap the async callback so its rejection is handled"
 );
 type_rule!(
     OBJECT_TO_STRING,
     "object-to-string",
-    "no-base-to-string",
+    ["no-base-to-string"],
     Warn,
+    P2,
+    Correctness,
     "An object without its own `toString()` turned into a string: `[object Object]`",
     "format the fields you mean, or give the type a `toString()`"
 );
 type_rule!(
     REDUNDANT_TYPE_CONSTITUENT,
     "redundant-type-constituent",
-    "no-redundant-type-constituents",
+    ["no-redundant-type-constituents"],
     Warn,
+    P3,
+    Types,
     "A union or intersection member that another member already overrides: `string | any`, `unknown & T`",
     "remove the member that has no effect"
 );
 type_rule!(
     THROW_NON_ERROR,
     "throw-non-error",
-    "only-throw-error",
+    ["only-throw-error"],
     Warn,
+    P3,
+    Errors,
     "Throwing a value that is not an `Error`, so it carries no stack",
     "throw an `Error`, or a subclass of it"
 );
 type_rule!(
     UNBOUND_METHOD,
     "unbound-method",
-    "unbound-method",
+    ["unbound-method"],
     Warn,
+    P2,
+    Correctness,
     "A class method that uses `this`, taken off its object without binding it",
     "call it as a method, bind it, or make it an arrow function property"
 );
 type_rule!(
     UNNECESSARY_CONDITION,
     "unnecessary-condition",
-    "no-unnecessary-condition",
+    ["no-unnecessary-condition"],
     Warn,
+    P3,
+    Types,
     "A condition, `?.` or `??` that the types prove is always the same",
     "remove the check, or fix the type that says it cannot happen"
 );
 type_rule!(
     UNNECESSARY_TYPE_ASSERTION,
     "unnecessary-type-assertion",
-    "no-unnecessary-type-assertion",
+    ["no-unnecessary-type-assertion"],
     Warn,
+    P4,
+    Types,
     "An `as T` or `!` that does not change the expression's type",
     "remove the assertion"
 );
 type_rule!(
     UNSORTED_ARRAY_SORT,
     "unsorted-array-sort",
-    "require-array-sort-compare",
+    ["require-array-sort-compare"],
     Warn,
+    P2,
+    Correctness,
     "`.sort()` without a comparator on an array that is not of strings, which sorts numbers as text",
     "pass a comparator such as `(a, b) => a - b`"
 );
@@ -188,9 +223,11 @@ pub fn check(program: &Program, policy: &Policy) -> Result<Vec<Finding>, String>
         let rules: Vec<&'static str> = RULES
             .iter()
             .filter_map(|rule| match rule.run {
-                Run::TypeAware(name) if policy.level(RuleId::of(rule), &facts.path, profile) != Level::Off => Some(name),
+                Run::TypeAware(names) if policy.level(RuleId::of(rule), &facts.path, profile) != Level::Off => Some(names),
                 _ => None,
             })
+            .flatten()
+            .copied()
             .filter(|_| facts.kind == FileKind::Source)
             .collect();
         configs.entry(rules).or_default().push(format!("{root}/{}", facts.path));
@@ -279,8 +316,8 @@ struct Message {
     description: String,
 }
 
-/// `unnecessary-condition` says it cannot judge a file whose config leaves `strictNullChecks` off,
-/// where every type may hold `null`.
+/// What a rule says when it cannot judge a file whose config leaves `strictNullChecks` off, where
+/// every type may hold `null`: none of its findings there are trusted.
 const NO_STRICT_NULL_CHECKS: &str = "noStrictNullCheck";
 
 #[derive(Deserialize)]
@@ -332,9 +369,9 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
     let partial = partially_typed(program, &missing);
     let mut findings = Vec::new();
     for (path, mut frames) in by_file {
-        if frames.iter().any(|(_, frame)| frame.message.id == NO_STRICT_NULL_CHECKS) {
-            frames.retain(|(rule, _)| !std::ptr::eq(*rule, &UNNECESSARY_CONDITION));
-        }
+        let blind: Vec<&Rule> =
+            frames.iter().filter(|(_, frame)| frame.message.id == NO_STRICT_NULL_CHECKS).map(|(rule, _)| *rule).collect();
+        frames.retain(|(rule, _)| !blind.iter().any(|r| std::ptr::eq(*r, *rule)));
         if program.file(&path).is_some_and(|file| partial[file]) {
             frames.retain(|(rule, _)| !NEED_EVERY_TYPE.iter().any(|r| std::ptr::eq(*r, *rule)));
         }
@@ -396,7 +433,7 @@ fn partially_typed(program: &Program, missing: &BTreeSet<RepoPath>) -> Vec<bool>
 }
 
 fn zeroslop_rule(tsrs: &str) -> Option<&'static Rule> {
-    RULES.iter().copied().find(|rule| matches!(rule.run, Run::TypeAware(name) if name == tsrs))
+    RULES.iter().copied().find(|rule| matches!(rule.run, Run::TypeAware(names) if names.contains(&tsrs)))
 }
 
 /// The innermost node around `range`: what the finding is keyed by, as every other rule's is.

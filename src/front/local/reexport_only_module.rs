@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::ast::{ModuleDeclaration, Statement};
 
 pub static RULE: Rule = Rule {
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "A module that only re-exports other modules, where `[policy] no_reexport_only` forbids one",
     help: "import from the modules that declare the names",
     default: [Level::Off; 2],
+    priority: Priority::P3,
+    category: Category::Policy,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

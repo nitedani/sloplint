@@ -479,6 +479,26 @@ fn sarif_carries_rules_and_fingerprints() {
 }
 
 #[test]
+fn findings_sort_by_level_then_priority_and_top_caps_only_the_text() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/a.ts", "export const pick = (a: boolean, b: boolean) => (a ? (b ? 1 : 2) : 3)\n");
+    write(td.path(), "src/b.ts", "async function save() {}\nexport function run() {\n  save()\n}\n");
+    write(td.path(), "src/c.ts", SWALLOW);
+    let (exit, report) = json(td.path(), &[]);
+    assert_eq!(exit, 1);
+    assert_eq!(rules(&report), ["swallowed-error", "nested-ternary", "floating-promise"]);
+    assert_eq!(report["summary"]["by_priority"], serde_json::json!({ "P1": 2, "P2": 0, "P3": 1, "P4": 0 }));
+    assert_eq!((report["findings"][2]["priority"].as_str(), report["findings"][2]["rank"].as_f64()), (Some("P1"), Some(100.0)));
+    assert_eq!(rules(&json(td.path(), &["--sort", "path"]).1), ["nested-ternary", "floating-promise", "swallowed-error"]);
+    let out = zeroslop(td.path(), &["--top", "1"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(code(&out), 1);
+    assert!(text.starts_with("== P1 critical (2) ==\n\nerror[P1][swallowed-error]: "), "{text}");
+    assert!(text.contains("showing 1 of 3 finding(s)") && !text.contains("floating-promise"), "{text}");
+    assert!(text.contains("2 error(s), 1 warning(s) (P1: 2, P2: 0, P3: 1, P4: 0)"), "{text}");
+}
+
+#[test]
 fn list_rules_prints_the_registry() {
     let out = Command::new(env!("CARGO_BIN_EXE_zeroslop")).arg("--list-rules").output().unwrap();
     assert_eq!(code(&out), 0);

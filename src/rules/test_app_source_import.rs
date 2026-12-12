@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level};
 use crate::model::{Program, Resolution};
 
@@ -7,6 +7,9 @@ pub static RULE: Rule = Rule {
     summary: "An example, e2e or test app that imports another package's source by a relative path",
     help: "import the package by its name, so the app runs against what users install",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Tests,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

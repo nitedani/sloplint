@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Expression;
 
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "A `.then(…)` or `.catch(…)` chain in source code (`[policy] async_style = \"await-only\"`)",
     help: "`await` the promise inside an `async` function, with `try`/`catch` for its failure",
     default: [Level::Off; 2],
+    priority: Priority::P3,
+    category: Category::Policy,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

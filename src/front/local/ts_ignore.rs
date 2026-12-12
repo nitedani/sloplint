@@ -1,12 +1,15 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "ts-ignore",
     summary: "`@ts-ignore`, `@ts-nocheck`, or `@ts-expect-error` with no reason",
     help: "fix the type error; when the error is expected, use `@ts-expect-error <why>`",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Types,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

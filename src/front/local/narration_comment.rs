@@ -1,12 +1,15 @@
 use super::{Cx, words};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "narration-comment",
     summary: "A comment that narrates the code: \"This function…\", \"Here we…\", or the next line's words again",
     help: "delete it; keep only a why the code cannot show",
     default: [Level::Warn; 2],
+    priority: Priority::P4,
+    category: Category::Comments,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

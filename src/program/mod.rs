@@ -90,9 +90,22 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
     findings.extend(accrued);
     let active = |rule, path: &RepoPath| policy.level(rule, path, program.profile(path)) != Level::Off;
     findings.retain(|f| active(f.rule, &f.path));
+    let findings = shadow(findings);
     let mut findings = suppression::apply(&program.files, findings, active);
     findings.retain(|f| active(f.rule, &f.path));
     Ok(Analysis { program, findings })
+}
+
+/// Without each finding that another rule's finding replaces: one that lists it in `shadows` and
+/// covers its span in the same file. Runs before suppressions, so hiding the specific finding does
+/// not bring back the generic one.
+fn shadow(findings: Vec<Finding>) -> Vec<Finding> {
+    let shadowers: Vec<&Finding> = findings.iter().filter(|f| !f.rule.rule().shadows.is_empty()).collect();
+    let shadowed: Vec<bool> = findings
+        .iter()
+        .map(|b| shadowers.iter().any(|a| a.path == b.path && a.rule.rule().shadows.contains(&b.rule.name()) && a.span.contains(b.span)))
+        .collect();
+    findings.into_iter().zip(shadowed).filter(|(_, shadowed)| !shadowed).map(|(f, _)| f).collect()
 }
 
 /// The files each `import.meta.glob` pattern matches: relative to the importer, or to the
@@ -115,4 +128,31 @@ fn glob_targets(files: &[FileFacts], workspace: &Workspace) -> GlobTargets {
             targets
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::{Filters, Policy};
+    use crate::snapshot::Snapshot;
+
+    /// The rules reporting `raw as any` under `config`.
+    fn cast_rules(config: &str) -> Vec<&'static str> {
+        let snapshot = Snapshot::from_texts(&[
+            ("src/load.ts", "export const load = (raw: string): number => raw as any\n"),
+            (".zeroslop.toml", config),
+        ]);
+        let filters = Filters { strict: false, only: &[], ignore: &[], allow: None };
+        let policy = Policy::load(&snapshot, &filters).unwrap();
+        let analysis = super::analyze(&snapshot, &policy).unwrap();
+        let mut rules: Vec<_> =
+            analysis.findings.iter().map(|f| f.rule.name()).filter(|r| ["any-type", "double-cast"].contains(r)).collect();
+        rules.sort();
+        rules
+    }
+
+    #[test]
+    fn an_active_rule_shadows_the_generic_finding_inside_its_span() {
+        assert_eq!(cast_rules(""), ["double-cast"]);
+        assert_eq!(cast_rules("[rules]\n\"double-cast\" = \"off\"\n"), ["any-type"]);
+    }
 }

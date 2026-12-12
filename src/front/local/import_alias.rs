@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::ModuleExportName;
 use oxc_semantic::NodeId;
@@ -11,6 +11,9 @@ pub static RULE: Rule = Rule {
     summary: "`import { a as b }` when nothing would collide with `a`: no binding of the file, no other import of `a`, no global",
     help: "import it under its own name, so every file calls it the same",
     default: [Level::Error; 2],
+    priority: Priority::P4,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

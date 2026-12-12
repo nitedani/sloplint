@@ -1,4 +1,4 @@
-use super::{Rule, Run, at_function};
+use super::{Category, Priority, Rule, Run, at_function};
 use crate::finding::{Finding, Level};
 use crate::model::{Effects, Program};
 
@@ -7,6 +7,9 @@ pub static RULE: Rule = Rule {
     summary: "A test of three or more statements that asserts nothing, directly or through its helpers",
     help: "assert what the test is about",
     default: [Level::Warn; 2],
+    priority: Priority::P1,
+    category: Category::Tests,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

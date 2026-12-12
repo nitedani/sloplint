@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_span::GetSpan;
 use std::collections::BTreeMap;
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "An `if` test with more than three `&&` or `||` operators",
     help: "name the parts as `const` booleans, or split the branch",
     default: [Level::Error; 2],
+    priority: Priority::P3,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

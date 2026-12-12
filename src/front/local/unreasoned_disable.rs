@@ -1,12 +1,15 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "unreasoned-disable",
     summary: "An `eslint-disable`, `oxlint-disable` or `biome-ignore` comment that gives no reason",
     help: "fix the finding, or give the reason: `-- <why>` (ESLint, oxlint) or `: <why>` (Biome)",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Integrity,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

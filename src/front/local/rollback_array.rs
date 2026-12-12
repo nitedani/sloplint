@@ -1,6 +1,6 @@
 use super::{Cx, words};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
 use oxc_semantic::SymbolId;
@@ -10,6 +10,9 @@ pub static RULE: Rule = Rule {
     summary: "An `undo`/`rollback`/`cleanups` array of closures replayed in a `catch`",
     help: "give the resource one owner that releases it (`using`, or one `try`/`finally`)",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Errors,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

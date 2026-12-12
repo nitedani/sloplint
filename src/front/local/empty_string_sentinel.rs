@@ -4,7 +4,7 @@
 use super::{Cx, words};
 use crate::finding::{Finding, Level};
 use crate::model::FileKind;
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, Statement};
 use oxc_semantic::NodeId;
@@ -16,6 +16,9 @@ pub static RULE: Rule = Rule {
     summary: "`return ''` in a `catch` or under a missing-value guard, where `''` means failed or absent",
     help: "return `undefined` (or let the error through) so the caller can tell absence from an empty string",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Errors,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

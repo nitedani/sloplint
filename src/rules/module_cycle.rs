@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level, MODULE_ANCHOR, Witness};
 use crate::model::{Edge, FileId, FileKind, Program};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "Modules that import each other at runtime, so load order decides which one sees the other half-initialized",
     help: "move what both sides need into a module neither imports, or make one side import only types",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Architecture,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

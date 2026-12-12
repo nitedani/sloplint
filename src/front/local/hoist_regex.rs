@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
 
@@ -9,6 +9,9 @@ pub static RULE: Rule = Rule {
     summary: "A constant regular expression built inside a function, on every call",
     help: "hoist it to a module-level `const`",
     default: [Level::Warn; 2],
+    priority: Priority::P4,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

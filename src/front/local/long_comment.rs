@@ -1,6 +1,6 @@
 use super::{Cx, comment_lines};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Comment;
 
@@ -9,6 +9,9 @@ pub static RULE: Rule = Rule {
     summary: "A comment block over `max` lines (1 under `--strict`) on a declaration that is not exported",
     help: "keep one line that states the constraint the code cannot show",
     default: [Level::Warn; 2],
+    priority: Priority::P4,
+    category: Category::Comments,
+    shadows: &[],
     suppressible: true,
     max: Some(4),
     run: Run::Local(check),

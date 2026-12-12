@@ -1,6 +1,6 @@
 use super::{Cx, assertion, is_test_call};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use std::collections::BTreeMap;
 
@@ -9,6 +9,9 @@ pub static RULE: Rule = Rule {
     summary: "A test whose every assertion is weak: `toBeTruthy`, `toBeDefined`, `not.toThrow`, a bare `toHaveBeenCalled()`",
     help: "assert the exact value or the arguments the code produced",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Tests,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

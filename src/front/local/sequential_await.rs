@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, CallExpression, Expression, Statement, VariableDeclarator};
 use oxc_semantic::SymbolId;
@@ -11,6 +11,9 @@ pub static RULE: Rule = Rule {
     summary: "Two consecutive `await`s in one block where the second needs nothing from the first",
     help: "start both and `await Promise.all([..])`",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Async,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

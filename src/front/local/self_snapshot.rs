@@ -1,6 +1,6 @@
 use super::{Cx, assertion};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
 pub static RULE: Rule = Rule {
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "A unit test snapshotting a computed value, which records whatever the code returns today",
     help: "assert the values that matter; keep snapshots for rendered output reviewed by eye",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Tests,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

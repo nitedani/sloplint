@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level, Witness};
 use crate::model::{FileKind, Program, TypeKind};
 
@@ -7,6 +7,9 @@ pub static RULE: Rule = Rule {
     summary: "An interface or abstract class that exactly one class implements and no entry point exports",
     help: "use the class itself until a second implementation exists",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Architecture,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Argument;
 
@@ -9,6 +9,9 @@ pub static RULE: Rule = Rule {
     summary: "A call passing two or more boolean literals, unreadable at the call site",
     help: "pass named options, or split the function per mode",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Contracts,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

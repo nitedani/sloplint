@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level};
 use crate::model::{FileKind, Program};
 use std::collections::BTreeMap;
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "The change adds a test file or a test block with no `Unit-spec: <path>` trailer on a commit (`[policy] unit_specs = \"restricted\"`)",
     help: "cover the behavior in an end-to-end test, or name the spec in a `Unit-spec: <path> — <why>` commit trailer",
     default: [Level::Off; 2],
+    priority: Priority::P3,
+    category: Category::Policy,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Delta(run),

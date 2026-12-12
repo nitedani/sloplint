@@ -1,4 +1,4 @@
-use super::{Rule, Run};
+use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level};
 use crate::model::{FileKind, Liveness, Program};
 
@@ -7,6 +7,9 @@ pub static RULE: Rule = Rule {
     summary: "A source file that no entry point, framework convention, script or test reaches",
     help: "delete it, or import it from the code that should run it",
     default: [Level::Error; 2],
+    priority: Priority::P2,
+    category: Category::Architecture,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Program(run),

@@ -3,7 +3,7 @@
 
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, Statement};
 use oxc_semantic::NodeId;
@@ -14,6 +14,9 @@ pub static RULE: Rule = Rule {
     summary: "A function whose cognitive complexity (SonarSource) is over `max`",
     help: "split it into named steps, return early, and flatten nested branches",
     default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Readability,
+    shadows: &[],
     suppressible: true,
     max: Some(20),
     run: Run::Local(check),

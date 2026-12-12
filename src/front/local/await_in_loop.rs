@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{AssignmentTarget, SimpleAssignmentTarget};
 use oxc_semantic::NodeId;
@@ -11,6 +11,9 @@ pub static RULE: Rule = Rule {
     summary: "An `await` in a `for..of` body whose iterations share no value: they run one after another for nothing",
     help: "map the items to promises and `await Promise.all(..)`",
     default: [Level::Warn; 2],
+    priority: Priority::P3,
+    category: Category::Async,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),

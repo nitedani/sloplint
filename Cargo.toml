@@ -30,6 +30,10 @@ tsrs_lint = "=7.1.0-rc.3"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 yaml-rust2 = "0.13"
 
+# musl's allocator takes a global lock, which makes the type checker and rayon several times slower.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc-safe = "0.1.67"
+
 [dev-dependencies]
 tempfile = "3"
 

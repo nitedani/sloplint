@@ -1,6 +1,6 @@
 use super::{Cx, comment_lines, words};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
 pub static RULE: Rule = Rule {
@@ -8,6 +8,9 @@ pub static RULE: Rule = Rule {
     summary: "A JSDoc `@param` or `@returns` whose description only repeats the name",
     help: "delete the tag, or say what the name cannot: units, ranges, who owns it",
     default: [Level::Error; 2],
+    priority: Priority::P4,
+    category: Category::Comments,
+    shadows: &[],
     suppressible: true,
     max: None,
     run: Run::Local(check),
