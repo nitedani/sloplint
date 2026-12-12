@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, TSType};
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "double-cast",
     summary: "`as any`, `<any>x` or `as unknown as T`: a cast the compiler cannot check at all",
     help: "fix the type at its source, or narrow the value with a check",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Types,
     shadows: &["any-type", "type-assertion", "unsafe-type-assertion"],

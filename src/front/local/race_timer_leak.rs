@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "race-timer-leak",
     summary: "`Promise.race([work, new Promise((_, reject) => setTimeout(reject, ms))])` whose timer is never cleared: it keeps the process alive and fires after the race is decided",
     help: "keep the timer handle and `clearTimeout` it once the race settles, or use `AbortSignal.timeout(ms)`",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Async,
     shadows: &[],

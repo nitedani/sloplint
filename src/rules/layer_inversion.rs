@@ -1,5 +1,5 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::{FileKind, Import, ImportKind, Program, RepoPath, Resolution, Uses};
 use serde_json::Value;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "layer-inversion",
     summary: "An import that reaches past another package's `exports` into its files, or up a `[[layer]]` the config forbids",
     help: "import what the package exports, or move the code so a lower layer does not depend on a higher one",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Architecture,
     shadows: &[],

@@ -2,13 +2,13 @@
 //! another, which is where it belongs.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "misplaced-export",
     summary: "A new export of an existing module that the module does not use itself and exactly one other module imports",
     help: "move it into the module that uses it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
     shadows: &[],

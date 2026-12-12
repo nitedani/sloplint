@@ -66,11 +66,16 @@ fn exit_codes_follow_fail_on() {
     write(td.path(), "src/load.ts", SWALLOW);
     assert_eq!(code(&zeroslop(td.path(), &[])), 1);
     assert_eq!(code(&zeroslop(td.path(), &["--fail-on", "none"])), 0);
-    write(td.path(), ".zeroslop.toml", "[rules]\n\"swallowed-error\" = \"warn\"\n");
+    write(td.path(), ".zeroslop.toml", "[rules]\n\"swallowed-error\" = \"p3\"\n");
     assert_eq!(code(&zeroslop(td.path(), &[])), 0);
-    assert_eq!(code(&zeroslop(td.path(), &["--fail-on", "warn"])), 1);
+    assert_eq!(code(&zeroslop(td.path(), &["--fail-on", "p2"])), 0);
+    assert_eq!(code(&zeroslop(td.path(), &["--fail-on", "p3"])), 1);
+    assert_eq!(code(&zeroslop(td.path(), &["--fail-on", "warn"])), 1, "the old name of p4");
     assert_eq!(code(&zeroslop(td.path(), &["--strict"])), 1);
-    write(td.path(), ".zeroslop.toml", "strict = true\n[rules]\n\"swallowed-error\" = \"warn\"\n");
+    write(td.path(), ".zeroslop.toml", "fail_on = \"p3\"\n[rules]\n\"swallowed-error\" = \"p3\"\n");
+    assert_eq!(code(&zeroslop(td.path(), &[])), 1);
+    assert_eq!(code(&zeroslop(td.path(), &["--fail-on", "error"])), 0, "the old name of p1");
+    write(td.path(), ".zeroslop.toml", "strict = true\n[rules]\n\"swallowed-error\" = \"p3\"\n");
     assert_eq!(code(&zeroslop(td.path(), &[])), 1);
 }
 
@@ -117,8 +122,10 @@ fn invalid_input_exits_2() {
     }
     for config in [
         "typo = true\n",
-        "[rules]\n\"no-such-rule\" = \"error\"\n",
+        "[rules]\n\"no-such-rule\" = \"p1\"\n",
         "[rules]\n\"swallowed-error\" = \"fatal\"\n",
+        "[rules]\n\"swallowed-error\" = \"error\"\n",
+        "fail_on = \"error\"\n",
         "[rules]\n\"parse-error\" = \"off\"\n",
         "exclude = [\"[\"]\n",
         "[policy]\nno_console_log = true\n",
@@ -346,7 +353,7 @@ fn removing_the_last_importer_reports_the_export_with_its_base_importer() {
     let td = repo(&[("package.json", APP), ("src/index.ts", index), ("src/lib.ts", lib)]);
     let dir = td.path();
     write(dir, "src/index.ts", "import { kept } from './lib'\n\nconsole.info(kept())\n");
-    let (status, report) = json(dir, &["--diff", "main"]);
+    let (status, report) = json(dir, &["--diff", "main", "--fail-on", "p2"]);
     assert_eq!((status, rules(&report)), (1, vec!["unused-export".to_string()]), "{report}");
     let finding = &report["findings"][0];
     assert_eq!((finding["path"].as_str(), finding["span"]["line"].as_u64()), (Some("src/lib.ts"), Some(2)));
@@ -365,7 +372,7 @@ fn an_import_that_closes_a_cycle_is_reported_with_that_import() {
     ]);
     let dir = td.path();
     write(dir, "src/b.ts", "import { a } from './a'\n\nexport const b = () => a\n");
-    let (status, report) = json(dir, &["--diff", "main"]);
+    let (status, report) = json(dir, &["--diff", "main", "--fail-on", "p2"]);
     assert_eq!((status, rules(&report)), (1, vec!["module-cycle".to_string()]), "{report}");
     let witness = report["findings"][0]["witness"].as_array().unwrap();
     assert_eq!(witness[0]["path"], "src/b.ts");
@@ -474,28 +481,37 @@ fn sarif_carries_rules_and_fingerprints() {
     assert!(ids.contains(&"swallowed-error") && ids.contains(&"parse-error"));
     let result = &run["results"][0];
     assert_eq!(ids[result["ruleIndex"].as_u64().unwrap() as usize], "swallowed-error");
+    assert_eq!(
+        (result["level"].as_str(), result["rank"].as_f64(), result["properties"]["priority"].as_str()),
+        (Some("error"), Some(100.0), Some("P1"))
+    );
     assert!(result["partialFingerprints"]["zeroslop/v1"].as_str().unwrap().starts_with("swallowed-error:src/load.ts#load:"));
     assert_eq!(result["locations"][0]["physicalLocation"]["artifactLocation"]["uriBaseId"], "%SRCROOT%");
 }
 
 #[test]
-fn findings_sort_by_level_then_priority_and_top_caps_only_the_text() {
+fn findings_sort_by_priority_and_top_caps_only_the_text() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/a.ts", "export const pick = (a: boolean, b: boolean) => (a ? (b ? 1 : 2) : 3)\n");
     write(td.path(), "src/b.ts", "async function save() {}\nexport function run() {\n  save()\n}\n");
     write(td.path(), "src/c.ts", SWALLOW);
     let (exit, report) = json(td.path(), &[]);
     assert_eq!(exit, 1);
-    assert_eq!(rules(&report), ["swallowed-error", "nested-ternary", "floating-promise"]);
+    assert_eq!(rules(&report), ["floating-promise", "swallowed-error", "nested-ternary"]);
+    assert_eq!(report["summary"]["total"], 3);
     assert_eq!(report["summary"]["by_priority"], serde_json::json!({ "P1": 2, "P2": 0, "P3": 1, "P4": 0 }));
-    assert_eq!((report["findings"][2]["priority"].as_str(), report["findings"][2]["rank"].as_f64()), (Some("P1"), Some(100.0)));
+    assert_eq!((report["findings"][2]["priority"].as_str(), report["findings"][2]["rank"].as_f64()), (Some("P3"), Some(50.0)));
+    assert!(report["findings"][0].get("level").is_none(), "{report}");
     assert_eq!(rules(&json(td.path(), &["--sort", "path"]).1), ["nested-ternary", "floating-promise", "swallowed-error"]);
     let out = zeroslop(td.path(), &["--top", "1"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(code(&out), 1);
-    assert!(text.starts_with("== P1 critical (2) ==\n\nerror[P1][swallowed-error]: "), "{text}");
-    assert!(text.contains("showing 1 of 3 finding(s)") && !text.contains("floating-promise"), "{text}");
-    assert!(text.contains("2 error(s), 1 warning(s) (P1: 2, P2: 0, P3: 1, P4: 0)"), "{text}");
+    assert!(text.starts_with("== P1 critical (2) ==\n\nP1[floating-promise]: "), "{text}");
+    assert!(text.contains("showing 1 of 3 finding(s)") && !text.contains("swallowed-error"), "{text}");
+    assert!(text.contains("zeroslop: 3 finding(s) (P1: 2, P2: 0, P3: 1, P4: 0)"), "{text}");
+    let text = String::from_utf8_lossy(&zeroslop(td.path(), &[]).stdout).to_string();
+    assert_eq!(text.matches("== P1 critical").count(), 1, "{text}");
+    assert!(text.contains("\n== P3 medium (1) ==\n\nP3[nested-ternary]: "), "{text}");
 }
 
 #[test]
@@ -750,7 +766,7 @@ fn weakening_a_tsconfig_fails_the_change() {
     assert_eq!(code(&zeroslop(td.path(), &["--diff", "main", "--only", "strictness-regression"])), 0, "the base config can turn it off");
     let td = repo(&[("tsconfig.json", STRICT), ("src/add.ts", CLEAN)]);
     write(td.path(), "tsconfig.json", loose);
-    assert_eq!(code(&zeroslop(td.path(), &["--diff", "main", "--only", "strictness-regression"])), 1, "an error by default");
+    assert_eq!(code(&zeroslop(td.path(), &["--diff", "main", "--only", "strictness-regression"])), 1, "a P1 by default");
 }
 
 const PAY: &str = "import { assert } from './assert'\n\nexport function pay(amount: number) {\n  assert(amount > 0, 'amount must be positive')\n  return amount * 100\n}\n";

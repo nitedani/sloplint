@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "focused-test",
     summary: "`.only` on a test or suite, which silently skips every other test",
     help: "remove `.only`",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Tests,
     shadows: &[],

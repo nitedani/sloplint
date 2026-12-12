@@ -1,13 +1,13 @@
 //! An exported parameter or property that callers could leave out at base and must pass now.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "optionality-regression",
     summary: "An exported function parameter, or a property of an exported type, that was optional at base and is required now: every caller that left it out breaks",
     help: "keep it optional with a default, or update every caller in the same change",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &[],

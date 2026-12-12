@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, CallExpression, Expression, Statement, VariableDeclarator};
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "sequential-await",
     summary: "Two consecutive `await`s in one block where the second needs nothing from the first",
     help: "start both and `await Promise.all([..])`",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Async,
     shadows: &[],

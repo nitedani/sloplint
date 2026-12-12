@@ -1,5 +1,5 @@
 use super::{Cx, callee_name};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_span::GetSpan;
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "raw-sql",
     summary: "Raw SQL (`$queryRaw`, `$executeRaw`, their `Unsafe` forms, or a `sql` template) with no `// raw:` reason",
     help: "use the query builder, or say why it cannot express this in a `// raw: <why>` comment on the line above",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Correctness,
     shadows: &[],

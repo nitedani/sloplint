@@ -11,7 +11,7 @@ mod suppress;
 pub mod typecheck;
 
 use crate::config::Policy;
-use crate::finding::{Finding, Level, MODULE_ANCHOR};
+use crate::finding::{Finding, MODULE_ANCHOR};
 use crate::model::{FileFacts, FileKind, JsxRuntime, RepoPath};
 use crate::rules::{Category, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
@@ -26,7 +26,7 @@ pub static PARSE_ERROR: Rule = Rule {
     id: "parse-error",
     summary: "A file the TypeScript parser rejects; no other rule can see into it",
     help: "fix the syntax error",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Integrity,
     shadows: &[],

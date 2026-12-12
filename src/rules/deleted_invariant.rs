@@ -2,14 +2,14 @@
 //! `throw` in its place: a contract quietly dropped during a cleanup.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::{AssertCall, Program};
 
 pub static RULE: Rule = Rule {
     id: "deleted-invariant",
     summary: "A production function that loses an `assert(…)`, `assertUsage(…)` or `invariant(…)` with no other check or `throw` in its place",
     help: "restore the check, or move it to where the condition is now guaranteed",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Integrity,
     shadows: &[],

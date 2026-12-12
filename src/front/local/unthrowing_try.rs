@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "unthrowing-try",
     summary: "A `try` block with nothing in it that can throw: no call, `new`, `throw`, `await`, `import()`, iteration or computed access",
     help: "remove the `try`, or move the code that can fail into it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Errors,
     shadows: &[],

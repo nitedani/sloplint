@@ -1,5 +1,5 @@
 use super::{Cx, callee_chain};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "unawaited-async-assertion",
     summary: "`expect(…).resolves`, `expect(…).rejects` or `assert.rejects(…)` neither awaited nor returned: the test ends before it checks anything",
     help: "`await` the assertion, or return it from the test",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Tests,
     shadows: &[],

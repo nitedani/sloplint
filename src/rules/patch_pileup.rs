@@ -1,7 +1,7 @@
 //! Files that commit after commit patches, where the patches left marks in the code.
 
 use super::{Category, Priority, Rule, Run, lexicon};
-use crate::finding::{Finding, Level, Span, Witness};
+use crate::finding::{Finding, Span, Witness};
 use crate::model::{FileKind, Program, RepoPath};
 use crate::snapshot::Commit;
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "patch-pileup",
     summary: "A file that commit after commit patches (fixes, reverts, workarounds) and that carries the marks: high cognitive complexity, or two or more guards, workarounds, swallowed errors and casts",
     help: "map the module's invariants, identify piled-up patches and fallbacks, and consolidate them into one cohesive mechanism instead of adding another patch",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

@@ -1,12 +1,12 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::Program;
 
 pub static RULE: Rule = Rule {
     id: "complexity-regression",
     summary: "A function whose cognitive complexity rose by 5 or more, to 10 or more",
     help: "move the new branches into functions of their own",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Readability,
     shadows: &[],

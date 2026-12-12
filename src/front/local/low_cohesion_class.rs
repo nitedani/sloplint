@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "low-cohesion-class",
     summary: "A class of four or more methods whose methods and fields fall into two or more groups that never touch each other",
     help: "split the class along the groups, one responsibility each",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
     shadows: &[],

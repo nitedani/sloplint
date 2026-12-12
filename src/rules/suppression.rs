@@ -1,7 +1,7 @@
 //! `// zeroslop-ignore <rule>[, <rule>]: <reason>` directives: what they hide, and when they are wrong.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, RuleId};
+use crate::finding::{Finding, RuleId};
 use crate::model::{FileFacts, RepoPath, Suppression};
 use std::collections::BTreeMap;
 
@@ -9,7 +9,7 @@ pub static INVALID: Rule = Rule {
     id: "invalid-suppression",
     summary: "A `zeroslop-ignore` directive names an unknown or unsuppressible rule, or gives no reason of two or more words",
     help: "write `// zeroslop-ignore <rule>[, <rule>]: <reason>` with registered rule ids",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Integrity,
     shadows: &[],
@@ -23,7 +23,7 @@ pub static UNUSED: Rule = Rule {
     id: "unused-suppression",
     summary: "A `zeroslop-ignore` directive hides no finding",
     help: "delete the directive",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Integrity,
     shadows: &[],

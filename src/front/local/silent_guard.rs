@@ -2,7 +2,7 @@
 //! reachable and deserves a comment, or it is an invariant and deserves an assertion.
 
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, IfStatement, Statement, TSType};
@@ -13,7 +13,7 @@ pub static RULE: Rule = Rule {
     id: "silent-guard",
     summary: "A bare `return`, `return null` or `continue` under a nullish or `typeof` test, with no comment saying why the case happens",
     help: "assert the invariant, or say in a comment which caller reaches this case",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Errors,
     shadows: &[],

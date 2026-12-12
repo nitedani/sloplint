@@ -1,12 +1,12 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::{FileId, FileKind, Program};
 
 pub static RULE: Rule = Rule {
     id: "field-leak",
     summary: "Another module reads a `private`, `protected` or `_`-prefixed member of a class or interface declared in this repository",
     help: "give the type a method that does what the reader needs, or make the member part of its public surface",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

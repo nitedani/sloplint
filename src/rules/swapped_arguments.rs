@@ -2,14 +2,14 @@
 //! other's parameters. The types agree, so only the names tell the roles were crossed.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::Program;
 
 pub static RULE: Rule = Rule {
     id: "swapped-arguments",
     summary: "A call passing two arguments named after each other's parameters: `draw(height, width)` for `draw(width, height)`",
     help: "pass the arguments in the order the parameters name them",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Correctness,
     shadows: &[],

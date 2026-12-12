@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{ArrowFunctionBody, Expression, Statement};
@@ -11,7 +11,7 @@ pub static RULE: Rule = Rule {
     id: "micro-helper-fragmentation",
     summary: "A function that calls five or more one-line helpers in a row, each used only there",
     help: "write the steps inline, in order, and keep a helper only where its name says more than its body",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

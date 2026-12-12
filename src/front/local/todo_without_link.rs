@@ -1,12 +1,12 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "todo-without-link",
     summary: "A `TODO` with no link to the issue that tracks it",
     help: "link the issue, use a `TODO/<label>` your workflow tracks, or do it now",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Comments,
     shadows: &[],

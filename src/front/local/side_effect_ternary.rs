@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "side-effect-ternary",
     summary: "A conditional expression used as a statement, run only for its side effects",
     help: "write an `if`/`else`",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

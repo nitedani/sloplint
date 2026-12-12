@@ -1,6 +1,6 @@
 use super::Cx;
 use super::mixed_positional_options::own_params;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression, Statement, TSType};
@@ -11,7 +11,7 @@ pub static RULE: Rule = Rule {
     id: "flag-parameter",
     summary: "A boolean parameter whose only use picks between two different things the function does",
     help: "split it into two functions, one per behavior, and call the one you mean",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Contracts,
     shadows: &[],

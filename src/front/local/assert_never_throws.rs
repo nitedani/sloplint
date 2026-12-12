@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "assert-never-throws",
     summary: "A function named `assert*` (or an `ensure*` declared `asserts x`) that never throws and calls no other check: callers trust a guard that does nothing",
     help: "throw when the condition fails, or rename the function after what it does",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &[],

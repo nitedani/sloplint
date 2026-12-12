@@ -3,7 +3,7 @@
 //! not counted.
 
 use super::{Cx, is_function};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Expression, TSType};
@@ -18,7 +18,7 @@ pub static RULE: Rule = Rule {
     id: "unreleased-reader",
     summary: "A `getReader()`, `tee()` or `Request`/`Response` `clone()` with a normal exit path that never releases or reads it",
     help: "release it in a `finally` (`releaseLock()` or `cancel()`), or read the branch on every path",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Lifecycle,
     shadows: &[],

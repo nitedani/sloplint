@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Declaration, Statement};
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "else-after-exit",
     summary: "An `else` after an `if` branch that always returns, throws, breaks or continues",
     help: "drop the `else` and write its statements after the `if`",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Readability,
     shadows: &[],

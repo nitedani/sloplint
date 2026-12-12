@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{ChainElement, Expression, LogicalOperator};
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "defensive-fallback-chain",
     summary: "`a?.b?.c?.d ?? ''` on a path the same function also reads without `?.`: a guess about what may be missing",
     help: "decide where the value can be absent, check it there once, and read it plainly after",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Errors,
     shadows: &[],

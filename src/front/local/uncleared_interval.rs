@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "uncleared-interval",
     summary: "`setInterval(..)` whose handle is thrown away, so nothing can ever stop it",
     help: "keep the handle and `clearInterval` it when its owner goes away",
-    default: [Level::Warn, Level::Error],
+    profile: None,
     priority: Priority::P1,
     category: Category::Lifecycle,
     shadows: &[],

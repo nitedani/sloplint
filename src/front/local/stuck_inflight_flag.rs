@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "stuck-inflight-flag",
     summary: "An in-flight guard (`if (busy) return; busy = true; await …; busy = false`) whose reset is not in `finally`: one rejection locks it for good",
     help: "reset the flag in a `finally` block",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Async,
     shadows: &[],

@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "then-chain",
     summary: "A `.then(…)` or `.catch(…)` chain in source code",
     help: "`await` the promise inside an `async` function, with `try`/`catch` for its failure",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Async,
     shadows: &[],

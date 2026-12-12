@@ -1,5 +1,5 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::{Program, TypeShape};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "duplicate-type-shape",
     summary: "The same object type of four or more members, declared again in another file",
     help: "declare it once and import it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Duplication,
     shadows: &[],

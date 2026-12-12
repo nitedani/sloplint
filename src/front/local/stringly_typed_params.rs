@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::ast::{FormalParameter, TSType};
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "stringly-typed-params",
     summary: "An exported function with three required parameters in a row that are all `string`, or all `number`",
     help: "take an object with named fields, or give the values types of their own, so a call cannot swap them",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Contracts,
     shadows: &[],

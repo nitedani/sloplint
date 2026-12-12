@@ -1,12 +1,12 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::{FileKind, Liveness, Program};
 
 pub static RULE: Rule = Rule {
     id: "unused-file",
     summary: "A source file that no entry point, framework convention, script or test reaches",
     help: "delete it, or import it from the code that should run it",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

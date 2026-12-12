@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::front::fingerprint;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "identical-branches",
     summary: "Both branches of an `if`/`else` or `?:` do the same thing, or two `switch` cases repeat the same statements",
     help: "make the branches differ as intended, or drop the condition and keep one copy",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Correctness,
     shadows: &[],

@@ -2,13 +2,13 @@
 //! file to read on the way to the code, with no interface to justify it.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "unnecessary-export-hop",
     summary: "A module that is neither an entry point nor an `index` re-exporting another module's export that only its own package imports",
     help: "import from the module that declares it, and drop the re-export",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
     shadows: &[],

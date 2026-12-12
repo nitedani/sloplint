@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "vague-error-message",
     summary: "An error thrown with no message or a placeholder one: `new Error()`, `new Error('failed')`, `'something went wrong'`",
     help: "say what failed and with which input",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Errors,
     shadows: &[],

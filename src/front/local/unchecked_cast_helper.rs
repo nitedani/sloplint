@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "unchecked-cast-helper",
     summary: "A small helper that only returns its `unknown`, `any` or untyped parameter cast to a type, `(x: unknown) => x as T`: a type guarantee no check backs",
     help: "check the value before giving it the type (a type guard or a schema), or cast at the one place that knows",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Types,
     shadows: &["unsafe-type-assertion", "type-assertion"],

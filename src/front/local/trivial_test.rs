@@ -2,7 +2,7 @@
 //! built itself, `typeof x === 'function'`, or `expect(x).toBeDefined()`.
 
 use super::{Cx, assertion, callee_chain, is_test_call, root_name};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -15,7 +15,7 @@ pub static RULE: Rule = Rule {
     id: "trivial-test",
     summary: "A test that asserts but calls nothing it imports or shares: it checks values it built itself",
     help: "call the code the test is about, or delete the test",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Tests,
     shadows: &[],

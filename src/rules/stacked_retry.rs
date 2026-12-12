@@ -1,13 +1,13 @@
 use super::lexicon;
 use super::{Category, Priority, Rule, Run, at_function, function_witness};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::{Effects, FunctionId, Program};
 
 pub static RULE: Rule = Rule {
     id: "stacked-retry",
     summary: "A retry around a call that already retries, multiplying the attempts",
     help: "retry in one place",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Errors,
     shadows: &[],

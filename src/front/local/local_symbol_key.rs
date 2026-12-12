@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "local-symbol-key",
     summary: "A module-local `Symbol(…)` used as a key on `globalThis`, `window` or `global`: a second copy of the module makes its own symbol and misses the first one's value",
     help: "use `Symbol.for(…)` so every copy shares the key",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Correctness,
     shadows: &[],

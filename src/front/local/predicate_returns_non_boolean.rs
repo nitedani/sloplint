@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "predicate-returns-non-boolean",
     summary: "A function named `is*`, `has*`, `can*` or `should*` that is declared or written to return something other than a boolean",
     help: "return a boolean, or name the function after the value it returns",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &[],

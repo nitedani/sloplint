@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{CatchClause, Expression, Statement};
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "log-and-rethrow",
     summary: "A `catch` that only logs the error and throws it again, under a caller that logs it too",
     help: "let the error go up unlogged, or handle it here; one failure should give one log",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Errors,
     shadows: &[],

@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, Expression, Statement};
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "map-without-return",
     summary: "A `.map`, `.filter`, `.find`, `.some`, `.every`, `.flatMap` or `.reduce` callback with a block body that returns nothing, or a `.map` whose result is thrown away",
     help: "return the value from the callback, or use `for…of` when nothing is built",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Correctness,
     shadows: &[],

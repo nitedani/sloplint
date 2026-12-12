@@ -2,7 +2,7 @@
 //! the error, or a promise rejection handler that returns a constant.
 
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CatchClause, Expression, Statement};
@@ -18,7 +18,7 @@ pub static RULE: Rule = Rule {
     id: "swallowed-error",
     summary: "A caught error is dropped: an empty `catch`, a `catch` path that never uses the error, or a rejection handler returning a constant",
     help: "rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// zeroslop-ignore swallowed-error: <why>`",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Errors,
     shadows: &[],

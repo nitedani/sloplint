@@ -1,12 +1,12 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::{FileKind, Liveness, Program};
 
 pub static RULE: Rule = Rule {
     id: "test-only-export",
     summary: "An export of production code that only tests and stories import",
     help: "test it through the code that uses it, or delete it if nothing does",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Tests,
     shadows: &[],

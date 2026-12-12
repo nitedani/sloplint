@@ -1,5 +1,5 @@
 use super::{Cx, has_phrase};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Comment;
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "alibi-comment",
     summary: "A guard, `catch` or fallback excused as \"just in case\", \"to be safe\" or \"defensive\"",
     help: "name the case that reaches it, or replace the guard with an assertion",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Comments,
     shadows: &[],

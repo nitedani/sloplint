@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run, lexicon};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression, ObjectPropertyKind};
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "leaked-listener",
     summary: "A listener added with an inline handler inside a function, with no `signal`, no `once` and no returned disposer",
     help: "pass `{ signal }` or `{ once: true }`, or return a function that removes it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Lifecycle,
     shadows: &[],

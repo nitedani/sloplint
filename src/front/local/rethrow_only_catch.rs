@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "rethrow-only-catch",
     summary: "`catch (e) { throw e }` and nothing else: a `try` that changes nothing",
     help: "remove the `try`/`catch`, or add the context the error lacks with `{ cause }`",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Errors,
     shadows: &[],

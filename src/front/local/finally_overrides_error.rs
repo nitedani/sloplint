@@ -1,5 +1,5 @@
 use super::{Cx, is_function};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_span::GetSpan;
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "finally-overrides-error",
     summary: "A `return`, `throw`, `break` or `continue` that leaves a `finally` block, discarding the error or result of the `try`",
     help: "leave `finally` to cleanup only, and return or throw from the `try` or the `catch`",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Errors,
     shadows: &[],

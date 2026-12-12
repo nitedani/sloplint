@@ -2,7 +2,7 @@
 //! formatter (`new Intl.NumberFormat('en')`), a `TextEncoder`, a `Set` of literals.
 
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -14,7 +14,7 @@ pub static RULE: Rule = Rule {
     id: "hot-path-allocation",
     summary: "A loop that builds the same `Intl` formatter, `TextEncoder`/`TextDecoder` or literal `Set`/`Map` on every pass",
     help: "build it once before the loop",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

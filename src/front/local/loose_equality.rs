@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "loose-equality",
     summary: "`==` or `!=`, which converts types before comparing; `x == null` and `typeof x == 'string'` aside",
     help: "use `===` or `!==`",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Correctness,
     shadows: &[],

@@ -1,6 +1,6 @@
 use super::Cx;
 use super::mixed_positional_options::own_params;
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression, Statement, UnaryOperator, VariableDeclarationKind};
@@ -12,7 +12,7 @@ pub static RULE: Rule = Rule {
     id: "zombie-branch",
     summary: "A branch that can never run: its condition is a private `const` set to `true` or `false`, or a parameter every caller passes the same literal",
     help: "delete the dead branch and the flag that keeps it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Correctness,
     shadows: &["unnecessary-condition"],

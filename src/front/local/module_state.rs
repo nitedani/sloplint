@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run, lexicon};
 use oxc_ast::AstKind;
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "module-state",
     summary: "Mutable state at module level: a reassigned `let`, or a `Map`, `Set`, array or object the file changes",
     help: "pass state explicitly, hold it on an instance, or scope it to a request/context",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

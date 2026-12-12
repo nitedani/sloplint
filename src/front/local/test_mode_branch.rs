@@ -1,5 +1,5 @@
 use super::{Cx, is_env};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "test-mode-branch",
     summary: "Production code that asks whether it runs under a test: `NODE_ENV === 'test'`, `VITEST`, `JEST_WORKER_ID`, `PLAYWRIGHT`, `CYPRESS`, `IS_TEST`",
     help: "inject what the test needs (a clock, a client, a flag the caller passes) instead of behaving differently under test",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Integrity,
     shadows: &[],

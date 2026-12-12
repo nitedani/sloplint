@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Argument;
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "boolean-positional-args",
     summary: "A call passing two or more boolean literals, unreadable at the call site",
     help: "pass named options, or split the function per mode",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Contracts,
     shadows: &[],

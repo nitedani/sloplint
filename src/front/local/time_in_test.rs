@@ -1,5 +1,5 @@
 use super::{Cx, callee_chain, is_test_call};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run, lexicon};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "time-in-test",
     summary: "A test that waits on real time: `setTimeout`, `sleep`, `delay`, `waitForTimeout`",
     help: "wait for the condition itself (a promise, an event, a locator), or use fake timers",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Tests,
     shadows: &[],

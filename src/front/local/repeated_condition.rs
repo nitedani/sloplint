@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "repeated-condition",
     summary: "The same condition twice in one `if`/`else if` chain or one `&&`/`||` chain: the second test can never change the outcome",
     help: "remove the repeat, or test what was meant there",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Correctness,
     shadows: &[],

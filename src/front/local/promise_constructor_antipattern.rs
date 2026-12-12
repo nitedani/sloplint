@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, Expression, FormalParameters, Statement};
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "promise-constructor-antipattern",
     summary: "`new Promise(async …)`, whose throws reject nothing, or a `new Promise` that only forwards another promise",
     help: "write an `async` function and `await` inside it, or return the promise you already have",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Async,
     shadows: &["misused-promise"],

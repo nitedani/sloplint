@@ -1,12 +1,12 @@
 use super::{Cx, words};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "mixed-responsibility-name",
     summary: "A function name joining two or more actions with `And`: `loadAndValidate`",
     help: "split it into one function per action, or name the one thing it does",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

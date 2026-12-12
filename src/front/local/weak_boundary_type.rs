@@ -1,6 +1,7 @@
 use super::Cx;
 use super::mixed_positional_options::own_params;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
+use crate::model::Profile;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{TSType, TSTypeName};
@@ -10,7 +11,7 @@ pub static RULE: Rule = Rule {
     id: "weak-boundary-type",
     summary: "An exported signature that takes or returns `Function`, `Object`, `{}` or `Record<string, any>`",
     help: "write the shape the function needs or gives: its fields, or its parameters and return type",
-    default: [Level::Off, Level::Warn],
+    profile: Some(Profile::Library),
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &["any-type"],

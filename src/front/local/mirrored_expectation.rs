@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "mirrored-expectation",
     summary: "A test whose expected value is computed the same way as the actual one: `expect(f(x)).toEqual(f(x))`, or `const expected = f(x)` checked against `f(x)`",
     help: "write the expected value out, or derive it independently",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Tests,
     shadows: &[],

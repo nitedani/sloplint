@@ -2,13 +2,13 @@
 //! points at nothing.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 
 pub static RULE: Rule = Rule {
     id: "stale-comment-reference",
     summary: "A comment in a changed file naming in backticks a declaration of that file the change removed, which exists nowhere now",
     help: "update the comment to the name that replaced it, or remove the reference",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Comments,
     shadows: &[],

@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Declaration, Statement, VariableDeclarationKind};
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "unreachable-code",
     summary: "Statements after a `return`, `throw`, `break` or `continue` that always leaves the block: they never run",
     help: "delete them, or move them before the exit they are meant to precede",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Correctness,
     shadows: &[],

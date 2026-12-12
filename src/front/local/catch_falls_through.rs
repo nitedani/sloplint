@@ -1,5 +1,5 @@
 use super::{Cx, is_function};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{AssignmentTarget, Expression, Statement};
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "catch-falls-through",
     summary: "A `try` that sets a variable declared without a value, a `catch` that neither leaves nor sets it, and code after both that reads it unchecked",
     help: "return, throw or set a fallback in the `catch`, or check the variable before reading it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Errors,
     shadows: &[],

@@ -1,13 +1,13 @@
 //! An exported signature whose concrete type became `any`, `unknown`, `Function` or `object`.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "type-widening-regression",
     summary: "An exported function parameter or return type that was concrete at base and is `any`, `unknown`, `Function`, `object` or `Record<string, any>` now",
     help: "keep the concrete type, or narrow the new one to what the function handles",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &[],

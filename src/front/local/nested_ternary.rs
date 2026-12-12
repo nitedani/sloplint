@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Expression;
@@ -11,7 +11,7 @@ pub static RULE: Rule = Rule {
     id: "nested-ternary",
     summary: "A conditional expression inside another conditional's consequent, inside `??`, or a chain of three or more in the alternates",
     help: "use `if`/`else` or a `switch`, one branch per case",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_span::GetSpan;
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "variable-shadowing",
     summary: "A block declares a variable of the same name as one of its function's, which is read before and after the block",
     help: "rename the inner variable for what it holds",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

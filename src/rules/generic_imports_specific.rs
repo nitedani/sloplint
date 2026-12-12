@@ -2,13 +2,13 @@
 //! the dependency points the wrong way, so the generic layer can no longer be reused alone.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 
 pub static RULE: Rule = Rule {
     id: "generic-imports-specific",
     summary: "A module under `utils/`, `shared/`, `common/`, `core/` or `lib/` that imports one under `pages/`, `routes/`, `features/`, `views/` or `components/`",
     help: "move what the generic module needs out of the feature, or move the module into the feature",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

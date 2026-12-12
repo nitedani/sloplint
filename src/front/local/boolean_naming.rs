@@ -2,7 +2,7 @@
 //! `dontSkip`), or a negation of such a name (`!noCache`). Every reader has to flip it twice.
 
 use super::{Cx, key_name, words};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -13,7 +13,7 @@ pub static RULE: Rule = Rule {
     id: "boolean-naming",
     summary: "A double-negative name (`isNotReady`, `hasNoItems`, `notDisabled`, `dontSkip`) or a negated negative (`!noCache`)",
     help: "name the flag for what is true (`isReady`, `hasItems`, `enabled`) and flip the conditions that read it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

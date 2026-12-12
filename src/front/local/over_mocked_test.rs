@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "over-mocked-test",
     summary: "A test with three or more modules of this repository mocked that asserts only what the mocks were called with",
     help: "run the real modules and assert on what the code returns or changes; mock only what leaves the process",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Tests,
     shadows: &[],

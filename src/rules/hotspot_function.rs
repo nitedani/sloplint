@@ -1,13 +1,13 @@
 //! A function where several rules point at once: the place a refactor pays most.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "hotspot-function",
     summary: "A function with four or more findings of three or more rules: the place a refactor pays most",
     help: "rework the function as a whole rather than one finding at a time",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

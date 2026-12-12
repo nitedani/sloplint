@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "roundtrip-conversion",
     summary: "A conversion applied to its own result: `String(String(x))`, `Boolean(!!x)`, `Array.from([...x])`, `[...Array.from(x)]`, `Object.entries(Object.fromEntries(x))`",
     help: "convert once",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Readability,
     shadows: &[],

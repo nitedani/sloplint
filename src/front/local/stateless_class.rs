@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{ClassElement, Expression, MethodDefinitionKind};
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "stateless-class",
     summary: "A class of only static methods, or of one method that uses no state, used only to call them",
     help: "write plain functions in the module; a module already groups them",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Readability,
     shadows: &[],

@@ -1,5 +1,5 @@
 use super::{Category, Priority, Rule, Run, at_function, function_witness};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::{FunctionId, Program};
 use crate::program::clones::near_duplicates;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "near-duplicate",
     summary: "Functions that are copies of one another with a few statements changed",
     help: "keep one function and pass in what differs",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Duplication,
     shadows: &[],

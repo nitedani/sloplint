@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "skipped-test",
     summary: "A skipped test or suite: `it.skip`, `test.skip`, `describe.skip`, `xit`, `xdescribe`, `xtest`, `test.fixme`",
     help: "fix and run the test, or delete it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Tests,
     shadows: &[],

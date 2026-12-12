@@ -1,5 +1,5 @@
 use super::{Cx, function_statements, is_function};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::ast::{Argument, Expression, Statement};
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "stub-implementation",
     summary: "A production function that only throws `not implemented`, or an empty body or bare `return` marked `TODO`, `stub` or `placeholder`",
     help: "implement it, or remove it and the callers that expect it to work",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Correctness,
     shadows: &[],

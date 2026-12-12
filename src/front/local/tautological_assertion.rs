@@ -1,5 +1,5 @@
 use super::{Cx, assertion};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::front::fingerprint;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "tautological-assertion",
     summary: "An assertion that cannot fail or cannot pass: `expect(x).toBe(x)`, or a literal against a literal",
     help: "assert the value the code under test produces",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Tests,
     shadows: &[],

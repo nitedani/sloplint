@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "try-named-throws",
     summary: "A function named `try*` that throws itself: callers of a `try` function expect it to report failure without throwing",
     help: "return a result or `undefined` on failure, or drop the `try` from the name",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &[],

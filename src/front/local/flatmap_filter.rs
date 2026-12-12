@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, Expression, Statement};
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "flatmap-filter",
     summary: "`flatMap` returning `[]` to filter, or `Object.fromEntries(x.flatMap(..))`",
     help: "write a plain `for` loop that skips with `continue`, or `filter` then `map`",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

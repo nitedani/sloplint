@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, MethodDefinitionKind, TSType};
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "feature-envy",
     summary: "A method that uses five or more members of one parameter and nothing of its own class",
     help: "move the method to the parameter's type, or make it a function of that type's module",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
     shadows: &[],

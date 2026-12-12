@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "imported-state-mutation",
     summary: "A module changing state it imports from another module of the repository: `config.debug = true`, `items.push(x)`, `cache.clear()`",
     help: "export a function from the owning module that makes the change, so the state has one writer",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Correctness,
     shadows: &[],

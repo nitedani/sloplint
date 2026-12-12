@@ -2,7 +2,7 @@
 //! caller cannot tell it from a real empty string, so the absence travels on as data.
 
 use super::{Cx, words};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -15,7 +15,7 @@ pub static RULE: Rule = Rule {
     id: "empty-string-sentinel",
     summary: "`return ''` in a `catch` or under a missing-value guard, where `''` means failed or absent",
     help: "return `undefined` (or let the error through) so the caller can tell absence from an empty string",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Errors,
     shadows: &[],

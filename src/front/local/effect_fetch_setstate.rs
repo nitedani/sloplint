@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "effect-fetch-setstate",
     summary: "A `useEffect` that fetches through a promise chain or async function and ends in a state setter",
     help: "use the framework's data loading or a query library; an effect fetch races and never cancels",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Lifecycle,
     shadows: &[],

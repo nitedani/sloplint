@@ -2,13 +2,13 @@
 //! One is usually the other plus or minus a field, written out again.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "near-duplicate-type",
     summary: "Two named object types of four or more fields sharing 80% of them by name and type, but not all",
     help: "derive one from the other (`extends`, `Pick`, `Omit`, `&`) so they cannot drift",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Duplication,
     shadows: &[],

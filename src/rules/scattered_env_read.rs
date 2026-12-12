@@ -2,13 +2,13 @@
 //! repeated everywhere, and a rename misses some of them.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "scattered-env-read",
     summary: "The same `process.env.KEY` or `import.meta.env.KEY` read in three or more source files of one package",
     help: "read it once in a config module and import the value",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
     shadows: &[],

@@ -1,5 +1,5 @@
 use super::{Cx, words};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "rollback-array",
     summary: "An `undo`/`rollback`/`cleanups` array of closures replayed in a `catch`",
     help: "give the resource one owner that releases it (`using`, or one `try`/`finally`)",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Errors,
     shadows: &[],

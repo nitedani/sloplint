@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_span::GetSpan;
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "nested-call-chain",
     summary: "A call argument that is itself a call with three or more arguments containing calls",
     help: "compute the inner call into a named `const` first",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

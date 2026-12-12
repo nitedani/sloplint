@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{BinaryOperator, Expression, UnaryOperator, VariableDeclarationKind};
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "stale-check-after-await",
     summary: "Shared state (`this.x`, `ref.current`, a module `let`) checked before an `await` and changed or used after it without a second check",
     help: "set the state before the `await` so other calls see it, or check it again after the `await`",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Async,
     shadows: &[],

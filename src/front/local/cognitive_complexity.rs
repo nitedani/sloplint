@@ -2,7 +2,7 @@
 //! on its own, starting one level deeper per enclosing function, so nothing is counted twice.
 
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, Statement};
@@ -13,7 +13,7 @@ pub static RULE: Rule = Rule {
     id: "cognitive-complexity",
     summary: "A function whose cognitive complexity (SonarSource) is over `max`",
     help: "split it into named steps, return early, and flatten nested branches",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Readability,
     shadows: &[],

@@ -6,7 +6,7 @@ mod link;
 mod roots;
 
 use crate::config::Policy;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::front::{self, FileAnalysis, FilePolicy, PARSE_ERROR, Resolver};
 use crate::model::{FileFacts, FileId, JsxRuntime, Program, RepoPath, Resolution};
 use crate::rules::{RULES, Run, suppression};
@@ -93,7 +93,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
         }
     }
     findings.extend(accrued);
-    let active = |rule, path: &RepoPath| policy.level(rule, path, program.profile(path)) != Level::Off;
+    let active = |rule, path: &RepoPath| policy.priority(rule, path, program.profile(path)).is_some();
     findings.retain(|f| active(f.rule, &f.path));
     let findings = shadow(findings);
     let mut findings = suppression::apply(&program.files, findings, active);

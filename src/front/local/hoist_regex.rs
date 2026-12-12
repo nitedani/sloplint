@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "hoist-regex",
     summary: "A constant regular expression built inside a function, on every call",
     help: "hoist it to a module-level `const`",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Readability,
     shadows: &[],

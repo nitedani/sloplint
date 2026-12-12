@@ -1,12 +1,12 @@
 use super::{Cx, has_phrase};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "history-comment",
     summary: "A comment that tells the code's history (`previously`, `no longer`, `this PR`) instead of what it does",
     help: "say what the code does and why; history belongs in the commit message",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Comments,
     shadows: &[],

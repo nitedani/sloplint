@@ -2,13 +2,13 @@
 //! repeats by hand instead of one function that owns it.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "call-site-ritual",
     summary: "The same two calls of this repository, one after the other, in three or more functions: a ritual every caller repeats",
     help: "give the sequence one function that callers use",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

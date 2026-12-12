@@ -2,13 +2,13 @@
 //! by accretion instead of being reshaped.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "bolted-on-parameter",
     summary: "A parameter added to a function that already had three or more",
     help: "group the parameters into an options object, or split the function",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &[],

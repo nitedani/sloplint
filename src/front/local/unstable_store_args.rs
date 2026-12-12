@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "unstable-store-args",
     summary: "An inline or ternary-picked function passed to `useSyncExternalStore`, which resubscribes on every render",
     help: "pass functions defined once, outside the component or in `useCallback`",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Lifecycle,
     shadows: &[],

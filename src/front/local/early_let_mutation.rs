@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{AssignmentOperator, AssignmentTarget, Expression, Statement, VariableDeclarationKind};
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "early-let-mutation",
     summary: "`let x;` then `if (…) x = a; else x = b;`: a mutable binding for what is one expression",
     help: "declare it once: `const x = c ? a : b`, or a function that returns the value",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Readability,
     shadows: &[],

@@ -2,13 +2,13 @@
 //! applied once where it was needed in several places.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "asymmetric-clone-edit",
     summary: "A change to one copy of code duplicated at base that leaves its other copies unchanged",
     help: "apply the change to every copy, or merge the copies first",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Duplication,
     shadows: &[],

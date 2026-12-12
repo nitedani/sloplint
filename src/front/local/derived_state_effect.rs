@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "derived-state-effect",
     summary: "A `useEffect` that only computes a value from props or state and stores it with a state setter: an extra render with stale state in between",
     help: "compute the value during render, with `useMemo` if it is expensive",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Lifecycle,
     shadows: &[],

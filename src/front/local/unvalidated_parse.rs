@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "unvalidated-parse",
     summary: "Parsed input cast straight to a type: `JSON.parse(text) as T`, `(await res.json()) as T`, `yaml.parse(text) as T`",
     help: "validate the parsed value (a schema, a type guard) and let the check give it its type",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Types,
     shadows: &["unsafe-type-assertion", "type-assertion"],

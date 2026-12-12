@@ -2,7 +2,7 @@
 //! typo among the copies is a silent bug; one named constant is one place to change.
 
 use super::Cx;
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -16,7 +16,7 @@ pub static RULE: Rule = Rule {
     id: "repeated-literal",
     summary: "A string of eight or more characters written five or more times in one file's functions",
     help: "name it once as a constant, or make it a member of a union type",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Readability,
     shadows: &[],

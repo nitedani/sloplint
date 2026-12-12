@@ -1,12 +1,12 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::{Program, Resolution};
 
 pub static RULE: Rule = Rule {
     id: "test-app-source-import",
     summary: "An example, e2e or test app that imports another package's source by a relative path",
     help: "import the package by its name, so the app runs against what users install",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Tests,
     shadows: &["layer-inversion"],

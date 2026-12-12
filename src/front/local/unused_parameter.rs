@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "unused-parameter",
     summary: "A parameter the function never reads, after the last one it does; `_`-prefixed names, imposed signatures and empty bodies aside",
     help: "remove the parameter, or prefix it with `_` when the signature is imposed",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "redundant-state-flag",
     summary: "A boolean such as `hasError` or `isItemsEmpty` set alongside the value it describes (`error`, `items`): two states that must agree",
     help: "derive the flag from the value (`error !== undefined`, `items.length > 0`) instead of storing it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Correctness,
     shadows: &[],

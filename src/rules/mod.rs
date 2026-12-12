@@ -56,9 +56,10 @@ mod unresolved_import;
 mod unused_export;
 mod unused_file;
 
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::front;
-use crate::model::{FileKind, Function, FunctionId, Program, RepoPath};
+use crate::model::{FileKind, Function, FunctionId, Profile, Program, RepoPath};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 
 pub struct Rule {
@@ -66,9 +67,9 @@ pub struct Rule {
     pub id: &'static str,
     pub summary: &'static str,
     pub help: &'static str,
-    /// Per profile: `[app, library]`.
-    pub default: [Level; 2],
-    /// How much a true finding matters; orders the output and never changes the exit code.
+    /// The only packages the rule checks by default, or every package when `None`.
+    pub profile: Option<Profile>,
+    /// How much a true finding matters: orders the output and, against `--fail-on`, sets the exit code.
     pub priority: Priority,
     pub category: Category,
     /// Rules whose finding this rule's finding replaces when it covers the other's span in the same file.
@@ -82,7 +83,8 @@ pub struct Rule {
     pub rewitness: Option<fn(head: &Program, base: &Program, &mut Finding)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Priority {
     /// The program is or may be wrong at runtime, an error is lost, a test proves nothing, or a check is defeated.
     P1,
@@ -463,14 +465,12 @@ mod tests {
         let mut listed = std::collections::BTreeMap::new();
         for line in include_str!("../../README.md").lines() {
             let mut cells = line.split('|').map(str::trim).skip(1);
-            let (Some(id), Some(priority), Some(level)) = (cells.next(), cells.next(), cells.next()) else { continue };
+            let (Some(id), Some(priority), Some(category)) = (cells.next(), cells.next(), cells.next()) else { continue };
             let Some(id) = id.strip_prefix('`').and_then(|id| id.strip_suffix('`')) else { continue };
-            assert!(listed.insert(id, (priority, level)).is_none(), "README.md lists `{id}` twice");
+            assert!(listed.insert(id, (priority, category)).is_none(), "README.md lists `{id}` twice");
         }
         for rule in RULES {
-            let [app, library] = rule.default;
-            let level = if app == library { app.as_str().to_string() } else { format!("{} / {}", app.as_str(), library.as_str()) };
-            let expected = (rule.priority.as_str(), level.as_str());
+            let expected = (rule.priority.as_str(), rule.category.as_str());
             assert_eq!(listed.remove(rule.id), Some(expected), "README.md must list `{}` as {expected:?}", rule.id);
         }
         assert!(listed.is_empty(), "README.md lists rules that do not exist: {listed:?}");

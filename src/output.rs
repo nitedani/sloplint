@@ -2,8 +2,8 @@
 
 use crate::config::Policy;
 use crate::diff::Reported;
-use crate::finding::{Level, Span, Status};
-use crate::model::{Profile, RepoPath};
+use crate::finding::{Span, Status};
+use crate::model::RepoPath;
 use crate::rules::{Priority, RULES};
 use crate::snapshot::Snapshot;
 use serde_json::{Value, json};
@@ -48,12 +48,8 @@ pub struct Report<'a> {
 }
 
 impl Report<'_> {
-    fn count(&self, level: Level) -> usize {
-        self.reported.iter().filter(|r| r.level == level).count()
-    }
-
     fn by_priority(&self) -> [usize; 4] {
-        Priority::ALL.map(|p| self.reported.iter().filter(|r| r.finding.rule.rule().priority == p).count())
+        Priority::ALL.map(|p| self.reported.iter().filter(|r| r.priority == p).count())
     }
 }
 
@@ -80,7 +76,7 @@ fn text(report: &Report) -> String {
     let mut group = None;
     for r in shown {
         let f = &r.finding;
-        let priority = f.rule.rule().priority;
+        let priority = r.priority;
         if report.sort == Sort::Priority && group != Some(priority) {
             group = Some(priority);
             let _ = writeln!(out, "== {} {} ({}) ==\n", priority.as_str(), priority.label(), by_priority[priority as usize]);
@@ -89,7 +85,7 @@ fn text(report: &Report) -> String {
             Status::Worsened => format!(" (was {}, now {})", r.base_measure, f.measure),
             _ => String::new(),
         };
-        let _ = writeln!(out, "{}[{}][{}]: {}{worsened}", r.level.as_str(), priority.as_str(), f.rule, f.message);
+        let _ = writeln!(out, "{}[{}]: {}{worsened}", priority.as_str(), f.rule, f.message);
         let _ = writeln!(out, "  --> {}:{}:{}", f.path, f.span.line, f.span.column);
         if let Some(line) = report.head.text(&f.path).and_then(|t| t.lines().nth(f.span.line as usize - 1)) {
             let _ = writeln!(out, "{:>5} | {}", f.span.line, line);
@@ -114,9 +110,8 @@ fn text(report: &Report) -> String {
     let [p1, p2, p3, p4] = by_priority;
     let _ = write!(
         out,
-        "zeroslop: {} error(s), {} warning(s) (P1: {p1}, P2: {p2}, P3: {p3}, P4: {p4}); {} files analyzed, {} generated, {} skipped, {} unparsed; {} suppression(s)",
-        report.count(Level::Error),
-        report.count(Level::Warn),
+        "zeroslop: {} finding(s) (P1: {p1}, P2: {p2}, P3: {p3}, P4: {p4}); {} files analyzed, {} generated, {} skipped, {} unparsed; {} suppression(s)",
+        report.reported.len(),
         files.analyzed,
         files.generated,
         files.skipped.len(),
@@ -159,10 +154,9 @@ fn json_report(report: &Report) -> Value {
             let rule = f.rule.rule();
             json!({
                 "rule": f.rule.name(),
-                "level": r.level.as_str(),
-                "priority": rule.priority.as_str(),
+                "priority": r.priority.as_str(),
                 "category": rule.category.as_str(),
-                "rank": rule.priority.sarif_rank(),
+                "rank": r.priority.sarif_rank(),
                 "status": r.status.as_str(),
                 "key": f.key().as_str(),
                 "measure": f.measure,
@@ -189,8 +183,7 @@ fn json_report(report: &Report) -> Value {
             "skipped": skipped,
         },
         "summary": {
-            "errors": report.count(Level::Error),
-            "warnings": report.count(Level::Warn),
+            "total": report.reported.len(),
             "by_priority": Priority::ALL.iter().zip(report.by_priority()).map(|(p, n)| (p.as_str().to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
         },
         "suppressions": { "total": report.suppressions, "added": report.suppressions_added },
@@ -207,7 +200,7 @@ fn sarif(report: &Report) -> Value {
                 "id": r.id,
                 "shortDescription": { "text": r.summary },
                 "help": { "text": r.help },
-                "defaultConfiguration": { "level": sarif_level(r.default[Profile::App as usize]) },
+                "defaultConfiguration": { "level": sarif_level(r.priority), "rank": r.priority.sarif_rank() },
                 "properties": { "priority": r.priority.as_str(), "category": r.category.as_str() },
             })
         })
@@ -240,9 +233,9 @@ fn sarif(report: &Report) -> Value {
             json!({
                 "ruleId": f.rule.name(),
                 "ruleIndex": RULES.iter().position(|rule| rule.id == f.rule.name()),
-                "level": sarif_level(r.level),
-                "rank": rule.priority.sarif_rank(),
-                "properties": { "priority": rule.priority.as_str(), "category": rule.category.as_str() },
+                "level": sarif_level(r.priority),
+                "rank": r.priority.sarif_rank(),
+                "properties": { "priority": r.priority.as_str(), "category": rule.category.as_str() },
                 "message": { "text": f.message },
                 "locations": [location(&f.path, f.span)],
                 "relatedLocations": related,
@@ -265,10 +258,11 @@ fn sarif(report: &Report) -> Value {
     })
 }
 
-fn sarif_level(level: Level) -> &'static str {
-    match level {
-        Level::Error => "error",
-        Level::Warn => "warning",
-        Level::Off => "none",
+/// SARIF has three levels for results, so P2 and P3 share `warning`.
+fn sarif_level(priority: Priority) -> &'static str {
+    match priority {
+        Priority::P1 => "error",
+        Priority::P2 | Priority::P3 => "warning",
+        Priority::P4 => "note",
     }
 }

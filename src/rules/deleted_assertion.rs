@@ -1,5 +1,5 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::{AssertCall, FunctionId, Program, RepoPath};
 use std::collections::BTreeMap;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "deleted-assertion",
     summary: "A test that keeps running but checks less: assertions removed and not replaced",
     help: "restore the assertions, or delete the test if what it checked is gone",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Tests,
     shadows: &[],

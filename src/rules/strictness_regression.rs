@@ -2,7 +2,7 @@
 //! at once, with no line of code to review.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, MODULE_ANCHOR};
+use crate::finding::{Finding, MODULE_ANCHOR};
 use crate::front::local::LineIndex;
 use crate::model::{Program, RepoPath};
 use crate::workspace;
@@ -12,7 +12,7 @@ pub static RULE: Rule = Rule {
     id: "strictness-regression",
     summary: "A `tsconfig` that turns off a strictness flag the base had on: `strict`, `strictNullChecks`, `noImplicitAny`, `noUncheckedIndexedAccess` and the like",
     help: "keep the flag on and fix what it reports",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Integrity,
     shadows: &[],

@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression, Statement};
@@ -11,7 +11,7 @@ pub static RULE: Rule = Rule {
     id: "boolean-state-soup",
     summary: "Three or more boolean states that always change together, one at a time true: one state spread over several flags",
     help: "keep one `status` of a union type, such as `'idle' | 'loading' | 'done'`, and derive each flag from it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Types,
     shadows: &[],

@@ -1,12 +1,12 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::{Export, ExportSource, FileKind, Liveness, Program};
 
 pub static RULE: Rule = Rule {
     id: "unused-export",
     summary: "An export of a module no root loads from outside, which no other module imports",
     help: "delete it, or drop `export` when the module uses it itself",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

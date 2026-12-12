@@ -1,5 +1,5 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Span, Witness};
+use crate::finding::{Finding, Span, Witness};
 use crate::model::{FileKind, Program};
 use crate::workspace;
 use std::collections::BTreeMap;
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "tangle",
     summary: "A directory and its subdirectory that import each other at runtime",
     help: "move what the subdirectory needs from its parent down into it, or into a sibling both import",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

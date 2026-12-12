@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "overlapping-cleanup",
     summary: "Two or more cleanup mechanisms (registry, `WeakMap`, abort listener, close list) for the same object in one function",
     help: "keep one owner of the object's lifetime",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Lifecycle,
     shadows: &[],

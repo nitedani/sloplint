@@ -2,13 +2,13 @@
 //! and an addition, and the rewrite hides between them.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "moved-and-modified",
     summary: "A function that a change moves to another file and rewrites at once, so the diff shows no edit to review",
     help: "move the function in one change and modify it in another",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Integrity,
     shadows: &[],

@@ -2,14 +2,14 @@
 //! used to see now passes as success.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::Program;
 
 pub static RULE: Rule = Rule {
     id: "softened-failure",
     summary: "A production function that drops a `throw` and adds a `console.warn`/`console.error` or an empty `return` instead: the failure now reads as success",
     help: "keep throwing, or return a result type the callers must handle",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Errors,
     shadows: &[],

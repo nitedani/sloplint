@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{TSType, TSTypeName};
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "any-type",
     summary: "An explicit `any`, which turns type checking off for everything it touches",
     help: "use `unknown` and narrow it, or write the real type",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Types,
     shadows: &[],

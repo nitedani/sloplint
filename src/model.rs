@@ -36,7 +36,7 @@ impl fmt::Display for RepoPath {
     }
 }
 
-/// Which default severities apply to a package: a library's exports are someone else's API.
+/// Which rules check a package by default: a library's exports are someone else's API.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {

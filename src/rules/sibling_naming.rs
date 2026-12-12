@@ -2,7 +2,7 @@
 //! `fetchPosts`, `loadComments`. A reader expects a different verb to mean a different act.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, MODULE_ANCHOR, Witness};
+use crate::finding::{Finding, MODULE_ANCHOR, Witness};
 use crate::front::local::words;
 use crate::model::{FileKind, Function, Program};
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ pub static RULE: Rule = Rule {
     id: "sibling-naming",
     summary: "Exported functions of one file using three or more verbs for the same act: `get`/`fetch`/`load`, `create`/`make`/`build`",
     help: "pick one verb for the act and use it in every name",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Readability,
     shadows: &[],

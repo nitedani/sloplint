@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_span::GetSpan;
@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     id: "long-condition",
     summary: "An `if` test with more than three `&&` or `||` operators",
     help: "name the parts as `const` booleans, or split the branch",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

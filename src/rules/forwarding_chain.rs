@@ -1,13 +1,13 @@
 use super::pure_forwarder::forwards;
 use super::{Category, Priority, Rule, Run, at_function, function_witness};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::Program;
 
 pub static RULE: Rule = Rule {
     id: "forwarding-chain",
     summary: "Three or more functions in a row that each only pass their parameters on",
     help: "call the function at the end of the chain directly",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind, Statement};
@@ -11,7 +11,7 @@ pub static RULE: Rule = Rule {
     id: "low-cohesion-module",
     summary: "A file of more than 200 lines that holds three or more groups of exported code that never use each other",
     help: "split the file along those groups, one module per responsibility",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

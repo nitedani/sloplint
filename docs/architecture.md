@@ -7,7 +7,7 @@ zeroslop builds a complete model of the repository at one moment, a *program*, a
 - **Snapshot** (`src/snapshot.rs`): the repository's files at one moment, read from the worktree or a git tree, with its latest 200 commits.
 - **File facts** (`src/model.rs`): what the parser learned about one file, as plain data: imports, exports, functions with their parameters (type text, optional, default), calls, writes, throws and assertions, types with their fields and private members, `process.env` and `import.meta.env` reads, names a comment cites in backticks, suppression directives.
 - **Program** (`src/model.rs`): every file's facts, resolved and linked: where each import leads, who reads each export, which files any entry point reaches, the call graph, clone classes.
-- **Rule** (`src/rules/mod.rs`): an id, a default level per profile (app, library) and how it runs. `RULES` is the one list; `--list-rules`, rule-id validation, SARIF and the README test read it.
+- **Rule** (`src/rules/mod.rs`): an id, a priority (P1 to P4), a category and how it runs. `RULES` is the one list; `--list-rules`, rule-id validation, SARIF and the README test read it.
 - **Finding** (`src/finding.rs`): a rule, a path, a span and a key, `rule:path#anchor:content`. The anchor is the chain of enclosing named declarations and the content a normalized hash of the subject, so a key holds no line number.
 - **Configuration** (`src/config.rs`): `.zeroslop.toml`, the allowlist and the command-line filters, validated.
 
@@ -26,7 +26,7 @@ Only `src/front/` names `oxc_*` and `tsrs_*` crates; a test fails if any other f
 7. **Type-check** the snapshot and run the `TypeAware` rules (see below).
 8. **Run the program rules**: `Program` rules read the linked program, then `Findings` rules read it together with the other rules' findings. Rules the configuration turns off drop out, a rule with a `max` keeps the findings whose measure reaches it, a finding drops when an active rule's finding that lists its rule in `shadows` covers its span, and then suppressions apply.
 9. **Subtract.** In diff mode each head finding is matched to the base by key: more instances or a larger measure under a key is new or worsened, the rest inherited. A finding whose key vanished but whose content reappears elsewhere only moved. `Delta` rules compare the two programs directly.
-10. **Order and render.** By default findings sort by level, then by their rule's priority (P1 to P4) and rule, then worst measure first; `--sort path` sorts by file. The report renders as text, grouped by priority, JSON or SARIF; `--top` shortens only the text.
+10. **Order and render.** By default findings sort by priority (P1 to P4), then rule, then worst measure first; `--sort path` sorts by file. The report renders as text, grouped by priority, JSON or SARIF; `--top` shortens only the text.
 
 ## Linking at symbol level
 
@@ -64,6 +64,6 @@ In diff mode `.zeroslop.toml` and `.zeroslop.allow` come from the base: a change
 ## Adding a rule
 
 1. Pick how it runs. A rule that reads one file's syntax is `Run::Local` and lives in `src/front/local/`; one that needs other files is `Run::Program` in `src/rules/`, reading only `Program`; one that compares base and head is `Run::Delta`; a rule of the type checker is `Run::TypeAware` with its tsrs names and lives in `src/front/typecheck.rs`.
-2. Declare a `pub static RULE: Rule` with a kebab-case id that names the defect, a summary, a help line, a default per profile, a priority and a category, and the more generic rules its finding replaces on the same span (`shadows`). Every rule is on by default, in at least one profile: zeroslop is one opinionated rule set, and `.zeroslop.toml` only turns rules down.
-3. Add it to `RULES` in id order, and to the README table with its priority and default.
+2. Declare a `pub static RULE: Rule` with a kebab-case id that names the defect, a summary, a help line, a priority and a category, the more generic rules its finding replaces on the same span (`shadows`), and `profile` when it checks only apps or only libraries. Every rule is on by default: zeroslop is one opinionated rule set, and `.zeroslop.toml` only turns rules down or changes their priority.
+3. Add it to `RULES` in id order, and to the README table with its priority and category.
 4. Add corpus cases in `tests/corpus/<id>/tp/` and `fp/`: a file or a directory, where `// ^ <id>` expects a finding starting on the line above and a directory's own `.zeroslop.toml` applies. Diff-mode and history behavior gets a test in `tests/cli.rs`.

@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "json-roundtrip-clone",
     summary: "`JSON.parse(JSON.stringify(x))`, which drops `undefined`, functions and class instances and turns dates into strings",
     help: "use `structuredClone(x)`, or build the copy you need",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Correctness,
     shadows: &[],

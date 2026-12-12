@@ -2,7 +2,7 @@
 //! caller still holds that object, and nothing in the function's name tells it to expect a change.
 
 use super::{Cx, callee_chain, words};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -16,7 +16,7 @@ pub static RULE: Rule = Rule {
     id: "param-mutation",
     summary: "A function that changes a parameter's properties or elements, under a name that does not say it changes anything",
     help: "return a changed copy, or name the function for the change it makes (`apply*`, `update*`, `register*`)",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &[],

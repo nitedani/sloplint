@@ -1,5 +1,5 @@
 use super::{Cx, comment_lines, words};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "tautological-jsdoc",
     summary: "A JSDoc `@param` or `@returns` whose description only repeats the name",
     help: "delete the tag, or say what the name cannot: units, ranges, who owns it",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Comments,
     shadows: &[],

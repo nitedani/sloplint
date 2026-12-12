@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::ModuleExportName;
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "import-alias",
     summary: "`import { a as b }` when nothing would collide with `a`: no binding of the file, no other import of `a`, no global",
     help: "import it under its own name, so every file calls it the same",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P4,
     category: Category::Readability,
     shadows: &[],

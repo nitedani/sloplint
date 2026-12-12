@@ -1,16 +1,16 @@
 //! What a PR adds: the head's findings minus the base's, by key and measure. Rules never see this.
 
 use crate::config::Policy;
-use crate::finding::{Finding, Key, Level, RuleId, Status};
+use crate::finding::{Finding, Key, RuleId, Status};
 use crate::model::{Program, RepoPath};
 use crate::program::Analysis;
-use crate::rules::{RULES, Run};
+use crate::rules::{Priority, RULES, Run};
 use std::collections::BTreeMap;
 
 pub struct Reported {
     pub finding: Finding,
-    /// The policy's level for the finding's rule in the finding's package.
-    pub level: Level,
+    /// The policy's priority for the finding's rule in the finding's package.
+    pub priority: Priority,
     pub status: Status,
     /// The base's total measure under the same key; 0 when new.
     pub base_measure: u32,
@@ -18,12 +18,13 @@ pub struct Reported {
 
 pub fn full_scan(head: Analysis, policy: &Policy) -> Vec<Reported> {
     let program = &head.program;
-    head.findings.into_iter().map(|finding| reported(finding, Status::New, 0, program, policy)).collect()
+    head.findings.into_iter().filter_map(|finding| reported(finding, Status::New, 0, program, policy)).collect()
 }
 
-fn reported(finding: Finding, status: Status, base_measure: u32, head: &Program, policy: &Policy) -> Reported {
-    let level = policy.level(finding.rule, &finding.path, head.profile(&finding.path));
-    Reported { finding, level, status, base_measure }
+/// `None` when the policy turns the finding's rule off in the finding's package.
+fn reported(finding: Finding, status: Status, base_measure: u32, head: &Program, policy: &Policy) -> Option<Reported> {
+    let priority = policy.priority(finding.rule, &finding.path, head.profile(&finding.path))?;
+    Some(Reported { finding, priority, status, base_measure })
 }
 
 /// Classifies every head finding against the base, then adds the delta rules' findings as new.
@@ -60,7 +61,7 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
         instances.sort_by(|a, b| (!changed(&a.path), &a.path, a.span).cmp(&(!changed(&b.path), &b.path, b.span)));
         for (i, finding) in instances.into_iter().enumerate() {
             let status = if (i as u32) < excess { status } else { Status::Inherited };
-            reported.push(self::reported(finding, status, base_measure, &program, policy));
+            reported.extend(self::reported(finding, status, base_measure, &program, policy));
         }
     }
     for (count, measure, rule, content) in base_keys.into_values() {
@@ -85,8 +86,7 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
         if let Run::Delta(run) = rule.run {
             let mut findings = Vec::new();
             run(&program, &base.program, &mut findings);
-            let new = findings.into_iter().map(|finding| self::reported(finding, Status::New, 0, &program, policy));
-            reported.extend(new.filter(|r| r.level != Level::Off));
+            reported.extend(findings.into_iter().filter_map(|finding| self::reported(finding, Status::New, 0, &program, policy)));
         }
     }
     reported

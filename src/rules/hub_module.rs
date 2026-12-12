@@ -2,13 +2,13 @@
 //! what it imports ripples through the repository.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 
 pub static RULE: Rule = Rule {
     id: "hub-module",
     summary: "A module that ten or more modules import and that itself imports `max` (15) or more modules of the repository",
     help: "split it so each part has the importers and the dependencies it needs",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

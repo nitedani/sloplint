@@ -1,12 +1,12 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::{FileKind, Program, Resolution};
 
 pub static RULE: Rule = Rule {
     id: "unresolved-import",
     summary: "A relative, absolute or alias import that reaches no file in the repository",
     help: "fix the specifier, or add the file it names",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
     shadows: &[],

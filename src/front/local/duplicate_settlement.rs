@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "duplicate-settlement",
     summary: "A `new Promise` executor that calls `resolve` or `reject` and goes on to another `resolve` or `reject` on the same path: the second call is silently ignored",
     help: "return right after settling, or use `else`",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Async,
     shadows: &[],

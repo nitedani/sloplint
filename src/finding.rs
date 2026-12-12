@@ -2,7 +2,6 @@
 
 use crate::model::RepoPath;
 use crate::rules::{RULES, Rule};
-use serde::Deserialize;
 use std::fmt;
 
 /// A registered rule. Ordered and compared by its id.
@@ -57,24 +56,6 @@ impl fmt::Debug for RuleId {
 impl fmt::Display for RuleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Level {
-    Off,
-    Warn,
-    Error,
-}
-
-impl Level {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Level::Off => "off",
-            Level::Warn => "warn",
-            Level::Error => "error",
-        }
     }
 }
 

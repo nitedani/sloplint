@@ -3,7 +3,7 @@
 //! and a `switch` on it is checked for every member.
 
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
@@ -15,7 +15,7 @@ pub static RULE: Rule = Rule {
     id: "in-narrowing",
     summary: "`'prop' in x` in a condition, where `x` is typed with a union or a type of this repository",
     help: "give the types a discriminant such as `kind`, and switch on it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Types,
     shadows: &[],

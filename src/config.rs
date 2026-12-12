@@ -1,10 +1,10 @@
 //! The policy a run applies: `.zeroslop.toml`, the allowlist and the rule filters, all validated.
 //! In diff mode both files come from the base, so a PR cannot lower its own bar.
 
-use crate::finding::{Level, RuleId};
+use crate::finding::RuleId;
 use crate::front::PARSE_ERROR;
 use crate::model::{Profile, RepoPath};
-use crate::rules::Rule;
+use crate::rules::{Priority, Rule};
 use crate::snapshot::Snapshot;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
@@ -37,6 +37,7 @@ const BUILT_IN_EXCLUDES: &[&str] = &[
 struct ConfigFile {
     #[serde(default)]
     strict: bool,
+    fail_on: Option<FailOn>,
     #[serde(default)]
     exclude: Vec<String>,
     #[serde(default)]
@@ -80,18 +81,51 @@ struct PackageConfig {
     rules: BTreeMap<String, RuleSetting>,
 }
 
-/// `"warn"`, or `{ level = "warn", max = 20 }` for a rule with a limit.
+/// The lowest priority that makes the exit code 1, or `none`.
+#[derive(Clone, Copy, PartialEq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum FailOn {
+    #[value(alias = "error")]
+    P1,
+    P2,
+    P3,
+    #[value(alias = "warn")]
+    P4,
+    None,
+}
+
+impl FailOn {
+    pub fn threshold(self) -> Option<Priority> {
+        match self {
+            FailOn::P1 => Some(Priority::P1),
+            FailOn::P2 => Some(Priority::P2),
+            FailOn::P3 => Some(Priority::P3),
+            FailOn::P4 => Some(Priority::P4),
+            FailOn::None => None,
+        }
+    }
+}
+
+/// `"off"`, `"on"`, `"p2"`, or `{ priority = "p2", max = 20 }` for a rule with a limit.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RuleSetting {
-    Level(Level),
+    Switch(Switch),
+    Priority(Priority),
     Table(RuleTable),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Switch {
+    Off,
+    On,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuleTable {
-    level: Option<Level>,
+    priority: Option<Priority>,
     max: Option<u32>,
 }
 
@@ -115,7 +149,8 @@ pub struct Filters<'a> {
 /// A `[rules]` table, validated.
 #[derive(Default)]
 struct RuleSettings {
-    levels: BTreeMap<RuleId, Level>,
+    /// `None` for a rule turned off.
+    priorities: BTreeMap<RuleId, Option<Priority>>,
     max: BTreeMap<RuleId, u32>,
 }
 
@@ -133,8 +168,9 @@ pub struct Policy {
     packages: Vec<PackagePolicy>,
     only: BTreeSet<RuleId>,
     ignore: BTreeSet<RuleId>,
-    /// `--strict` or `strict = true`: fail on warnings and tighten the limits that have a strict value.
+    /// `--strict` or `strict = true`: fail on every priority and tighten the limits that have a strict value.
     pub strict: bool,
+    pub fail_on: Option<FailOn>,
     pub entries: GlobSet,
     pub layers: Vec<Layer>,
     pub allow: BTreeSet<String>,
@@ -188,21 +224,24 @@ impl Policy {
             digest.update(part.as_bytes());
             digest.update(&[0]);
         }
-        Ok(Policy { exclude, rules, packages, only, ignore, strict, entries, layers, allow, digest: digest.digest() })
+        let fail_on = config.fail_on;
+        Ok(Policy { exclude, rules, packages, only, ignore, strict, fail_on, entries, layers, allow, digest: digest.digest() })
     }
 
-    /// The level of `rule` at `path`, in a package of `profile` unless a `[[package]]` says otherwise.
-    pub fn level(&self, rule: RuleId, path: &RepoPath, profile: Profile) -> Level {
+    /// The priority of `rule` at `path`, in a package of `profile` unless a `[[package]]` says
+    /// otherwise; `None` where the rule is off.
+    pub fn priority(&self, rule: RuleId, path: &RepoPath, profile: Profile) -> Option<Priority> {
         let filtered = (!self.only.is_empty() && !self.only.contains(&rule)) || self.ignore.contains(&rule);
         if filtered && !is_parse_error(rule) {
-            return Level::Off;
+            return None;
         }
-        let configured = self.packages_of(path).rev().find_map(|p| p.rules.levels.get(&rule));
-        if let Some(level) = configured.or(self.rules.levels.get(&rule)) {
-            return *level;
+        let configured = self.packages_of(path).rev().find_map(|p| p.rules.priorities.get(&rule));
+        if let Some(priority) = configured.or(self.rules.priorities.get(&rule)) {
+            return *priority;
         }
         let profile = self.packages_of(path).rev().find_map(|p| p.profile).unwrap_or(profile);
-        rule.rule().default[profile as usize]
+        let rule = rule.rule();
+        rule.profile.is_none_or(|only| only == profile).then_some(rule.priority)
     }
 
     /// The limit of a rule that has one at `path`: the config's `max`, else the rule's default.
@@ -226,22 +265,24 @@ fn is_parse_error(rule: RuleId) -> bool {
     std::ptr::eq(rule.rule(), &PARSE_ERROR)
 }
 
-/// A `[rules]` table: each rule's level and limit.
+/// A `[rules]` table: each rule's priority and limit.
 fn rule_settings(rules: &BTreeMap<String, RuleSetting>, at: &str) -> Result<RuleSettings, String> {
     let mut settings = RuleSettings::default();
     for (id, setting) in rules {
         let rule = RuleId::parse(id).ok_or_else(|| format!("{CONFIG_FILE} {at}: `{id}` is not a zeroslop rule"))?;
-        let (level, limit) = match setting {
-            RuleSetting::Level(level) => (Some(*level), None),
-            RuleSetting::Table(table) => (table.level, table.max),
+        let (priority, limit) = match setting {
+            RuleSetting::Switch(Switch::Off) => (Some(None), None),
+            RuleSetting::Switch(Switch::On) => (Some(Some(rule.rule().priority)), None),
+            RuleSetting::Priority(priority) => (Some(Some(*priority)), None),
+            RuleSetting::Table(table) => (table.priority.map(Some), table.max),
         };
-        if level == Some(Level::Off) && is_parse_error(rule) {
+        if priority == Some(None) && is_parse_error(rule) {
             return Err(format!("{CONFIG_FILE} {at}: `{id}` cannot be turned off"));
         }
         if limit.is_some() && rule.rule().max.is_none() {
             return Err(format!("{CONFIG_FILE} {at}: `{id}` takes no `max`"));
         }
-        settings.levels.extend(level.map(|l| (rule, l)));
+        settings.priorities.extend(priority.map(|p| (rule, p)));
         settings.max.extend(limit.map(|m| (rule, m)));
     }
     Ok(settings)
@@ -275,8 +316,9 @@ pub fn write_allowlist(path: &Path, keys: &BTreeSet<String>) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::{Filters, Policy};
-    use crate::finding::{Level, RuleId};
+    use crate::finding::RuleId;
     use crate::model::{Profile, RepoPath};
+    use crate::rules::Priority;
     use crate::snapshot::Snapshot;
 
     fn policy(config: &str) -> Result<Policy, String> {
@@ -284,8 +326,8 @@ mod tests {
         Policy::load(&Snapshot::from_texts(&[(".zeroslop.toml", config)]), &filters)
     }
 
-    fn level(policy: &Policy, rule: &str, path: &str) -> Level {
-        policy.level(RuleId::parse(rule).unwrap(), &RepoPath::new(path), Profile::App)
+    fn priority(policy: &Policy, rule: &str, path: &str) -> Option<Priority> {
+        policy.priority(RuleId::parse(rule).unwrap(), &RepoPath::new(path), Profile::App)
     }
 
     #[test]
@@ -293,7 +335,7 @@ mod tests {
         let policy = policy(
             r#"
 [rules]
-"silent-guard" = "warn"
+"silent-guard" = "p3"
 
 [[package]]
 path = "packages/lib"
@@ -309,24 +351,23 @@ rules = { "long-comment" = { max = 5 } }
 
 [[package]]
 path = "packages/lib/legacy/keep.ts"
-rules = { "silent-guard" = "error" }
+rules = { "silent-guard" = { priority = "p1" } }
+
+[[package]]
+path = "apps/web"
+rules = { "monkey-patch" = "on" }
 "#,
         )
         .unwrap();
-        assert_eq!(level(&policy, "monkey-patch", "src/a.ts"), Level::Off);
-        assert_eq!(level(&policy, "monkey-patch", "packages/lib/src/a.ts"), Level::Error);
-        assert_eq!(level(&policy, "silent-guard", "packages/lib/src/a.ts"), Level::Warn);
-        assert_eq!(level(&policy, "silent-guard", "packages/lib/legacy/a.ts"), Level::Off);
-        assert_eq!(level(&policy, "silent-guard", "packages/lib/legacy/keep.ts"), Level::Error);
+        assert_eq!(priority(&policy, "monkey-patch", "src/a.ts"), None);
+        assert_eq!(priority(&policy, "monkey-patch", "packages/lib/src/a.ts"), Some(Priority::P2));
+        assert_eq!(priority(&policy, "monkey-patch", "apps/web/a.ts"), Some(Priority::P2));
+        assert_eq!(priority(&policy, "silent-guard", "src/a.ts"), Some(Priority::P3));
+        assert_eq!(priority(&policy, "silent-guard", "packages/lib/legacy/a.ts"), None);
+        assert_eq!(priority(&policy, "silent-guard", "packages/lib/legacy/keep.ts"), Some(Priority::P1));
         let long_comment = RuleId::parse("long-comment").unwrap().rule();
         assert_eq!(policy.max(long_comment, &RepoPath::new("packages/lib/src/a.ts")), 5);
         assert_eq!(policy.max(long_comment, &RepoPath::new("src/a.ts")), long_comment.max.unwrap());
-    }
-
-    #[test]
-    fn every_rule_is_enabled_by_default() {
-        let off: Vec<&str> = crate::rules::RULES.iter().filter(|r| r.default == [Level::Off; 2]).map(|r| r.id).collect();
-        assert!(off.is_empty(), "rules off in every profile: {off:?}");
     }
 
     #[test]
@@ -336,7 +377,12 @@ rules = { "silent-guard" = "error" }
             "[[package]]\nprofile = \"app\"\n",
             "[[package]]\npath = \"a\"\nprofile = \"service\"\n",
             "[[package]]\npath = \"a\"\ntypo = 1\n",
-            "[[package]]\npath = \"a\"\nrules = { \"no-such-rule\" = \"warn\" }\n",
+            "[[package]]\npath = \"a\"\nrules = { \"no-such-rule\" = \"p2\" }\n",
+            "[rules]\n\"silent-guard\" = \"warn\"\n",
+            "[rules]\n\"silent-guard\" = \"error\"\n",
+            "[rules]\n\"silent-guard\" = { level = \"p2\" }\n",
+            "[rules]\n\"silent-guard\" = \"P5\"\n",
+            "fail_on = \"warn\"\n",
             "[[package]]\npath = \"a\"\npolicy = { no_console_log = true }\n",
             "[[package]]\npath = \"[\"\n",
             "[[layer]]\nname = \"ui\"\npaths = []\n",

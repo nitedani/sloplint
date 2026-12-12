@@ -2,14 +2,14 @@
 //! one unit handed to a slot that names another, off by a factor of 1000 or 60.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::model::{Owner, Program};
 
 pub static RULE: Rule = Rule {
     id: "unit-mismatch",
     summary: "An argument whose name carries one unit passed where the parameter names another: `delaySeconds` to `setTimeout`, `sizeKb` to `maxBytes`",
     help: "convert the value, and name it after the unit it holds",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P1,
     category: Category::Correctness,
     shadows: &[],

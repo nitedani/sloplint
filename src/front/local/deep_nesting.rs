@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::Statement;
@@ -11,7 +11,7 @@ pub static RULE: Rule = Rule {
     id: "deep-nesting",
     summary: "Loops, branches, `switch` and `try` nested five or more deep inside one function",
     help: "return early from the outer levels, or give the inner loop or branch a function of its own",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Readability,
     shadows: &[],

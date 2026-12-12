@@ -1,6 +1,6 @@
 use super::Cx;
 use super::mixed_positional_options::own_params;
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Priority, Rule, Run};
 use oxc_ast::ast::{Argument, BindingPattern, ObjectPropertyKind, TSSignature, TSType};
 use oxc_span::GetSpan;
@@ -10,7 +10,7 @@ pub static RULE: Rule = Rule {
     id: "speculative-option",
     summary: "An option of a function that no call passes: a choice nobody makes",
     help: "remove the option and keep the behavior every caller gets; add it back when a caller needs it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &[],

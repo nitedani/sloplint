@@ -2,13 +2,13 @@
 //! different behavior, with no call site in the diff.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "default-changed",
     summary: "An exported function whose default parameter value changed from one literal to another",
     help: "keep the default and pass the new value where it is needed, or call the change out to every caller",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &[],

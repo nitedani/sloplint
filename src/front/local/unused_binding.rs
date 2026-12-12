@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::front::fingerprint;
 use crate::model::JsxRuntime;
 use crate::rules::{Category, Priority, Rule, Run};
@@ -12,7 +12,7 @@ pub static RULE: Rule = Rule {
     id: "unused-binding",
     summary: "A local variable, function, class, import or type that nothing reads",
     help: "delete it, or prefix its name with `_` when it has to exist",
-    default: [Level::Error; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
     shadows: &[],

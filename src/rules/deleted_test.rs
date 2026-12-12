@@ -1,13 +1,13 @@
 //! Tests that a change removes, unless the same titles appear in another test file of the head.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "deleted-test",
     summary: "A change that deletes a test file or removes tests from one, unless the same tests appear in another test file",
     help: "keep the tests, or delete them together with the behavior they cover",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Tests,
     shadows: &[],

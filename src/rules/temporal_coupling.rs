@@ -1,5 +1,5 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Span, Witness};
+use crate::finding::{Finding, Span, Witness};
 use crate::model::{FileKind, Program, RepoPath, Resolution};
 use crate::snapshot::Commit;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +8,7 @@ pub static RULE: Rule = Rule {
     id: "temporal-coupling",
     summary: "Two files with no import between them that change in the same commits most of the time",
     help: "find the contract they share and give it one home both import, or merge them",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
     shadows: &[],

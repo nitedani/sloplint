@@ -1,5 +1,5 @@
 use super::{Category, Priority, Rule, Run, at_function, function_witness};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::{BodyShape, FileKind, FunctionId, Program};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "data-clump",
     summary: "The same three parameters, by name and type, in a row in three or more functions of one package",
     help: "give the three one type, and pass that",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Contracts,
     shadows: &[],

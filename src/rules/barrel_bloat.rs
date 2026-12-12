@@ -1,13 +1,13 @@
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level};
-use crate::model::{ExportSource, FileId, FileKind, Program, Resolution, Uses};
+use crate::finding::Finding;
+use crate::model::{ExportSource, FileId, FileKind, Profile, Program, Resolution, Uses};
 use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
     id: "barrel-bloat",
     summary: "An internal `index` file that re-exports ten or more modules, whose importers each use one or two of them",
     help: "import from the module that declares the name; keep an index only where it is a package's interface",
-    default: [Level::Warn, Level::Off],
+    profile: Some(Profile::App),
     priority: Priority::P3,
     category: Category::Architecture,
     shadows: &[],

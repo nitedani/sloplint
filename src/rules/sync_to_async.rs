@@ -2,13 +2,13 @@
 //! where it read a value.
 
 use super::{Category, Priority, Rule, Run};
-use crate::finding::{Finding, Level, Witness};
+use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "sync-to-async",
     summary: "An exported function that was synchronous at base and is `async` now: callers that do not `await` it read a promise",
     help: "update every caller in the same change, or add an async variant beside the synchronous one",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P2,
     category: Category::Contracts,
     shadows: &[],

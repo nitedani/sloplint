@@ -1,5 +1,5 @@
 use super::{Category, Priority, Rule, Run, at_function, function_witness};
-use crate::finding::{Finding, Level};
+use crate::finding::Finding;
 use crate::model::{BodyShape, FunctionId, Program};
 use std::collections::BTreeSet;
 
@@ -7,7 +7,7 @@ pub static RULE: Rule = Rule {
     id: "prop-drilling",
     summary: "A value passed unchanged through four or more functions, over two or more files, before one reads it",
     help: "let the function that reads the value get it where it lives, or pass the object that owns it",
-    default: [Level::Warn; 2],
+    profile: None,
     priority: Priority::P3,
     category: Category::Architecture,
     shadows: &[],
