@@ -15,10 +15,12 @@ mod near_duplicate;
 mod patch_pileup;
 mod pr_oversized;
 mod pure_forwarder;
+mod sibling_naming;
 mod single_implementation_interface;
 mod stacked_retry;
 pub mod suppression;
 mod suppression_added;
+mod surface_growth;
 mod tangle;
 mod test_app_source_import;
 mod test_only_export;
@@ -71,6 +73,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::any_type::RULE,
     &front::local::await_in_loop::RULE,
     &front::typecheck::AWAIT_NON_PROMISE,
+    &front::local::boolean_naming::RULE,
     &front::local::boolean_positional_args::RULE,
     &front::local::callback_pyramid::RULE,
     &front::local::cognitive_complexity::RULE,
@@ -85,6 +88,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::DUPLICATE_TYPE_CONSTITUENT,
     &duplicate_type_shape::RULE,
     &front::local::effect_fetch_setstate::RULE,
+    &front::local::empty_string_sentinel::RULE,
     &front::typecheck::EXHAUSTIVE_UNION,
     &field_leak::RULE,
     &front::local::flatmap_filter::RULE,
@@ -95,8 +99,10 @@ pub static RULES: &[&Rule] = &[
     &generated_marker_added::RULE,
     &front::local::history_comment::RULE,
     &front::local::hoist_regex::RULE,
+    &front::local::hot_path_allocation::RULE,
     &front::typecheck::IMPLIED_EVAL,
     &front::local::import_alias::RULE,
+    &front::local::in_narrowing::RULE,
     &internal_mock::RULE,
     &suppression::INVALID,
     &front::local::leaked_listener::RULE,
@@ -116,6 +122,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::non_null_assertion::RULE,
     &front::typecheck::OBJECT_TO_STRING,
     &front::local::overlapping_cleanup::RULE,
+    &front::local::param_mutation::RULE,
     &front::PARSE_ERROR,
     &patch_pileup::RULE,
     &front::local::plain_error_throw::RULE,
@@ -125,14 +132,17 @@ pub static RULES: &[&Rule] = &[
     &front::local::raw_sql::RULE,
     &front::typecheck::REDUNDANT_TYPE_CONSTITUENT,
     &front::local::reexport_only_module::RULE,
+    &front::local::repeated_literal::RULE,
     &front::local::rollback_array::RULE,
     &front::local::self_snapshot::RULE,
     &front::local::sequential_await::RULE,
+    &sibling_naming::RULE,
     &front::local::side_effect_ternary::RULE,
     &front::local::silent_guard::RULE,
     &single_implementation_interface::RULE,
     &stacked_retry::RULE,
     &suppression_added::RULE,
+    &surface_growth::RULE,
     &front::local::swallowed_error::RULE,
     &front::local::tailwind_arbitrary_px::RULE,
     &tangle::RULE,
@@ -147,6 +157,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::time_in_test::RULE,
     &front::local::todo_without_link::RULE,
     &front::local::too_many_positional::RULE,
+    &front::local::trivial_test::RULE,
     &front::local::ts_ignore::RULE,
     &front::local::type_assertion::RULE,
     &front::typecheck::UNBOUND_METHOD,

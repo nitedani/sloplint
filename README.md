@@ -114,10 +114,19 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `single-implementation-interface` | warn | An interface or abstract class that one class implements and no entry point exports |
 | `stacked-retry` | warn | A retry loop or `retry(…)` callback around a function that already retries |
 | `field-leak` | warn | Another module reads a `private`, `protected` or `_`-prefixed member of a class or interface of this repository, on a receiver typed by annotation, `new Class()` or the class itself; subclasses and tests aside |
+| `param-mutation` | warn | A function that writes to a parameter's fields or elements (`p.x = ..`, `p.push(..)`, `delete p.x`) when its name does not say so (`set*`, `add*`, `update*`, `register*`…) |
+| `empty-string-sentinel` | warn | `return ''` in a `catch` or as a missing-value guard (`if (!x) return ''`), outside `format*`, `render*`, `to*`… functions |
+| `sibling-naming` | warn | A file exporting functions named with three synonyms for one verb: `getUser`, `fetchPosts`, `loadComments` |
+| `boolean-naming` | warn | Double negatives: `isNotReady`, `hasNoItems`, `!noCache`, `!isDisabled` aside |
+| `hot-path-allocation` | warn | `new Intl.*`, `new TextEncoder()`, `new TextDecoder()` or a `Set`/`Map` of literals inside a loop, built from nothing the loop changes |
+| `trivial-test` | warn | A test that asserts but calls nothing imported, defined outside it or handed to it: `expect(typeof parse).toBe('function')` |
+| `repeated-literal` | warn | A string of eight or more characters written five or more times in a file's functions; paths, keys, types, `case` labels and `typeof` checks aside |
+| `in-narrowing` | warn | `'p' in x` in an `if` or `?:` test, where `x` is typed as a union of this repository's types |
 | `patch-pileup` | warn | A source file that keeps being patched (five fixes, reverts or workarounds in the last 200 commits; seven commits, half of them patches; or four commits on the branch) and carries the marks: a function of cognitive complexity 15 or more, or two findings such as `silent-guard`, `swallowed-error`, `compat-shim` or `double-cast` |
 | `complexity-regression` | warn | A function whose cognitive complexity rose by 5 or more, to 10 or more (diff mode) |
 | `deleted-assertion` | warn | A test that lost assertions (diff mode) |
 | `pr-oversized` | warn | A change over 100 source files or 2,500 lines of production code (diff mode) |
+| `surface-growth` | warn | An exported type that gains four or more members, or a file that gains eight or more exports, in one change (diff mode) |
 | `suppression-added` | warn | A `zeroslop-ignore` directive the change adds (diff mode) |
 | `parse-error` | error | A file or workspace manifest the parser rejects; it cannot be turned off |
 | `invalid-suppression` | error | A `zeroslop-ignore` with an unknown rule or no reason |

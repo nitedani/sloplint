@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
-const SWALLOW: &str = "export function load(read: () => string) {\n  try {\n    return read()\n  } catch {\n    return ''\n  }\n}\n";
+const SWALLOW: &str = "export function load(read: () => string) {\n  try {\n    return read()\n  } catch {\n    return null\n  }\n}\n";
 const CLEAN: &str = "export function add(a: number, b: number) {\n  return a + b\n}\n";
 
 fn write(root: &Path, rel: &str, text: &str) {
@@ -295,6 +295,46 @@ fn moving_and_renaming_slop_adds_nothing() {
     let (status, report) = json(dir, &["--diff", "main..feature"]);
     assert_eq!(status, 0, "{report}");
     assert_eq!(report["inherited"], 1);
+}
+
+#[test]
+fn surface_growth_weighs_what_one_change_adds_to_existing_api() {
+    let exports = |names: &[&str]| names.iter().map(|n| format!("export const {n} = '{n}'\n")).collect::<String>();
+    let options = |members: &[&str]| {
+        format!("export interface Options {{\n{}}}\n", members.iter().map(|m| format!("  {m}: string\n")).collect::<String>())
+    };
+    let td = repo(&[("package.json", APP), ("src/index.ts", &format!("{}{}", options(&["url"]), exports(&["a"])))]);
+    let dir = td.path();
+    let surface = |dir: &Path| {
+        let report = json(dir, &["--diff", "main"]).1;
+        let messages = report["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == "surface-growth");
+        messages.map(|f| f["message"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+
+    write(
+        dir,
+        "src/index.ts",
+        &format!("{}{}", options(&["url", "method", "headers", "body"]), exports(&["a", "b", "c", "d", "e", "f", "g", "h"])),
+    );
+    write(dir, "src/fresh.ts", &exports(&["i", "j", "k", "l", "m", "n", "o", "p", "q"]));
+    assert_eq!(surface(dir), Vec::<String>::new(), "three new members, seven new exports and a new file are not growth");
+
+    write(
+        dir,
+        "src/index.ts",
+        &format!(
+            "{}{}",
+            options(&["url", "method", "headers", "body", "retries"]),
+            exports(&["a", "b", "c", "d", "e", "f", "g", "h", "i"])
+        ),
+    );
+    assert_eq!(
+        surface(dir),
+        [
+            "this file gains 8 exports in this change: b, c, d, e, f, g, h, i",
+            "`Options` gains 4 members in this change: method, headers, body, retries",
+        ]
+    );
 }
 
 const APP: &str = "{ \"name\": \"app\", \"private\": true, \"main\": \"src/index.ts\" }\n";

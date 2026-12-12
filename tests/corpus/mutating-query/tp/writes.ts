@@ -27,6 +27,7 @@ export class Cart {
 export function hasRows(rows: string[]) {
 // ^ mutating-query
   rows.sort()
+  // ^ param-mutation
   return rows.length > 0
 }
 

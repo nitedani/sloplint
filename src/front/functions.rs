@@ -304,7 +304,7 @@ fn binding(cx: &Cx, node: NodeId) -> Option<SymbolId> {
 }
 
 /// Symbols the file exports, with the names they go by outside.
-fn exported_symbols(cx: &Cx) -> BTreeMap<SymbolId, Vec<String>> {
+pub fn exported_symbols(cx: &Cx) -> BTreeMap<SymbolId, Vec<String>> {
     let mut out: BTreeMap<SymbolId, Vec<String>> = BTreeMap::new();
     let mut add = |symbol: Option<SymbolId>, name: &str| {
         if let Some(symbol) = symbol {
@@ -531,15 +531,17 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
     };
     let mut out = Vec::new();
     for node in cx.nodes() {
+        let mut members = Vec::new();
         let (id, kind, implements, extends, private_members) = match node.kind() {
             AstKind::TSInterfaceDeclaration(d) => {
                 let extends = d.extends.iter().filter_map(|h| type_name_ref(cx, bindings, &h.type_name)).collect();
-                let members = d.body.body.iter().filter_map(|signature| match signature {
+                let signatures = d.body.body.iter().filter_map(|signature| match signature {
                     TSSignature::TSPropertySignature(p) => Some((local::key_name(&p.key)?, None, p.span)),
                     TSSignature::TSMethodSignature(m) => Some((local::key_name(&m.key)?, None, m.span)),
                     _ => None,
                 });
-                (&d.id, TypeKind::Interface, Vec::new(), extends, private_members(cx, members))
+                members = d.body.body.iter().filter_map(signature_name).map(String::from).collect();
+                (&d.id, TypeKind::Interface, Vec::new(), extends, private_members(cx, signatures))
             }
             AstKind::Class(c) => {
                 let Some(id) = &c.id else { continue };
@@ -564,7 +566,12 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
                 let private = private_members(cx, members.chain(parameters));
                 (id, TypeKind::Class { is_abstract: c.r#abstract }, implements, extends, private)
             }
-            AstKind::TSTypeAliasDeclaration(d) => (&d.id, TypeKind::Alias, Vec::new(), Vec::new(), Vec::new()),
+            AstKind::TSTypeAliasDeclaration(d) => {
+                if let TSType::TSTypeLiteral(literal) = &d.type_annotation {
+                    members = literal.members.iter().filter_map(signature_name).map(String::from).collect();
+                }
+                (&d.id, TypeKind::Alias, Vec::new(), Vec::new(), Vec::new())
+            }
             _ => continue,
         };
         let span = node.kind().span();
@@ -576,10 +583,19 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
             exported_as: id.symbol_id.get().and_then(|s| exported.get(&s)).cloned().unwrap_or_default(),
             implements,
             extends,
+            members,
             private_members,
         });
     }
     out
+}
+
+fn signature_name<'a>(signature: &TSSignature<'a>) -> Option<&'a str> {
+    match signature {
+        TSSignature::TSPropertySignature(p) => local::key_name(&p.key),
+        TSSignature::TSMethodSignature(m) => local::key_name(&m.key),
+        _ => None,
+    }
 }
 
 /// Names that start with `_` by a platform's or a tool's convention, not to mark them internal.

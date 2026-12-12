@@ -1,6 +1,6 @@
 // Runs of statements of one shape are tables: one element per run, and a body made of the
 // same few statements over and over is not three copies of itself.
-export function sellerFields(fields: Set<string>) {
+export function addSellerFields(fields: Set<string>) {
   fields.add('city')
   fields.add('county')
   fields.add('createdAt')
@@ -11,7 +11,7 @@ export function sellerFields(fields: Set<string>) {
   return fields.size
 }
 
-export function buyerFields(fields: Set<string>) {
+export function addBuyerFields(fields: Set<string>) {
   fields.add('city')
   fields.add('county')
   fields.add('createdAt')
@@ -21,7 +21,7 @@ export function buyerFields(fields: Set<string>) {
   return fields.size > 0
 }
 
-export function adminFields(fields: Set<string>) {
+export function addAdminFields(fields: Set<string>) {
   fields.add('city')
   fields.add('county')
   fields.add('createdAt')
@@ -33,7 +33,7 @@ export function adminFields(fields: Set<string>) {
   return [...fields]
 }
 
-export function routes(paths: string[], counts: Map<string, number>) {
+export function registerRoutes(paths: string[], counts: Map<string, number>) {
   paths.push('/a')
   counts.set('/a', 0)
   paths.push('/b')

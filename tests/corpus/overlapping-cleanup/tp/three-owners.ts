@@ -4,5 +4,6 @@ export function open(value: object, closeHandlers: Array<() => void>, signal: Ab
   const close = () => {}
   gcRegistry.register(value, close)
   closeHandlers.push(close)
+  // ^ param-mutation
   signal.addEventListener('abort', close)
 }

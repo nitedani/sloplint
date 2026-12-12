@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest'
 import assert from 'node:assert'
 test('compares', () => {
+// ^ trivial-test
   const value = [1, 2].length
   expect(value).toBe(value)
   // ^ tautological-assertion

@@ -11,5 +11,6 @@ export function read(load: () => string) {
     // ^ alibi-comment
     console.error(error)
     return ''
+    // ^ empty-string-sentinel
   }
 }

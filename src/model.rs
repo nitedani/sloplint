@@ -384,6 +384,8 @@ pub struct TypeDecl {
     pub exported_as: Vec<String>,
     pub implements: Vec<TypeRef>,
     pub extends: Vec<TypeRef>,
+    /// The names of an interface's or an object type alias's members.
+    pub members: Vec<String>,
     /// Members other modules should not read: `private`, `protected`, or named with a leading `_`.
     pub private_members: Vec<Member>,
 }
