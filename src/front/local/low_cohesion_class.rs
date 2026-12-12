@@ -1,5 +1,5 @@
 use super::Cx;
-use crate::finding::Finding;
+use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
 
@@ -19,10 +19,22 @@ pub static RULE: Rule = Rule {
 };
 use super::key_name;
 use oxc_ast::ast::{ClassElement, Expression, MethodDefinitionKind};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MIN_METHODS: usize = 4;
 const MIN_FIELDS: usize = 2;
+/// The second largest group must hold this many methods or lines: a smaller one is a cell, not a responsibility.
+const SECOND_METHODS: usize = 3;
+const SECOND_LINES: usize = 20;
+
+/// Methods and fields that use each other, and the methods' lines.
+#[derive(Default)]
+struct Group<'a> {
+    lines: usize,
+    methods: Vec<(&'a str, oxc_span::Span)>,
+    fields: Vec<&'a str>,
+}
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
@@ -71,16 +83,35 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 }
             }
         }
-        let groups: BTreeSet<&str> =
-            names.iter().map(|n| root(&parent, n)).filter(|r| fields.iter().any(|f| root(&parent, f) == *r)).collect();
-        if groups.len() >= 2 {
+        // Per group with a field: its lines, methods and fields, the largest first.
+        let mut groups: BTreeMap<&str, Group> = BTreeMap::new();
+        for (method, span) in &methods {
+            let group = groups.entry(root(&parent, method)).or_default();
+            group.lines += cx.text().get(span.start as usize..span.end as usize).map_or(1, |body| body.lines().count());
+            group.methods.push((method, *span));
+        }
+        for field in &fields {
+            if let Some(group) = groups.get_mut(root(&parent, field)) {
+                group.fields.push(field);
+            }
+        }
+        let mut groups: Vec<Group> = groups.into_values().filter(|g| !g.fields.is_empty()).collect();
+        groups.sort_by_key(|g| (Reverse(g.lines), Reverse(g.methods.len()), g.methods[0].1.start));
+        if groups.get(1).is_some_and(|g| g.methods.len() >= SECOND_METHODS || g.lines >= SECOND_LINES) {
             let declared = match cx.parent(node.id()).1 {
                 AstKind::VariableDeclarator(d) => d.id.get_binding_identifier().map(|id| id.name.as_str()),
                 _ => None,
             };
             let name = class.id.as_ref().map(|id| id.name.as_str()).or(declared).unwrap_or("this class");
             let message = format!("`{name}` holds {} groups of methods and fields that never use each other", groups.len());
-            out.push(cx.finding(&RULE, node.id(), message));
+            let mut finding = cx.finding(&RULE, node.id(), message);
+            for Group { lines, methods, fields } in &groups {
+                let names = |names: &mut dyn Iterator<Item = &str>| names.map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+                let (count, listed) = (methods.len(), names(&mut methods.iter().map(|(n, _)| *n)));
+                let note = format!("{count} method(s), {lines} line(s): {listed}; field(s) {}", names(&mut fields.iter().copied()));
+                finding.witness.push(Witness { path: cx.path().clone(), span: cx.span(methods[0].1.start, methods[0].1.end), note });
+            }
+            out.push(finding);
         }
     }
 }
