@@ -66,9 +66,10 @@ jobs:
           done
           (cd release && sha256sum * > SHA256SUMS)
       - run: node scripts/prepare-npm.mjs --binaries binaries --out npm-dist
+      # Publishes the 5 platform binary packages; `release-npm.yml` (@brillout/release-me) publishes `zeroslop` itself.
       # The first release needs an NPM_TOKEN secret: npm trusts a publisher only for a package that exists.
       # Once each package trusts this workflow, delete the secret and releases publish through OIDC.
-      - name: Publish to npm
+      - name: Publish platform packages to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -78,9 +79,15 @@ jobs:
           for package in npm-dist/zeroslop-*/; do
             npm publish "$package" --provenance --access public
           done
-          npm publish npm-dist/zeroslop --provenance --access public
-      - name: GitHub release
+      # `release-github.yml` (@brillout/release-me) manages the GitHub Release body from CHANGELOG.md.
+      # Upload the binary archives to it if it already exists, otherwise create it first.
+      - name: Upload release binaries
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --generate-notes
+          fi
