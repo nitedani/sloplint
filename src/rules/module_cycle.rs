@@ -173,7 +173,7 @@ mod tests {
     use crate::finding::Span;
 
     fn graph(adjacency: &[&[FileId]]) -> Vec<Vec<Edge>> {
-        let edge = |to| Edge { to, span: Span::default(), reexport: false };
+        let edge = |to| Edge { to, import: 0, span: Span::default(), reexport: false };
         adjacency.iter().map(|targets| targets.iter().map(|t| edge(*t)).collect()).collect()
     }
 

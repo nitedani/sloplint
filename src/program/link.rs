@@ -226,7 +226,7 @@ impl<'p> Linker<'p> {
                     ImportKind::Dynamic | ImportKind::Mock => false,
                 };
             if runtime {
-                edges.push(Edge { to, span: import.span, reexport: import.kind == ImportKind::ReExport });
+                edges.push(Edge { to, import: index, span: import.span, reexport: import.kind == ImportKind::ReExport });
             }
         }
         edges.sort_by_key(|e| (e.to, e.span));

@@ -1248,6 +1248,9 @@ pub struct Referrer {
 #[derive(Clone, Debug)]
 pub struct Edge {
     pub to: FileId,
+    /// The import it comes from, by index into the importer's `imports`.
+    #[allow(dead_code, reason = "the import-graph stream reads it")]
+    pub import: usize,
     pub span: Span,
     /// Through `export … from`.
     pub reexport: bool,
@@ -1388,14 +1391,30 @@ impl Program {
         &self.files[self.calls.functions[id].0].path
     }
 
+    /// The ids of the file's functions, in the order of its `functions`.
+    pub fn functions_of(&self, file: FileId) -> std::ops::Range<FunctionId> {
+        let functions = &self.calls.functions;
+        functions.partition_point(|(f, _)| *f < file)..functions.partition_point(|(f, _)| *f <= file)
+    }
+
+    /// The ids of the file's top-level declarations, in the order of its `decls`.
+    pub fn decls_of(&self, file: FileId) -> std::ops::Range<DeclId> {
+        let decls = &self.symbols.decls;
+        decls.partition_point(|(f, _)| *f < file)..decls.partition_point(|(f, _)| *f <= file)
+    }
+
+    pub fn decl(&self, id: DeclId) -> &TopDecl {
+        let (file, index) = self.symbols.decls[id];
+        &self.files[file].decls[index]
+    }
+
     /// The innermost function of `path` around `span`.
     #[allow(dead_code, reason = "no rule reads it yet")]
     pub fn function_at(&self, path: &RepoPath, span: Span) -> Option<FunctionId> {
         let file = self.file(path)?;
-        let first = self.calls.functions.partition_point(|(f, _)| *f < file);
-        let functions = &self.files[file].functions;
+        let ids = self.functions_of(file);
         // Functions are in source order, so the last one around `span` is the innermost.
-        functions.iter().rposition(|f| f.span.contains(span)).map(|index| first + index)
+        self.files[file].functions.iter().rposition(|f| f.span.contains(span)).map(|index| ids.start + index)
     }
 
     /// Each source and Markdown file's `slopzero-ignore` directives.
