@@ -219,6 +219,33 @@ fn a_module_whose_mutable_bindings_grew_is_reported_and_constants_do_not_count()
     assert_eq!(self::found(dir, "state-accretion", &[]), Vec::<serde_json::Value>::new());
 }
 
+/// `Canvas` with a `useState` cell per name in `cells`.
+fn canvas(cells: &[&str]) -> String {
+    let state: String = cells.iter().map(|c| format!("  const [{c}, set_{c}] = useState(0)\n")).collect();
+    let shown: Vec<String> = cells.iter().map(|c| format!("{{{c}}}")).collect();
+    format!("import {{ useState }} from 'react'\n\nexport function Canvas() {{\n{state}  return <div>{}</div>\n}}\n", shown.join(""))
+}
+
+#[test]
+fn a_component_whose_state_cells_grew_commit_after_commit_is_reported() {
+    let td = history();
+    let dir = td.path();
+    let steps: [(&[&str], &str); 4] = [
+        (&["width", "height", "scale"], "Draw the canvas"),
+        (&["width", "height", "scale", "draft", "stroke"], "Draw strokes"),
+        (&["width", "height", "scale", "draft", "stroke", "zoom"], "Zoom"),
+        (&["width", "height", "scale", "draft", "stroke", "zoom", "selection"], "Select"),
+    ];
+    for (cells, message) in steps {
+        write(dir, "src/Canvas.tsx", &canvas(cells));
+        commit(dir, message);
+    }
+    let found = found(dir, "state-accretion", &[]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["message"], "the component `Canvas` grew its state in 3 commits, by 4 state cells, and now holds 7");
+    assert_eq!(notes(&found[0])[2], format!("{} +draft +stroke", sha(dir, "HEAD~2")));
+}
+
 /// `total` with a branch per name in `names`, inside a loop.
 fn totals(names: &[&str]) -> String {
     let branches: String = names.iter().map(|n| format!("    if (item.kind === '{n}') {{\n      sum += item.size\n    }}\n")).collect();
