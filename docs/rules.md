@@ -154,8 +154,8 @@ What comments and Markdown files say. slopzero reads every `.md` file except cha
 |---|---|---|---|---|
 | `ai-artifact-leak` | P1 | local | integrity | `oaicite`, `:contentReference[`, `turn0search3`, `grok_card` or `utm_source=chatgpt.com` in a source file or a Markdown file: a marker an AI chat assistant left in pasted text |
 | `broken-markdown-table` | P2 | local | correctness | A Markdown table row with more or fewer cells than its header, or a `\|` inside a code span that splits a cell |
-| `ai-markdown-slop` | P4 | local | comments | Bullets led by emoji, three `- **Lead-in.** text` bullets in a row, a headline heading (`The Hidden …`, `The … Trap`), two or more em-dashes in a file's prose or one in a heading |
-| `ai-prose-comment` | P4 | local | comments | A comment or Markdown line with `delve`, `leverage`, `robust`, `seamless`, `it's worth noting`, `in today's`, `furthermore` and the like, or `it's not X, it's Y`; `ensure` and `Note that` in comments only |
+| `ai-markdown-slop` | P4 | local | comments | Structural generated-Markdown patterns: emoji-led bullet lists, three `- **Lead-in.** text` bullets in a row (skipping backticked API/CLI reference lists), high-density em-dash overuse (four or more with dense prose or two in one sentence), repetitive identical sentence/bullet openings, or hollow recap sections |
+| `ai-prose-comment` | P4 | local | comments | Generated-sounding comments or Markdown prose: structural contrast rhetoric (`it's not just X, it's Y`), unmistakable AI filler idioms (`it is worth noting`, `tapestry of`, `delve into`), or a cluster of two or more buzzwords (`robust`, `seamless`, `leverage`, `comprehensive`, etc.) in the same comment or paragraph; skips commented-out code |
 
 ## Semantic rules
 
