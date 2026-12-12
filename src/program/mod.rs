@@ -60,6 +60,11 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
     let calls = calls::graph(&files, &linker);
     let implementers = linker.implementers();
     let clones = clones::classes(&files, &calls.functions);
+    let receiver_types = files
+        .iter()
+        .enumerate()
+        .map(|(file, facts)| facts.member_reads.iter().map(|read| linker.type_decl(file, &read.receiver)).collect())
+        .collect();
     let program = Program {
         workspace,
         files,
@@ -71,6 +76,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
         calls,
         implementers,
         clones,
+        receiver_types,
         snapshot: snapshot.clone(),
     };
     for rule in RULES {

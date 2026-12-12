@@ -8,12 +8,14 @@ use super::fingerprint;
 use super::local::{self, Cx, cognitive_complexity};
 use crate::rules::lexicon;
 use crate::model::{
-    AssertCall, BodyShape, Call, Callee, FileKind, Function, Owner, Param, TypeDecl, TypeKind, TypeRef, TypeShape, Write,
+    AssertCall, BodyShape, Call, Callee, FileKind, Function, Member, MemberRead, Owner, Param, TypeDecl, TypeKind, TypeRef,
+    TypeShape, Write,
 };
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentTarget, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameters,
-    IdentifierReference, ModuleExportName, SimpleAssignmentTarget, Statement, TSTypeName,
+    Argument, AssignmentExpression, AssignmentTarget, BindingPattern, ClassElement, Declaration, ExportDefaultDeclarationKind,
+    Expression, FormalParameters, IdentifierReference, MethodDefinitionKind, ModuleExportName,
+    SimpleAssignmentTarget, Statement, TSAccessibility, TSSignature, TSType, TSTypeAnnotation, TSTypeName,
 };
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -371,7 +373,7 @@ impl Resolve<'_, '_, '_> {
                 Expression::ThisExpression(_) => Callee::This(m.property.name.to_string()),
                 Expression::Identifier(id) => match self.symbol(id).and_then(|s| self.bindings.get(&s)) {
                     Some((import, name)) if name == "*" => Callee::Import { import: *import, name: m.property.name.to_string() },
-                    _ => self.constructed(id).map_or(Callee::Unknown, |class| Callee::Method { class, name: m.property.name.to_string() }),
+                    _ => self.symbol(id).and_then(|s| constructed(self.cx, self.bindings, s)).map_or(Callee::Unknown, |class| Callee::Method { class, name: m.property.name.to_string() }),
                 },
                 Expression::NewExpression(new) => match new.callee.get_inner_expression() {
                     Expression::Identifier(class) => Callee::Method { class: self.type_ref(class), name: m.property.name.to_string() },
@@ -380,17 +382,6 @@ impl Resolve<'_, '_, '_> {
                 _ => Callee::Unknown,
             },
             _ => Callee::Unknown,
-        }
-    }
-
-    /// The class a `const` was constructed from: `Page` for `const page = new Page(…)`.
-    fn constructed(&self, id: &IdentifierReference) -> Option<TypeRef> {
-        let declaration = self.cx.semantic.scoping().symbol_declaration(self.symbol(id)?);
-        let AstKind::VariableDeclarator(d) = self.cx.semantic.nodes().kind(declaration) else { return None };
-        let Expression::NewExpression(new) = d.init.as_ref()?.get_inner_expression() else { return None };
-        match new.callee.get_inner_expression() {
-            Expression::Identifier(class) => Some(self.type_ref(class)),
-            _ => None,
         }
     }
 
@@ -522,18 +513,6 @@ fn symbol(cx: &Cx, id: &IdentifierReference) -> Option<SymbolId> {
 
 pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
     let exported = exported_symbols(cx);
-    let reference = |name: &TSTypeName| -> Option<TypeRef> {
-        match name {
-            TSTypeName::IdentifierReference(id) => Some(type_ref(cx, bindings, id)),
-            TSTypeName::QualifiedName(q) => {
-                let TSTypeName::IdentifierReference(ns) = &q.left else { return None };
-                let namespace = symbol(cx, ns).and_then(|s| bindings.get(&s)).filter(|(_, n)| n == "*");
-                let import = namespace.map(|(i, _)| (*i, q.right.name.to_string()));
-                Some(TypeRef { name: q.right.name.to_string(), import })
-            }
-            TSTypeName::ThisExpression(_) => None,
-        }
-    };
     let expression_reference = |e: &Expression| -> Option<TypeRef> {
         match e.get_inner_expression() {
             Expression::Identifier(id) => Some(type_ref(cx, bindings, id)),
@@ -542,18 +521,40 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
     };
     let mut out = Vec::new();
     for node in cx.nodes() {
-        let (id, kind, implements, extends) = match node.kind() {
+        let (id, kind, implements, extends, private_members) = match node.kind() {
             AstKind::TSInterfaceDeclaration(d) => {
-                let extends = d.extends.iter().filter_map(|h| reference(&h.type_name)).collect();
-                (&d.id, TypeKind::Interface, Vec::new(), extends)
+                let extends = d.extends.iter().filter_map(|h| type_name_ref(cx, bindings, &h.type_name)).collect();
+                let members = d.body.body.iter().filter_map(|signature| match signature {
+                    TSSignature::TSPropertySignature(p) => Some((local::key_name(&p.key)?, None, p.span)),
+                    TSSignature::TSMethodSignature(m) => Some((local::key_name(&m.key)?, None, m.span)),
+                    _ => None,
+                });
+                (&d.id, TypeKind::Interface, Vec::new(), extends, private_members(cx, members))
             }
             AstKind::Class(c) => {
                 let Some(id) = &c.id else { continue };
-                let implements = c.implements.iter().filter_map(|i| reference(&i.expression)).collect();
+                let implements = c.implements.iter().filter_map(|i| type_name_ref(cx, bindings, &i.expression)).collect();
                 let extends = c.heritage.as_ref().and_then(|h| expression_reference(&h.expression)).into_iter().collect();
-                (id, TypeKind::Class { is_abstract: c.r#abstract }, implements, extends)
+                let parameters = c.body.body.iter().filter_map(|element| match element {
+                    ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor => Some(&m.value.params.items),
+                    _ => None,
+                });
+                let parameters = parameters.flatten().filter_map(|p| match &p.pattern {
+                    BindingPattern::BindingIdentifier(id) if p.accessibility.is_some() => Some((id.name.as_str(), p.accessibility, p.span)),
+                    _ => None,
+                });
+                let members = c.body.body.iter().filter_map(|element| match element {
+                    ClassElement::MethodDefinition(m) if m.kind != MethodDefinitionKind::Constructor => {
+                        Some((local::key_name(&m.key)?, m.accessibility, m.span))
+                    }
+                    ClassElement::PropertyDefinition(p) => Some((local::key_name(&p.key)?, p.accessibility, p.span)),
+                    ClassElement::AccessorProperty(p) => Some((local::key_name(&p.key)?, p.accessibility, p.span)),
+                    _ => None,
+                });
+                let private = private_members(cx, members.chain(parameters));
+                (id, TypeKind::Class { is_abstract: c.r#abstract }, implements, extends, private)
             }
-            AstKind::TSTypeAliasDeclaration(d) => (&d.id, TypeKind::Alias, Vec::new(), Vec::new()),
+            AstKind::TSTypeAliasDeclaration(d) => (&d.id, TypeKind::Alias, Vec::new(), Vec::new(), Vec::new()),
             _ => continue,
         };
         let span = node.kind().span();
@@ -565,7 +566,89 @@ pub fn types(cx: &Cx, bindings: &ImportBindings) -> Vec<TypeDecl> {
             exported_as: id.symbol_id.get().and_then(|s| exported.get(&s)).cloned().unwrap_or_default(),
             implements,
             extends,
+            private_members,
         });
     }
     out
+}
+
+/// Names that start with `_` by a platform's or a tool's convention, not to mark them internal.
+const PUBLIC_UNDERSCORE_NAMES: &[&str] = &["_", "__proto__", "__typename", "__esModule", "__dirname", "__filename"];
+
+fn private_members<'n>(cx: &Cx, members: impl Iterator<Item = (&'n str, Option<TSAccessibility>, Span)>) -> Vec<Member> {
+    members
+        .filter(|(name, accessibility, _)| {
+            matches!(accessibility, Some(TSAccessibility::Private | TSAccessibility::Protected))
+                || name.starts_with('_') && !PUBLIC_UNDERSCORE_NAMES.contains(name)
+        })
+        .map(|(name, _, span)| Member { name: name.to_string(), span: cx.span(span.start, span.end) })
+        .collect()
+}
+
+/// `x.name` outside `this` and `super`, where `x` is annotated with a type name, a `const` built
+/// with `new`, or an imported class itself.
+pub fn member_reads(cx: &Cx, bindings: &ImportBindings) -> Vec<MemberRead> {
+    let mut out = Vec::new();
+    for node in cx.nodes() {
+        let AstKind::StaticMemberExpression(m) = node.kind() else { continue };
+        let Expression::Identifier(object) = m.object.get_inner_expression() else { continue };
+        let Some(receiver) = receiver_type(cx, bindings, object) else { continue };
+        let class = cx.ancestors(node.id()).find_map(|(_, kind)| match kind {
+            AstKind::Class(c) => Some(c.id.as_ref().map(|id| id.name.to_string())),
+            _ => None,
+        });
+        out.push(MemberRead {
+            receiver,
+            name: m.property.name.to_string(),
+            class: class.flatten(),
+            span: cx.span(m.span.start, m.span.end),
+            anchor: fingerprint::anchor(cx.semantic, node.id()),
+        });
+    }
+    out
+}
+
+/// The type an identifier's declaration names, or the imported class it is.
+fn receiver_type(cx: &Cx, bindings: &ImportBindings, id: &IdentifierReference) -> Option<TypeRef> {
+    let symbol = symbol(cx, id)?;
+    if bindings.get(&symbol).is_some_and(|(_, name)| name != "*") {
+        return Some(type_ref(cx, bindings, id));
+    }
+    let annotated = |annotation: Option<&TSTypeAnnotation>| match &annotation?.type_annotation {
+        TSType::TSTypeReference(r) => type_name_ref(cx, bindings, &r.type_name),
+        _ => None,
+    };
+    let declaration = cx.semantic.scoping().symbol_declaration(symbol);
+    match cx.semantic.nodes().kind(declaration) {
+        AstKind::FormalParameter(p) => annotated(p.type_annotation.as_deref()),
+        AstKind::VariableDeclarator(d) if matches!(d.id, BindingPattern::BindingIdentifier(_)) => {
+            annotated(d.type_annotation.as_deref()).or_else(|| constructed(cx, bindings, symbol))
+        }
+        _ => None,
+    }
+}
+
+/// The class a variable was constructed from: `Page` for `const page = new Page(…)`.
+fn constructed(cx: &Cx, bindings: &ImportBindings, symbol: SymbolId) -> Option<TypeRef> {
+    let declaration = cx.semantic.scoping().symbol_declaration(symbol);
+    let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(declaration) else { return None };
+    let Expression::NewExpression(new) = d.init.as_ref()?.get_inner_expression() else { return None };
+    match new.callee.get_inner_expression() {
+        Expression::Identifier(class) => Some(type_ref(cx, bindings, class)),
+        _ => None,
+    }
+}
+
+/// A type name as a reference: `Page`, or `ns.Page` through a namespace import.
+fn type_name_ref(cx: &Cx, bindings: &ImportBindings, name: &TSTypeName) -> Option<TypeRef> {
+    match name {
+        TSTypeName::IdentifierReference(id) => Some(type_ref(cx, bindings, id)),
+        TSTypeName::QualifiedName(q) => {
+            let TSTypeName::IdentifierReference(ns) = &q.left else { return None };
+            let namespace = symbol(cx, ns).and_then(|s| bindings.get(&s)).filter(|(_, n)| n == "*");
+            let import = namespace.map(|(i, _)| (*i, q.right.name.to_string()));
+            Some(TypeRef { name: q.right.name.to_string(), import })
+        }
+        TSTypeName::ThisExpression(_) => None,
+    }
 }

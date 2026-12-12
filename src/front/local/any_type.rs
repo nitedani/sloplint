@@ -18,6 +18,9 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     let overloaded = cx.overloaded_names();
     for node in cx.nodes() {
         if let AstKind::TSAnyKeyword(_) = node.kind()

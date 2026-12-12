@@ -28,6 +28,9 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     for node in cx.nodes() {
         let message = match node.kind() {
             AstKind::CatchClause(clause) => catch_message(cx, clause),

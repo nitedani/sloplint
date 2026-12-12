@@ -16,6 +16,9 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     for node in cx.nodes() {
         let Some((expression, ty)) = cast(&node.kind()) else { continue };
         let message = if matches!(ty, TSType::TSAnyKeyword(_)) {

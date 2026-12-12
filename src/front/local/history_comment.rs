@@ -50,21 +50,22 @@ fn used_to(lower: &str) -> Option<&'static str> {
     .then_some("used to")
 }
 
-/// A version number such as `0.3.1` or `v2.0.0`.
+/// A version number such as `0.3.1` or `v2.0.0`; not an IPv4 address or a section of a
+/// specification (`RFC 9110 §15.5.1`, `section 4.2.1`).
 fn version(lower: &str) -> Option<&'static str> {
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let starts = bytes[i].is_ascii_digit() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'v') && bytes[i - 1] != b'.');
         if starts {
-            let mut parts = 0;
+            let mut parts = Vec::new();
             let mut j = i;
             loop {
                 let digits = bytes[j..].iter().take_while(|b| b.is_ascii_digit()).count();
                 if digits == 0 {
                     break;
                 }
-                parts += 1;
+                parts.push(&lower[j..j + digits]);
                 j += digits;
                 if bytes.get(j) == Some(&b'.') && bytes.get(j + 1).is_some_and(|b| b.is_ascii_digit()) {
                     j += 1;
@@ -72,7 +73,8 @@ fn version(lower: &str) -> Option<&'static str> {
                     break;
                 }
             }
-            if parts >= 3 {
+            let ipv4 = parts.len() == 4 && parts.iter().all(|p| p.parse::<u16>().is_ok_and(|n| n <= 255));
+            if parts.len() >= 3 && !ipv4 && !cites_a_standard(&lower[..i]) {
                 return Some("a version number");
             }
             i = j.max(i + 1);
@@ -81,4 +83,15 @@ fn version(lower: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Whether the text before a number makes it a section number: `§`, `rfc 9110 `, `section `, `sec. `.
+fn cites_a_standard(before: &str) -> bool {
+    if before.trim_end().ends_with('§') {
+        return true;
+    }
+    let mut words = before.split_whitespace().rev().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()));
+    let last = words.next().unwrap_or("");
+    let rfc = words.next() == Some("rfc") && last.bytes().all(|b| b.is_ascii_digit());
+    rfc || matches!(last, "rfc" | "section" | "sections" | "sec")
 }

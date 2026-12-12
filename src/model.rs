@@ -195,6 +195,8 @@ pub struct FileFacts {
     /// Interfaces, classes and type aliases, in source order.
     pub types: Vec<TypeDecl>,
     pub shapes: Vec<TypeShape>,
+    /// Reads of a member on a receiver whose type the file names.
+    pub member_reads: Vec<MemberRead>,
 }
 
 /// A function declaration, arrow, method, accessor, constructor or callback.
@@ -373,6 +375,25 @@ pub struct TypeDecl {
     pub exported_as: Vec<String>,
     pub implements: Vec<TypeRef>,
     pub extends: Vec<TypeRef>,
+    /// Members other modules should not read: `private`, `protected`, or named with a leading `_`.
+    pub private_members: Vec<Member>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub name: String,
+    pub span: Span,
+}
+
+/// `x.name` where the file says what `x` is: `x: Class`, `const x = new Class()`, or the class itself.
+#[derive(Clone, Debug)]
+pub struct MemberRead {
+    pub receiver: TypeRef,
+    pub name: String,
+    /// The class the read is written in.
+    pub class: Option<String>,
+    pub span: Span,
+    pub anchor: String,
 }
 
 /// An index into `CallGraph::functions`.
@@ -486,6 +507,9 @@ pub struct Program {
     pub implementers: BTreeMap<(FileId, usize), Vec<(FileId, usize)>>,
     /// Code that appears in several places in the same shape.
     pub clones: Vec<CloneClass>,
+    /// Per file, per member read, the class or interface its receiver names, by file and index
+    /// into its `types`.
+    pub receiver_types: Vec<Vec<Option<(FileId, usize)>>>,
     /// The texts the program was built from.
     pub snapshot: Snapshot,
 }

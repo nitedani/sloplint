@@ -4,6 +4,7 @@ mod complexity_regression;
 mod deleted_assertion;
 mod duplicate_code;
 mod duplicate_type_shape;
+mod field_leak;
 mod forwarding_chain;
 mod generated_marker_added;
 mod internal_mock;
@@ -73,6 +74,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::duplicate_store_factory::RULE,
     &duplicate_type_shape::RULE,
     &front::local::effect_fetch_setstate::RULE,
+    &field_leak::RULE,
     &front::local::flatmap_filter::RULE,
     &front::local::focused_test::RULE,
     &forwarding_chain::RULE,
