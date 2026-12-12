@@ -105,6 +105,7 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
         library: Default::default(),
         flow: Default::default(),
     };
+    program.library = externals::load(&program, policy);
     program.summaries = summaries::compute(&program);
     for (file, types) in front::oracle::types(&program, &crate::flow::report::oracle_queries(&program))? {
         program.files[file].oracle_types = types;

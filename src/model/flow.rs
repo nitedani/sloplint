@@ -2,8 +2,9 @@
 //! summaries, library summaries and flow findings. Names no parser type.
 #![allow(dead_code, reason = "the Wave-5 streams read what the core interpreter does not")]
 
-use super::{Effects, FileFacts, FileId, FunctionId};
+use super::{Callee, Effects, FileFacts, FileId, FunctionId};
 use crate::finding::{Finding, Span, TraceStep};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// A value inside one function: parameters first, then `this`, then variables and temporaries.
@@ -764,9 +765,27 @@ pub struct LibrarySummaries {
     pub functions: Vec<(usize, usize)>,
     /// Per entry of `functions`.
     pub summaries: Vec<Summary>,
+    /// Per importing file and import, per name it calls: the library function, by index into `functions`.
+    pub entries: BTreeMap<(FileId, usize), BTreeMap<String, usize>>,
     /// Exports the program calls into `node_modules`, and how many of them got a summary.
     pub demanded: u32,
     pub summarized: u32,
+    /// Packages the program calls into, and how many of them got a summary for some export.
+    pub packages_demanded: u32,
+    pub packages_summarized: u32,
+    /// Files read from `node_modules`.
+    pub files_loaded: u32,
+    /// A count bound stopped the reading: what lies past it is unknown.
+    pub truncated: bool,
+}
+
+impl LibrarySummaries {
+    /// The library function a call of the program reaches, by index into `functions`, and its summary.
+    pub fn callee(&self, file: FileId, callee: &Callee) -> Option<(usize, &Summary)> {
+        let Callee::Import { import, name } = callee else { return None };
+        let index = *self.entries.get(&(file, *import))?.get(name)?;
+        Some((index, &self.summaries[index]))
+    }
 }
 
 /// What the flow engines found, and how much of the program they could read.

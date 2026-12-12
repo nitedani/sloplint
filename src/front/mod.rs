@@ -11,7 +11,7 @@ mod fingerprint;
 mod flow;
 mod functions;
 mod index;
-mod library;
+pub mod library;
 pub mod local;
 mod machines;
 mod names;

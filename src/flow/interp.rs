@@ -85,8 +85,8 @@ pub enum Target<'p> {
     Unknown,
 }
 
-/// Resolves the call at `ops[at]`: through the call graph, a closure created in the same body, or the
-/// platform table by the receiver's tag or the global it names.
+/// Resolves the call at `ops[at]`: through the call graph, a closure created in the same body, the
+/// platform table by the receiver's tag, the global or the import it names, or a library's summary.
 pub fn resolve<'p>(cx: &Cx<'p>, at: u32) -> Target<'p> {
     let Op::Call { callee, this, new, .. } = &cx.body.ops[at as usize] else { return Target::Unknown };
     let function = |id: FunctionId| match cx.summaries.get(id) {
@@ -97,8 +97,18 @@ pub fn resolve<'p>(cx: &Cx<'p>, at: u32) -> Target<'p> {
         Some(Op::LoadOuter { slot: Slot::Global(name), .. }) => Some(cx.atom(*name)),
         _ => None,
     };
+    let imported =
+        |import: usize, name: &str| platform::import(&cx.program.resolutions[cx.file][import], &cx.facts.imports[import].specifier, name);
+    // `fs.readFileSync()` on `import fs from 'node:fs'` or `import * as fs from 'node:fs'`.
+    let module_of = |local: Local| match cx.defs[local as usize].map(|d| &cx.body.ops[d as usize]) {
+        Some(Op::LoadOuter { slot: Slot::Import { import, name }, .. }) if matches!(cx.atom(*name), "*" | "default") => Some(*import),
+        _ => None,
+    };
     let method = |name: &str| {
         let receiver = (*this)?;
+        if let Some(import) = module_of(receiver) {
+            return imported(import, name);
+        }
         match global_of(receiver) {
             Some(owner) => platform::namespace(owner, name),
             None => platform::method(cx.body.locals[receiver as usize].tag, name),
@@ -110,6 +120,16 @@ pub fn resolve<'p>(cx: &Cx<'p>, at: u32) -> Target<'p> {
                 return function(id);
             }
             let call = &cx.function.calls[*site as usize];
+            if let Callee::Import { import, name } = &call.callee
+                && let Some(row) = imported(*import, name)
+            {
+                return Target::Platform(row);
+            }
+            if let Some((index, summary)) = cx.program.library.callee(cx.file, &call.callee) {
+                // Library functions are numbered after the program's.
+                let id = cx.program.calls.functions.len() + index;
+                return if summary.trust == Trust::Exact { Target::Function { id, summary } } else { Target::Unknown };
+            }
             match this {
                 Some(_) => method(&call.name),
                 None if call.callee == Callee::Unknown => platform::function(&call.name),

@@ -16,6 +16,7 @@ pub fn dump(program: &Program, path: &str) -> String {
         "lowered {} opaque {} ops {ops} locals {locals} blocks {blocks} reachable {reachable}",
         program.flow.lowered, program.flow.opaque
     );
+    library(&mut out, program, path);
     for facts in program.files.iter().filter(|f| !path.is_empty() && f.path.as_str().ends_with(path)) {
         let _ = writeln!(out, "== {}", facts.path);
         for (index, body) in facts.flows.iter().enumerate() {
@@ -25,6 +26,47 @@ pub fn dump(program: &Program, path: &str) -> String {
         }
     }
     out
+}
+
+/// What was read of `node_modules`, then each library file whose path ends with `path` and the summary
+/// of each function of it a demanded export reaches.
+fn library(out: &mut String, program: &Program, path: &str) {
+    let library = &program.library;
+    let _ = writeln!(
+        out,
+        "libraries demanded {} packages {} exports, summarized {} packages {} exports, files {}, truncated {}",
+        library.packages_demanded,
+        library.demanded,
+        library.packages_summarized,
+        library.summarized,
+        library.files_loaded,
+        if library.truncated { "yes" } else { "no" }
+    );
+    for ((file, import), names) in &library.entries {
+        for (name, id) in names {
+            let (lib, index) = library.functions[*id];
+            let specifier = &program.files[*file].imports[*import].specifier;
+            let callee = library.files[lib].functions[index].name.as_deref().unwrap_or("<anonymous>");
+            let _ = writeln!(out, "entry {} {specifier} {name} -> {} {callee}", program.files[*file].path, library.files[lib].path);
+        }
+    }
+    let first = |lib: usize| library.functions.partition_point(|(f, _)| *f < lib);
+    for (lib, facts) in library.files.iter().enumerate().filter(|(_, f)| !path.is_empty() && f.path.as_str().ends_with(path)) {
+        let _ = writeln!(out, "== lib {}", facts.path);
+        for (index, function) in facts.functions.iter().enumerate().filter(|(i, _)| facts.flows[*i].is_some()) {
+            let summary = &library.summaries[first(lib) + index];
+            let params: Vec<String> = summary.params.iter().map(|p| format!("{:?}", p.mutates.kind).to_lowercase()).collect();
+            let _ = writeln!(
+                out,
+                "summary {} #{index} {:?} params [{}] returns {:?} throws {}",
+                function.name.as_deref().unwrap_or("<anonymous>"),
+                summary.trust,
+                params.join(" "),
+                summary.ret.origin,
+                if summary.throws.may() { "may" } else { "never" },
+            );
+        }
+    }
 }
 
 fn function(out: &mut String, facts: &FileFacts, index: usize, body: &FlowBody) {
