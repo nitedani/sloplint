@@ -2,6 +2,7 @@
 //! whether it only forwards, and what a class implements. Calls into other files stay names of
 //! imports here; the program links them.
 
+use super::args;
 use super::elements;
 use super::extract::ImportBindings;
 use super::fingerprint;
@@ -107,7 +108,19 @@ pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
                 let callee = resolve.callee(&call.callee);
                 let args = call.arguments.iter().map(argument_name).collect();
                 let step = is_step(cx, node.id());
-                function.calls.push(Call { callee, name: name.to_string(), root, args, receiver, memo_guarded, step, span });
+                function.calls.push(Call {
+                    callee,
+                    name: name.to_string(),
+                    root,
+                    args,
+                    receiver,
+                    memo_guarded,
+                    step,
+                    span,
+                    shapes: args::shapes(cx, call),
+                    spreads: args::spreads(call),
+                    discarded: args::discarded(cx, node.id()),
+                });
             }
             AstKind::ThrowStatement(_) => function.throws += 1,
             AstKind::ReturnStatement(r) if r.argument.as_ref().is_none_or(is_nothing) => function.empty_returns += 1,
@@ -378,13 +391,16 @@ fn parameters(cx: &Cx, params: &FormalParameters) -> Vec<Param> {
             default: p.initializer.as_ref().filter(|e| e.is_literal()).map(|e| source(cx, e.span()).to_string()),
             rest: false,
             forwarded: None,
+            members: args::members(cx, &p.pattern),
+            open: args::open(&p.pattern),
         })
         .collect();
     if let Some(rest) = &params.rest {
         let name = rest.rest.argument.get_binding_identifier().map(|id| id.name.to_string());
         let annotation = rest.type_annotation.as_ref().map(|t| hash(t.type_annotation.span()));
         let type_text = rest.type_annotation.as_ref().map(|t| squashed(cx, t.type_annotation.span()));
-        out.push(Param { name, annotation, type_text, optional: true, default: None, rest: true, forwarded: None });
+        let members = Vec::new();
+        out.push(Param { name, annotation, type_text, optional: true, default: None, rest: true, forwarded: None, members, open: false });
     }
     out
 }
@@ -701,6 +717,8 @@ fn field(cx: &Cx, signature: &TSSignature) -> Option<Field> {
         name: local::key_name(&p.key)?.to_string(),
         optional: p.optional,
         type_hash: xxhash_rust::xxh3::xxh3_64(type_text.as_bytes()),
+        span: cx.span(p.span.start, p.span.end),
+        type_text,
     })
 }
 

@@ -2,7 +2,9 @@
 
 pub mod calls;
 pub mod clones;
+mod demand;
 mod evolution;
+mod frontier;
 mod geometry;
 mod link;
 mod roots;
@@ -11,7 +13,7 @@ use crate::config::Policy;
 use crate::finding::Finding;
 use crate::front::{self, FileAnalysis, FilePolicy, PARSE_ERROR, Resolver};
 use crate::markdown::{self, Markdown};
-use crate::model::{Doc, Evolution, FileFacts, FileId, Geometry, JsxRuntime, Program, RepoPath, Resolution};
+use crate::model::{Demand, Doc, Evolution, FileFacts, FileId, Frontier, Geometry, JsxRuntime, Program, RepoPath, Resolution};
 use crate::rules::{RULES, Run, suppression};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Workspace};
@@ -82,9 +84,13 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
         docs,
         evolution: Evolution::default(),
         geometry: Geometry::default(),
+        frontier: Frontier::default(),
+        demand: Demand::default(),
     };
     program.evolution = evolution::trace(&program, policy);
     program.geometry = geometry::measure(&program);
+    program.frontier = frontier::find(&program);
+    program.demand = demand::index(&program);
     findings.extend(front::typecheck::check(&program, policy)?);
     for rule in RULES {
         if let Run::Program(run) = rule.run {

@@ -194,6 +194,20 @@ What a component's or custom hook's hook calls, state cells, effects and rendere
 | `state-explosion` | P2 | shape | architecture | A component or custom hook with `max` (9) or more `useState` or `useReducer` cells of its own; tests and stories aside |
 | `uncleaned-resource` | P2 | local | lifecycle | An effect that starts `setInterval`, `subscribe`, `addEventListener`, `new WebSocket`, an observer or a worker that its cleanup does not release; `{ once: true }`, an aborted `signal` and a handle kept in a ref aside |
 
+## Closed-world rules
+
+What the program shows about declarations whose every use slopzero sees: what each call and JSX site passes, which member names the code reads and writes, and where a union is tested. A function, component or type a package exports to the outside world is not closed, so these rules never report a library's public API.
+
+| Rule | Priority | Lane | Category | What it catches |
+|---|---|---|---|---|
+| `duplicate-union` | P3 | shape | duplication | A string-literal union of three or more members declared again with the same members in another file; a re-export and generated files aside |
+| `phantom-option-member` | P3 | shape | contracts | A member of a destructured options parameter, or a `p.m ?? e` read, that no call passes; or an optional member of a type that code reads and nothing sets |
+| `repeated-dispatch` | P3 | shape | architecture | A string-literal union of three or more members that four or more functions in three or more files each test member by member: every new member must be added in each; `max` sets the number of functions |
+| `unpassed-prop` | P3 | shape | contracts | A destructured prop of a component with two or more JSX sites, none spreading props, that no site passes |
+| `write-only-field` | P3 | shape | contracts | A type member that code writes and nothing reads, by name or as a string key; types with an index signature and values passed to `JSON.stringify` or `postMessage` aside |
+| `dead-default` | P4 | local | contracts | A parameter default that never applies: each call passes a literal, an object, or a value that cannot be `undefined` |
+| `unused-result` | P4 | local | contracts | A function returning a value whose three or more calls all throw it away; `void`, `Promise<void>` and `this` returns aside |
+
 ## Boundary rules
 
 How values cross a module's edges: injected dependencies, casts and probes, stripped fields, type escapes and test doubles.

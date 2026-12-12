@@ -9,7 +9,10 @@ mod broken_markdown_table;
 mod call_site_ritual;
 mod cast_and_probe;
 mod complexity_regression;
+#[allow(dead_code, reason = "W11 swaps these in for the local rules")]
+mod constant_parameter;
 mod data_clump;
+mod dead_default;
 mod default_changed;
 mod deleted_assertion;
 mod deleted_invariant;
@@ -19,6 +22,7 @@ mod deps_suppression_density;
 mod dto_strip;
 mod duplicate_code;
 mod duplicate_type_shape;
+mod duplicate_union;
 mod effect_cascade;
 mod field_leak;
 mod forwarding_chain;
@@ -46,9 +50,11 @@ mod optionality_regression;
 mod package_cycle;
 mod patch_pileup;
 mod persisted_rmw_across_await;
+mod phantom_option_member;
 mod pr_oversized;
 mod prop_drilling;
 mod pure_forwarder;
+mod repeated_dispatch;
 mod reset_effect;
 mod scattered_env_read;
 mod shotgun_surgery;
@@ -56,6 +62,8 @@ mod sibling_adapter_clone;
 mod sibling_naming;
 mod single_implementation_interface;
 mod softened_failure;
+#[allow(dead_code, reason = "W11 swaps these in for the local rules")]
+mod speculative_option;
 mod stacked_retry;
 mod stale_comment_reference;
 mod state_accretion;
@@ -78,9 +86,12 @@ mod type_widening_regression;
 mod uncleaned_resource;
 mod unit_mismatch;
 mod unnecessary_export_hop;
+mod unpassed_prop;
 mod unresolved_import;
 mod unused_export;
 mod unused_file;
+mod unused_result;
+mod write_only_field;
 
 use crate::finding::{Finding, Witness};
 use crate::front;
@@ -266,6 +277,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::constant_parameter::RULE,
     &front::local::control_flow_as_table::RULE,
     &data_clump::RULE,
+    &dead_default::RULE,
     &front::local::deep_nesting::RULE,
     &default_changed::RULE,
     &front::local::defensive_fallback_chain::RULE,
@@ -285,6 +297,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::duplicate_store_factory::RULE,
     &front::typecheck::DUPLICATE_TYPE_CONSTITUENT,
     &duplicate_type_shape::RULE,
+    &duplicate_union::RULE,
     &front::local::early_let_mutation::RULE,
     &effect_cascade::RULE,
     &front::local::effect_fetch_setstate::RULE,
@@ -377,6 +390,7 @@ pub static RULES: &[&Rule] = &[
     &front::PARSE_ERROR,
     &patch_pileup::RULE,
     &persisted_rmw_across_await::RULE,
+    &phantom_option_member::RULE,
     &pr_oversized::RULE,
     &front::local::predicate_returns_non_boolean::RULE,
     &front::local::promise_constructor_antipattern::RULE,
@@ -391,6 +405,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::REDUNDANT_TYPE_CONSTITUENT,
     &front::typecheck::REJECT_NON_ERROR,
     &front::local::repeated_condition::RULE,
+    &repeated_dispatch::RULE,
     &front::local::repeated_literal::RULE,
     &reset_effect::RULE,
     &front::local::rethrow_only_catch::RULE,
@@ -469,6 +484,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::UNNECESSARY_TYPE_ARGUMENTS,
     &front::typecheck::UNNECESSARY_TYPE_ASSERTION,
     &front::typecheck::UNNECESSARY_TYPE_CONVERSION,
+    &unpassed_prop::RULE,
     &front::local::unreachable_code::RULE,
     &front::local::unreasoned_disable::RULE,
     &front::local::unreleased_reader::RULE,
@@ -489,6 +505,7 @@ pub static RULES: &[&Rule] = &[
     &unused_export::RULE,
     &unused_file::RULE,
     &front::local::unused_parameter::RULE,
+    &unused_result::RULE,
     &suppression::UNUSED,
     &front::local::unvalidated_parse::RULE,
     &front::typecheck::USELESS_DEFAULT_ASSIGNMENT,
@@ -499,6 +516,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::weak_boundary_type::RULE,
     &front::local::workaround_without_link::RULE,
     &front::local::wrapper_registry::RULE,
+    &write_only_field::RULE,
     &front::local::zombie_branch::RULE,
 ];
 

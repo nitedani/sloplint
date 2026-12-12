@@ -1,6 +1,7 @@
 #![deny(clippy::iter_over_hash_type)]
 
 mod cli;
+mod closure;
 mod config;
 mod diff;
 mod finding;

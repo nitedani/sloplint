@@ -12,7 +12,6 @@ const DEPTH: &str = "200";
 pub struct History {
     /// Newest first, without merges.
     pub commits: Vec<Commit>,
-    #[allow(dead_code, reason = "the v2 history line reads it")]
     pub state: HistoryState,
 }
 

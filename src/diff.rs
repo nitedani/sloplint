@@ -1,5 +1,6 @@
 //! What a PR adds: the head's findings minus the base's, by key and measure. Rules never see this.
 
+use crate::closure;
 use crate::config::Policy;
 use crate::finding::{Finding, Key, RuleId, Status};
 use crate::model::{Program, RepoPath};
@@ -31,26 +32,26 @@ fn reported(finding: Finding, status: Status, base_measure: u32, head: &Program,
 /// `changed` says whether a file's text differs between the two snapshots.
 pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn(&RepoPath) -> bool) -> Vec<Reported> {
     let Analysis { program, findings } = head;
-    let mut base_keys: BTreeMap<Key, (u32, u32, RuleId, u64)> = BTreeMap::new();
+    let mut base_keys: BTreeMap<Key, Vec<&Finding>> = BTreeMap::new();
     for f in &base.findings {
-        let entry = base_keys.entry(f.key()).or_insert((0, 0, f.rule, f.content));
-        entry.0 += 1;
-        entry.1 += f.measure;
+        base_keys.entry(f.key()).or_default().push(f);
     }
     let mut head_keys: BTreeMap<Key, Vec<Finding>> = BTreeMap::new();
     for f in findings {
         head_keys.entry(f.key()).or_default().push(f);
     }
     let mut reported = Vec::new();
-    // Per rule and content, the measure of each base finding whose key is gone.
-    let mut vanished: BTreeMap<(RuleId, u64), Vec<u32>> = BTreeMap::new();
+    // Per rule and content, each base finding whose key is gone, with its share of its key's measure.
+    let mut vanished: BTreeMap<(RuleId, u64), Vec<(u32, &Finding)>> = BTreeMap::new();
     for (key, mut instances) in head_keys {
-        let (base_count, base_measure, ..) = base_keys.remove(&key).unwrap_or((0, 0, instances[0].rule, 0));
+        let olds = base_keys.remove(&key).unwrap_or_default();
+        let base_count = olds.len() as u32;
+        let base_measure: u32 = olds.iter().map(|f| f.measure).sum();
         let head_count = instances.len() as u32;
         let head_measure: u32 = instances.iter().map(|f| f.measure).sum();
         if base_count > head_count {
             let gone = vanished.entry((instances[0].rule, instances[0].content)).or_default();
-            gone.extend(std::iter::repeat_n(base_measure / base_count, (base_count - head_count) as usize));
+            gone.extend(olds[head_count as usize..].iter().map(|f| (base_measure / base_count, *f)));
         }
         let excess = match head_measure > base_measure {
             false => 0,
@@ -64,19 +65,22 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
             reported.extend(self::reported(finding, status, base_measure, &program, policy));
         }
     }
-    for (count, measure, rule, content) in base_keys.into_values() {
-        vanished.entry((rule, content)).or_default().extend(std::iter::repeat_n(measure / count, count as usize));
+    for olds in base_keys.into_values() {
+        let measure = olds.iter().map(|f| f.measure).sum::<u32>() / olds.len() as u32;
+        vanished.entry((olds[0].rule, olds[0].content)).or_default().extend(olds.iter().map(|f| (measure, *f)));
     }
     // Slop that only moved (a renamed file or function) keeps its content hash: it is inherited,
     // unless it also grew, such as a clone whose new copy now comes first.
     reported.sort_by(|a, b| (&a.finding.path, a.finding.span).cmp(&(&b.finding.path, b.finding.span)));
     for r in reported.iter_mut().filter(|r| r.status == Status::New) {
         let Some(gone) = vanished.get_mut(&(r.finding.rule, r.finding.content)) else { continue };
-        if let Some(i) = gone.iter().position(|measure| *measure >= r.finding.measure) {
+        if let Some(i) = gone.iter().position(|(measure, _)| *measure >= r.finding.measure) {
             gone.swap_remove(i);
             r.status = Status::Inherited;
         }
     }
+    let closed: Vec<&Finding> = vanished.into_values().flatten().map(|(_, f)| f).collect();
+    let _audit = closure::audit(&program, &base.program, &closed);
     for r in reported.iter_mut().filter(|r| r.status != Status::Inherited) {
         if let Some(rewitness) = r.finding.rule.rule().rewitness {
             rewitness(&program, &base.program, &mut r.finding);

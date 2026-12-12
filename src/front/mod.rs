@@ -1,5 +1,6 @@
 //! The edge: the only module that names the parser. Everything it returns is plain data.
 
+mod args;
 mod awaits;
 mod decisions;
 mod elements;
@@ -7,17 +8,20 @@ mod extract;
 mod fingerprint;
 mod functions;
 pub mod local;
+mod names;
 mod narrowing;
 mod react;
+mod renders;
 mod resolve;
 mod seams;
 mod state;
 mod suppress;
 pub mod typecheck;
+mod unions;
 
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR};
-use crate::model::{FileFacts, FileKind, JsxRuntime, RepoPath, Seams};
+use crate::model::{FileFacts, FileKind, JsxRuntime, NameUses, RepoPath, Seams};
 use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_parser::{Parser, ParserReturn};
@@ -94,6 +98,10 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             module_state_slots: Vec::new(),
             seams: Seams::default(),
             async_traces: Vec::new(),
+            renders: Vec::new(),
+            names: NameUses::default(),
+            unions: Vec::new(),
+            literal_tests: Vec::new(),
         };
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -113,7 +121,6 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
 
 /// The facts of one file's text without running any rule, or `None` when the parser rejects it.
 /// Reads old revisions as well as the head.
-#[allow(dead_code, reason = "the v2 history pass reads it")]
 pub fn facts(path: &RepoPath, text: &str, policy: &FilePolicy) -> Option<FileFacts> {
     let allocator = Allocator::default();
     let parsed = parse(&allocator, path, text);
@@ -160,6 +167,10 @@ fn extract(cx: &local::Cx) -> FileFacts {
         module_state_slots: state::module_state_slots(cx),
         seams: seams::seams(cx, &functions, &module.bindings),
         async_traces: awaits::traces(cx, &functions),
+        renders: renders::renders(cx, &module.bindings, &functions),
+        names: names::names(cx),
+        unions: unions::unions(cx),
+        literal_tests: unions::literal_tests(cx, &functions),
         functions,
         imports: module.imports,
         exports: module.exports,
