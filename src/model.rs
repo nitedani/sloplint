@@ -634,7 +634,7 @@ pub struct Function {
     pub test: Option<String>,
     /// Statements directly in the body.
     pub statements: u32,
-    /// SonarSource cognitive complexity of the body alone.
+    /// Cognitive complexity of the body alone.
     pub cognitive: u32,
     pub is_async: bool,
     /// The return type annotation, whitespace removed.

@@ -10,13 +10,21 @@ What one file's syntax, scopes and control flow show.
 
 | Rule | Priority | Lane | Category | What it catches |
 |---|---|---|---|---|
+| `array-callback-return` | P1 | local | correctness | A `.filter`, `.find`, `.some`, `.every`, `.reduce`, `.flatMap` or `.sort` callback with a block body where a path, or a bare `return`, gives no value; a callback with no `return` at all is `map-without-return` |
+| `async-promise-executor` | P1 | local | async | `new Promise(async (resolve) => …)`: a throw inside the executor becomes an unhandled rejection and the promise never settles |
 | `catch-falls-through` | P1 | local | errors | `let x; try { x = f() } catch { log() }` then `x.y`: the `catch` neither leaves nor sets `x`, and the read after it does not check it |
+| `command-injection` | P1 | local | correctness | `exec` or `execSync` from `child_process` given a command built with a template or `+`, or `spawn` and `execFile` the same with `shell: true`; tests aside |
+| `constant-binary-expression` | P1 | local | correctness | `x === {}`, `!a === null`, `typeof x === 'strng'`, `a + b ?? 0`, `null ?? x`, `on \|\| true`, `x && false`: an outcome that never depends on the other operand |
+| `duplicate-case` | P1 | local | correctness | Two `case` labels of one `switch` with the same test, so the later case never runs; tests with calls aside |
 | `finally-overrides-error` | P1 | local | errors | A `return`, `throw`, `break` or `continue` that leaves a `finally` block, so the `try`'s error or result is lost |
 | `focused-test` | P1 | local | tests | `.only` on `it`, `test`, `describe` |
 | `identical-branches` | P1 | local | correctness | `if (c) A else A`, `c ? a : a`, or a `switch` case repeating another's statements; cases that only `return` or `throw` aside |
+| `identical-operands` | P1 | local | correctness | `a.x === a.x`, `n - n`, `x !== x` (a NaN test, `Number.isNaN(x)`): the same expression without calls on both sides of a comparison, `-`, `/`, `%`, `&`, `\|` or `^` |
+| `ignored-pure-return` | P1 | local | correctness | `s.trim();`, `xs.toSorted();`, `s.replace(/a/g, b);`, `xs.filter(f);` as a statement: a call that returns a new string or array and changes nothing |
+| `impossible-length-check` | P1 | local | correctness | `xs.length < 0`, `xs.length >= 0`, or `0 > seen.size` on a `new Set` or `new Map`: always false or always true |
 | `map-without-return` | P1 | local | correctness | A `.map`, `.filter`, `.find`, `.some`, `.every`, `.flatMap` or `.reduce` callback with a block body and no `return`, or a `.map` whose array is thrown away |
 | `parse-error` | P1 | local | integrity | A file or workspace manifest the parser rejects; it cannot be turned off |
-| `promise-constructor-antipattern` | P1 | local | async | `new Promise(async …)`, whose throws reject nothing, or a `new Promise` that only forwards another promise |
+| `promise-constructor-antipattern` | P1 | local | async | A `new Promise` that only forwards another promise; an `async` executor is `async-promise-executor` |
 | `stale-check-after-await` | P1 | local | async | `if (!this.ready) { await init(); this.ready = true }`: shared state (`this.x`, `ref.current`, module state) checked before an `await` and relied on after it |
 | `stub-implementation` | P1 | local | correctness | A production function that only throws `not implemented`, or whose empty body or bare `return` carries a `TODO`, `stub` or `placeholder` comment |
 | `tautological-assertion` | P1 | local | tests | `expect(x).toBe(x)`, a literal against a literal, `assert.equal(a, a)` |
@@ -24,10 +32,13 @@ What one file's syntax, scopes and control flow show.
 | `unawaited-async-assertion` | P1 | local | tests | `expect(…).resolves`, `expect(…).rejects` or `assert.rejects(…)` as a bare statement in a test: it never fails the test |
 | `uncleared-interval` | P1 | local | lifecycle | `setInterval(..)` whose handle is thrown away |
 | `unreachable-code` | P1 | local | correctness | Statements after a `return`, `throw`, `break` or `continue` that always leaves the block; hoisted functions, types and a closing `break` aside |
+| `unsafe-html-sink` | P1 | local | correctness | `el.innerHTML`, `document.write`, `insertAdjacentHTML` or `dangerouslySetInnerHTML` given markup from a parameter, a prop, `location` or a response body that no `sanitize*` or `escape*` function passed; tests aside |
+| `unsafe-negation` | P1 | local | correctness | `!key in object`, `!value instanceof Class`: the `!` negates the left operand only |
 | `any-type` | P2 | local | types | `any` outside tests, except a `catch` parameter, `T extends (...args: any[]) => any` or `Record<string, any>`, and overload implementations |
 | `assert-never-throws` | P2 | shape | contracts | An `assert*` function (or an `ensure*` declared `asserts x`) that never throws; `*Warning`, `*Info` and `*Log` aside |
 | `boolean-state-soup` | P2 | local | types | Three or more boolean states that always change together, one at a time true: one state spread over several flags |
-| `cognitive-complexity` | P2 | shape | readability | SonarSource cognitive complexity over `max` (20), each function, arrow and callback scored alone |
+| `catastrophic-regex` | P2 | local | correctness | `(a+)+`, `(\w+\s?)*`, `(\d\|\w)+`, `(a\|aa)+` in a regex literal or `new RegExp('…')`: a repeated group that can match the same text in many ways, so a failing match takes exponential time |
+| `cognitive-complexity` | P2 | shape | readability | Cognitive complexity (branches, loops and handlers, weighted by nesting) over `max` (20), each function, arrow and callback scored alone |
 | `compat-shim` | P2 | shape | architecture | `legacy`/`compat`/`shim` names, files and comments; `export const old = current`; `@deprecated` before 1.0; one function taking two argument orders |
 | `derived-state-effect` | P2 | local | lifecycle | A `useEffect` that only computes a value and stores it with a state setter |
 | `double-cast` | P2 | local | types | `as any`, `<any>x`, `as unknown as T`, outside tests |
@@ -45,6 +56,7 @@ What one file's syntax, scopes and control flow show.
 | `overlapping-cleanup` | P2 | local | lifecycle | Two cleanup mechanisms (registry, weak map, abort listener, close list) for one object in one function |
 | `param-mutation` | P2 | shape | contracts | A function that writes to a parameter's fields or elements (`p.x = ..`, `p.push(..)`, `delete p.x`) when its name does not say so (`set*`, `add*`, `update*`, `register*`…) |
 | `predicate-returns-non-boolean` | P2 | shape | contracts | An `is*`, `has*`, `can*` or `should*` function declared or written to return a string, number, object or array |
+| `prototype-pollution-key` | P2 | local | correctness | `for (const k in src) target[k] = src[k]`, or a loop over `Object.keys`/`Object.entries`, writing into a parameter's object with no `__proto__`, `constructor` or `hasOwn` check; tests aside |
 | `race-timer-leak` | P2 | local | async | `Promise.race` against a `setTimeout` that nothing clears |
 | `raw-sql` | P2 | local | correctness | `$queryRaw`, `$executeRaw`, their `Unsafe` forms or a `sql` template with no `// raw: <why>` on its line or the line above |
 | `redundant-state-flag` | P2 | local | correctness | `hasError` or `isItemsEmpty` kept beside the `error` or `items` it describes; set in a `catch` aside |
@@ -52,10 +64,13 @@ What one file's syntax, scopes and control flow show.
 | `skipped-test` | P2 | local | tests | `it.skip`, `describe.skip`, `xit`, `xdescribe`, `xtest`, `test.fixme` |
 | `speculative-option` | P2 | shape | contracts | An option of a function that no call passes: a choice nobody makes |
 | `stuck-inflight-flag` | P2 | local | async | `busy = true; await …; busy = false` with the reset outside `finally` |
+| `switch-fallthrough` | P2 | local | correctness | A `case` with statements that can run on into the next case, with no `// falls through` comment |
 | `sync-named-async` | P2 | shape | contracts | A `*Sync` function that is `async` or returns a `Promise` |
+| `template-curly-in-string` | P2 | local | correctness | `'Hello ${name}'` in quotes where `name` is a variable in scope; `${ENV_VAR}` and tests aside |
 | `then-truthiness` | P2 | local | correctness | `if (x.then)`, `x && x.then`, `!!x?.then` on a value typed `any`, `unknown` or generic, instead of `typeof x.then === 'function'` |
 | `try-named-throws` | P2 | shape | contracts | A `try*` function that throws itself |
 | `ts-ignore` | P2 | local | types | `@ts-ignore`, `@ts-nocheck`, a bare `@ts-expect-error`, at the start of a comment only |
+| `unbounded-concurrency` | P2 | shape | async | `Promise.all(urls.map(async (u) => fetch(u)))` and other I/O per item (`readFile`, `exec`, `query`…) with no limiter; array literals, chunks and tests aside |
 | `unchecked-cast-helper` | P2 | local | types | `(x: unknown) => x as T`: a helper that casts an untyped parameter without a check |
 | `unload-listener` | P2 | local | lifecycle | A `pagehide`, `beforeunload` or `unload` listener |
 | `unreasoned-disable` | P2 | local | integrity | `eslint-disable*`, `oxlint-disable*` without `-- reason`; `biome-ignore` without `: reason` |
@@ -70,9 +85,11 @@ What one file's syntax, scopes and control flow show.
 | `boolean-positional-args` | P3 | shape | contracts | A call with two or more boolean literals |
 | `callback-pyramid` | P3 | local | readability | Function literals passed as arguments, nested three deep (`describe`/`it` blocks aside) |
 | `constant-parameter` | P3 | shape | contracts | A parameter of a function only its file calls, passed the same literal at three or more calls |
+| `control-flow-as-table` | P3 | shape | readability | An `if`/`else if` chain or `switch` of six or more branches that each compare one value with a literal and return or assign a constant: a lookup table |
 | `deep-nesting` | P3 | local | readability | Loops, branches, `switch` and `try` nested five or more deep inside one function |
 | `defensive-fallback-chain` | P3 | local | errors | `a?.b?.c?.d ?? ''` on a path the same function also reads without `?.`: a guess about what may be missing |
 | `empty-string-sentinel` | P3 | local | errors | `return ''` in a `catch` or as a missing-value guard (`if (!x) return ''`), outside `format*`, `render*`, `to*`… functions |
+| `exclusive-optional-fields` | P3 | shape | contracts | `assert(!(o.a && o.b))`, `if (o.a && o.b) throw`, or `if (o.a)` asserting `!o.b` with its mirror: two optional fields kept apart by checks instead of a discriminated union; parsed `values`, `args` and `query` aside |
 | `feature-envy` | P3 | shape | architecture | A method that uses five or more members of one parameter and nothing of its own class |
 | `flag-parameter` | P3 | shape | contracts | A boolean parameter whose only use picks between two different things the function does |
 | `hot-path-allocation` | P3 | local | readability | `new Intl.*`, `new TextEncoder()`, `new TextDecoder()` or a `Set`/`Map` of literals inside a loop, built from nothing the loop changes |
@@ -165,12 +182,14 @@ What the linked program shows: the call graph, clone classes, tests and what the
 
 ## React rules
 
-What a component's or custom hook's state cells and effects show: `useState`, `useReducer`, `useEffect` and their dependency arrays.
+What a component's or custom hook's hook calls, state cells, effects and rendered lists show: `useState`, `useReducer`, `useEffect`, their dependency arrays and `.map` into JSX.
 
 | Rule | Priority | Lane | Category | What it catches |
 |---|---|---|---|---|
+| `rules-of-hooks` | P1 | local | lifecycle | `useX()` inside an `if`, loop, `switch`, `?:`, `&&`, `try`, after an early `return`, in a callback, or in a function that is neither a component nor a `use*` hook, in a file with JSX or a React import; `use()`, tests and stories aside |
 | `deps-suppression-density` | P2 | shape | integrity | Three or more `react-hooks/exhaustive-deps` disables on the hooks of one component, or one on a `useMemo` or `useCallback` |
 | `effect-cascade` | P2 | shape | lifecycle | Effects that set state other effects depend on: a chain through two or more effects, a cycle, or one cell set by three or more effects; subscriptions with a cleanup aside |
+| `missing-jsx-key` | P2 | local | lifecycle | `items.map((item) => <Row />)` without a `key`, or a `<>` fragment returned from `.map` |
 | `reset-effect` | P2 | shape | lifecycle | `useEffect(() => { setA(null); setB(0) }, [id])`: an effect that only sets cells back to constants when a dependency changes; effects with a cleanup or that touch something outside React aside |
 | `state-explosion` | P2 | shape | architecture | A component or custom hook with `max` (9) or more `useState` or `useReducer` cells of its own; tests and stories aside |
 | `uncleaned-resource` | P2 | local | lifecycle | An effect that starts `setInterval`, `subscribe`, `addEventListener`, `new WebSocket`, an observer or a worker that its cleanup does not release; `{ once: true }`, an aborted `signal` and a handle kept in a ref aside |

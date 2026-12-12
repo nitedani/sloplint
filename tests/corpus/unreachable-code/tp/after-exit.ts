@@ -7,5 +7,5 @@ export function parse(text: string) {
   return JSON.parse(text) as unknown
   // ^ type-assertion
   text.trim()
-  // ^ unreachable-code
+  // ^ ignored-pure-return unreachable-code
 }

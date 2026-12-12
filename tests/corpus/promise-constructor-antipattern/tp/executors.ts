@@ -1,6 +1,6 @@
 export function load(url: string): Promise<string> {
   return new Promise(async (resolve) => {
-    // ^ promise-constructor-antipattern
+    // ^ async-promise-executor
     const response = await fetch(url)
     resolve(await response.text())
   })

@@ -4,28 +4,36 @@ pub mod ai_artifact_leak;
 pub mod ai_prose_comment;
 pub mod alibi_comment;
 pub mod any_type;
+pub mod array_callback_return;
 pub mod assert_never_throws;
+pub mod async_promise_executor;
 pub mod await_in_loop;
 pub mod boolean_naming;
 pub mod boolean_positional_args;
 pub mod boolean_state_soup;
 pub mod callback_pyramid;
+pub mod catastrophic_regex;
 pub mod catch_falls_through;
 pub mod cognitive_complexity;
+pub mod command_injection;
 pub mod compat_shim;
 pub mod console_log;
+pub mod constant_binary_expression;
 pub mod constant_parameter;
+pub mod control_flow_as_table;
 pub mod deep_nesting;
 pub mod defensive_fallback_chain;
 pub mod derived_state_effect;
 pub mod double_cast;
 pub mod dropped_error_cause;
+pub mod duplicate_case;
 pub mod duplicate_settlement;
 pub mod duplicate_store_factory;
 pub mod early_let_mutation;
 pub mod effect_fetch_setstate;
 pub mod else_after_exit;
 pub mod empty_string_sentinel;
+pub mod exclusive_optional_fields;
 pub mod feature_envy;
 pub mod finally_overrides_error;
 pub mod flag_parameter;
@@ -35,9 +43,12 @@ pub mod hoist_regex;
 pub mod hoistable_inner_function;
 pub mod hot_path_allocation;
 pub mod identical_branches;
+pub mod identical_operands;
 pub mod identity_mapper;
+pub mod ignored_pure_return;
 pub mod import_alias;
 pub mod imported_state_mutation;
+pub mod impossible_length_check;
 pub mod in_narrowing;
 pub mod json_roundtrip_clone;
 pub mod leaked_listener;
@@ -51,6 +62,7 @@ pub mod low_cohesion_module;
 pub mod map_without_return;
 pub mod micro_helper_fragmentation;
 pub mod mirrored_expectation;
+pub mod missing_jsx_key;
 pub mod mixed_positional_options;
 pub mod mixed_responsibility_name;
 pub mod module_state;
@@ -63,6 +75,7 @@ pub mod overlapping_cleanup;
 pub mod param_mutation;
 pub mod predicate_returns_non_boolean;
 pub mod promise_constructor_antipattern;
+pub mod prototype_pollution_key;
 pub mod race_timer_leak;
 pub mod raw_sql;
 pub mod redundant_state_flag;
@@ -71,6 +84,7 @@ pub mod repeated_literal;
 pub mod rethrow_only_catch;
 pub mod rollback_array;
 pub mod roundtrip_conversion;
+pub mod rules_of_hooks;
 pub mod sequential_await;
 pub mod side_effect_ternary;
 pub mod silent_guard;
@@ -84,9 +98,11 @@ pub mod stringly_typed_params;
 pub mod stub_implementation;
 pub mod stuck_inflight_flag;
 pub mod swallowed_error;
+pub mod switch_fallthrough;
 pub mod sync_named_async;
 pub mod tautological_assertion;
 pub mod tautological_jsdoc;
+pub mod template_curly_in_string;
 pub mod test_mode_branch;
 pub mod then_chain;
 pub mod then_truthiness;
@@ -98,12 +114,15 @@ pub mod try_named_throws;
 pub mod ts_ignore;
 pub mod type_assertion;
 pub mod unawaited_async_assertion;
+pub mod unbounded_concurrency;
 pub mod unchecked_cast_helper;
 pub mod uncleared_interval;
 pub mod unload_listener;
 pub mod unreachable_code;
 pub mod unreasoned_disable;
 pub mod unreleased_reader;
+pub mod unsafe_html_sink;
+pub mod unsafe_negation;
 pub mod unstable_store_args;
 pub mod unthrowing_try;
 pub mod unused_binding;
@@ -251,6 +270,107 @@ pub fn function_statements<'a>(kind: &AstKind<'a>) -> Option<&'a [Statement<'a>]
         },
         _ => None,
     }
+}
+
+/// Whether control can run past the end of `statements`: false when every path returns, throws,
+/// breaks or continues. Loops other than `while (true)` and `for (;;)` count as finishing.
+pub fn can_complete(statements: &[Statement]) -> bool {
+    statements.iter().all(completes)
+}
+
+fn completes(statement: &Statement) -> bool {
+    match statement {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) | Statement::BreakStatement(_) | Statement::ContinueStatement(_) => {
+            false
+        }
+        Statement::BlockStatement(b) => can_complete(&b.body),
+        Statement::IfStatement(i) => completes(&i.consequent) || i.alternate.as_ref().is_none_or(completes),
+        Statement::TryStatement(t) => {
+            let finally = t.finalizer.as_ref().is_none_or(|f| can_complete(&f.body));
+            finally && (can_complete(&t.block.body) || t.handler.as_ref().is_some_and(|h| can_complete(&h.body.body)))
+        }
+        Statement::SwitchStatement(s) => {
+            let has_default = s.cases.iter().any(|c| c.test.is_none());
+            !has_default || s.cases.last().is_some_and(|c| can_complete(&c.consequent)) || s.cases.iter().any(|c| breaks_out(&c.consequent))
+        }
+        Statement::LabeledStatement(l) => completes(&l.body) || labeled_break(&l.body),
+        Statement::WhileStatement(w) => !is_true(&w.test) || breaks_out(std::slice::from_ref(&w.body)),
+        Statement::ForStatement(f) => f.test.as_ref().is_some_and(|t| !is_true(t)) || breaks_out(std::slice::from_ref(&f.body)),
+        _ => true,
+    }
+}
+
+fn is_true(e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::BooleanLiteral(b) if b.value)
+}
+
+/// An unlabeled `break` in `statements` that leaves the loop or `switch` around them.
+fn breaks_out(statements: &[Statement]) -> bool {
+    statements.iter().any(|s| match s {
+        Statement::BreakStatement(b) => b.label.is_none(),
+        Statement::BlockStatement(b) => breaks_out(&b.body),
+        Statement::IfStatement(i) => {
+            breaks_out(std::slice::from_ref(&i.consequent)) || i.alternate.as_ref().is_some_and(|a| breaks_out(std::slice::from_ref(a)))
+        }
+        Statement::TryStatement(t) => {
+            breaks_out(&t.block.body)
+                || t.handler.as_ref().is_some_and(|h| breaks_out(&h.body.body))
+                || t.finalizer.as_ref().is_some_and(|f| breaks_out(&f.body))
+        }
+        Statement::LabeledStatement(l) => breaks_out(std::slice::from_ref(&l.body)),
+        _ => false,
+    })
+}
+
+/// Any labeled `break` under a labeled statement: it may target that label.
+fn labeled_break(statement: &Statement) -> bool {
+    match statement {
+        Statement::BreakStatement(b) => b.label.is_some(),
+        Statement::BlockStatement(b) => b.body.iter().any(labeled_break),
+        Statement::IfStatement(i) => labeled_break(&i.consequent) || i.alternate.as_ref().is_some_and(labeled_break),
+        Statement::ForStatement(f) => labeled_break(&f.body),
+        Statement::ForInStatement(f) => labeled_break(&f.body),
+        Statement::ForOfStatement(f) => labeled_break(&f.body),
+        Statement::WhileStatement(w) => labeled_break(&w.body),
+        Statement::DoWhileStatement(w) => labeled_break(&w.body),
+        Statement::SwitchStatement(s) => s.cases.iter().any(|c| c.consequent.iter().any(labeled_break)),
+        Statement::TryStatement(t) => {
+            t.block.body.iter().any(labeled_break)
+                || t.handler.as_ref().is_some_and(|h| h.body.body.iter().any(labeled_break))
+                || t.finalizer.as_ref().is_some_and(|f| f.body.iter().any(labeled_break))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an expression has no call, assignment, update, `await`, `yield` or `new`: evaluating it
+/// twice gives the same value.
+pub fn is_pure(cx: &Cx, e: &Expression) -> bool {
+    let span = e.span();
+    !cx.nodes().any(|n| {
+        span.contains_inclusive(n.kind().span())
+            && matches!(
+                n.kind(),
+                AstKind::CallExpression(_)
+                    | AstKind::NewExpression(_)
+                    | AstKind::AwaitExpression(_)
+                    | AstKind::AssignmentExpression(_)
+                    | AstKind::UpdateExpression(_)
+                    | AstKind::YieldExpression(_)
+                    | AstKind::TaggedTemplateExpression(_)
+                    | AstKind::ImportExpression(_)
+            )
+    })
+}
+
+/// Whether a symbol is a function's parameter, a destructured one included.
+pub fn is_parameter(cx: &Cx, symbol: SymbolId) -> bool {
+    let declaration = cx.semantic.scoping().symbol_declaration(symbol);
+    std::iter::once(cx.semantic.nodes().kind(declaration)).chain(cx.ancestors(declaration).map(|(_, k)| k)).find_map(|k| match k {
+        AstKind::FormalParameter(_) => Some(true),
+        AstKind::VariableDeclarator(_) | AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => Some(false),
+        _ => None,
+    }) == Some(true)
 }
 
 pub fn is_function(kind: &AstKind) -> bool {

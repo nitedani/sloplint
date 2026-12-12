@@ -1,5 +1,6 @@
-//! SonarSource cognitive complexity, one score per function-like node. A nested function is scored
-//! on its own, starting one level deeper per enclosing function, so nothing is counted twice.
+//! Cognitive complexity: branches, loops and handlers weighted by how deeply they nest, one score
+//! per function-like node. A nested function is scored on its own, starting one level deeper per
+//! enclosing function, so nothing is counted twice.
 
 use super::Cx;
 use crate::finding::Finding;
@@ -11,7 +12,7 @@ use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
     id: "cognitive-complexity",
-    summary: "A function whose cognitive complexity (SonarSource) is over `max`",
+    summary: "A function whose cognitive complexity (branches, loops and handlers, weighted by nesting) is over `max`",
     help: "split it into named steps, return early, and flatten nested branches",
     profile: None,
     priority: Priority::P2,

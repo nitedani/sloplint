@@ -1,8 +1,35 @@
 # slopzero
 
-slopzero is a linter for TypeScript and JavaScript, with prose checks for Markdown. It is one Rust binary that parses with [oxc](https://oxc.rs) and type-checks with [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker, in process, so it needs no Node, no `typescript` package and no `node_modules`.
+slopzero is a linter for TypeScript and JavaScript. It also checks Markdown files for broken tables, markers that AI chat assistants leave in pasted text, and AI-style prose. It is one Rust binary that parses with [oxc](https://oxc.rs) and type-checks with [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker, in process, so it needs no Node, no `typescript` package and no `node_modules`.
 
-It analyzes the whole repository at once and ranks every finding from P1 (critical) to P4 (low). With `--diff` it reports only what a branch adds, which makes it a gate for pull requests.
+## What is this?
+
+slopzero finds code that runs today but is wrong, or that makes the next change harder: lost errors, unawaited promises, conditional React hooks, functions too tangled to read, modules that import each other in a circle, copies that drifted apart. It reads the whole repository at once, with its types and its git history, and ranks every finding from P1 (critical) to P4 (low).
+
+Findings fall in two lanes. A shape finding needs a boundary moved: a signature other code depends on, a state model, which module owns something. slopzero groups those into refactor targets, one per function or module, and lists them first. A local finding stays inside one function body.
+
+A person or a coding agent works through the list in a loop:
+
+```bash
+slopzero --lane shape --summary     # one line per refactor target, worst first
+slopzero --explain param-mutation   # what a rule checks, and how to fix or suppress it
+slopzero                            # fix the top target, run again, repeat until clean
+slopzero --diff origin/main         # in CI: fail only on what the branch adds
+```
+
+`slopzero --init` writes a commented `.slopzero.toml` to start from.
+
+## slopzero vs ESLint
+
+| | ESLint | slopzero |
+|---|---|---|
+| Setup | A config file, a plugin per framework, and `typescript-eslint` with a `tsconfig` for rules that need types | None |
+| Runtime | Node, with ESLint and its plugins in `node_modules` | One binary with the TypeScript checker inside |
+| What a rule reads | One file, and its types for type-aware rules | The whole repository: imports, calls, code copied across files, and git history (`patch-pileup`, `shotgun-surgery`, `state-accretion`) |
+| Output | Findings per file | Findings ranked P1 to P4, refactor targets first |
+| Pull requests | Lints the files a change touches | `--diff` reports only the findings a change adds |
+
+slopzero has no formatting rules, so it runs next to ESLint, Biome or Prettier.
 
 ## Install
 
@@ -19,7 +46,17 @@ The npm package runs a prebuilt binary for Linux (x64, arm64), macOS (arm64, x64
 
 ```text
 $ slopzero
-== P1 critical (2) ==
+P1 blockers: 1 (floating-promise: 1); slopzero --only floating-promise
+
+== Shape: 1 refactor target(s) (P2: 1) ==
+
+P2 target  src/cart.ts  `total`  4 line(s)
+   param-mutation  :17  `total` changes its parameter `items`, which its caller still holds
+   = help: return a changed copy, or name the function for the change it makes (`apply*`, `update*`, `register*`)
+
+== Local: 2 finding(s) (P1: 1, P3: 1) ==
+
+-- P1 critical (1) --
 
 P1[floating-promise]: Promises must be awaited, add void operator to ignore.
   --> src/index.ts:4:1
@@ -27,19 +64,16 @@ P1[floating-promise]: Promises must be awaited, add void operator to ignore.
    = note: src/index.ts:4:1: This unhandled promise-like value has type `Promise<void>`.
    = help: await it, return it, or handle its rejection with `.catch`
 
-P1[swallowed-error]: this `catch` has no binding and a path through it finishes normally
-  --> src/cart.ts:10:5
-   10 |   } catch {
+-- P3 medium (1) --
+
+P3[swallowed-error]: this `catch` has no binding and a path through it finishes normally
+  --> src/cart.ts:11:5
+   11 |   } catch {
    = help: rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// slopzero-ignore swallowed-error: <why>`
 
-== P2 high (1) ==
-
-P2[unused-export]: no other module imports `Item`; this module uses it, so drop `export`
-  --> src/cart.ts:3:18
-    3 | export interface Item {
-   = help: delete it, or drop `export` when the module uses it itself
-
-slopzero: 3 finding(s) (P1: 2, P2: 1, P3: 0, P4: 0); 2 files analyzed, 0 generated, 0 skipped, 0 unparsed; 0 suppression(s)
+slopzero: 3 finding(s) (P1: 1, P2: 1, P3: 1, P4: 0): 1 shape in 1 refactor target(s), 2 local; 2 files analyzed, 0 generated, 0 skipped, 0 unparsed; 0 suppression(s)
+history: 1 commits read
+health: 85 (15% of production lines are inside a refactor target)
 ```
 
 ## Priorities
@@ -82,20 +116,20 @@ In diff mode `.slopzero.toml` and `.slopzero.allow` come from the base, so a pul
 
 ## Rules
 
-slopzero has 250 rules, all on by default. [docs/rules.md](docs/rules.md) lists each one with its priority, its lane and what it catches, and `slopzero --list-rules` prints them.
+slopzero has 269 rules, all on by default. [docs/rules.md](docs/rules.md) lists each one with its priority, its lane and what it catches, and `slopzero --list-rules` prints them.
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 28 | `identical-branches`, `loose-equality`, `broken-markdown-table` |
+| correctness | 41 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 17 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
-| async | 16 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
-| lifecycle | 11 | `leaked-listener`, `uncleared-interval`, `unreleased-reader` |
+| async | 18 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| lifecycle | 13 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 35 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 16 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
 | architecture | 36 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 7 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
-| contracts | 24 | `flag-parameter`, `optionality-regression`, `speculative-option` |
-| readability | 35 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
+| contracts | 25 | `flag-parameter`, `optionality-regression`, `speculative-option` |
+| readability | 36 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
 | integrity | 14 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
 

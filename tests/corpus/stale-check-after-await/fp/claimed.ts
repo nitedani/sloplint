@@ -24,6 +24,7 @@ export async function local(load: () => Promise<string>) {
   if (!value) {
     value = await load()
     value.trim()
+    // ^ ignored-pure-return
   }
   return value
 }
