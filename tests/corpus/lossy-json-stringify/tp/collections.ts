@@ -1,7 +1,7 @@
 export function save(names: string[]) {
   const seen = new Set(names)
   return JSON.stringify(seen)
-  // ^ lossy-json-stringify
+  // ^ lossy-json-stringify collection-misuse
 }
 
 export function snapshot(counts: Map<string, number>) {

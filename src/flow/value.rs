@@ -882,6 +882,9 @@ impl<'p> ValueDomain<'p> {
             Test::Nullish => v.clear_absent(),
             Test::Null => {
                 v.null = NONE;
+                if v.undef == NONE {
+                    v.absent = NONE;
+                }
                 v.object_test = NONE;
                 v.json = NONE;
             }
