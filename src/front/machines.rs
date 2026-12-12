@@ -8,11 +8,14 @@
 
 use super::extract::{ImportBindings, is_value_read};
 use super::fingerprint;
+use super::flow::declared_tag;
 use super::local::{Cx, callee_chain, key_name};
 use super::react::Hooks;
 use crate::finding::MODULE_ANCHOR;
+use crate::flow::platform::{self, Of};
 use crate::model::{
-    Batch, Built, FileKind, Function, ImportedSites, LiteralField, MachineKind, SlotDomain, SlotValue, StateMachine, StateSlot, site_state,
+    Batch, Built, FileKind, Function, ImportedSites, LiteralField, MachineKind, SlotDomain, SlotValue, StateMachine, StateSlot, TyTag,
+    site_state,
 };
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
@@ -1537,13 +1540,14 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
             return self.write(node, paths);
         }
         thrown.extend(paths.iter().cloned());
-        if self.breaks && !inert(self.cx, callee, arguments) { self.commit(paths) } else { paths }
+        if self.breaks && !inert(self.cx, node, callee, arguments) { self.commit(paths) } else { paths }
     }
 }
 
-/// Built-ins that cannot run the program's code: no callback is passed, and the callee is a
-/// global such as `Math.max` or a method of a string, an array, a `Map` or a `Set`.
-fn inert(cx: &Cx, callee: &Expression, arguments: &[Argument]) -> bool {
+/// Calls that cannot run the program's code: no callback is passed, and the callee is a global such
+/// as `Math.max`, or a method the platform table knows of a receiver its declaration proves to be an
+/// array, a string, a `Map` or a `Set`. A user object's `store.set(x)` may run subscribers.
+fn inert(cx: &Cx, call: NodeId, callee: &Expression, arguments: &[Argument]) -> bool {
     const GLOBALS: &[&str] = &[
         "Math",
         "JSON",
@@ -1573,53 +1577,6 @@ fn inert(cx: &Cx, callee: &Expression, arguments: &[Argument]) -> bool {
         "requestAnimationFrame",
         "cancelAnimationFrame",
     ];
-    const METHODS: &[&str] = &[
-        "push",
-        "pop",
-        "shift",
-        "unshift",
-        "slice",
-        "splice",
-        "concat",
-        "join",
-        "includes",
-        "indexOf",
-        "lastIndexOf",
-        "at",
-        "get",
-        "set",
-        "has",
-        "add",
-        "delete",
-        "clear",
-        "keys",
-        "values",
-        "entries",
-        "toString",
-        "toFixed",
-        "trim",
-        "trimStart",
-        "trimEnd",
-        "split",
-        "replace",
-        "replaceAll",
-        "startsWith",
-        "endsWith",
-        "toLowerCase",
-        "toUpperCase",
-        "padStart",
-        "padEnd",
-        "charAt",
-        "charCodeAt",
-        "substring",
-        "match",
-        "test",
-        "exec",
-        "localeCompare",
-        "toISOString",
-        "getTime",
-        "now",
-    ];
     let callback = arguments.iter().any(|a| {
         matches!(
             a.as_expression().map(Expression::get_inner_expression),
@@ -1630,9 +1587,99 @@ fn inert(cx: &Cx, callee: &Expression, arguments: &[Argument]) -> bool {
     !callback
         && match callee.get_inner_expression().as_member_expression() {
             None => global(callee),
-            Some(m) => {
-                let method = m.static_property_name().and_then(|n| n.as_str()).is_some_and(|n| METHODS.contains(&n));
-                global(m.object()) || (method && !matches!(m.object().get_inner_expression(), Expression::ThisExpression(_)))
-            }
+            Some(m) if global(m.object()) => true,
+            Some(m) => m.static_property_name().and_then(|n| n.as_str()).is_some_and(|name| {
+                let tag = receiver_tag(cx, call, m.object());
+                platform::method(tag, name).is_some_and(|row| row.of == Of::Method(tag) && row.now == 0 && row.later == 0)
+            }),
         }
+}
+
+/// What the declaration of a method call's receiver says it is: a variable's, or a field's of the
+/// class `this` is an instance of.
+fn receiver_tag(cx: &Cx, call: NodeId, object: &Expression) -> TyTag {
+    let scoping = cx.semantic.scoping();
+    let (name, object) = match object.get_inner_expression() {
+        Expression::Identifier(id) => {
+            let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return TyTag::Unknown };
+            let declaration = cx.semantic.nodes().kind(scoping.symbol_declaration(symbol));
+            return declared_tag(declaration, scoping.symbol_flags(symbol).is_const_variable());
+        }
+        Expression::StaticMemberExpression(m) => (m.property.name.to_string(), &m.object),
+        Expression::PrivateFieldExpression(m) => (format!("#{}", m.field.name), &m.object),
+        _ => return TyTag::Unknown,
+    };
+    let (Expression::ThisExpression(_), Receiver::This(class)) = (object.get_inner_expression(), this_class(cx, call)) else {
+        return TyTag::Unknown;
+    };
+    let AstKind::Class(class) = cx.semantic.nodes().kind(class) else { return TyTag::Unknown };
+    class
+        .body
+        .body
+        .iter()
+        .find_map(|element| match element {
+            ClassElement::PropertyDefinition(p) if !p.r#static && field_name(&p.key).as_ref() == Some(&name) => {
+                Some(declared_tag(AstKind::PropertyDefinition(p), p.readonly))
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::{Filters, Policy};
+    use crate::front::FilePolicy;
+    use crate::model::{FileKind, JsxRuntime, RepoPath, StateMachine};
+    use crate::snapshot::Snapshot;
+
+    /// The file's one machine.
+    fn machine(text: &str) -> StateMachine {
+        let snapshot = Snapshot::from_texts(&[("src/a.ts", text)]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, policy: &policy };
+        let mut facts = crate::front::facts(&RepoPath::new("src/a.ts"), text, &file).unwrap();
+        assert_eq!(facts.machines.len(), 1, "{:?}", facts.machines);
+        facts.machines.remove(0)
+    }
+
+    /// Each batch as `slot=value` pairs, sorted.
+    fn batches(machine: &StateMachine) -> Vec<String> {
+        let write = |&(slot, value): &(u16, crate::model::SlotValue)| format!("{}={value:?}", machine.slots[usize::from(slot)].name);
+        let mut out: Vec<String> = machine.batches.iter().map(|b| b.writes.iter().map(write).collect::<Vec<_>>().join(" ")).collect();
+        out.sort();
+        out
+    }
+
+    /// Two module `let`s set around `call` in a `try` whose handler resets them.
+    fn around(declare: &str, call: &str) -> Vec<String> {
+        let text = format!(
+            "{declare}\nlet busy = false\nlet error: string | null = null\n\
+            export function load(id: string) {{\n  try {{\n    busy = true\n    {call}\n    busy = false\n    error = null\n  }} catch {{\n    busy = false\n    error = 'failed'\n  }}\n}}\n"
+        );
+        batches(&machine(&text))
+    }
+
+    #[test]
+    fn a_user_store_call_ends_the_batch_and_a_built_in_map_call_does_not() {
+        let user = around("import { store } from './store'", "store.set(id)");
+        assert_eq!(user, ["busy=False error=Null", "busy=False error=Set", "busy=True"]);
+        let map = around("const seen = new Map<string, number>()", "seen.set(id, 1)");
+        assert_eq!(map, ["busy=False error=Null", "busy=False error=Set"]);
+    }
+
+    #[test]
+    fn past_the_path_limit_every_write_is_a_batch_of_its_own_and_the_machine_says_so() {
+        let names: Vec<String> = (0..9).map(|i| format!("s{i}")).collect();
+        let lets: String = names.iter().map(|n| format!("let {n} = false\n")).collect();
+        let ifs: String = names.iter().map(|n| format!("  if (Math.random() > 0.5) {n} = true\n  else {n} = false\n")).collect();
+        let machine = machine(&format!("{lets}export function f() {{\n{ifs}}}\n"));
+        assert!(machine.coarse);
+        let expected: Vec<String> = {
+            let mut all: Vec<String> = names.iter().flat_map(|n| [format!("{n}=False"), format!("{n}=True")]).collect();
+            all.sort();
+            all
+        };
+        assert_eq!(batches(&machine), expected);
+    }
 }

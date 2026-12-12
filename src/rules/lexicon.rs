@@ -1,6 +1,9 @@
 //! The names slopzero gives a meaning: what asserts, what mutates, what retries, what waits on
 //! time and what listens. Every rule reads them from here.
 
+use crate::flow::platform::{self, Of};
+use crate::model::{MutationKind, TyTag};
+
 /// Prefixes of calls that fail a test when something is wrong: `expect` matchers, Playwright's
 /// waiters and locator checks, Testing Library's throwing queries, `assert*` and checkers.
 const ASSERTING_PREFIXES: &[&str] = &[
@@ -33,12 +36,11 @@ pub fn asserts(name: &str, root: Option<&str>) -> bool {
     name == "invariant" || root.is_some_and(|r| ASSERTING_ROOTS.contains(&r)) || ASSERTING_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Methods that change the object they are called on.
-const MUTATORS: &[&str] =
-    &["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin", "set", "delete", "clear", "add"];
-
+/// Methods that change the array, `Map` or `Set` they are called on, as the platform table records them.
 pub fn mutates(method: &str) -> bool {
-    MUTATORS.contains(&method)
+    [TyTag::Array, TyTag::Map, TyTag::Set]
+        .into_iter()
+        .any(|tag| platform::method(tag, method).is_some_and(|row| row.of == Of::Method(tag) && row.receiver != MutationKind::None))
 }
 
 /// Calls that retry what they are given: `retry(fn)`, `pRetry(fn)`, `withRetry(fn)`, `backoff(fn)`.
@@ -75,4 +77,15 @@ pub fn patches(subject: &str) -> bool {
     words.first().is_some_and(|w| PATCH_LEADS.contains(w))
         || words.iter().any(|w| PATCH_WORDS.contains(w))
         || words.windows(2).any(|pair| PATCH_PHRASES.iter().any(|p| p[..] == *pair))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_methods_that_change_an_array_a_map_or_a_set_mutate() {
+        let changing =
+            ["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin", "set", "delete", "clear", "add"];
+        assert!(changing.iter().all(|m| super::mutates(m)));
+        assert!(!["slice", "map", "get", "has", "test", "exec", "trim", "then", "close"].iter().any(|m| super::mutates(m)));
+    }
 }

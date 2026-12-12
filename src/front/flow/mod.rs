@@ -3,6 +3,8 @@
 
 mod lower;
 
+pub use lower::declared_tag;
+
 use super::extract::ImportBindings;
 use super::functions::Owners;
 use super::local::Cx;

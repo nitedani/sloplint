@@ -1,10 +1,9 @@
 use super::Cx;
+use super::array_callback_return::callbacks;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Argument, ArrowFunctionBody, Expression, Statement};
-use oxc_semantic::NodeId;
-use std::collections::BTreeMap;
+use oxc_ast::ast::Statement;
 
 pub static RULE: Rule = Rule {
     id: "map-without-return",
@@ -21,53 +20,24 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-/// Array methods that read what their callback returns.
-const READS_RESULT: &[&str] =
-    &["map", "filter", "flatMap", "reduce", "reduceRight", "some", "every", "find", "findIndex", "findLast", "findLastIndex"];
-
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    let mut returns: BTreeMap<NodeId, u32> = BTreeMap::new();
-    for node in cx.nodes() {
-        if let AstKind::ReturnStatement(_) = node.kind()
-            && let Some(function) = cx.enclosing_function(node.id())
-        {
-            *returns.entry(function).or_default() += 1;
-        }
-    }
-    for node in cx.nodes() {
-        let AstKind::CallExpression(call) = node.kind() else { continue };
-        let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else { continue };
-        let method = member.property.name.as_str();
-        let Some(callback) = call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression) else {
-            continue;
-        };
-        if !matches!(callback, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
-            || !READS_RESULT.contains(&method)
-        {
+    for callback in callbacks(cx) {
+        let method = callback.method;
+        if matches!(method, "sort" | "toSorted") {
             continue;
         }
-        if method == "map" && matches!(cx.parent(node.id()).1, AstKind::ExpressionStatement(_)) {
+        if method == "map" && matches!(cx.parent(callback.call).1, AstKind::ExpressionStatement(_)) {
             let message = "the array this `.map` builds is thrown away".to_string();
-            out.push(cx.finding(&RULE, node.id(), message));
+            out.push(cx.finding(&RULE, callback.call, message));
             continue;
         }
-        let (statements, function) = match callback {
-            Expression::ArrowFunctionExpression(f) if !f.r#async => match &f.body {
-                ArrowFunctionBody::FunctionBody(b) => (&b.statements, f.node_id.get()),
-                _ => continue,
-            },
-            Expression::FunctionExpression(f) if !f.r#async && !f.generator => match &f.body {
-                Some(b) => (&b.statements, f.node_id.get()),
-                None => continue,
-            },
-            _ => continue,
-        };
+        let Some(statements) = callback.body else { continue };
         if statements.is_empty() || matches!(statements.last(), Some(Statement::ThrowStatement(_))) {
             continue;
         }
-        if !returns.contains_key(&function) {
+        if callback.with_value + callback.bare == 0 {
             let message = format!("this `.{method}` callback returns nothing, so `.{method}` reads `undefined`");
-            out.push(cx.finding(&RULE, node.id(), message));
+            out.push(cx.finding(&RULE, callback.call, message));
         }
     }
 }

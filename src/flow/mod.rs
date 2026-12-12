@@ -10,6 +10,7 @@ pub mod interp;
 pub mod numeric;
 pub mod platform;
 pub mod protocol;
+pub mod query;
 pub mod react;
 pub mod regex;
 pub mod report;

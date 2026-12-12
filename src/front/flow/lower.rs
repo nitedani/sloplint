@@ -1861,12 +1861,18 @@ fn bin_op(operator: BinaryOperator) -> BinOp {
     }
 }
 
-/// The tag a variable's declaration gives it: its annotation, or a `const`'s literal initializer.
-fn declared_tag(kind: AstKind, constant: bool) -> TyTag {
+/// The tag a variable's or a class field's declaration gives it: its annotation, or the initializer
+/// of a `const` or a `readonly` field.
+pub fn declared_tag(kind: AstKind, constant: bool) -> TyTag {
     match kind {
         AstKind::VariableDeclarator(d) => match (&d.type_annotation, &d.init) {
             (Some(t), _) => tag_of_type(&t.type_annotation),
             (None, Some(init)) if constant => syntax_tag(init),
+            _ => TyTag::Unknown,
+        },
+        AstKind::PropertyDefinition(p) => match (&p.type_annotation, &p.value) {
+            (Some(t), _) => tag_of_type(&t.type_annotation),
+            (None, Some(value)) if constant => syntax_tag(value),
             _ => TyTag::Unknown,
         },
         AstKind::FormalParameter(p) => p.type_annotation.as_ref().map_or(TyTag::Unknown, |t| tag_of_type(&t.type_annotation)),
