@@ -1,6 +1,6 @@
 [package]
 name = "zeroslop"
-version = "0.2.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.100"
 description = "TypeScript anti-slop linter: scopes, control flow and the module graph, gating only what a PR adds"
