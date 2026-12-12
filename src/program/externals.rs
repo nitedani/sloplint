@@ -170,13 +170,15 @@ fn summarize(
         }
         lib_files.push(facts);
     }
-    let linker = Linker::new(&lib_files, &resolutions);
-    let calls = calls::graph(&lib_files, &linker);
     let count = lib_files.len();
+    let imports = super::link::imports(&lib_files, &resolutions, vec![Vec::new(); count], |_| false);
+    let linker = Linker::new(&lib_files, &imports);
+    let calls = calls::graph(&lib_files, &linker);
     Program {
         workspace: Workspace::discover(&program.snapshot),
         files: lib_files,
         resolutions,
+        imports,
         roots: BTreeSet::new(),
         referrers: BTreeMap::new(),
         liveness: vec![Liveness::Unknown; count],
