@@ -16,7 +16,8 @@ const PLATFORMS = [
   { os: 'win32', cpu: 'x64', target: 'x86_64-pc-windows-msvc' },
 ]
 
-const packageName = (p) => `slopzero-${p.os}-${p.cpu}`
+const packageName = (p) => `@nitedani/slopzero-${p.os}-${p.cpu}`
+const stageDir = (p) => `slopzero-${p.os}-${p.cpu}`
 const writeJson = (path, value) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`)
 
 /** @returns {never} */
@@ -40,7 +41,7 @@ if (values['check-sync']) {
   if (!values.binaries || !values.out) fail('pass --binaries <dir> and --out <dir>, or --check-sync')
   for (const platform of PLATFORMS) {
     const file = platform.os === 'win32' ? 'slopzero.exe' : 'slopzero'
-    const dir = join(values.out, packageName(platform))
+    const dir = join(values.out, stageDir(platform))
     mkdirSync(join(dir, 'bin'), { recursive: true })
     copyFileSync(join(values.binaries, platform.target, file), join(dir, 'bin', file))
     if (platform.os !== 'win32') chmodSync(join(dir, 'bin', file), 0o755)

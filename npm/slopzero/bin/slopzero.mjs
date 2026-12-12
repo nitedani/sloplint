@@ -8,11 +8,11 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const PACKAGES = {
-  'linux x64': 'slopzero-linux-x64',
-  'linux arm64': 'slopzero-linux-arm64',
-  'darwin arm64': 'slopzero-darwin-arm64',
-  'darwin x64': 'slopzero-darwin-x64',
-  'win32 x64': 'slopzero-win32-x64',
+  'linux x64': '@nitedani/slopzero-linux-x64',
+  'linux arm64': '@nitedani/slopzero-linux-arm64',
+  'darwin arm64': '@nitedani/slopzero-darwin-arm64',
+  'darwin x64': '@nitedani/slopzero-darwin-x64',
+  'win32 x64': '@nitedani/slopzero-win32-x64',
 }
 
 /** @returns {never} */
@@ -29,7 +29,7 @@ const parseVersion = (text) => VERSION.exec(text.trim())?.slice(1).map(Number) ?
 /** The binary the background update put in the cache, when it is newer than this package's. */
 function updated(file) {
   const { env } = process
-  const cache = process.platform === 'win32' ? env.LOCALAPPDATA : (env.XDG_CACHE_HOME ?? join(homedir(), '.cache'))
+  const cache = process.platform === 'win32' ? env.LOCALAPPDATA : (env.XDG_CACHE_HOME?.length ? env.XDG_CACHE_HOME : join(homedir(), '.cache'))
   const bin = cache && join(cache, 'slopzero', 'bin')
   const found = bin && existsSync(join(bin, file)) && existsSync(join(bin, 'version'))
   const cached = parseVersion(found ? readFileSync(join(bin, 'version'), 'utf8') : '')

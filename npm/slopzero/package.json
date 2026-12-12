@@ -1,6 +1,6 @@
 {
   "name": "slopzero",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "State-of-the-art TypeScript anti-slop linter powered by oxc",
   "license": "MIT",
   "type": "module",
@@ -23,13 +23,13 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/nitedani/slopzero"
+    "url": "git+https://github.com/nitedani/slopzero.git"
   },
   "optionalDependencies": {
-    "slopzero-linux-x64": "0.0.1",
-    "slopzero-linux-arm64": "0.0.1",
-    "slopzero-darwin-arm64": "0.0.1",
-    "slopzero-darwin-x64": "0.0.1",
-    "slopzero-win32-x64": "0.0.1"
+    "@nitedani/slopzero-linux-x64": "0.0.2",
+    "@nitedani/slopzero-linux-arm64": "0.0.2",
+    "@nitedani/slopzero-darwin-arm64": "0.0.2",
+    "@nitedani/slopzero-darwin-x64": "0.0.2",
+    "@nitedani/slopzero-win32-x64": "0.0.2"
   }
 }

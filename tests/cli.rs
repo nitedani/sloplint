@@ -972,12 +972,13 @@ fn the_npm_launcher_runs_the_binary_and_passes_its_exit_code() {
         serde_json::from_str(&fs::read_to_string(td.path().join(format!("dist/{name}/package.json"))).unwrap()).unwrap()
     };
     let windows = manifest("slopzero-win32-x64");
+    assert_eq!(windows["name"], "@nitedani/slopzero-win32-x64");
     assert_eq!((windows["os"][0].as_str(), windows["cpu"][0].as_str()), (Some("win32"), Some("x64")));
     assert!(td.path().join("dist/slopzero-win32-x64/bin/slopzero.exe").is_file());
     assert!(td.path().join("dist/slopzero-darwin-arm64/bin/slopzero").is_file());
     let meta = manifest("slopzero");
     assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(meta["optionalDependencies"]["slopzero-linux-arm64"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(meta["optionalDependencies"]["@nitedani/slopzero-linux-arm64"], env!("CARGO_PKG_VERSION"));
     assert!(td.path().join("dist/slopzero/README.md").is_file());
 }
 

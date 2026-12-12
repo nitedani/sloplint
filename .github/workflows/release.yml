@@ -22,7 +22,7 @@ jobs:
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -33,7 +33,7 @@ jobs:
           sudo apt-get install -y musl-tools cmake
           echo "CC_$(echo '${{ matrix.target }}' | tr '-' '_')=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo build --release --target ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: target/${{ matrix.target }}/release/slopzero${{ contains(matrix.target, 'windows') && '.exe' || '' }}
@@ -43,13 +43,13 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - run: node scripts/prepare-npm.mjs --check-sync
       # Each target's binary lands in binaries/<target>/.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: binaries
       - name: Archives and checksums
@@ -77,8 +77,20 @@ jobs:
             echo '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > ~/.npmrc
           fi
           for package in npm-dist/slopzero-*/; do
-            npm publish "$package" --provenance --access public
+            name=$(node -p "require('./${package}package.json').name")
+            ver=$(node -p "require('./${package}package.json').version")
+            if npm view "${name}@${ver}" version >/dev/null 2>&1; then
+              echo "skipping ${name}@${ver} (already published)"
+            else
+              npm publish "$package" --provenance --access public
+            fi
           done
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            ver=$(node -p "require('./npm-dist/slopzero/package.json').version")
+            if ! npm view "slopzero@${ver}" version >/dev/null 2>&1; then
+              npm publish npm-dist/slopzero --provenance --access public
+            fi
+          fi
       # `release-github.yml` (@brillout/release-me) manages the GitHub Release body from CHANGELOG.md.
       # Upload the binary archives to it if it already exists, otherwise create it first.
       - name: Upload release binaries
