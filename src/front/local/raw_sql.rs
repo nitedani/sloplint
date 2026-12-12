@@ -102,3 +102,13 @@ fn has_placeholder(text: &str) -> bool {
         }
     })
 }
+
+/// Whether a `// raw:` comment gives the reason on `line` or the line above it.
+pub fn reasoned(program: &crate::model::Program, path: &crate::model::RepoPath, line: u32) -> bool {
+    let Some(text) = program.snapshot.text(path) else { return false };
+    let lines: Vec<&str> = text.lines().collect();
+    [line.saturating_sub(1), line.saturating_sub(2)]
+        .iter()
+        .filter_map(|l| lines.get(*l as usize))
+        .any(|l| l.split_once("//").or_else(|| l.split_once("/*")).is_some_and(|(_, comment)| comment.trim_start().starts_with("raw:")))
+}

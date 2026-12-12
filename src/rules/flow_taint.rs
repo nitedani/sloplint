@@ -1,7 +1,13 @@
 //! Engine 2, taint: where text from a request, a URL, a file or storage reaches a sink of a context
 //! that needs it escaped. W23 fills the domain; each rule reports its `FlowKind`.
 
-use super::flow_rule;
+use super::{Rule, Run, flow_rule};
+use crate::finding::Finding;
+use crate::flow::taint::{self, Upgrade};
+use crate::front::local::{command_injection, prototype_pollution_key, raw_sql, unsafe_html_sink};
+use crate::front::typecheck::IMPLIED_EVAL;
+use crate::model::{FlowKind, Program, Trace};
+use std::collections::BTreeSet;
 
 flow_rule!(
     UNESCAPED_TEMPLATE_CONTEXT,
@@ -91,16 +97,61 @@ flow_rule!(
     "escape the glob characters, or match the path as a literal"
 );
 
-flow_rule!(
-    EVAL_OR_SCRIPT_URL,
-    "eval-or-script-url",
-    EvalOrScriptUrl,
-    P1,
-    Correctness,
-    Local,
-    "`eval`, `new Function` or a script string reached by a value that is not a constant, or a literal `javascript:` URL in `href` or `src`",
-    "parse the data (`JSON.parse`), call the function by name, or use an event handler"
-);
+/// Also carries Engine 2's findings for the five rules it upgrades: the registry gives each rule one
+/// run, and theirs read one file's syntax, so what reaches their sinks through variables and calls
+/// comes from here.
+pub static EVAL_OR_SCRIPT_URL: Rule = Rule {
+    id: "eval-or-script-url",
+    summary: "`eval`, `new Function` or a script string reached by text from a request, a URL, a file or storage, or a literal `javascript:` URL in `href` or `src`",
+    help: "parse the data (`JSON.parse`), call the function by name, or use an event handler",
+    profile: None,
+    priority: super::Priority::P1,
+    category: super::Category::Correctness,
+    lane: super::Lane::Local,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Findings(eval_or_script_url),
+    rewitness: None,
+};
+
+fn eval_or_script_url(program: &Program, findings: &[Finding], out: &mut Vec<Finding>) {
+    crate::flow::report::emit(program, FlowKind::EvalOrScriptUrl, &EVAL_OR_SCRIPT_URL, out);
+    upgraded(program, findings, out);
+}
+
+/// The upgraded rules' findings that their own checks did not already report on the same line.
+fn upgraded(program: &Program, findings: &[Finding], out: &mut Vec<Finding>) {
+    let reported: BTreeSet<(&str, &str, u32)> = findings.iter().map(|f| (f.rule.name(), f.path.as_str(), f.span.line)).collect();
+    // A merge the rule's own check reported once is one finding, wherever else its key is written.
+    let merges: BTreeSet<(&str, &str)> = findings
+        .iter()
+        .filter(|f| f.rule.name() == prototype_pollution_key::RULE.id)
+        .map(|f| (f.path.as_str(), f.anchor.as_str()))
+        .collect();
+    for found in taint::analyze(program).upgraded {
+        let rule = match found.rule {
+            Upgrade::CommandInjection => &command_injection::RULE,
+            Upgrade::UnsafeHtmlSink => &unsafe_html_sink::RULE,
+            Upgrade::PrototypePollutionKey => &prototype_pollution_key::RULE,
+            Upgrade::RawSql => &raw_sql::RULE,
+            Upgrade::ImpliedEval => &IMPLIED_EVAL,
+        };
+        let path = program.function_path(found.function);
+        if reported.contains(&(rule.id, path.as_str(), found.span.line))
+            || (found.rule == Upgrade::RawSql && raw_sql::reasoned(program, path, found.span.line))
+        {
+            continue;
+        }
+        let function = program.function(found.function);
+        if found.rule == Upgrade::PrototypePollutionKey && merges.contains(&(path.as_str(), function.anchor.as_str())) {
+            continue;
+        }
+        let mut finding = Finding::new(rule, path, found.span, &function.anchor, &found.message, found.message.clone());
+        finding.trace = found.trace.steps.into_iter().take(Trace::MAX_STEPS).collect();
+        out.push(finding);
+    }
+}
 
 flow_rule!(
     UNVALIDATED_POSTMESSAGE_ORIGIN,

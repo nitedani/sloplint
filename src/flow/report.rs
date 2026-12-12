@@ -10,7 +10,7 @@ use crate::rules::Rule;
 pub fn report(program: &Program) -> FlowResults {
     let bodies = program.files.iter().flat_map(|f| f.flows.iter().flatten());
     let (lowered, opaque) = bodies.fold((0u32, 0u32), |(lowered, opaque), body| (lowered + 1, opaque + u32::from(body.opaque)));
-    FlowResults { findings: Vec::new(), lowered, opaque }
+    FlowResults { findings: super::taint::analyze(program).flow, lowered, opaque }
 }
 
 /// The spans whose types the engines read from the checker. None of the engines asks yet, so the
