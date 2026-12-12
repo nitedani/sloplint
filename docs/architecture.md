@@ -11,9 +11,9 @@ zeroslop builds a complete model of the repository at one moment, a *program*, a
 - **Finding** (`src/finding.rs`): a rule, a path, a span and a key, `rule:path#anchor:content`. The anchor is the chain of enclosing named declarations and the content a normalized hash of the subject, so a key holds no line number.
 - **Policy** (`src/config.rs`): `.zeroslop.toml`, the allowlist and the command-line filters, validated.
 
-## The parser stays in `src/front/`
+## The parser and the checker stay in `src/front/`
 
-Only `src/front/` names `oxc_*` crates; a test fails if any other file does. It exposes two things: `analyze_file`, which turns one file's text into `FileFacts` and the findings of the local rules, and `Resolver`, which resolves a specifier over a snapshot. Everything after it reads plain data, so a parser upgrade touches one directory, and the fingerprint hashes zeroslop's own numbering of node kinds so allowlist keys survive it.
+Only `src/front/` names `oxc_*` and `tsrs_*` crates; a test fails if any other file does. It exposes three things: `analyze_file`, which turns one file's text into `FileFacts` and the findings of the local rules, `Resolver`, which resolves a specifier over a snapshot, and `typecheck::check`, which runs the type-aware rules on a linked program. Everything after it reads plain data, so a parser upgrade touches one directory, and the fingerprint hashes zeroslop's own numbering of node kinds so allowlist keys survive it.
 
 ## The pipeline
 
@@ -23,12 +23,24 @@ Only `src/front/` names `oxc_*` crates; a test fails if any other file does. It 
 4. **Analyze each file** in parallel (`src/front/`): parse, build scopes and the control-flow graph, extract the facts, run the `Local` rules.
 5. **Resolve every import** the way TypeScript does, with `oxc_resolver` over an in-memory view of the snapshot. Workspace packages resolve to their source through `exports`, `main` or `types`, and an import of a build output resolves to the file it is built from, so nothing needs `node_modules`.
 6. **Link** (`src/program/`): find the entry points, trace each imported name through re-exports and `export *` to its declaration, record who reads each export as a value or a type, mark which files a production entry point, only tests, or nothing reaches, and keep the runtime import edges. Then resolve calls, summarize each function's effects through what it calls, find clone classes, and resolve the type of each typed member read.
-7. **Run the program rules**: `Program` rules read the linked program, then `Findings` rules read it together with the other rules' findings. Suppressions apply, and rules the policy turns off drop out.
-8. **Subtract.** In diff mode each head finding is matched to the base by key: more instances or a larger measure under a key is new or worsened, the rest inherited. A finding whose key vanished but whose content reappears elsewhere only moved. `Delta` rules compare the two programs directly. Then the report renders as text, JSON or SARIF.
+7. **Type-check** the snapshot and run the `TypeAware` rules (see below).
+8. **Run the program rules**: `Program` rules read the linked program, then `Findings` rules read it together with the other rules' findings. Suppressions apply, and rules the policy turns off drop out.
+9. **Subtract.** In diff mode each head finding is matched to the base by key: more instances or a larger measure under a key is new or worsened, the rest inherited. A finding whose key vanished but whose content reappears elsewhere only moved. `Delta` rules compare the two programs directly. Then the report renders as text, JSON or SARIF.
 
 ## Linking at symbol level
 
 An import names symbols, not files. `Linker::trace` follows a name through `export { a as b } from`, `export * from` (a local export shadows a star export) and imported bindings exported again, so `unused-export` knows which declaration each import reads and whether it reads it as a value or only as a type. Runtime edges leave out `import type` and type-only uses, so `module-cycle` sees only cycles that run. Where something zeroslop cannot read may import a file, `unused-file` stays silent instead of guessing.
+
+## Type checking
+
+`src/front/typecheck.rs` runs [tsrs](https://github.com/oxc-project/tsrs), a Rust port of the TypeScript 7.1 checker, in process: no Node and no `typescript` install. Every parsed file of the snapshot goes to tsrs through `source_overrides`, under the repository's root, so the base and the head of a diff are each checked as committed. The TypeScript `lib.*.d.ts` files are bundled in the binary; only what the snapshot lacks, such as `node_modules`, is read from disk. The repository's `tsconfig.json` files apply; a repository without one is checked with a strict default (`strict`, `noUncheckedIndexedAccess`, bundler resolution), and files no tsconfig includes go to an inferred program.
+
+A `TypeAware` rule is a tsrs lint rule by its tsrs name; tsrs reports its findings as byte ranges, which become zeroslop findings keyed on the innermost node oxc finds there. Two filters keep them to what the checker can know:
+
+- **Missing types.** A file whose imports or globals do not resolve (`TS2307`, `TS2304`, and their kin), or that imports such a file, is partly typed `any`. There the rules that need every type, such as `unnecessary-type-assertion` and `redundant-type-constituent`, stay silent.
+- **Blind spots.** `unnecessary-condition` drops a verdict on a member or a reassigned variable that narrowing decided, a check on a global, and every finding of a file compiled without `strictNullChecks`.
+
+The checker runs one snapshot at a time on a thread with a 512 MiB stack.
 
 ## The clone engine
 
@@ -44,7 +56,7 @@ In diff mode `.zeroslop.toml` and `.zeroslop.allow` come from the base: a change
 
 ## Adding a rule
 
-1. Pick how it runs. A rule that reads one file's syntax is `Run::Local` and lives in `src/front/local/`; one that needs other files is `Run::Program` in `src/rules/`, reading only `Program`; one that compares base and head is `Run::Delta`.
+1. Pick how it runs. A rule that reads one file's syntax is `Run::Local` and lives in `src/front/local/`; one that needs other files is `Run::Program` in `src/rules/`, reading only `Program`; one that compares base and head is `Run::Delta`; a rule of the type checker is `Run::TypeAware` with its tsrs name and lives in `src/front/typecheck.rs`.
 2. Declare a `pub static RULE: Rule` with a kebab-case id that names the defect, a summary, a help line and a default per profile. A rule a repository opts into defaults to `[Level::Off; 2]` and gets a key in the `[policy]` table and in `POLICY_RULES`.
 3. Add it to `RULES` in id order, and to the README table with its default.
 4. Add corpus cases in `tests/corpus/<id>/tp/` and `fp/`: a file or a directory, where `// ^ <id>` expects a finding starting on the line above and a directory's own `.zeroslop.toml` applies. Diff-mode behavior gets a test in `tests/cli.rs`.
