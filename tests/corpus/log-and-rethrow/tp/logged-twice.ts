@@ -2,7 +2,7 @@ async function load(id: string): Promise<string> {
   const response = await fetch(`/users/${id}`)
   // ^ unchecked-fetch-status
   return response.text()
-} // ^ unchecked-fetch-status
+}
 
 async function fetchUser(id: string): Promise<string> {
   try {

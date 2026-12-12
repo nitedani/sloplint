@@ -1047,10 +1047,10 @@ pub fn unchecked_fetch_statuses(program: &Program) -> Vec<FlowFinding> {
             if global(&cx, call) != Some("fetch") {
                 continue;
             }
-            // Only a URL with a hole the caller fills: then the caller's input picks the page that
-            // comes back, an error page included.
+            // Only a URL with a path/query hole the caller fills (not a port/host-only local URL):
+            // then the caller's input picks the resource that comes back, an error page included.
             let Some(url) = args.first().map(|a| a.value) else { continue };
-            let hole = matches!(def_op(&cx, url), Some(Op::Concat { parts, .. }) if parts.iter().any(|p| matches!(p, Piece::Hole(h) if from_param(&cx, *h))));
+            let hole = matches!(def_op(&cx, url), Some(Op::Concat { parts, .. }) if has_caller_path_hole(&cx, parts));
             let names = aliases(&cx, to);
             if !hole || captured(&cx, &names) || returned(&cx, &names) {
                 continue;
@@ -1088,6 +1088,27 @@ pub fn unchecked_fetch_statuses(program: &Program) -> Vec<FlowFinding> {
         }
     }
     out
+}
+
+/// True when `parts` interpolates a caller-supplied value into the URL path or query (after the
+/// authority's `/` if a scheme is present), skipping host/port-only templates like `http://127.0.0.1:${port}/status`.
+fn has_caller_path_hole(cx: &Cx<'_>, parts: &[Piece]) -> bool {
+    let mut prefix = String::new();
+    for piece in parts {
+        match *piece {
+            Piece::Text(atom) => prefix.push_str(cx.atom(atom)),
+            Piece::Hole(h) => {
+                let in_path = match prefix.find("://") {
+                    Some(scheme) => prefix[scheme + 3..].contains('/'),
+                    None => prefix.contains('/') || prefix.contains('?'),
+                };
+                if in_path && from_param(cx, h) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 // ---- `dropped-disposer`: a function that returns the only way to undo what it registered.

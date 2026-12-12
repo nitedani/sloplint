@@ -171,7 +171,7 @@ export async function local(port: number) {
 }
 ";
     let report = report(&[("src/data.ts", text)]);
-    assert_eq!(lines(&report, "unchecked-fetch-status"), at("src/data.ts", &[3]));
+    assert_eq!(lines(&report, "unchecked-fetch-status"), at("src/data.ts", &[2]));
 }
 
 #[test]
