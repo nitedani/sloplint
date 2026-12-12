@@ -240,6 +240,14 @@ pub struct Function {
     pub asserts_calls: Vec<AssertCall>,
     /// A loop that catches errors and goes round again.
     pub retry_loop: bool,
+    /// `throw` statements in its own body.
+    pub throws: u32,
+    /// `console.warn(…)` and `console.error(…)` calls in its own body.
+    pub warnings: u32,
+    /// `return`, `return null` and `return undefined` in its own body.
+    pub empty_returns: u32,
+    /// Its production checks of what must hold: `assert(…)`, `assertUsage(…)`, `invariant(…)`.
+    pub invariants: Vec<AssertCall>,
     /// The body as the clone engine reads it; empty outside `Source` files.
     pub elements: Vec<Element>,
 }
@@ -340,6 +348,8 @@ pub struct Call {
     pub name: String,
     /// The first name of the callee: `expect` in `expect(x).toBe(y)`.
     pub root: Option<String>,
+    /// The name each argument goes by: `width` for `width` or `box.width`; `None` for any other expression.
+    pub args: Vec<Option<String>>,
     pub receiver: Owner,
     /// Inside, or after an early return on, a check of the same object: a lazy cache filling itself.
     pub memo_guarded: bool,

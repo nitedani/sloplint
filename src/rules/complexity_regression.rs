@@ -1,7 +1,6 @@
 use super::{Category, Priority, Rule, Run};
 use crate::finding::{Finding, Level, Witness};
-use crate::model::{FileKind, Function, Program, RepoPath};
-use std::collections::BTreeMap;
+use crate::model::Program;
 
 pub static RULE: Rule = Rule {
     id: "complexity-regression",
@@ -20,23 +19,9 @@ pub static RULE: Rule = Rule {
 const MIN_SCORE: u32 = 10;
 const MIN_RISE: u32 = 5;
 
-/// Functions by file and anchor, where the anchor names one function only.
-fn by_anchor<'p>(program: &'p Program, kinds: &[FileKind]) -> BTreeMap<(&'p RepoPath, &'p str), Option<&'p Function>> {
-    let mut out = BTreeMap::new();
-    for facts in program.files.iter().filter(|f| kinds.contains(&f.kind)) {
-        for function in &facts.functions {
-            out.entry((&facts.path, function.anchor.as_str())).and_modify(|f| *f = None).or_insert(Some(function));
-        }
-    }
-    out
-}
-
 fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
-    let kinds = [FileKind::Source];
-    let base_functions = by_anchor(base, &kinds);
-    for ((path, anchor), function) in by_anchor(head, &kinds) {
-        let Some(function) = function else { continue };
-        let Some(Some(before)) = base_functions.get(&(path, anchor)) else { continue };
+    for (path, function, before) in super::same_functions(head, base) {
+        let anchor = function.anchor.as_str();
         if function.cognitive < MIN_SCORE || function.cognitive < before.cognitive + MIN_RISE {
             continue;
         }

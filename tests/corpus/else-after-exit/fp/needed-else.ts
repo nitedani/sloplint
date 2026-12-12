@@ -25,6 +25,7 @@ export function pick(value: number): string {
     return label
   }
   return label
+  // ^ unreachable-code
 }
 
 export function choose(value: number): string {

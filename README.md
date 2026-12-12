@@ -28,7 +28,7 @@ cargo install --git https://github.com/nitedani/zeroslop
 
 ```text
 $ zeroslop
-== P1 critical (2) ==
+== P1 critical (3) ==
 
 error[P1][swallowed-error]: this `catch` has no binding and a path through it finishes normally
   --> src/cart.ts:9:5
@@ -42,13 +42,18 @@ error[P2][unused-export]: no other module imports `Item`; this module uses it, s
     1 | export interface Item {
    = help: delete it, or drop `export` when the module uses it itself
 
-== P1 critical (2) ==
+== P1 critical (3) ==
 
 warn[P1][floating-promise]: Promises must be awaited, add void operator to ignore.
   --> src/index.ts:4:3
     4 |   saveCart(items)
    = note: src/index.ts:4:3: This unhandled promise-like value has type `Promise<void>`.
    = help: await it, return it, or handle its rejection with `.catch`
+
+warn[P1][map-without-return]: this `.map` callback returns nothing, so `.map` reads `undefined`
+  --> src/cart.ts:15:10
+   15 |   return items.map((item) => {
+   = help: return the value from the callback, or use `for…of` when nothing is built
 
 == P4 low (1) ==
 
@@ -57,7 +62,7 @@ warn[P4][console-log]: `console.log` in source code
     5 |   console.log(total(items))
    = help: use the project's logger, or remove the debugging output
 
-zeroslop: 2 error(s), 2 warning(s) (P1: 2, P2: 1, P3: 0, P4: 1); 2 files analyzed, 0 generated, 0 skipped, 0 unparsed; 0 suppression(s)
+zeroslop: 2 error(s), 3 warning(s) (P1: 3, P2: 1, P3: 0, P4: 1); 2 files analyzed, 0 generated, 0 skipped, 0 unparsed; 0 suppression(s)
 ```
 
 Errors come first, then warnings; within each, findings run from P1 to P4, each rule's together, the worst first.
@@ -113,13 +118,22 @@ What one file's syntax, scopes and control flow show.
 
 | Rule | Priority | Default | What it catches |
 |---|---|---|---|
+| `catch-falls-through` | P1 | warn | `let x; try { x = f() } catch { log() }` then `x.y`: the `catch` neither leaves nor sets `x`, and the read after it does not check it |
+| `finally-overrides-error` | P1 | warn | A `return`, `throw`, `break` or `continue` that leaves a `finally` block, so the `try`'s error or result is lost |
 | `focused-test` | P1 | error | `.only` on `it`, `test`, `describe` |
+| `identical-branches` | P1 | warn | `if (c) A else A`, `c ? a : a`, or a `switch` case repeating another's statements; cases that only `return` or `throw` aside |
 | `leaked-listener` | P1 | warn | `addEventListener`/`.on` with an inline handler in a function, without `signal`, `once` or a returned disposer |
+| `map-without-return` | P1 | warn | A `.map`, `.filter`, `.find`, `.some`, `.every`, `.flatMap` or `.reduce` callback with a block body and no `return`, or a `.map` whose array is thrown away |
 | `parse-error` | P1 | error | A file or workspace manifest the parser rejects; it cannot be turned off |
 | `promise-constructor-antipattern` | P1 | warn | `new Promise(async …)`, whose throws reject nothing, or a `new Promise` that only forwards another promise |
+| `stale-check-after-await` | P1 | warn | `if (!this.ready) { await init(); this.ready = true }`: shared state (`this.x`, `ref.current`, module state) checked before an `await` and relied on after it |
+| `stub-implementation` | P1 | warn | A production function that only throws `not implemented`, or whose empty body or bare `return` carries a `TODO`, `stub` or `placeholder` comment |
 | `swallowed-error` | P1 | error | An empty `catch`, a `catch` path that ends without using the error (`void e` and `_ = e` do not count), `.catch(() => {})`, `.catch(noop)`, `.then(ok, () => null)`; tests aside |
 | `tautological-assertion` | P1 | error | `expect(x).toBe(x)`, a literal against a literal, `assert.equal(a, a)` |
+| `test-mode-branch` | P1 | warn | Production code reading `NODE_ENV === 'test'`, `VITEST`, `JEST_WORKER_ID`, `PLAYWRIGHT`, `CYPRESS` or `IS_TEST` |
+| `unawaited-async-assertion` | P1 | warn | `expect(…).resolves`, `expect(…).rejects` or `assert.rejects(…)` as a bare statement in a test: it never fails the test |
 | `uncleared-interval` | P1 | warn / error | `setInterval(..)` whose handle is thrown away |
+| `unreachable-code` | P1 | warn | Statements after a `return`, `throw`, `break` or `continue` that always leaves the block; hoisted functions, types and a closing `break` aside |
 | `unreleased-reader` | P1 | warn | `getReader()`, `tee()` or a `Request`/`Response` `clone()` with a path to a normal return that never releases or reads it |
 | `any-type` | P2 | error | `any` outside tests, except a `catch` parameter, `T extends (...args: any[]) => any` or `Record<string, any>`, and overload implementations |
 | `boolean-state-soup` | P2 | warn | Three or more boolean states that always change together, one at a time true: one state spread over several flags |
@@ -204,7 +218,9 @@ What the linked program shows: the call graph, clone classes, tests and what the
 
 | Rule | Priority | Default | What it catches |
 |---|---|---|---|
+| `swapped-arguments` | P1 | warn | A call passing two arguments named after each other's parameters: `area(height, width)` for `area(width, height)`; names under three characters aside |
 | `test-without-assertion` | P1 | warn | A test of three or more statements that asserts nothing, through its helpers, callbacks and page objects included |
+| `unit-mismatch` | P1 | warn | An argument named in one unit passed where the parameter, or `setTimeout`/`setInterval`, takes another: `delaySeconds` for milliseconds, `sizeKb` for `maxBytes` |
 | `duplicate-code` | P2 | error | The same statements, up to renamed locals and literal values: two whole function bodies, or a run of six or more three times; one finding per set of copies |
 | `internal-mock` | P2 | error | `vi.mock` or `jest.mock` of a module of this repository |
 | `mutating-query` | P2 | error | A `get*`/`is*`/`has*`/`can*`/`should*`/`find*`/`compute*` function that writes state it does not own; `OrCreate`/`OrInit`/`ensure` names and lazy caches (`??=`, `if (!x) x = …`, `if (x) return x`) aside |
@@ -249,7 +265,10 @@ These compare the base with the head, so they run with `--diff` only.
 
 | Rule | Priority | Default | What it catches |
 |---|---|---|---|
+| `deleted-invariant` | P1 | warn | A production function that loses an `assert(…)`, `assertUsage(…)` or `invariant(…)` with no other check or `throw` in its place |
 | `generated-marker-added` | P1 | error | A hand-written file that gains a generated-code marker (diff mode) |
+| `softened-failure` | P1 | warn | A production function that drops a `throw` and adds a `console.warn`/`console.error` or an empty `return` instead |
+| `strictness-regression` | P1 | error | A `tsconfig*.json` that turns off `strict`, `strictNullChecks`, `noImplicitAny`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitReturns`, `noFallthroughCasesInSwitch`, `verbatimModuleSyntax` or `isolatedModules`, through `extends` too; it cannot be suppressed |
 | `complexity-regression` | P2 | warn | A function whose cognitive complexity rose by 5 or more, to 10 or more (diff mode) |
 | `deleted-assertion` | P2 | warn | A test that lost assertions (diff mode) |
 | `suppression-added` | P2 | warn | A `zeroslop-ignore` directive the change adds (diff mode) |

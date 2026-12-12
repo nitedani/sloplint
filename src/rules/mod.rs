@@ -4,6 +4,7 @@ mod barrel_bloat;
 mod complexity_regression;
 mod data_clump;
 mod deleted_assertion;
+mod deleted_invariant;
 mod duplicate_code;
 mod duplicate_type_shape;
 mod field_leak;
@@ -21,22 +22,27 @@ mod prop_drilling;
 mod pure_forwarder;
 mod sibling_naming;
 mod single_implementation_interface;
+mod softened_failure;
 mod stacked_retry;
+mod strictness_regression;
 pub mod suppression;
 mod suppression_added;
 mod surface_growth;
+mod swapped_arguments;
 mod tangle;
 mod temporal_coupling;
 mod test_app_source_import;
 mod test_only_export;
 mod test_without_assertion;
+mod unit_mismatch;
 mod unresolved_import;
 mod unused_export;
 mod unused_file;
 
 use crate::finding::{Finding, Level, Witness};
 use crate::front;
-use crate::model::{FunctionId, Program};
+use crate::model::{FileKind, Function, FunctionId, Program, RepoPath};
+use std::collections::BTreeMap;
 
 pub struct Rule {
     /// Kebab-case, names the defect.
@@ -169,6 +175,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::boolean_positional_args::RULE,
     &front::local::boolean_state_soup::RULE,
     &front::local::callback_pyramid::RULE,
+    &front::local::catch_falls_through::RULE,
     &front::local::cognitive_complexity::RULE,
     &front::local::compat_shim::RULE,
     &complexity_regression::RULE,
@@ -178,6 +185,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::deep_nesting::RULE,
     &front::local::defensive_fallback_chain::RULE,
     &deleted_assertion::RULE,
+    &deleted_invariant::RULE,
     &front::typecheck::DEPRECATED_USE,
     &front::local::double_cast::RULE,
     &front::local::dropped_error_cause::RULE,
@@ -193,6 +201,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::feature_envy::RULE,
     &field_leak::RULE,
     &front::typecheck::FILTER_FIRST,
+    &front::local::finally_overrides_error::RULE,
     &front::local::flag_parameter::RULE,
     &front::local::flatmap_filter::RULE,
     &front::typecheck::FLOATING_PROMISE,
@@ -204,6 +213,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::history_comment::RULE,
     &front::local::hoist_regex::RULE,
     &front::local::hot_path_allocation::RULE,
+    &front::local::identical_branches::RULE,
     &front::typecheck::IMPLIED_EVAL,
     &front::local::import_alias::RULE,
     &front::local::in_narrowing::RULE,
@@ -219,6 +229,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::long_condition::RULE,
     &front::local::low_cohesion_module::RULE,
     &front::typecheck::MANUAL_STARTS_ENDS_WITH,
+    &front::local::map_without_return::RULE,
     &front::typecheck::MEANINGLESS_VOID,
     &front::local::micro_helper_fragmentation::RULE,
     &front::typecheck::MISUSED_PROMISE,
@@ -265,18 +276,24 @@ pub static RULES: &[&Rule] = &[
     &front::local::silent_guard::RULE,
     &single_implementation_interface::RULE,
     &front::typecheck::SINGLE_USE_TYPE_PARAMETER,
+    &softened_failure::RULE,
     &front::local::speculative_option::RULE,
     &stacked_retry::RULE,
+    &front::local::stale_check_after_await::RULE,
     &front::local::stateless_class::RULE,
+    &strictness_regression::RULE,
     &front::local::stringly_typed_params::RULE,
+    &front::local::stub_implementation::RULE,
     &suppression_added::RULE,
     &surface_growth::RULE,
     &front::local::swallowed_error::RULE,
+    &swapped_arguments::RULE,
     &tangle::RULE,
     &front::local::tautological_assertion::RULE,
     &front::local::tautological_jsdoc::RULE,
     &temporal_coupling::RULE,
     &test_app_source_import::RULE,
+    &front::local::test_mode_branch::RULE,
     &test_only_export::RULE,
     &test_without_assertion::RULE,
     &front::local::then_chain::RULE,
@@ -288,10 +305,12 @@ pub static RULES: &[&Rule] = &[
     &front::local::trivial_test::RULE,
     &front::local::ts_ignore::RULE,
     &front::local::type_assertion::RULE,
+    &front::local::unawaited_async_assertion::RULE,
     &front::typecheck::UNAWAITED_RETURN_IN_TRY,
     &front::typecheck::UNBOUND_METHOD,
     &front::typecheck::UNCHECKED_REJECTION_PARAMETER,
     &front::local::uncleared_interval::RULE,
+    &unit_mismatch::RULE,
     &front::local::unload_listener::RULE,
     &front::typecheck::UNNECESSARY_CONDITION,
     &front::typecheck::UNNECESSARY_QUALIFIER,
@@ -299,6 +318,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::UNNECESSARY_TYPE_ARGUMENTS,
     &front::typecheck::UNNECESSARY_TYPE_ASSERTION,
     &front::typecheck::UNNECESSARY_TYPE_CONVERSION,
+    &front::local::unreachable_code::RULE,
     &front::local::unreasoned_disable::RULE,
     &front::local::unreleased_reader::RULE,
     &unresolved_import::RULE,
@@ -324,6 +344,22 @@ pub static RULES: &[&Rule] = &[
     &front::local::wrapper_registry::RULE,
     &front::local::zombie_branch::RULE,
 ];
+
+/// Each production function of the head with the base's function of the same file and anchor,
+/// where the anchor names one function only in both.
+fn same_functions<'p>(head: &'p Program, base: &'p Program) -> Vec<(&'p RepoPath, &'p Function, &'p Function)> {
+    let by_anchor = |program: &'p Program| {
+        let mut out: BTreeMap<(&'p RepoPath, &'p str), Option<&'p Function>> = BTreeMap::new();
+        for facts in program.files.iter().filter(|f| f.kind == FileKind::Source) {
+            for function in &facts.functions {
+                out.entry((&facts.path, function.anchor.as_str())).and_modify(|f| *f = None).or_insert(Some(function));
+            }
+        }
+        out
+    };
+    let before = by_anchor(base);
+    by_anchor(head).into_iter().filter_map(|((path, anchor), function)| Some((path, function?, (*before.get(&(path, anchor))?)?))).collect()
+}
 
 /// A finding about function `id`, keyed by its normalized body.
 fn at_function(rule: &'static Rule, program: &Program, id: FunctionId, message: String) -> Finding {

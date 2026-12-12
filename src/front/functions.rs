@@ -97,9 +97,19 @@ pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
                     let callee = source(cx, call.callee.span()).to_string();
                     function.asserts_calls.push(AssertCall { callee, content: fingerprint::content(cx.semantic, node.id()), span });
                 }
+                if is_invariant(&call.callee) {
+                    let callee = source(cx, call.callee.span()).to_string();
+                    function.invariants.push(AssertCall { callee, content: fingerprint::content(cx.semantic, node.id()), span });
+                }
+                if matches!(name, "warn" | "error") && root.as_deref() == Some("console") {
+                    function.warnings += 1;
+                }
                 let callee = resolve.callee(&call.callee);
-                function.calls.push(Call { callee, name: name.to_string(), root, receiver, memo_guarded, span });
+                let args = call.arguments.iter().map(argument_name).collect();
+                function.calls.push(Call { callee, name: name.to_string(), root, args, receiver, memo_guarded, span });
             }
+            AstKind::ThrowStatement(_) => function.throws += 1,
+            AstKind::ReturnStatement(r) if r.argument.as_ref().is_none_or(is_nothing) => function.empty_returns += 1,
             AstKind::AssignmentExpression(e) => {
                 let target = match &e.left {
                     AssignmentTarget::AssignmentTargetIdentifier(id) => Some(reassigned(resolve.identifier_owner(id, owner))),
@@ -204,6 +214,37 @@ fn fills_itself(cx: &Cx, e: &AssignmentExpression) -> bool {
     }
 }
 
+/// The name an argument goes by: `width` for `width` or `box.width`.
+fn argument_name(argument: &Argument) -> Option<String> {
+    match argument.as_expression()?.get_inner_expression() {
+        Expression::Identifier(id) => Some(id.name.to_string()),
+        Expression::StaticMemberExpression(m) => Some(m.property.name.to_string()),
+        _ => None,
+    }
+}
+
+/// `null`, `undefined` or `void 0`: a return of nothing.
+fn is_nothing(e: &Expression) -> bool {
+    match e.get_inner_expression() {
+        Expression::NullLiteral(_) => true,
+        Expression::Identifier(id) => id.name == "undefined",
+        Expression::UnaryExpression(u) => u.operator == UnaryOperator::Void,
+        _ => false,
+    }
+}
+
+/// `assert(…)`, `assertUsage(…)`, `invariant(…)`, `assert.ok(…)`: a production check of what must hold.
+fn is_invariant(callee: &Expression) -> bool {
+    let asserting = |name: &str| {
+        name == "invariant" || name.strip_prefix("assert").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_uppercase))
+    };
+    match callee.get_inner_expression() {
+        Expression::Identifier(id) => asserting(&id.name),
+        Expression::StaticMemberExpression(m) => matches!(m.object.get_inner_expression(), Expression::Identifier(o) if o.name == "assert"),
+        _ => false,
+    }
+}
+
 /// Reassigning a parameter changes nothing the caller sees.
 fn reassigned(owner: Owner) -> Owner {
     if owner == Owner::Param { Owner::Local } else { owner }
@@ -280,6 +321,10 @@ fn function(cx: &Cx, node: NodeId, owners: &Owners, exported: &BTreeMap<SymbolId
         writes: Vec::new(),
         asserts_calls: Vec::new(),
         retry_loop: false,
+        throws: 0,
+        warnings: 0,
+        empty_returns: 0,
+        invariants: Vec::new(),
         elements: if cx.kind == FileKind::Source { elements::elements(cx, node) } else { Vec::new() },
     }
 }

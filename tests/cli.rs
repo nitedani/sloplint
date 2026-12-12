@@ -717,6 +717,61 @@ fn an_added_suppression_is_reported_and_a_moved_one_is_not() {
     assert_eq!(report["findings"][0]["path"], "src/other.ts");
 }
 
+/// The messages of `rule` when the worktree writes `head` over the `base` committed on `main`.
+fn delta_messages(base: &[(&str, &str)], head: &[(&str, &str)], rule: &str) -> Vec<String> {
+    let td = repo(base);
+    for (path, text) in head {
+        write(td.path(), path, text);
+    }
+    let (_, report) = json(td.path(), &["--diff", "main", "--only", rule, "--fail-on", "none"]);
+    report["findings"].as_array().unwrap().iter().map(|f| f["message"].as_str().unwrap().to_string()).collect()
+}
+
+const STRICT: &str = "{ \"compilerOptions\": { \"strict\": true, \"noUncheckedIndexedAccess\": true } }\n";
+
+#[test]
+fn weakening_a_tsconfig_fails_the_change() {
+    let loose = "{ \"compilerOptions\": { \"strict\": false } }\n";
+    let found = delta_messages(&[("tsconfig.json", STRICT), ("src/add.ts", CLEAN)], &[("tsconfig.json", loose)], "strictness-regression");
+    assert_eq!(found, ["`noUncheckedIndexedAccess` was on at base and is off now", "`strict` was on at base and is off now"]);
+    let moved = [("tsconfig.json", "{ \"extends\": \"./tsconfig.base.json\" }\n"), ("tsconfig.base.json", STRICT)];
+    assert_eq!(delta_messages(&[("tsconfig.json", STRICT)], &moved, "strictness-regression"), Vec::<String>::new());
+    let td =
+        repo(&[("tsconfig.json", STRICT), ("src/add.ts", CLEAN), (".zeroslop.toml", "[rules]\n\"strictness-regression\" = \"off\"\n")]);
+    write(td.path(), "tsconfig.json", loose);
+    assert_eq!(code(&zeroslop(td.path(), &["--diff", "main", "--only", "strictness-regression"])), 0, "the base config can turn it off");
+    let td = repo(&[("tsconfig.json", STRICT), ("src/add.ts", CLEAN)]);
+    write(td.path(), "tsconfig.json", loose);
+    assert_eq!(code(&zeroslop(td.path(), &["--diff", "main", "--only", "strictness-regression"])), 1, "an error by default");
+}
+
+const PAY: &str = "import { assert } from './assert'\n\nexport function pay(amount: number) {\n  assert(amount > 0, 'amount must be positive')\n  return amount * 100\n}\n";
+const ASSERT: &str = "export function assert(ok: boolean, message: string): asserts ok {\n  if (!ok) throw new Error(message)\n}\n";
+
+#[test]
+fn a_deleted_invariant_is_reported_unless_a_check_replaces_it() {
+    let base = [("src/pay.ts", PAY), ("src/assert.ts", ASSERT)];
+    let dropped = PAY.replace("  assert(amount > 0, 'amount must be positive')\n", "");
+    let found = delta_messages(&base, &[("src/pay.ts", &dropped)], "deleted-invariant");
+    assert_eq!(found, ["`pay` lost 1 check(s) with nothing in their place: assert"]);
+    let replaced =
+        PAY.replace("assert(amount > 0, 'amount must be positive')", "if (amount <= 0) throw new Error('amount must be positive')");
+    assert_eq!(delta_messages(&base, &[("src/pay.ts", &replaced)], "deleted-invariant"), Vec::<String>::new());
+}
+
+const PARSE: &str =
+    "export function parse(text: string) {\n  if (text === '') throw new Error('the input is empty')\n  return text.trim()\n}\n";
+
+#[test]
+fn a_throw_turned_into_a_warning_is_reported() {
+    let base = [("src/parse.ts", PARSE)];
+    let warns = PARSE.replace("throw new Error('the input is empty')", "{\n    console.warn('the input is empty')\n    return\n  }");
+    let found = delta_messages(&base, &[("src/parse.ts", &warns)], "softened-failure");
+    assert_eq!(found, ["`parse` throws 1 time(s) less and logs a warning instead"]);
+    let rethrows = PARSE.replace("throw new Error('the input is empty')", "throw new RangeError('the input is empty')");
+    assert_eq!(delta_messages(&base, &[("src/parse.ts", &rethrows)], "softened-failure"), Vec::<String>::new());
+}
+
 fn node(args: &[&str], dir: &Path) -> Output {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let script = root.join(args[0]);
