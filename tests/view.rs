@@ -69,10 +69,10 @@ fn a_refactor_target_prints_before_local_findings_and_holds_the_ones_inside_it()
 
 /// Production lines: 7 in `big.ts`, 7 in `load.ts`, 1 in `pick.ts`; `route`'s 7 are inside a target.
 #[test]
-fn json_schema_2_carries_lanes_targets_history_and_health() {
+fn json_schema_3_carries_lanes_targets_history_and_health() {
     let td = targets_fixture();
     let (_, report) = json(td.path(), &[]);
-    assert_eq!(report["schema"], 2);
+    assert_eq!(report["schema"], 3);
     assert_eq!(report["summary"]["health"], 53);
     assert_eq!(report["summary"]["by_rule"]["finally-overrides-error"], 1);
     assert_eq!(report["history"], serde_json::json!({ "commits": 0, "state": "not_git", "blobs_read": 0, "blobs_skipped": 0 }));
@@ -87,6 +87,7 @@ fn json_schema_2_carries_lanes_targets_history_and_health() {
     assert_eq!(rule["properties"]["lane"], "shape");
     let loose = run["results"].as_array().unwrap().iter().find(|r| r["ruleId"] == "loose-equality").unwrap();
     assert_eq!((&loose["properties"]["lane"], &loose["properties"]["target"]), (&"local".into(), &"src/big.ts#route".into()));
+    assert_eq!(loose["properties"]["status"], "new");
 }
 
 /// 500 findings of `boolean-naming` and one each of three other rules, all P3 and local.

@@ -1,6 +1,7 @@
 //! The command line and its exit codes: 0 nothing at or above `--fail-on`, 1 something is, 2 the
 //! input was wrong (flags, config, allowlist, git).
 
+use crate::closure;
 use crate::config::{self, FailOn, Filters, Policy};
 use crate::diff::{self, Reported};
 use crate::finding::{RuleId, Status};
@@ -23,7 +24,10 @@ use std::process::ExitCode;
 const RECIPES: &str = concat!(
     "  slopzero                          everything the default set finds, shape first\n",
     "  slopzero --lane shape --summary   an architecture review in one screen\n",
-    "  slopzero --diff origin/main       what this change adds (the PR gate)",
+    "  slopzero --diff origin/main       what this change adds (the PR gate)\n",
+    "  slopzero --diff <start> --lane shape --top 1\n",
+    "                                    an agent loop's next step; <start> is the commit the loop began at,\n",
+    "                                    so a finding masked or split in any step still fails",
 );
 
 #[derive(Parser)]
@@ -197,13 +201,18 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         let at_base = directive_counts(&b.program, &shown);
         suppressions.iter().map(|(text, n)| n.saturating_sub(at_base.get(text).copied().unwrap_or(0))).sum()
     });
+    let coverage = head.program.frontier.coverage;
+    let mass = base.as_ref().map(|b| (closure::mass(&b.program, &shown), closure::mass(&head.program, &shown)));
     let policy_changed = base_snapshot.as_ref().is_some_and(|b| {
         [config::CONFIG_FILE, config::ALLOW_FILE].iter().any(|f| b.text(&RepoPath::new(*f)) != head_snapshot.text(&RepoPath::new(*f)))
     });
 
-    let all = match (&base, &base_snapshot) {
-        (Some(base), Some(base_snapshot)) => diff::report(head, base, &policy, |path| head_snapshot.text(path) != base_snapshot.text(path)),
-        _ => diff::full_scan(head, &policy),
+    let (all, closures) = match (&base, &base_snapshot) {
+        (Some(base), Some(base_snapshot)) => {
+            let (all, closures) = diff::report(head, base, &policy, |path| head_snapshot.text(path) != base_snapshot.text(path));
+            (all, Some(closures.into_iter().filter(|c| shown(&c.path)).collect::<Vec<_>>()))
+        }
+        _ => (diff::full_scan(head, &policy), None),
     };
     let inherited = all.iter().filter(|r| r.status == Status::Inherited && shown(&r.finding.path)).count();
     let mutable = |r: &Reported| !std::ptr::eq(r.finding.rule.rule(), &PARSE_ERROR);
@@ -233,6 +242,9 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         suppressions: suppressions.values().sum(),
         suppressions_added,
         policy_changed,
+        coverage,
+        closures: closures.as_deref(),
+        mass,
         sort: cli.sort,
         top: cli.top,
         lane: cli.lane,

@@ -93,13 +93,30 @@ fn is_hook(name: &str) -> bool {
 }
 
 fn is_component_or_hook(name: &str) -> bool {
-    is_hook(name) || name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+    is_hook(name) || is_component_name(name)
 }
 
-/// A function literal passed to `memo`, `forwardRef` or `observer`.
+fn is_component_name(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+/// A function literal passed to `memo`, `forwardRef` or `observer`, or to a higher-order component
+/// whose result names a component: `const Movies = withFallback(() => …)`, `export default withAuth(() => …)`.
 fn wrapped(cx: &Cx, function: NodeId) -> bool {
-    cx.is_callback(function)
-        && matches!(cx.parent(function).1, AstKind::CallExpression(c) if super::callee_name(&c.callee).is_some_and(|n| WRAPPERS.contains(&n)))
+    let mut argument = function;
+    while cx.is_callback(argument) {
+        let (call, AstKind::CallExpression(c)) = cx.parent(argument) else { return false };
+        let Some(callee) = super::callee_name(&c.callee).filter(|n| !is_hook(n)) else { return false };
+        if WRAPPERS.contains(&callee) {
+            return true;
+        }
+        match cx.parent(call).1 {
+            AstKind::VariableDeclarator(d) => return d.id.get_binding_identifier().is_some_and(|id| is_component_name(&id.name)),
+            AstKind::ExportDefaultDeclaration(_) => return callee.starts_with("with"),
+            _ => argument = call,
+        }
+    }
+    false
 }
 
 /// Where between `function` and the call a branch, loop or `try` decides whether the call runs.

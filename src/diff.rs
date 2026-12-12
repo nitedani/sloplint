@@ -1,6 +1,6 @@
 //! What a PR adds: the head's findings minus the base's, by key and measure. Rules never see this.
 
-use crate::closure;
+use crate::closure::{self, Closure};
 use crate::config::Policy;
 use crate::finding::{Finding, Key, RuleId, Status};
 use crate::model::{Program, RepoPath};
@@ -28,9 +28,10 @@ fn reported(finding: Finding, status: Status, base_measure: u32, head: &Program,
     Some(Reported { finding, priority, status, base_measure })
 }
 
-/// Classifies every head finding against the base, then adds the delta rules' findings as new.
-/// `changed` says whether a file's text differs between the two snapshots.
-pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn(&RepoPath) -> bool) -> Vec<Reported> {
+/// Classifies every head finding against the base, reports the base findings a mask hid or a split
+/// moved again, then adds the delta rules' findings as new. `changed` says whether a file's text
+/// differs between the two snapshots.
+pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn(&RepoPath) -> bool) -> (Vec<Reported>, Vec<Closure>) {
     let Analysis { program, findings } = head;
     let mut base_keys: BTreeMap<Key, Vec<&Finding>> = BTreeMap::new();
     for f in &base.findings {
@@ -80,11 +81,14 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
         }
     }
     let closed: Vec<&Finding> = vanished.into_values().flatten().map(|(_, f)| f).collect();
-    let _audit = closure::audit(&program, &base.program, &closed);
+    let audit = closure::audit(&program, &base.program, &closed, &changed);
     for r in reported.iter_mut().filter(|r| r.status != Status::Inherited) {
         if let Some(rewitness) = r.finding.rule.rule().rewitness {
             rewitness(&program, &base.program, &mut r.finding);
         }
+    }
+    for reopened in audit.reopened {
+        reported.extend(self::reported(reopened.finding, reopened.status, reopened.base_measure, &program, policy));
     }
     for rule in RULES {
         if let Run::Delta(run) = rule.run {
@@ -93,5 +97,5 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
             reported.extend(findings.into_iter().filter_map(|finding| self::reported(finding, Status::New, 0, &program, policy)));
         }
     }
-    reported
+    (reported, audit.closures)
 }

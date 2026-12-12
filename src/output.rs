@@ -1,10 +1,11 @@
 //! Renders a run for a person (`text`), an agent loop (`json`) or code scanning (`sarif`).
 
+use crate::closure::{Closure, Mass, Verdict};
 use crate::config::Policy;
 use crate::diff::Reported;
 use crate::finding::{Span, Status};
 use crate::history::HistoryState;
-use crate::model::RepoPath;
+use crate::model::{Coverage, RepoPath};
 use crate::rules::{Lane, Priority, RULES};
 use crate::snapshot::Snapshot;
 use crate::targets::{RefactorTarget, Targets};
@@ -48,6 +49,12 @@ pub struct Report<'a> {
     pub suppressions_added: Option<usize>,
     /// The head edits the config or allowlist that the base's copy overrides.
     pub policy_changed: bool,
+    /// How much of the head program has every use visible.
+    pub coverage: Coverage,
+    /// Diff mode only: what closed each base finding the head lost, in the shown files.
+    pub closures: Option<&'a [Closure]>,
+    /// Diff mode only: the base's and the head's totals.
+    pub mass: Option<(Mass, Mass)>,
     pub sort: Sort,
     /// How many refactor targets and findings the text output prints.
     pub top: Option<usize>,
@@ -79,6 +86,24 @@ impl Report<'_> {
     fn target_id(&self, i: usize) -> Option<&str> {
         self.targets.of[i].map(|t| self.targets.list[t].id.as_str())
     }
+
+    /// Cured, cured by a rewrite, masked and relocated closures.
+    fn closed(&self) -> Option<[usize; 4]> {
+        let closures = self.closures?;
+        let count = |verdict: Verdict, rewrite: bool| closures.iter().filter(|c| c.verdict == verdict && (!rewrite || c.rewrite)).count();
+        Some([count(Verdict::Cured, false), count(Verdict::Cured, true), count(Verdict::Masked, false), count(Verdict::Relocated, false)])
+    }
+}
+
+/// Each total of the mass line, named, at the base and at the head.
+fn mass_rows((base, head): (Mass, Mass)) -> [(&'static str, u64, u64); 5] {
+    [
+        ("complexity", base.complexity, head.complexity),
+        ("state cells", base.cells, head.cells),
+        ("escapes", base.escapes, head.escapes),
+        ("decisions", base.decisions, head.decisions),
+        ("suppressions", base.suppressions, head.suppressions),
+    ]
 }
 
 pub fn render(format: Format, report: &Report) -> String {
@@ -345,6 +370,32 @@ fn footer(out: &mut String, report: &Report) {
             report.inherited
         );
     }
+    if let Some([cured, rewrite, masked, relocated]) = report.closed() {
+        let rewrite = if rewrite > 0 { format!(" ({rewrite} by rewrite)") } else { String::new() };
+        let _ = writeln!(out, "closed: {cured} cured{rewrite}, {masked} masked, {relocated} relocated");
+    }
+    if let Some(mass) = report.mass {
+        let rows: Vec<String> = mass_rows(mass)
+            .iter()
+            .map(|&(name, base, head)| match head as i64 - base as i64 {
+                0 => format!("{name} {base} → {head}"),
+                delta => format!("{name} {base} → {head} ({delta:+})"),
+            })
+            .collect();
+        let _ = writeln!(out, "mass: {}", rows.join(" · "));
+    }
+    let coverage = &report.coverage;
+    if coverage.functions > 0 || coverage.types > 0 {
+        let resolved = match coverage.calls {
+            0 => String::new(),
+            calls => format!("; {}% of calls resolved", 100 * u64::from(coverage.resolved_calls) / u64::from(calls)),
+        };
+        let _ = writeln!(
+            out,
+            "coverage: {} of {} functions and {} of {} types are closed (every use visible){resolved}",
+            coverage.closed_functions, coverage.functions, coverage.closed_types, coverage.types
+        );
+    }
     let history = &report.head.history;
     let _ = match history.state {
         HistoryState::NotGit => writeln!(out, "history: none (not a git repository); history rules did not run"),
@@ -417,6 +468,12 @@ fn json_report(report: &Report) -> Value {
             })
         })
         .collect();
+    let closures: Vec<Value> = report
+        .closures
+        .unwrap_or_default()
+        .iter()
+        .map(|c| json!({ "key": c.key.as_str(), "path": c.path.as_str(), "verdict": c.verdict.as_str(), "by_rewrite": c.rewrite }))
+        .collect();
     let history = &report.head.history;
     let state = match history.state {
         HistoryState::NotGit => "not_git",
@@ -424,7 +481,7 @@ fn json_report(report: &Report) -> Value {
         HistoryState::Complete => "complete",
     };
     json!({
-        "schema": 2,
+        "schema": 3,
         "version": env!("CARGO_PKG_VERSION"),
         "base": report.base.map(rev_name),
         "head": rev_name(report.head),
@@ -447,11 +504,29 @@ fn json_report(report: &Report) -> Value {
             "by_lane": { "shape": shape, "local": local },
             "by_rule": by_rule,
             "health": report.targets.health,
+            "coverage": {
+                "functions": report.coverage.functions,
+                "closed_functions": report.coverage.closed_functions,
+                "calls": report.coverage.calls,
+                "resolved_calls": report.coverage.resolved_calls,
+                "types": report.coverage.types,
+                "closed_types": report.coverage.closed_types,
+            },
+            "closed": report.closed().map(|[cured, rewrite, masked, relocated]| {
+                json!({ "cured": cured, "by_rewrite": rewrite, "masked": masked, "relocated": relocated })
+            }),
+            "mass": report.mass.map(|mass| {
+                mass_rows(mass)
+                    .iter()
+                    .map(|&(name, base, head)| (name.replace(' ', "_"), json!({ "base": base, "head": head })))
+                    .collect::<serde_json::Map<_, _>>()
+            }),
         },
         "suppressions": { "total": report.suppressions, "added": report.suppressions_added },
         "inherited": report.inherited,
         "targets": targets,
         "findings": findings,
+        "closures": closures,
     })
 }
 
@@ -492,7 +567,12 @@ fn sarif(report: &Report) -> Value {
                 })
                 .collect();
             let rule = f.rule.rule();
-            let mut properties = json!({ "priority": r.priority.as_str(), "category": rule.category.as_str(), "lane": rule.lane.as_str() });
+            let mut properties = json!({
+                "priority": r.priority.as_str(),
+                "category": rule.category.as_str(),
+                "lane": rule.lane.as_str(),
+                "status": r.status.as_str(),
+            });
             if let Some(target) = report.target_id(i) {
                 properties["target"] = json!(target);
             }

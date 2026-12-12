@@ -66,10 +66,8 @@ pub enum Status {
     Worsened,
     Inherited,
     /// A base finding the change hid without changing what the code does.
-    #[allow(dead_code, reason = "the v3 streams read it")]
     Masked,
     /// A base finding whose measure the change moved into helpers only its unit uses.
-    #[allow(dead_code, reason = "the v3 streams read it")]
     Relocated,
 }
 
