@@ -3,7 +3,8 @@
 
 use crate::finding::Span;
 use crate::model::{
-    Edge, ExportSource, FileFacts, FileId, FileKind, ImportKind, Liveness, Referrer, Resolution, Uses,
+    Edge, ExportSource, FileFacts, FileId, FileKind, ImportKind, Liveness, Referrer, Resolution, TypeKind, TypeRef,
+    Uses,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -24,7 +25,7 @@ enum Origin {
     Outside,
 }
 
-struct Linker<'p> {
+pub struct Linker<'p> {
     files: &'p [FileFacts],
     /// Per file, per import: the target file in the program.
     targets: Vec<Vec<Option<FileId>>>,
@@ -35,26 +36,67 @@ pub type GlobTargets = Vec<Vec<(FileId, Span)>>;
 
 /// `open` says whether an unreachable file may still be imported by something sloplint cannot read.
 pub fn link(
-    files: &[FileFacts],
-    resolutions: &[Vec<Resolution>],
+    linker: &Linker,
     globs: &GlobTargets,
     roots: &BTreeSet<FileId>,
     verbatim: impl Fn(FileId) -> bool,
     open: impl Fn(FileId) -> bool,
 ) -> Links {
-    let id_of = |path| files.binary_search_by(|f: &FileFacts| f.path.cmp(path)).ok();
-    let targets = resolutions
-        .iter()
-        .map(|rs| rs.iter().map(|r| if let Resolution::File(p) = r { id_of(p) } else { None }).collect())
-        .collect();
-    let linker = Linker { files, targets };
     let referrers = linker.referrers(globs, roots);
-    let runtime_edges = (0..files.len()).map(|f| linker.runtime_edges(f, verbatim(f))).collect();
+    let runtime_edges = (0..linker.files.len()).map(|f| linker.runtime_edges(f, verbatim(f))).collect();
     let liveness = linker.liveness(globs, roots, open);
     Links { referrers, runtime_edges, liveness }
 }
 
-impl Linker<'_> {
+impl<'p> Linker<'p> {
+    pub fn new(files: &'p [FileFacts], resolutions: &[Vec<Resolution>]) -> Self {
+        let id_of = |path| files.binary_search_by(|f: &FileFacts| f.path.cmp(path)).ok();
+        let targets = resolutions
+            .iter()
+            .map(|rs| rs.iter().map(|r| if let Resolution::File(p) = r { id_of(p) } else { None }).collect())
+            .collect();
+        Linker { files, targets }
+    }
+
+    /// The file that declares what import `import` of `file` names as `name`, and the name it
+    /// exports it under there; `None` when that is outside the program or ambiguous.
+    pub fn declared(&self, file: FileId, import: usize, name: &str) -> Option<(FileId, &'p str)> {
+        let target = self.target(file, import)?;
+        match self.trace(target, name, &mut Vec::new(), &mut Vec::new()).as_slice() {
+            [Origin::Declared(file, index)] => Some((*file, self.files[*file].exports[*index].name.as_str())),
+            _ => None,
+        }
+    }
+
+    /// The type a reference in `file` names: declared in the same file, or imported.
+    pub fn type_decl(&self, file: FileId, reference: &TypeRef) -> Option<(FileId, usize)> {
+        let (file, name) = match &reference.import {
+            Some((import, name)) => self.declared(file, *import, name)?,
+            None => (file, reference.name.as_str()),
+        };
+        let types = self.files[file].types.iter();
+        let mut found = types.enumerate().filter(|(_, t)| match &reference.import {
+            Some(_) => t.exported_as.iter().any(|e| e == name),
+            None => t.name == name,
+        });
+        found.next().map(|(index, _)| (file, index))
+    }
+
+    /// Per interface or class, the classes that implement or extend it.
+    pub fn implementers(&self) -> BTreeMap<(FileId, usize), Vec<(FileId, usize)>> {
+        let mut out: BTreeMap<(FileId, usize), Vec<(FileId, usize)>> = BTreeMap::new();
+        for (file, facts) in self.files.iter().enumerate() {
+            for (index, decl) in facts.types.iter().enumerate().filter(|(_, t)| matches!(t.kind, TypeKind::Class { .. })) {
+                for reference in decl.implements.iter().chain(&decl.extends) {
+                    if let Some(implemented) = self.type_decl(file, reference) {
+                        out.entry(implemented).or_default().push((file, index));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn target(&self, file: FileId, import: usize) -> Option<FileId> {
         self.targets[file][import]
     }

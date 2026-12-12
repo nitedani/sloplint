@@ -2,6 +2,7 @@
 
 mod extract;
 mod fingerprint;
+mod functions;
 pub mod local;
 mod resolve;
 mod suppress;
@@ -69,6 +70,8 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             open_imports: Vec::new(),
             config_paths: Vec::new(),
             suppressions: Vec::new(),
+            functions: Vec::new(),
+            types: Vec::new(),
         };
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -91,6 +94,8 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
         open_imports: module.open_imports,
         config_paths: if is_tool_config(path, kind) { extract::path_literals(&cx) } else { Vec::new() },
         suppressions: suppress::directives(&cx),
+        functions: functions::functions(&cx, &module.bindings),
+        types: functions::types(&cx, &module.bindings),
     };
     let mut findings = Vec::new();
     if kind != FileKind::Generated {

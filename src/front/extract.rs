@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub struct ModuleFacts {
+    pub bindings: ImportBindings,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
     pub stars: Vec<usize>,
@@ -27,7 +28,7 @@ pub struct ModuleFacts {
 const POINTER_PREFIX: &str = "import:";
 
 /// An import binding: which import it came from and the name it takes there (`*` for a namespace).
-type ImportBindings = BTreeMap<SymbolId, (usize, String)>;
+pub type ImportBindings = BTreeMap<SymbolId, (usize, String)>;
 
 pub fn module(cx: &Cx) -> ModuleFacts {
     let mut facts = ModuleFacts::default();
@@ -97,6 +98,7 @@ pub fn module(cx: &Cx) -> ModuleFacts {
         }
     }
     exports(cx, &bindings, &mut facts.exports);
+    facts.bindings = bindings;
     facts
 }
 

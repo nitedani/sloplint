@@ -1,6 +1,6 @@
 use super::Cx;
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Rule, Run, lexicon};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression, ObjectPropertyKind};
 use oxc_semantic::NodeId;
@@ -24,7 +24,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(callee) = &call.callee else { continue };
-        if !matches!(callee.property.name.as_str(), "addEventListener" | "on") {
+        if !lexicon::LISTENS.contains(&callee.property.name.as_str()) {
             continue;
         }
         let inline = matches!(call.arguments.get(1), Some(Argument::ArrowFunctionExpression(_) | Argument::FunctionExpression(_)));

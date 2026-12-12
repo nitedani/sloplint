@@ -1,6 +1,7 @@
 //! The facts every stage after the parser reads. No parser type and no rule verdict appears here.
 
 use crate::finding::Span;
+use crate::snapshot::Snapshot;
 use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -189,6 +190,204 @@ pub struct FileFacts {
     /// entry files the tool loads this way.
     pub config_paths: Vec<String>,
     pub suppressions: Vec<Suppression>,
+    /// Every function-like node with a body, in source order.
+    pub functions: Vec<Function>,
+    /// Interfaces, classes and type aliases, in source order.
+    pub types: Vec<TypeDecl>,
+}
+
+/// A function declaration, arrow, method, accessor, constructor or callback.
+#[derive(Clone, Debug)]
+pub struct Function {
+    /// Its own name, its variable's, or its method's.
+    pub name: Option<String>,
+    pub anchor: String,
+    pub span: Span,
+    /// The normalized hash of the whole function.
+    pub content: u64,
+    /// The class it is a member of.
+    pub class: Option<String>,
+    /// The function it is written in, by index.
+    pub parent: Option<usize>,
+    /// Passed straight to a call, or called where it is written: it runs as part of its parent.
+    pub inline: bool,
+    /// Declared at module level, as a function or a `const` holding one.
+    pub top_level: bool,
+    /// The names it is exported under from its file; `default` for a default export.
+    pub exported_as: Vec<String>,
+    /// Passed, stored or returned somewhere, not only called: a callback, a method, a handler.
+    pub used_as_value: bool,
+    /// The body of an `it`/`test` block: the block's title, as written.
+    pub test: Option<String>,
+    /// Statements directly in the body.
+    pub statements: u32,
+    /// SonarSource cognitive complexity of the body alone.
+    pub cognitive: u32,
+    pub params: Vec<Param>,
+    pub body: BodyShape,
+    /// Calls in its own body, nested functions aside.
+    pub calls: Vec<Call>,
+    /// Assignments, updates and deletes it makes to state it does not own.
+    pub writes: Vec<Write>,
+    /// Calls that fail a test when something is wrong, the matcher of an `expect` chain alone.
+    pub asserts_calls: Vec<AssertCall>,
+    /// A loop that catches errors and goes round again.
+    pub retry_loop: bool,
+}
+
+impl Function {
+    /// Its name, for a message.
+    pub fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or("an anonymous function")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    /// `None` for a destructuring pattern.
+    pub name: Option<String>,
+    /// Hash of the type annotation's text.
+    pub annotation: Option<u64>,
+    pub rest: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum BodyShape {
+    /// The whole body is one call: `return f(a, b)`, `f(a, b)` or `(a, b) => f(a, b)`.
+    Forward {
+        callee: Callee,
+        /// The arguments are the parameters themselves, unchanged and in order.
+        args_verbatim: bool,
+    },
+    Other,
+}
+
+/// What a call statically targets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Callee {
+    /// A function of the same file, by index into `functions`.
+    Local(usize),
+    /// A name imported by `imports[import]`, or a member `ns.name` of a namespace import.
+    Import { import: usize, name: String },
+    /// `this.name()` inside a class.
+    This(String),
+    /// `x.name()` on `x = new Class(…)`, or `new Class(…).name()`.
+    Method { class: TypeRef, name: String },
+    Unknown,
+}
+
+/// Who owns the object a method is called on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// A plain call: `f()`.
+    NoReceiver,
+    This,
+    /// A module-level binding or an import.
+    Module,
+    /// A binding of an enclosing function, by index.
+    Captured(usize),
+    Param,
+    /// A binding of the calling function itself.
+    Local,
+    Global,
+}
+
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub callee: Callee,
+    /// The last name of the callee: `push` in `this.items.push(x)`.
+    pub name: String,
+    /// The first name of the callee: `expect` in `expect(x).toBe(y)`.
+    pub root: Option<String>,
+    pub receiver: Owner,
+    /// Inside, or after an early return on, a check of the same object: a lazy cache filling itself.
+    pub memo_guarded: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Write {
+    /// `This`, `Module`, `Captured`, `Param` or `Global`.
+    pub target: Owner,
+    /// The written expression's text: `this.cache`, `count`.
+    pub text: String,
+    /// `x ??= v`, `x || (x = v)`, inside `if (!x)` or after `if (x) return`: a lazy cache filling itself.
+    pub memo_guarded: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct AssertCall {
+    pub callee: String,
+    pub content: u64,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeKind {
+    Interface,
+    Class { is_abstract: bool },
+    Alias,
+}
+
+/// A name a declaration refers to: local, or imported (`import`, the imported name).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeRef {
+    pub name: String,
+    pub import: Option<(usize, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeDecl {
+    pub name: String,
+    pub kind: TypeKind,
+    pub span: Span,
+    pub anchor: String,
+    pub exported_as: Vec<String>,
+    pub implements: Vec<TypeRef>,
+    pub extends: Vec<TypeRef>,
+}
+
+/// An index into `CallGraph::functions`.
+pub type FunctionId = usize;
+
+/// Effects a function has itself or through a function it calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Effects(u8);
+
+impl Effects {
+    pub const ASSERTS: Effects = Effects(1);
+    pub const RETRIES: Effects = Effects(2);
+
+    pub fn has(self, other: Effects) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn with(self, other: Effects) -> Effects {
+        Effects(self.0 | other.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Summary {
+    /// What the function, the functions written inside it and every function they call do.
+    pub effects: Effects,
+    /// For a function whose body only forwards its parameters: where the chain of forwarders ends.
+    pub forwards_to: Option<FunctionId>,
+}
+
+/// Every function of the program, its statically resolved calls and their transitive effects.
+#[derive(Default)]
+pub struct CallGraph {
+    /// `(file, index into its functions)`.
+    pub functions: Vec<(FileId, usize)>,
+    /// Per function, per call in `Function::calls`, the function it resolves to.
+    pub targets: Vec<Vec<Option<FunctionId>>>,
+    /// Per function, itself and the functions written inside it that run as part of it.
+    pub inner: Vec<Vec<FunctionId>>,
+    /// Per function, the function its `BodyShape::Forward` calls.
+    pub forwards: Vec<Option<FunctionId>>,
+    pub summaries: Vec<Summary>,
 }
 
 /// An import that reads an export, at the import's position in the importing file; or a root
@@ -235,11 +434,26 @@ pub struct Program {
     pub liveness: Vec<Liveness>,
     /// Per file, sorted by target.
     pub runtime_edges: Vec<Vec<Edge>>,
+    pub calls: CallGraph,
+    /// Per interface or class, by file and index into its `types`: the classes that implement or
+    /// extend it.
+    pub implementers: BTreeMap<(FileId, usize), Vec<(FileId, usize)>>,
+    /// The texts the program was built from.
+    pub snapshot: Snapshot,
 }
 
 impl Program {
     pub fn file(&self, path: &RepoPath) -> Option<FileId> {
         self.files.binary_search_by(|f| f.path.cmp(path)).ok()
+    }
+
+    pub fn function(&self, id: FunctionId) -> &Function {
+        let (file, index) = self.calls.functions[id];
+        &self.files[file].functions[index]
+    }
+
+    pub fn function_path(&self, id: FunctionId) -> &RepoPath {
+        &self.files[self.calls.functions[id].0].path
     }
 
     pub fn profile(&self, path: &RepoPath) -> Profile {

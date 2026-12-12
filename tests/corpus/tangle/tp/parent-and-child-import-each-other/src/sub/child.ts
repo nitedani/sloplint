@@ -1,3 +1,3 @@
 import { shared } from '../shared'
 
-export const child = () => shared()
+export const child = () => [shared()]

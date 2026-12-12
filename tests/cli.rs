@@ -366,3 +366,58 @@ fn only_the_front_end_names_oxc() {
     scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut offenders);
     assert!(offenders.is_empty(), "outside src/front: {offenders:?}");
 }
+
+const ROUTE: &str = "export function route(kind: string, n: number) {\n  if (kind === 'a') {\n    return n\n  }\n  if (kind === 'b') {\n    for (let i = 0; i < n; i++) {\n      if (i > 3) return i\n    }\n  }\n  return 0\n}\n";
+const ROUTE_BRANCH: &str = "  if (kind === 'c') {\n    while (n > 0) {\n      if (n % 2 === 0) {\n        n -= 2\n      } else {\n        n -= 1\n      }\n    }\n  }\n  return 0\n}\n";
+
+#[test]
+fn a_function_that_grew_complex_is_reported_with_its_base_score() {
+    let td = repo(&[("src/route.ts", ROUTE)]);
+    let dir = td.path();
+    write(dir, "src/route.ts", &ROUTE.replace("  return 0\n}\n", ROUTE_BRANCH));
+    let (_, report) = json(dir, &["--diff", "main", "--fail-on", "none"]);
+    assert_eq!(rules(&report), ["complexity-regression"], "{report}");
+    let finding = &report["findings"][0];
+    assert_eq!(finding["message"], "cognitive complexity rose from 7 to 14");
+    assert_eq!(finding["witness"][0]["note"], "scored 7 at base");
+    let (_, report) = json(dir, &["--fail-on", "none"]);
+    assert_eq!(rules(&report), Vec::<String>::new(), "a full scan has no base to compare with");
+}
+
+const ADD_TEST: &str = "import { add } from './add'\n\ntest('adds', () => {\n  expect(add(1, 2)).toBe(3)\n  expect(add(2, 2)).toBe(4)\n  expect(add(0, 0)).toBe(0)\n})\n";
+
+#[test]
+fn a_test_that_loses_assertions_is_reported_with_the_removed_ones() {
+    let td = repo(&[("src/add.ts", CLEAN), ("src/add.test.ts", ADD_TEST)]);
+    let dir = td.path();
+    write(dir, "src/add.test.ts", &ADD_TEST.replace("toBe(3)", "toBe(3.0)"));
+    let (_, report) = json(dir, &["--diff", "main", "--fail-on", "none"]);
+    assert_eq!(rules(&report), Vec::<String>::new(), "a changed assertion is not a deleted one");
+    write(dir, "src/add.test.ts", &ADD_TEST.replace("  expect(add(2, 2)).toBe(4)\n  expect(add(0, 0)).toBe(0)\n", ""));
+    let (_, report) = json(dir, &["--diff", "main", "--fail-on", "none"]);
+    assert_eq!(rules(&report), ["deleted-assertion"], "{report}");
+    let finding = &report["findings"][0];
+    assert_eq!(finding["message"], "the test 'adds' lost 2 of its 3 assertions");
+    let lines: Vec<_> = finding["witness"].as_array().unwrap().iter().map(|w| w["span"]["line"].as_u64().unwrap()).collect();
+    assert_eq!(lines, [5, 6]);
+}
+
+#[test]
+fn a_change_too_large_to_review_is_reported_once() {
+    let td = repo(&[("src/index.ts", CLEAN)]);
+    let dir = td.path();
+    let long: String = (0..2_600).map(|i| format!("export const value{i} = {i}\n")).collect();
+    write(dir, "src/index.test.ts", &long);
+    let (_, report) = json(dir, &["--diff", "main", "--only", "pr-oversized", "--fail-on", "none"]);
+    assert_eq!(rules(&report), Vec::<String>::new(), "test code does not count");
+    write(dir, "src/values.ts", &long);
+    let (_, report) = json(dir, &["--diff", "main", "--only", "pr-oversized", "--fail-on", "none"]);
+    assert_eq!(rules(&report), ["pr-oversized"], "{report}");
+    assert_eq!(report["findings"][0]["path"], "src/values.ts");
+    fs::remove_file(dir.join("src/values.ts")).unwrap();
+    for i in 0..101 {
+        write(dir, &format!("src/part{i}.ts"), &format!("export const part = {i}\n"));
+    }
+    let (_, report) = json(dir, &["--diff", "main", "--only", "pr-oversized", "--fail-on", "none"]);
+    assert_eq!(rules(&report), ["pr-oversized"], "{report}");
+}

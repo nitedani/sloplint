@@ -1,6 +1,6 @@
 use super::{Cx, callee_chain, is_test_call};
 use crate::finding::{Finding, Level};
-use crate::rules::{Rule, Run};
+use crate::rules::{Rule, Run, lexicon};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
 use oxc_semantic::NodeId;
@@ -17,25 +17,19 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-const FAKE_TIMERS: &[&str] = &["useFakeTimers", "install"];
-
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if !cx.is_test() {
         return;
     }
     let faked: Vec<Span> = cx
         .nodes()
-        .filter(|n| matches!(n.kind(), AstKind::CallExpression(c) if super::callee_name(&c.callee).is_some_and(|f| FAKE_TIMERS.contains(&f))))
+        .filter(|n| matches!(n.kind(), AstKind::CallExpression(c) if super::callee_name(&c.callee).is_some_and(|f| lexicon::FAKE_TIMERS.contains(&f))))
         .map(|n| scope(cx, n.id()))
         .collect();
     for node in cx.nodes() {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Some(name) = super::callee_name(&call.callee) else { continue };
-        let delay = match name {
-            "setTimeout" => call.arguments.get(1),
-            "sleep" | "delay" | "waitForTimeout" => call.arguments.first(),
-            _ => continue,
-        };
+        let Some(delay) = lexicon::waits(name).map(|i| call.arguments.get(i)) else { continue };
         if delay.is_none_or(is_zero) {
             continue;
         }

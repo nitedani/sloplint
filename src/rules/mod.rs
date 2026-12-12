@@ -1,18 +1,29 @@
 //! The one list of what sloplint checks. `--list-rules`, every rule-id validation, SARIF and severities read it.
 
+mod complexity_regression;
+mod deleted_assertion;
+mod forwarding_chain;
 mod generated_marker_added;
 mod internal_mock;
+pub mod lexicon;
 mod module_cycle;
+mod mutating_query;
+mod pr_oversized;
+mod pure_forwarder;
+mod single_implementation_interface;
+mod stacked_retry;
 pub mod suppression;
 mod tangle;
+mod test_app_source_import;
 mod test_only_export;
+mod test_without_assertion;
 mod unresolved_import;
 mod unused_export;
 mod unused_file;
 
-use crate::finding::{Finding, Level};
+use crate::finding::{Finding, Level, Witness};
 use crate::front;
-use crate::model::Program;
+use crate::model::{FunctionId, Program};
 
 pub struct Rule {
     /// Kebab-case, names the defect.
@@ -51,12 +62,15 @@ pub static RULES: &[&Rule] = &[
     &front::local::callback_pyramid::RULE,
     &front::local::cognitive_complexity::RULE,
     &front::local::compat_shim::RULE,
+    &complexity_regression::RULE,
+    &deleted_assertion::RULE,
     &front::local::double_cast::RULE,
     &front::local::dropped_error_cause::RULE,
     &front::local::duplicate_store_factory::RULE,
     &front::local::effect_fetch_setstate::RULE,
     &front::local::flatmap_filter::RULE,
     &front::local::focused_test::RULE,
+    &forwarding_chain::RULE,
     &generated_marker_added::RULE,
     &front::local::history_comment::RULE,
     &front::local::hoist_regex::RULE,
@@ -70,22 +84,29 @@ pub static RULES: &[&Rule] = &[
     &front::local::mixed_responsibility_name::RULE,
     &module_cycle::RULE,
     &front::local::monkey_patch::RULE,
+    &mutating_query::RULE,
     &front::local::narration_comment::RULE,
     &front::local::nested_call_chain::RULE,
     &front::local::nested_ternary::RULE,
     &front::local::non_null_assertion::RULE,
     &front::local::overlapping_cleanup::RULE,
     &front::PARSE_ERROR,
+    &pr_oversized::RULE,
+    &pure_forwarder::RULE,
     &front::local::rollback_array::RULE,
     &front::local::self_snapshot::RULE,
     &front::local::sequential_await::RULE,
     &front::local::side_effect_ternary::RULE,
     &front::local::silent_guard::RULE,
+    &single_implementation_interface::RULE,
+    &stacked_retry::RULE,
     &front::local::swallowed_error::RULE,
     &tangle::RULE,
     &front::local::tautological_assertion::RULE,
     &front::local::tautological_jsdoc::RULE,
+    &test_app_source_import::RULE,
     &test_only_export::RULE,
+    &test_without_assertion::RULE,
     &front::local::then_truthiness::RULE,
     &front::local::time_in_test::RULE,
     &front::local::todo_without_link::RULE,
@@ -107,6 +128,18 @@ pub static RULES: &[&Rule] = &[
     &front::local::workaround_without_link::RULE,
     &front::local::wrapper_registry::RULE,
 ];
+
+/// A finding about function `id`, keyed by its normalized body.
+fn at_function(rule: &'static Rule, program: &Program, id: FunctionId, message: String) -> Finding {
+    let function = program.function(id);
+    let mut finding = Finding::new(rule, program.function_path(id), function.span, &function.anchor, "", message);
+    finding.content = function.content;
+    finding
+}
+
+fn function_witness(program: &Program, id: FunctionId, note: String) -> Witness {
+    Witness { path: program.function_path(id).clone(), span: program.function(id).span, note }
+}
 
 #[cfg(test)]
 mod tests {

@@ -70,6 +70,9 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `wall-clock-assertion` | error | `Date.now()` or `performance.now()` inside `expect(..)` |
 | `tautological-assertion` | error | `expect(x).toBe(x)`, a literal against a literal, `assert.equal(a, a)` |
 | `focused-test` | error | `.only` on `it`, `test`, `describe` |
+| `pure-forwarder` | error | A module-level function that only calls another with its own parameters, unchanged; entry-point exports, values and `obj.method(x)` aside |
+| `mutating-query` | error | A `get*`/`is*`/`has*`/`can*`/`should*`/`find*`/`compute*` function that writes state it does not own; `OrCreate`/`OrInit`/`ensure` names and lazy caches (`??=`, `if (!x) x = …`, `if (x) return x`) aside |
+| `test-app-source-import` | error | An example, e2e or test app importing another package's `src/` by a relative path |
 | `monkey-patch` | off / error | A method of a parameter or import replaced, a global added, another class's prototype patched; a `Symbol.for(..)` key with `configurable: true` and `g.x ??= {}` aside |
 | `unload-listener` | off / error | A `pagehide`, `beforeunload` or `unload` listener |
 | `uncleared-interval` | warn / error | `setInterval(..)` whose handle is thrown away |
@@ -102,6 +105,13 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `hoist-regex` | warn | A constant regex built inside a function (`g`/`y` regexes aside) |
 | `tangle` | warn | A directory and its subdirectory that import each other at runtime, barrel re-exports aside |
 | `unresolved-import` | warn | A relative, absolute or alias import that reaches no file |
+| `forwarding-chain` | warn | Three or more pure forwarders in a row |
+| `test-without-assertion` | warn | A test of three or more statements that asserts nothing, through its helpers, callbacks and page objects included |
+| `single-implementation-interface` | warn | An interface or abstract class that one class implements and no entry point exports |
+| `stacked-retry` | warn | A retry loop or `retry(…)` callback around a function that already retries |
+| `complexity-regression` | warn | A function whose cognitive complexity rose by 5 or more, to 10 or more (diff mode) |
+| `deleted-assertion` | warn | A test that lost assertions (diff mode) |
+| `pr-oversized` | warn | A change over 100 source files or 2,500 lines of production code (diff mode) |
 | `parse-error` | error | A file or workspace manifest the parser rejects; it cannot be turned off |
 | `invalid-suppression` | error | A `sloplint-ignore` with an unknown rule or no reason |
 | `unused-suppression` | error | A `sloplint-ignore` that hides nothing |

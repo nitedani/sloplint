@@ -1,5 +1,6 @@
 //! Builds one snapshot's program and runs every rule on it. Knows nothing of diffs.
 
+pub mod calls;
 mod link;
 mod roots;
 
@@ -53,7 +54,10 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
     let globs = glob_targets(&files, &workspace);
     let roots = roots::find(snapshot, &workspace, &resolver, &files, policy);
     let verbatim = |f: FileId| workspace.package_of(&files[f].path).is_some_and(|p| p.verbatim);
-    let links = link::link(&files, &resolutions, &globs, &roots.files, verbatim, |f| roots.open[f]);
+    let linker = link::Linker::new(&files, &resolutions);
+    let links = link::link(&linker, &globs, &roots.files, verbatim, |f| roots.open[f]);
+    let calls = calls::graph(&files, &linker);
+    let implementers = linker.implementers();
     let program = Program {
         workspace,
         files,
@@ -62,6 +66,9 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
         referrers: links.referrers,
         liveness: links.liveness,
         runtime_edges: links.runtime_edges,
+        calls,
+        implementers,
+        snapshot: snapshot.clone(),
     };
     for rule in RULES {
         if let Run::Program(run) = rule.run {

@@ -12,6 +12,7 @@ const MAX_FILE_BYTES: u64 = 1 << 20;
 const CONTROL_FILES: &[&str] = &[".sloplint.toml", ".sloplint.allow"];
 const MANIFEST_NAMES: &[&str] = &["package.json", "pnpm-workspace.yaml", ".gitattributes", "index.html"];
 
+#[derive(Clone)]
 pub struct Snapshot {
     /// The commit, or `None` for the worktree.
     pub rev: Option<String>,
