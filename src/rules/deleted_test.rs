@@ -1,6 +1,7 @@
 //! Tests that a change removes, unless the same titles appear in another test file of the head.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -17,14 +18,15 @@ pub static RULE: Rule = Rule {
     run: Run::Delta(run),
     rewitness: None,
 };
-use crate::model::{FileFacts, FileKind, Program};
+use crate::model::{FileFacts, FileKind};
 use std::collections::BTreeSet;
 
 fn titles(facts: &FileFacts) -> Vec<&str> {
     facts.functions.iter().filter_map(|f| f.test.as_deref()).collect()
 }
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    let (head, base) = (places.after(), places.before());
     let elsewhere: BTreeSet<&str> = head.files.iter().filter(|f| f.kind == FileKind::Test).flat_map(titles).collect();
     for before in base.files.iter().filter(|f| f.kind == FileKind::Test) {
         let old = titles(before);

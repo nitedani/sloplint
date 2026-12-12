@@ -2,6 +2,7 @@
 //! and an addition, and the rewrite hides between them.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -18,31 +19,18 @@ pub static RULE: Rule = Rule {
     run: Run::Delta(run),
     rewitness: None,
 };
-use crate::model::{FileKind, Function, Program, RepoPath};
-use std::collections::BTreeMap;
+use crate::model::Function;
 
 /// Share of the base function's statements left, in percent: below `MAX` it was rewritten, below
 /// `MIN` it is a different function with the same name.
 const MIN_KEPT: usize = 30;
 const MAX_KEPT: usize = 80;
 
-/// Top-level functions by name, where the name is unique in the program.
-fn by_name(program: &Program) -> BTreeMap<&str, Option<(&RepoPath, &Function)>> {
-    let mut out = BTreeMap::new();
-    for facts in program.files.iter().filter(|f| f.kind == FileKind::Source) {
-        for function in facts.functions.iter().filter(|f| f.top_level && f.elements.len() >= 3) {
-            let Some(name) = function.name.as_deref() else { continue };
-            out.entry(name).and_modify(|f| *f = None).or_insert(Some((&facts.path, function)));
-        }
-    }
-    out
-}
-
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
-    let before = by_name(base);
-    for (name, now) in by_name(head) {
-        let (Some((path, function)), Some(Some((old_path, old)))) = (now, before.get(name)) else { continue };
-        if path == *old_path || function.content == old.content {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    for super::Continued { path, function, base_path: old_path, before: old, .. } in super::same_functions(places) {
+        let Some(name) = function.name.as_deref() else { continue };
+        let small = |f: &Function| !f.top_level || f.elements.len() < 3;
+        if small(function) || small(old) || path == old_path || function.content == old.content {
             continue;
         }
         let mut left: Vec<u64> = function.elements.iter().map(|e| e.hash).collect();
@@ -53,7 +41,7 @@ fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
         }
         let message = format!("`{name}` moved from `{old_path}` and kept only {share}% of its statements");
         let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, name, message);
-        finding.witness.push(Witness { path: (*old_path).clone(), span: old.span, note: "where it was at base".to_string() });
+        finding.witness.push(Witness { path: old_path.clone(), span: old.span, note: "where it was at base".to_string() });
         out.push(finding);
     }
 }

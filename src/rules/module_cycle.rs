@@ -1,4 +1,5 @@
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, MODULE_ANCHOR, Witness};
 use crate::graph;
 use crate::model::{Edge, FileId, FileKind, Program};
@@ -44,7 +45,8 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
 }
 
 /// In a diff, the witness is the shortest cycle through each import the base does not have.
-fn rewitness(head: &Program, base: &Program, finding: &mut Finding) {
+fn rewitness(places: &Correspondence, finding: &mut Finding) {
+    let (head, base) = (places.after(), places.before());
     let cycle = cycles(head)
         .into_iter()
         .find(|c| c.members.first().is_some_and(|f| head.files[*f].path == finding.path))

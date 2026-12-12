@@ -1,6 +1,7 @@
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::Finding;
-use crate::model::{Program, RepoPath, Suppression};
+use crate::model::{RepoPath, Suppression};
 use std::collections::BTreeMap;
 
 pub static RULE: Rule = Rule {
@@ -27,7 +28,8 @@ fn key(suppression: &Suppression) -> DirectiveKey<'_> {
     (suppression.anchor.as_str(), rules, suppression.reason.as_deref())
 }
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    let (head, base) = (places.after(), places.before());
     let base_suppressions: BTreeMap<&RepoPath, &[Suppression]> = base.suppressions().collect();
     for (path, suppressions) in head.suppressions() {
         let mut at_base: BTreeMap<DirectiveKey, usize> = BTreeMap::new();

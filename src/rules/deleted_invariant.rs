@@ -5,6 +5,7 @@
 //! or when the parameter it tested now has a declared type that guarantees it.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
 use crate::model::{AssertCall, Function, FunctionId, Param, Program, RepoPath};
 use std::collections::BTreeSet;
@@ -49,13 +50,13 @@ impl Checks<'_> {
     }
 }
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
-    for (path, function, before) in super::same_functions(head, base) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    let (head, base) = (places.after(), places.before());
+    for super::Continued { path, function, id, base_path, before, base_id } in super::same_functions(places) {
         if function.invariants.len() + function.throws as usize >= before.invariants.len() + before.throws as usize {
             continue;
         }
-        let (Some(head_id), Some(base_id)) = (head.function_at(path, function.span), base.function_at(path, before.span)) else { continue };
-        let (now, then) = (checks(head, head_id), checks(base, base_id));
+        let (now, then) = (checks(head, id), checks(base, base_id));
         // Checks the function now reaches through its calls stand in for its own; checks a callee
         // lost are that callee's to report.
         let loss = then.own_count().saturating_sub(now.own_count() + now.called().saturating_sub(then.called()));
@@ -70,7 +71,7 @@ fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
                 None => removed.push(*check),
             }
         }
-        let text = base.snapshot.text(path).map_or("", |t| &t[..]);
+        let text = base.snapshot.text(base_path).map_or("", |t| &t[..]);
         let typed = narrowed(&before.params, &function.params);
         let (typed, mut removed): (Vec<_>, Vec<_>) =
             removed.into_iter().partition(|a| typed.iter().any(|name| mentions(&text[a.span.start as usize..a.span.end as usize], name)));
@@ -83,17 +84,18 @@ fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
             now.all.iter().filter(|a| !then.all.iter().any(|b| b.content == a.content)).map(|a| a.callee.as_str()).collect();
         removed.sort_by_key(|a| added.contains(&a.callee.as_str()));
         removed.truncate(lost);
-        report(path, function, &removed, out);
+        report((path, base_path), function, &removed, out);
     }
 }
 
-fn report(path: &RepoPath, function: &Function, removed: &[&AssertCall], out: &mut Vec<Finding>) {
+/// `removed` are checks of the base function at `base_path`.
+fn report((path, base_path): (&RepoPath, &RepoPath), function: &Function, removed: &[&AssertCall], out: &mut Vec<Finding>) {
     let callees: Vec<&str> = removed.iter().map(|a| a.callee.as_str()).collect();
     let message = format!("`{}` lost {} check(s) with nothing in their place: {}", function.label(), removed.len(), callees.join(", "));
     let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, &callees.join(","), message);
     finding.measure = removed.len() as u32;
     finding.witness =
-        removed.iter().map(|a| Witness { path: path.clone(), span: a.span, note: format!("`{}` at base", a.callee) }).collect();
+        removed.iter().map(|a| Witness { path: base_path.clone(), span: a.span, note: format!("`{}` at base", a.callee) }).collect();
     out.push(finding);
 }
 

@@ -82,3 +82,49 @@ fn slop_in_a_function_hoisted_out_of_its_parent_is_inherited() {
     assert_eq!(statuses(&report, "finally-overrides-error"), [], "{report}");
     assert!(report["inherited"].as_u64().unwrap() >= 1, "{report}");
 }
+
+fn messages(report: &Value, rule: &str) -> Vec<(String, String)> {
+    let findings = report["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == rule);
+    findings.map(|f| (f["path"].as_str().unwrap().to_string(), f["message"].as_str().unwrap().to_string())).collect()
+}
+
+#[test]
+fn a_renamed_file_keeps_its_delta_findings() {
+    let base = "export function route(x: number, mode = 'fast'): number {\n  if (x > 1) {\n    return 1\n  }\n  return 0\n}\n";
+    let nested = "  if (x > 2) {\n    if (x > 3) {\n      if (x > 4) {\n        return 3\n      }\n    }\n  }\n  if (x < 0) {\n    if (x < -1) {\n      return -1\n    }\n  }\n  if (mode === 'slow') {\n    return 5\n  }\n";
+    let head = base.replace("'fast'", "'slow'").replace("  return 0\n", &format!("{nested}  return 0\n"));
+    let td = repo(&[("src/route.ts", base)]);
+    let dir = td.path();
+    git(dir, &["mv", "src/route.ts", "src/router.ts"]);
+    support::write(dir, "src/router.ts", &head);
+    commit(dir, "rename route.ts and grow route");
+    let (_, report) = json(dir, &["--diff", "main..HEAD"]);
+    let path = "src/router.ts".to_string();
+    assert_eq!(
+        messages(&report, "complexity-regression"),
+        [(path.clone(), "cognitive complexity rose from 1 to 11".to_string())],
+        "{report}"
+    );
+    let changed = "the default of `mode` in `route` changed from `'fast'` to `'slow'`".to_string();
+    assert_eq!(messages(&report, "default-changed"), [(path, changed)], "{report}");
+}
+
+#[test]
+fn a_parameter_inserted_mid_list_shifts_no_comparison() {
+    let base = "export type Body = { text: string }\n\nexport function send(host: string, body: Body, retries = 3, timeout?: number) {\n  return [host, body, retries, timeout]\n}\n";
+    let head = base
+        .replace(
+            "host: string, body: Body, retries = 3, timeout?: number",
+            "host: string, port: number, body: any, retries = 5, timeout: number",
+        )
+        .replace("[host,", "[host, port,");
+    let td = repo(&[("src/send.ts", base)]);
+    let dir = td.path();
+    support::write(dir, "src/send.ts", &head);
+    commit(dir, "add a port");
+    let (_, report) = json(dir, &["--diff", "main..HEAD"]);
+    let only = |rule: &str| messages(&report, rule).into_iter().map(|(_, message)| message).collect::<Vec<_>>();
+    assert_eq!(only("default-changed"), ["the default of `retries` in `send` changed from `3` to `5`"], "{report}");
+    assert_eq!(only("optionality-regression"), ["`timeout` of `send` was optional and is required now"], "{report}");
+    assert_eq!(only("type-widening-regression"), ["`body` of `send` widened from `Body` to `any`"], "{report}");
+}

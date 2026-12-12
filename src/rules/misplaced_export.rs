@@ -4,6 +4,7 @@
 //! belong where they are.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -20,14 +21,15 @@ pub static RULE: Rule = Rule {
     run: Run::Delta(run),
     rewitness: None,
 };
-use crate::model::{DeclKind, ExportSource, FileFacts, FileKind, Program, RefTarget, TopDecl};
+use crate::model::{DeclKind, ExportSource, FileFacts, FileKind, RefTarget, TopDecl};
 use std::collections::BTreeSet;
 
 /// Name prefixes whose two halves of one format live side by side.
 const PAIRS: &[(&str, &str)] =
     &[("encode", "decode"), ("serialize", "deserialize"), ("pack", "unpack"), ("read", "write"), ("parse", "format")];
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    let (head, base) = (places.after(), places.before());
     for (file, facts) in head.files.iter().enumerate() {
         let Some(before) = base.file(&facts.path).map(|f| &base.files[f]) else { continue };
         if facts.kind != FileKind::Source || head.roots.contains(&file) || facts.path.file_name().starts_with("index.") {

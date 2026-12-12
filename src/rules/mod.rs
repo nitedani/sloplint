@@ -98,12 +98,12 @@ mod unused_file;
 mod unused_result;
 mod write_only_field;
 
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
 use crate::front;
 use crate::markdown;
 use crate::model::{FileKind, Function, FunctionId, Profile, Program, RepoPath};
 use serde::Deserialize;
-use std::collections::BTreeMap;
 
 pub struct Rule {
     /// Kebab-case, names the defect.
@@ -124,7 +124,7 @@ pub struct Rule {
     pub max: Option<u32>,
     pub run: Run,
     /// In diff mode, replaces the witness of a new or worsened finding with evidence from the base.
-    pub rewitness: Option<fn(head: &Program, base: &Program, &mut Finding)>,
+    pub rewitness: Option<fn(&Correspondence, &mut Finding)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
@@ -238,7 +238,7 @@ pub enum Run {
     /// shadowing and before suppressions.
     Findings(fn(&Program, &[Finding], &mut Vec<Finding>)),
     /// Compares the head program with the base; runs in diff mode only.
-    Delta(fn(&Program, &Program, &mut Vec<Finding>)),
+    Delta(fn(&Correspondence, &mut Vec<Finding>)),
     /// Rules of the TypeScript type checker inside `front`, by their tsrs names.
     TypeAware(&'static [&'static str]),
     /// An arm of a syntax pack inside `front`: the pack's one walk over a file reports for each of its rules.
@@ -704,20 +704,34 @@ pub static RULES: &[&Rule] = &[
     &front::local::zombie_branch::RULE,
 ];
 
-/// Each production function of the head with the base's function of the same file and anchor,
-/// where the anchor names one function only in both.
-fn same_functions<'p>(head: &'p Program, base: &'p Program) -> Vec<(&'p RepoPath, &'p Function, &'p Function)> {
-    let by_anchor = |program: &'p Program| {
-        let mut out: BTreeMap<(&'p RepoPath, &'p str), Option<&'p Function>> = BTreeMap::new();
-        for facts in program.files.iter().filter(|f| f.kind == FileKind::Source) {
-            for function in &facts.functions {
-                out.entry((&facts.path, function.anchor.as_str())).and_modify(|f| *f = None).or_insert(Some(function));
-            }
-        }
-        out
-    };
-    let before = by_anchor(base);
-    by_anchor(head).into_iter().filter_map(|((path, anchor), function)| Some((path, function?, (*before.get(&(path, anchor))?)?))).collect()
+/// A production function of the head and the base function it continues.
+struct Continued<'p> {
+    path: &'p RepoPath,
+    function: &'p Function,
+    id: FunctionId,
+    base_path: &'p RepoPath,
+    before: &'p Function,
+    base_id: FunctionId,
+}
+
+/// Each production function of the head that continues one of the base, in head order.
+fn same_functions<'p>(places: &Correspondence<'p>) -> Vec<Continued<'p>> {
+    let (head, base) = (places.after(), places.before());
+    let source = |program: &Program, id: FunctionId| program.files[program.calls.functions[id].0].kind == FileKind::Source;
+    let mut out: Vec<Continued> = places
+        .functions()
+        .filter(|&(base_id, id)| source(head, id) && source(base, base_id))
+        .map(|(base_id, id)| Continued {
+            path: head.function_path(id),
+            function: head.function(id),
+            id,
+            base_path: base.function_path(base_id),
+            before: base.function(base_id),
+            base_id,
+        })
+        .collect();
+    out.sort_by_key(|c| c.id);
+    out
 }
 
 /// A finding about function `id`, keyed by its normalized body.

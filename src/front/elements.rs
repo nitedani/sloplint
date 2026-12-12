@@ -1,9 +1,10 @@
-//! A function body as the clone engine reads it: one element per simple statement, and a header,
-//! the places between its parts and an end per compound statement, in source order.
+//! A function body, or a module's own statements, as the clone engine reads it: one element per
+//! simple statement, and a header, the places between its parts and an end per compound statement,
+//! in source order.
 
 use super::fingerprint::{self, marker};
 use super::local::Cx;
-use crate::model::Element;
+use crate::model::{Element, Mask};
 use oxc_ast::AstKind;
 use oxc_ast::ast::{ArrowFunctionBody, Statement};
 use oxc_semantic::{NodeId, SymbolId};
@@ -16,7 +17,7 @@ const CATCH: u8 = 2;
 const FINALLY: u8 = 3;
 
 pub fn elements(cx: &Cx, function: NodeId) -> Vec<Element> {
-    let mut linear = Linear { cx, unit: function, locals: Vec::new(), out: Vec::new() };
+    let mut linear = Linear { cx, unit: Some(function), locals: Vec::new(), out: Vec::new() };
     match cx.semantic.nodes().kind(function) {
         AstKind::Function(f) => f.body.iter().for_each(|b| linear.statements(&b.statements)),
         AstKind::ArrowFunctionExpression(f) => match &f.body {
@@ -31,9 +32,17 @@ pub fn elements(cx: &Cx, function: NodeId) -> Vec<Element> {
     linear.out
 }
 
+/// The module's own statements: a function or class declaration is one element, without its bodies.
+pub fn statements(cx: &Cx) -> Vec<Element> {
+    let mut linear = Linear { cx, unit: None, locals: Vec::new(), out: Vec::new() };
+    linear.statements(&cx.semantic.nodes().program().body);
+    linear.out
+}
+
 struct Linear<'c, 's, 'a> {
     cx: &'c Cx<'s, 'a>,
-    unit: NodeId,
+    /// The function whose body this is; `None` for the module.
+    unit: Option<NodeId>,
     locals: Vec<SymbolId>,
     out: Vec<Element>,
 }
@@ -43,21 +52,31 @@ impl Linear<'_, '_, '_> {
     /// shaped like the one before it joins that element: a run of `set.add("…")` is a table, and
     /// a table is one element, like an object literal.
     fn node(&mut self, node: NodeId, skip: &[NodeId]) {
-        let e = fingerprint::element(self.cx.semantic, node, self.unit, skip, &mut self.locals);
-        let span = self.cx.semantic.nodes().kind(node).span();
-        if let Some(last) = self.out.last_mut().filter(|last| last.hash == e.hash && skip.is_empty()) {
+        let semantic = self.cx.semantic;
+        let masked = fingerprint::masked(semantic, node, skip);
+        let (hash, locals, weighted) = match self.unit {
+            Some(unit) => {
+                let e = fingerprint::element(semantic, node, unit, skip, &mut self.locals);
+                (e.hash, e.locals, e.weighted)
+            }
+            None => (masked.exact, Vec::new(), false),
+        };
+        let span = semantic.nodes().kind(node).span();
+        if let Some(last) = self.out.last_mut().filter(|last| last.hash == hash && skip.is_empty()) {
             last.span.end = span.end;
+            last.bare = xxhash_rust::xxh3::xxh3_64(&[last.bare.to_le_bytes(), masked.bare.to_le_bytes()].concat());
+            last.masks.extend(masked.masks);
             return;
         }
         let span = self.cx.span(span.start, span.end);
-        self.out.push(Element { hash: e.hash, locals: e.locals, weighted: e.weighted, span });
+        self.out.push(Element { hash, locals, weighted, span, bare: masked.bare, masks: masked.masks });
     }
 
     fn marker(&mut self, node: NodeId, place: u8) {
         let kind = self.cx.semantic.nodes().kind(node);
         let span = kind.span();
         let span = self.cx.span(span.end, span.end);
-        self.out.push(Element { hash: marker(&kind, place), locals: Vec::new(), weighted: false, span });
+        self.out.push(Element { hash: marker(&kind, place), locals: Vec::new(), weighted: false, span, bare: 0, masks: Vec::new() });
     }
 
     fn statements(&mut self, statements: &[Statement]) {
@@ -104,8 +123,15 @@ impl Linear<'_, '_, '_> {
                 let mut skip = vec![s.block.node_id()];
                 skip.extend(handler.map(|h| h.body.node_id()));
                 skip.extend(s.finalizer.as_ref().map(|f| f.node_id()));
+                let at = self.out.len();
                 self.node(id, &skip);
                 self.statements(&s.block.body);
+                // `try { save() } catch {}` is `save()` behind a mask.
+                if handler.is_some_and(|h| h.body.body.is_empty()) && s.finalizer.is_none() && s.block.body.len() == 1 {
+                    let inner = &self.out[at + 1];
+                    let masks = std::iter::once(Mask::EmptyCatch { call: false }).chain(inner.masks.iter().cloned()).collect();
+                    (self.out[at].bare, self.out[at].masks) = (inner.bare, masks);
+                }
                 if let Some(handler) = handler {
                     self.marker(id, CATCH);
                     self.statements(&handler.body.body);

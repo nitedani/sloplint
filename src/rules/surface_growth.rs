@@ -2,8 +2,9 @@
 //! members, or a file that gains eight exports. Each one is API someone must learn and keep.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::Finding;
-use crate::model::{FileKind, Program};
+use crate::model::FileKind;
 
 pub static RULE: Rule = Rule {
     id: "surface-growth",
@@ -23,7 +24,8 @@ pub static RULE: Rule = Rule {
 const MIN_MEMBERS: usize = 4;
 const MIN_EXPORTS: usize = 8;
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    let (head, base) = (places.after(), places.before());
     for facts in head.files.iter().filter(|f| f.kind == FileKind::Source) {
         let Some(before) = base.file(&facts.path).map(|f| &base.files[f]) else { continue };
         for declared in facts.types.iter().filter(|t| !t.exported_as.is_empty()) {

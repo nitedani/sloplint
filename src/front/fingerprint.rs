@@ -4,9 +4,12 @@
 //! not re-key allowlists.
 
 use crate::finding::MODULE_ANCHOR;
+use crate::model::Mask;
 use oxc_ast::AstKind;
-use oxc_ast::ast::BindingPattern;
+use oxc_ast::ast::{Argument, ArrowFunctionBody, BindingPattern, CallExpression, Expression};
 use oxc_semantic::{NodeId, Semantic, SymbolId};
+use oxc_span::{GetSpan, Span};
+use oxc_syntax::operator::UnaryOperator;
 use xxhash_rust::xxh3::Xxh3;
 
 /// The chain of named declarations around `node`, itself included: `Store.load`, `<module>`.
@@ -87,29 +90,37 @@ pub fn content(semantic: &Semantic, root: NodeId) -> u64 {
                 Some(symbol) => local(symbol, &mut hasher),
                 None => text(&mut hasher, b.name.as_str()),
             },
-            AstKind::IdentifierName(n) => text(&mut hasher, n.name.as_str()),
-            AstKind::PrivateIdentifier(n) => text(&mut hasher, n.name.as_str()),
-            AstKind::LabelIdentifier(n) => text(&mut hasher, n.name.as_str()),
-            AstKind::JSXIdentifier(n) => text(&mut hasher, n.name.as_str()),
-            AstKind::StringLiteral(s) => text(&mut hasher, s.value.as_str().unwrap_or("\u{fffd}")),
-            AstKind::NumericLiteral(n) => hasher.update(&n.value.to_le_bytes()),
-            AstKind::BooleanLiteral(b) => hasher.update(&[u8::from(b.value)]),
-            AstKind::BigIntLiteral(b) => text(&mut hasher, b.value.as_str()),
-            AstKind::RegExpLiteral(r) => text(&mut hasher, r.regex.pattern.text.as_str()),
-            AstKind::TemplateElement(t) => text(&mut hasher, t.value.raw.as_str()),
-            AstKind::JSXText(t) => text(&mut hasher, t.value.trim()),
-            AstKind::BinaryExpression(e) => text(&mut hasher, e.operator.as_str()),
-            AstKind::LogicalExpression(e) => text(&mut hasher, e.operator.as_str()),
-            AstKind::UnaryExpression(e) => text(&mut hasher, e.operator.as_str()),
-            AstKind::AssignmentExpression(e) => text(&mut hasher, e.operator.as_str()),
-            AstKind::UpdateExpression(e) => {
-                text(&mut hasher, e.operator.as_str());
-                hasher.update(&[u8::from(e.prefix)]);
-            }
-            _ => {}
+            kind => written(&kind, &mut hasher),
         }
     }
     hasher.digest()
+}
+
+/// Hashes what `kind` holds besides its children when it is no declared name: a property name, a
+/// label, a literal's value, an operator.
+fn written(kind: &AstKind, hasher: &mut Xxh3) {
+    match kind {
+        AstKind::IdentifierName(n) => text(hasher, n.name.as_str()),
+        AstKind::PrivateIdentifier(n) => text(hasher, n.name.as_str()),
+        AstKind::LabelIdentifier(n) => text(hasher, n.name.as_str()),
+        AstKind::JSXIdentifier(n) => text(hasher, n.name.as_str()),
+        AstKind::StringLiteral(s) => text(hasher, s.value.as_str().unwrap_or("\u{fffd}")),
+        AstKind::NumericLiteral(n) => hasher.update(&n.value.to_le_bytes()),
+        AstKind::BooleanLiteral(b) => hasher.update(&[u8::from(b.value)]),
+        AstKind::BigIntLiteral(b) => text(hasher, b.value.as_str()),
+        AstKind::RegExpLiteral(r) => text(hasher, r.regex.pattern.text.as_str()),
+        AstKind::TemplateElement(t) => text(hasher, t.value.raw.as_str()),
+        AstKind::JSXText(t) => text(hasher, t.value.trim()),
+        AstKind::BinaryExpression(e) => text(hasher, e.operator.as_str()),
+        AstKind::LogicalExpression(e) => text(hasher, e.operator.as_str()),
+        AstKind::UnaryExpression(e) => text(hasher, e.operator.as_str()),
+        AstKind::AssignmentExpression(e) => text(hasher, e.operator.as_str()),
+        AstKind::UpdateExpression(e) => {
+            text(hasher, e.operator.as_str());
+            hasher.update(&[u8::from(e.prefix)]);
+        }
+        _ => {}
+    }
 }
 
 /// One element of the clone engine: the subtree at `root` without the subtrees at `skip`. Like
@@ -197,6 +208,139 @@ pub fn element(semantic: &Semantic, root: NodeId, unit: NodeId, skip: &[NodeId],
     }
     out.hash = hasher.digest();
     out
+}
+
+/// The subtree at `root` without the subtrees at `skip` and without the bodies of the functions in
+/// it, with every name and literal as written.
+pub struct Masked {
+    pub exact: u64,
+    /// `exact` with the masks taken out, and parentheses, so a mask added over code leaves it as it was.
+    pub bare: u64,
+    /// The masks taken out, in source order.
+    pub masks: Vec<Mask>,
+}
+
+/// How a node's children enter the bare hash.
+#[derive(Clone, Copy)]
+struct Wrap {
+    /// Left out of both hashes, with its subtree.
+    hidden: bool,
+    /// Its depth in the bare hash; `None` when it is part of a mask.
+    bare: Option<u32>,
+    /// It is a mask or parentheses: its children take its place in the bare hash.
+    transparent: bool,
+    /// For a mask, the child that holds the masked code; its other children are part of the mask.
+    keep: Option<Span>,
+    /// For a function, its body.
+    body: Option<Span>,
+}
+
+pub fn masked(semantic: &Semantic, root: NodeId, skip: &[NodeId]) -> Masked {
+    let nodes = semantic.nodes();
+    let source = semantic.source_text();
+    let first = root.index();
+    let mut wraps: Vec<Wrap> = Vec::new();
+    let mut depths: Vec<u32> = Vec::new();
+    let (mut exact, mut bare) = (Xxh3::new(), Xxh3::new());
+    let mut masks = Vec::new();
+    for index in first..nodes.len() {
+        let id = NodeId::from_usize(index);
+        let kind = nodes.kind(id);
+        let span = kind.span();
+        let (depth, parent) = if index == first {
+            (0, None)
+        } else {
+            let parent = nodes.parent_id(id).index();
+            if parent < first {
+                break;
+            }
+            (depths[parent - first] + 1, Some(wraps[parent - first]))
+        };
+        depths.push(depth);
+        let hidden = parent.is_some_and(|p| p.hidden || p.body.is_some_and(|b| b.contains_inclusive(span)))
+            || (index != first && skip.contains(&id));
+        let bare_depth = match parent {
+            None => Some(0),
+            Some(p) if p.keep.is_some_and(|k| k.end <= span.start || span.end <= k.start) => None,
+            Some(p) => p.bare.map(|d| if p.transparent { d } else { d + 1 }),
+        };
+        let mask = if hidden || bare_depth.is_none() { None } else { mask(semantic, id, &kind, source) };
+        let transparent = mask.is_some() || matches!(kind, AstKind::ParenthesizedExpression(_));
+        let keep = mask.as_ref().and_then(|(_, keep)| *keep);
+        let body = match &kind {
+            AstKind::Function(f) => f.body.as_ref().map(|b| b.span),
+            AstKind::ArrowFunctionExpression(f) => Some(match &f.body {
+                ArrowFunctionBody::FunctionBody(b) => b.span,
+                body => body.as_expression().expect("an arrow body is a block or an expression").span(),
+            }),
+            _ => None,
+        };
+        wraps.push(Wrap { hidden, bare: bare_depth, transparent, keep, body });
+        if hidden {
+            continue;
+        }
+        let tagged = |hasher: &mut Xxh3, depth: u32| {
+            hasher.update(&depth.to_le_bytes());
+            hasher.update(&[tag(&kind)]);
+            match &kind {
+                AstKind::IdentifierReference(r) => text(hasher, r.name.as_str()),
+                AstKind::BindingIdentifier(b) => text(hasher, b.name.as_str()),
+                kind => written(kind, hasher),
+            }
+        };
+        tagged(&mut exact, depth);
+        match (bare_depth, mask) {
+            (Some(depth), None) if !transparent => tagged(&mut bare, depth),
+            (_, Some((Some(mask), _))) => masks.push(mask),
+            _ => {}
+        }
+    }
+    Masked { exact: exact.digest(), bare: bare.digest(), masks }
+}
+
+/// When `kind` is a mask, what it hides (`None` for `as const`, which only narrows a literal) and
+/// the child holding the masked code when it has other children.
+fn mask(semantic: &Semantic, id: NodeId, kind: &AstKind, source: &str) -> Option<(Option<Mask>, Option<Span>)> {
+    let cast = |inner: &Expression, end: u32| {
+        // `as unknown as T` is one mask: its outer cast names it, and the inner one adds nothing.
+        let mut expression = inner;
+        while let Expression::TSAsExpression(e) = expression {
+            expression = &e.expression;
+        }
+        let written: Vec<&str> = source[expression.span().end as usize..end as usize].split_whitespace().collect();
+        Mask::Cast(written.join(" "))
+    };
+    let in_cast = || matches!(semantic.nodes().parent_kind(id), AstKind::TSAsExpression(_));
+    match kind {
+        AstKind::TSAsExpression(e) if e.type_annotation.is_const_type_reference() => Some((None, Some(e.expression.span()))),
+        AstKind::TSAsExpression(e) => Some(((!in_cast()).then(|| cast(&e.expression, e.span.end)), Some(e.expression.span()))),
+        AstKind::TSTypeAssertion(e) => {
+            let written: Vec<&str> = source[e.span.start as usize..e.expression.span().start as usize].split_whitespace().collect();
+            Some((Some(Mask::Cast(written.join(""))), Some(e.expression.span())))
+        }
+        AstKind::TSNonNullExpression(_) => Some((Some(Mask::NonNull), None)),
+        AstKind::UnaryExpression(e) if e.operator == UnaryOperator::Void => Some((Some(Mask::Void), None)),
+        AstKind::CallExpression(call) => empty_catch(call).map(|object| (Some(Mask::EmptyCatch { call: true }), Some(object))),
+        AstKind::StaticMemberExpression(member) => match semantic.nodes().parent_kind(id) {
+            AstKind::CallExpression(call) if call.callee.span() == member.span => empty_catch(call).map(|object| (None, Some(object))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `.catch(() => {})`, `.catch((e) => undefined)`, `.catch(function () {})`: the span of what it is called on.
+fn empty_catch(call: &CallExpression) -> Option<Span> {
+    let Expression::StaticMemberExpression(member) = &call.callee else { return None };
+    let empty = match call.arguments.as_slice() {
+        [Argument::ArrowFunctionExpression(f)] => match &f.body {
+            ArrowFunctionBody::FunctionBody(b) => b.statements.is_empty(),
+            body => body.as_expression().is_some_and(|e| e.is_undefined() || e.is_null()),
+        },
+        [Argument::FunctionExpression(f)] => f.body.as_ref().is_some_and(|b| b.statements.is_empty()),
+        _ => false,
+    };
+    (member.property.name == "catch" && empty).then(|| member.object.span())
 }
 
 fn is_weighted(kind: &AstKind) -> bool {

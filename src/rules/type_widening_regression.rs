@@ -1,6 +1,7 @@
 //! An exported signature whose concrete type became `any`, `unknown`, `Function` or `object`.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::{self, Correspondence};
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -17,7 +18,6 @@ pub static RULE: Rule = Rule {
     run: Run::Delta(run),
     rewitness: None,
 };
-use crate::model::Program;
 
 const WIDE: &[&str] = &["any", "unknown", "Function", "object", "{}", "Object", "Record<string,any>", "Record<string,unknown>"];
 
@@ -25,8 +25,8 @@ fn widened(old: Option<&String>, new: Option<&String>) -> bool {
     old.is_some_and(|o| !WIDE.contains(&o.as_str())) && new.is_some_and(|n| WIDE.contains(&n.as_str()))
 }
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
-    for (path, function, before) in super::same_functions(head, base) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    for super::Continued { path, function, base_path, before, .. } in super::same_functions(places) {
         if function.exported_as.is_empty() || before.exported_as.is_empty() {
             continue;
         }
@@ -35,11 +35,11 @@ fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
                 let message =
                     format!("{what} of `{}` widened from `{}` to `{}`", function.label(), old.map_or("", |s| s), new.map_or("", |s| s));
                 let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, &what, message);
-                finding.witness.push(Witness { path: path.clone(), span: before.span, note: "the concrete type at base".to_string() });
+                finding.witness.push(Witness { path: base_path.clone(), span: before.span, note: "the concrete type at base".to_string() });
                 out.push(finding);
             }
         };
-        for (param, old) in function.params.iter().zip(&before.params).filter(|(p, o)| p.name == o.name) {
+        for (old, param) in correspondence::params(before, function) {
             widen(format!("`{}`", param.name.as_deref().unwrap_or("a parameter")), old.type_text.as_ref(), param.type_text.as_ref());
         }
         widen("the return type".to_string(), before.returns.as_ref(), function.returns.as_ref());

@@ -1,6 +1,7 @@
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::Finding;
-use crate::model::{FileKind, Program, RepoPath};
+use crate::model::{FileKind, RepoPath};
 use std::collections::BTreeMap;
 
 pub static RULE: Rule = Rule {
@@ -33,7 +34,8 @@ fn changed_lines(before: &str, after: &str) -> usize {
     counts.values().map(|c| c.unsigned_abs()).sum()
 }
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    let (head, base) = (places.after(), places.before());
     let kind = |path: &RepoPath| {
         let facts = head.file(path).map(|f| &head.files[f]).or_else(|| base.file(path).map(|f| &base.files[f]));
         facts.map(|f| f.kind)

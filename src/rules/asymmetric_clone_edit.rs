@@ -2,6 +2,7 @@
 //! applied once where it was needed in several places.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -18,26 +19,20 @@ pub static RULE: Rule = Rule {
     run: Run::Delta(run),
     rewitness: None,
 };
-use crate::model::{Function, Program, RepoPath};
-use std::collections::BTreeMap;
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
-    let mut now: BTreeMap<(&RepoPath, &str), Option<(usize, &Function)>> = BTreeMap::new();
-    for id in 0..head.calls.functions.len() {
-        let function = head.function(id);
-        now.entry((head.function_path(id), function.anchor.as_str())).and_modify(|f| *f = None).or_insert(Some((id, function)));
-    }
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    let (head, base) = (places.after(), places.before());
     let mut reported = Vec::new();
     for class in &base.clones {
         let mut edited = Vec::new();
         let mut kept = Vec::new();
         for member in &class.members {
-            let (path, before) = (base.function_path(member.function), base.function(member.function));
-            let Some(Some((id, after))) = now.get(&(path, before.anchor.as_str())) else { continue };
-            if after.content == before.content {
+            let Some(id) = places.function(member.function) else { continue };
+            let (path, after) = (head.function_path(id), head.function(id));
+            if after.content == base.function(member.function).content {
                 kept.push((path, after));
             } else {
-                edited.push((*id, path, after));
+                edited.push((id, path, after));
             }
         }
         let Some((_, kept_path, kept_function)) = kept.first().map(|(p, f)| ((), *p, *f)) else { continue };

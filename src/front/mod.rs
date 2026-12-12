@@ -94,6 +94,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             config_paths: Vec::new(),
             suppressions: Vec::new(),
             functions: Vec::new(),
+            statements: Vec::new(),
             types: Vec::new(),
             shapes: Vec::new(),
             member_reads: Vec::new(),
@@ -176,7 +177,9 @@ fn kind(semantic: &Semantic, kind: FileKind) -> FileKind {
 fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
     let path = cx.path();
     let module = extract::module(cx);
-    let functions = functions::functions(cx, &module.bindings);
+    let mut functions = functions::functions(cx, &module.bindings);
+    let mut statements = if cx.kind == FileKind::Source { elements::statements(cx) } else { Vec::new() };
+    suppress::mark(cx, functions.iter_mut().flat_map(|f| &mut f.elements).chain(&mut statements));
     let types = functions::types(cx, &module.bindings);
     let decls = decls::decls(cx, &module, &functions, &types);
     let lowered = if lower { flow::lower(cx, &functions, &module.bindings) } else { flow::Lowered::default() };
@@ -217,6 +220,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         rewrites: local::redundant_array_pass::candidates(cx),
         decls,
         functions,
+        statements,
         imports: module.imports,
         exports: module.exports,
         stars: module.stars,

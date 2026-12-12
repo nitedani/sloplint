@@ -1,6 +1,6 @@
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
-use crate::model::Program;
 
 pub static RULE: Rule = Rule {
     id: "complexity-regression",
@@ -20,8 +20,8 @@ pub static RULE: Rule = Rule {
 const MIN_SCORE: u32 = 10;
 const MIN_RISE: u32 = 5;
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
-    for (path, function, before) in super::same_functions(head, base) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    for super::Continued { path, function, base_path, before, .. } in super::same_functions(places) {
         let anchor = function.anchor.as_str();
         if function.cognitive < MIN_SCORE || function.cognitive < before.cognitive + MIN_RISE {
             continue;
@@ -31,7 +31,7 @@ fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
         finding.content = function.content;
         finding.measure = function.cognitive;
         let note = format!("scored {} at base", before.cognitive);
-        finding.witness.push(Witness { path: path.clone(), span: before.span, note });
+        finding.witness.push(Witness { path: base_path.clone(), span: before.span, note });
         out.push(finding);
     }
 }

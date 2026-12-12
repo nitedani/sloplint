@@ -2,6 +2,7 @@
 //! different behavior, with no call site in the diff.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::{self, Correspondence};
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -18,20 +19,19 @@ pub static RULE: Rule = Rule {
     run: Run::Delta(run),
     rewitness: None,
 };
-use crate::model::Program;
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
-    for (path, function, before) in super::same_functions(head, base) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    for super::Continued { path, function, base_path, before, .. } in super::same_functions(places) {
         if function.exported_as.is_empty() || before.exported_as.is_empty() {
             continue;
         }
-        for (param, old) in function.params.iter().zip(&before.params).filter(|(p, o)| p.name == o.name) {
+        for (old, param) in correspondence::params(before, function) {
             let (Some(new), Some(was)) = (&param.default, &old.default) else { continue };
             if new != was {
                 let name = param.name.as_deref().unwrap_or("a parameter");
                 let message = format!("the default of `{name}` in `{}` changed from `{was}` to `{new}`", function.label());
                 let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, name, message);
-                finding.witness.push(Witness { path: path.clone(), span: before.span, note: format!("`{was}` at base") });
+                finding.witness.push(Witness { path: base_path.clone(), span: before.span, note: format!("`{was}` at base") });
                 out.push(finding);
             }
         }

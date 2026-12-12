@@ -85,6 +85,7 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<FileFacts> 
         config_paths: Vec::new(),
         suppressions: Vec::new(),
         functions,
+        statements: Vec::new(),
         types: Vec::new(),
         shapes: Vec::new(),
         member_reads: Vec::new(),

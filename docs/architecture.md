@@ -68,7 +68,7 @@ In diff mode `.slopzero.toml` and `.slopzero.allow` come from the base: a change
 
 ## What a change does to a contract
 
-`Delta` rules read the base and the head side by side, matching a function across them by its path and anchor (`same_functions`), a test by its title and a clone class by its content. They report what no single snapshot shows: a parameter or property that turned required (`optionality-regression`), a concrete type that turned `any` (`type-widening-regression`), a changed default, a new `async`, a fourth parameter, a check or a `throw` that went away (`deleted-invariant`, `softened-failure`), a weaker tsconfig (`strictness-regression`), removed tests, a comment naming a deleted declaration, one copy of duplicated code fixed and the others not, and a function moved and rewritten in one go.
+`Delta` rules read the base and the head side by side through one `Correspondence` (`src/correspondence.rs`): a file follows its rename, a function its declaration, anchor, content or kept statements, and a parameter its name, so an inserted parameter shifts no comparison. They report what no single snapshot shows: a parameter or property that turned required (`optionality-regression`), a concrete type that turned `any` (`type-widening-regression`), a changed default, a new `async`, a fourth parameter, a check or a `throw` that went away (`deleted-invariant`, `softened-failure`), a weaker tsconfig (`strictness-regression`), removed tests, a comment naming a deleted declaration, one copy of duplicated code fixed and the others not, and a function moved and rewritten in one go.
 
 ## History and scars
 

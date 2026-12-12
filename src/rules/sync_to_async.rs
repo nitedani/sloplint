@@ -2,6 +2,7 @@
 //! where it read a value.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
@@ -18,17 +19,16 @@ pub static RULE: Rule = Rule {
     run: Run::Delta(run),
     rewitness: None,
 };
-use crate::model::Program;
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
-    for (path, function, before) in super::same_functions(head, base) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    for super::Continued { path, function, base_path, before, .. } in super::same_functions(places) {
         let promised = before.returns.as_deref().is_some_and(|r| r.starts_with("Promise<"));
         if function.exported_as.is_empty() || before.exported_as.is_empty() || before.is_async || promised || !function.is_async {
             continue;
         }
         let message = format!("`{}` is `async` now; it returned its value directly at base", function.label());
         let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, "", message);
-        finding.witness.push(Witness { path: path.clone(), span: before.span, note: "synchronous at base".to_string() });
+        finding.witness.push(Witness { path: base_path.clone(), span: before.span, note: "synchronous at base".to_string() });
         out.push(finding);
     }
 }

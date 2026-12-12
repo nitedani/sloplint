@@ -198,3 +198,15 @@ fn scarred_files(program: &Program, findings: &[Finding], reported: &BTreeSet<&R
         out.push(finding);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::RULES;
+
+    #[test]
+    fn scars_are_rules() {
+        for id in super::SCARS {
+            assert!(RULES.iter().any(|r| r.id == *id), "{id} is no rule");
+        }
+    }
+}

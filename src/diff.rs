@@ -36,10 +36,11 @@ fn priority(finding: &Finding, head: &Program, policy: &Policy) -> Option<Priori
 
 /// The delta rules' findings on the change from `base` to `head`, for the gate.
 pub fn delta(head: &Program, base: &Program) -> Vec<Finding> {
+    let places = Correspondence::between(base, head);
     let mut findings = Vec::new();
     for rule in RULES {
         if let Run::Delta(run) = rule.run {
-            run(head, base, &mut findings);
+            run(&places, &mut findings);
         }
     }
     findings
@@ -109,10 +110,10 @@ pub fn report(
         }
     }
     let closed: Vec<&Finding> = vanished.into_values().flatten().map(|(_, f)| f).collect();
-    let audit = closure::audit(program, &base.program, &closed, &changed);
+    let audit = closure::audit(&places, &closed);
     for r in reported.iter_mut().filter(|r| r.status != Status::Inherited) {
         if let Some(rewitness) = r.finding.rule.rule().rewitness {
-            rewitness(program, &base.program, &mut r.finding);
+            rewitness(&places, &mut r.finding);
         }
     }
     // A reopened finding skips the gate, or the directive that masked it would hide it again; the

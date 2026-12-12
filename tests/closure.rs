@@ -28,6 +28,7 @@ fn a_mask_over_a_p1_statement_fails_the_gate_under_the_p1_rule() {
         ("`as any`", "save() as any"),
         ("`// slopzero-ignore floating-promise`", "// slopzero-ignore floating-promise: fire and forget here\n  save()"),
         ("an empty `.catch`", "save().catch(() => {})"),
+        ("an empty `.catch`", "save().catch(function (e) {})"),
     ] {
         let td = repo(&[("src/run.ts", &run_with("save()"))]);
         write(td.path(), "src/run.ts", &run_with(line));
@@ -41,6 +42,18 @@ fn a_mask_over_a_p1_statement_fails_the_gate_under_the_p1_rule() {
         assert_eq!(verdicts(&report), ["masked"], "{line}");
         assert_eq!(report["summary"]["closed"]["masked"], 1);
     }
+}
+
+#[test]
+fn a_mask_over_module_level_code_is_masked() {
+    let boot = |line: &str| format!("async function boot(): Promise<void> {{}}\n{line}\n");
+    let td = repo(&[("src/boot.ts", &boot("boot()"))]);
+    write(td.path(), "src/boot.ts", &boot("void boot()"));
+    commit(td.path(), "mask");
+    let (status, report) = json(td.path(), &["--diff", "main"]);
+    let masked = finding(&report, "floating-promise").unwrap_or_else(|| panic!("{report}"));
+    assert_eq!((status, &masked["status"], &masked["span"]["line"]), (1, &"masked".into(), &2.into()), "{report}");
+    assert!(masked["message"].as_str().unwrap().starts_with("masked: `void` added"), "{report}");
 }
 
 #[test]

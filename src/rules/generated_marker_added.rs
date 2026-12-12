@@ -1,6 +1,7 @@
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::Finding;
-use crate::model::{FileKind, Program, RepoPath};
+use crate::model::{FileKind, RepoPath};
 use std::collections::BTreeMap;
 
 pub static RULE: Rule = Rule {
@@ -18,7 +19,8 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    let (head, base) = (places.after(), places.before());
     let base_kinds: BTreeMap<&RepoPath, FileKind> = base.files.iter().map(|f| (&f.path, f.kind)).collect();
     for file in &head.files {
         let was_hand_written = base_kinds.get(&file.path).is_some_and(|kind| *kind != FileKind::Generated);

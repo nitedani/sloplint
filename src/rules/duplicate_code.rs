@@ -1,4 +1,5 @@
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
 use crate::model::{CloneMember, Program, RepoPath};
 
@@ -39,18 +40,18 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     }
 }
 
-/// Points the finding at a copy the change added: one whose function at base, found by file and
-/// name, did not hold the same elements.
-fn rewitness(head: &Program, base: &Program, finding: &mut Finding) {
+/// Points the finding at a copy the change added: one whose function at base did not hold the
+/// same elements.
+fn rewitness(places: &Correspondence, finding: &mut Finding) {
+    let (head, base) = (places.after(), places.before());
     let Some(class) = head.clones.iter().find(|c| c.content == finding.content && path(head, &c.members[0]) == &finding.path) else {
         return;
     };
     let existed = |member: &CloneMember| {
         let function = head.function(member.function);
         let copy: Vec<u64> = function.elements[member.start..member.start + class.length].iter().map(|e| e.hash).collect();
-        let Some(file) = base.file(path(head, member)) else { return false };
-        let same_name = base.files[file].functions.iter().filter(|f| f.anchor == function.anchor);
-        same_name.into_iter().any(|f| f.elements.windows(copy.len()).any(|w| w.iter().map(|e| e.hash).eq(copy.iter().copied())))
+        let Some(origin) = places.origin(member.function) else { return false };
+        base.function(origin).elements.windows(copy.len()).any(|w| w.iter().map(|e| e.hash).eq(copy.iter().copied()))
     };
     let Some(added) = class.members.iter().find(|m| !existed(m)) else { return };
     finding.path = path(head, added).clone();

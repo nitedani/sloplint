@@ -2,11 +2,13 @@
 //! same code moved into helpers. A masked or relocated finding is reported again under its own
 //! rule and priority, so hiding or splitting code cannot pass the gate a real fix has to pass.
 
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Key, Span, Status, Witness};
 use crate::front::local::low_cohesion_module::module_lines;
-use crate::model::{FileFacts, FileId, FileKind, FunctionId, Program, RepoPath, Resolution};
-use std::cmp::Reverse;
+use crate::model::{Element, FileFacts, FileId, FileKind, FunctionId, Mask, Program, RepoPath, Resolution};
+use crate::plan::legality;
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::discriminant;
 
 pub struct Audit {
     /// One per closed finding, sorted by key.
@@ -55,16 +57,13 @@ impl Verdict {
 /// The rules whose measure belongs to a unit; their measure is summed over the unit at the head.
 const MEASURED: [&str; 5] = ["cognitive-complexity", "state-explosion", "deps-bag", "cast-and-probe", "god-module"];
 
-/// A relocated finding keeps at least this share of its measure, in tenths.
-const KEPT_TENTHS: u32 = 9;
-
 /// Above this many cells the alignment falls back to matching statements by hash alone.
 const MAX_ALIGN_CELLS: usize = 1 << 22;
 
-/// `closed` holds the base findings whose key the head lost and that no head finding inherited.
-/// `changed` says whether a file's text differs between the two snapshots.
-pub fn audit(head: &Program, base: &Program, closed: &[&Finding], changed: &dyn Fn(&RepoPath) -> bool) -> Audit {
-    let mut cx = Cx::new(head, base, changed);
+/// `closed` holds the base findings whose key the head lost and that no head finding inherited;
+/// `places` goes from the base to the head.
+pub fn audit(places: &Correspondence, closed: &[&Finding]) -> Audit {
+    let mut cx = Cx { places, incoming: None };
     let mut audit = Audit { closures: Vec::with_capacity(closed.len()), reopened: Vec::new() };
     for f in closed {
         let relocated = if MEASURED.contains(&f.rule.name()) { cx.relocated(f) } else { None };
@@ -110,129 +109,50 @@ pub fn mass(program: &Program, shown: &impl Fn(&RepoPath) -> bool) -> Mass {
     mass
 }
 
-struct Cx<'p> {
-    head: &'p Program,
-    base: &'p Program,
-    changed: &'p dyn Fn(&RepoPath) -> bool,
-    /// Head functions of changed files by the hashes of their statements; built on first use.
-    by_hash: Option<BTreeMap<u64, Vec<FunctionId>>>,
+struct Cx<'c, 'p> {
+    places: &'c Correspondence<'p>,
     /// Per function of the head and of the base, its call sites in the whole program; built on first use.
     incoming: Option<(Vec<u32>, Vec<u32>)>,
-    /// Each file's lines, by side (`true` at the head) and path.
-    lines: BTreeMap<(bool, RepoPath), Vec<Piece>>,
 }
 
-/// One statement of a body, or one line of a file, as the alignment reads it.
-#[derive(Clone, Copy)]
-struct Piece {
-    hash: u64,
-    span: Span,
-}
-
-impl Piece {
-    fn is_marker(self) -> bool {
-        self.span.start >= self.span.end
-    }
-}
-
-fn element_pieces(program: &Program, id: FunctionId) -> Vec<Piece> {
-    program.function(id).elements.iter().map(|e| Piece { hash: e.hash, span: e.span }).collect()
-}
-
-fn sorted_hashes(pieces: &[Piece]) -> Vec<u64> {
-    let mut sorted: Vec<u64> = pieces.iter().map(|p| p.hash).collect();
-    sorted.sort_unstable();
-    sorted
-}
-
-impl<'p> Cx<'p> {
-    fn new(head: &'p Program, base: &'p Program, changed: &'p dyn Fn(&RepoPath) -> bool) -> Self {
-        Cx { head, base, changed, by_hash: None, incoming: None, lines: BTreeMap::new() }
-    }
-
-    /// The head function that holds what `base_fn` held: the one at its path and anchor sharing the
-    /// most statements, else, unless `anchor_only`, a function of a changed file sharing half of them.
-    fn image(&mut self, base_fn: FunctionId, anchor_only: bool) -> Option<FunctionId> {
-        let (head, changed) = (self.head, self.changed);
-        let function = self.base.function(base_fn);
-        let hashes = sorted_hashes(&element_pieces(self.base, base_fn));
-        if let Some(file) = head.file(self.base.function_path(base_fn)) {
-            // A file's functions are contiguous in the call graph, in source order.
-            let first = head.calls.functions.partition_point(|&(f, _)| f < file);
-            let same = (first..first + head.files[file].functions.len()).filter(|&id| head.function(id).anchor == function.anchor);
-            if let Some(id) = same.max_by_key(|&id| (shared(&hashes, &sorted_hashes(&element_pieces(head, id))), Reverse(id))) {
-                return Some(id);
-            }
-        }
-        if anchor_only || hashes.is_empty() {
-            return None;
-        }
-        let index = self.by_hash.get_or_insert_with(|| {
-            let mut index: BTreeMap<u64, Vec<FunctionId>> = BTreeMap::new();
-            for id in (0..head.calls.functions.len()).filter(|&id| changed(head.function_path(id))) {
-                let mut own = sorted_hashes(&element_pieces(head, id));
-                own.dedup();
-                own.into_iter().for_each(|h| index.entry(h).or_default().push(id));
-            }
-            index
-        });
-        let mut distinct = hashes;
-        distinct.dedup();
-        let mut counts: BTreeMap<FunctionId, usize> = BTreeMap::new();
-        for h in &distinct {
-            for &id in index.get(h).into_iter().flatten() {
-                *counts.entry(id).or_default() += 1;
-            }
-        }
-        let (best, n) = counts.into_iter().max_by_key(|&(id, n)| (n, Reverse(id)))?;
-        (n * 2 >= distinct.len()).then_some(best)
-    }
-
-    fn line_pieces(&mut self, at_head: bool, path: &RepoPath) -> Option<Vec<Piece>> {
-        let program = if at_head { self.head } else { self.base };
-        let text = program.snapshot.text(path)?;
-        Some(self.lines.entry((at_head, path.clone())).or_insert_with(|| line_pieces(text)).clone())
-    }
-
+impl Cx<'_, '_> {
     /// `Ok` with the finding placed at the head when a mask replaced its statement; `Err` with
     /// whether its function was rewritten otherwise.
     fn masked(&mut self, f: &Finding) -> Result<Finding, bool> {
-        let (base, head) = (self.base, self.head);
-        let base_text: &str = base.snapshot.text(&f.path).ok_or(false)?;
+        let (base, head) = (self.places.before(), self.places.after());
+        let rule = f.rule.name();
         let mut around = base.function_at(&f.path, f.span);
         while let Some(id) = around {
-            let pieces = element_pieces(base, id);
-            let Some(i) = smallest_around(&pieces, f.span) else {
+            let elements = &base.function(id).elements;
+            let Some(i) = smallest_around(elements, f.span) else {
                 around = base.function(id).parent.map(|parent| id - base.calls.functions[id].1 + parent);
                 continue;
             };
-            let image = self.image(id, false).ok_or(false)?;
-            let head_path = head.function_path(image);
-            let head_text: &str = head.snapshot.text(head_path).ok_or(false)?;
-            let head_pieces = element_pieces(head, image);
-            let (candidates, kept) = candidates(&pieces, &head_pieces, i);
+            let image = self.places.function(id).ok_or(false)?;
+            let head_elements = &head.function(image).elements;
+            let (candidates, kept) = candidates(elements, head_elements, i);
             for j in candidates {
-                if let Some(mask) = mask_over(f, (base_text, pieces[i].span), (head_text, head_pieces[j].span)) {
-                    let anchor = &head.function(image).anchor;
-                    return Ok(reopen_masked(f, head_path, head_pieces[j].span, anchor, &mask, pieces[i].span));
+                if let Some(mask) = mask_over(rule, &elements[i], &head_elements[j]) {
+                    let (path, anchor) = (head.function_path(image), &head.function(image).anchor);
+                    return Ok(reopen_masked(f, path, head_elements[j].span, anchor, &mask, elements[i].span));
                 }
             }
-            return Err(kept * 2 < pieces.len());
+            return Err(kept * 2 < elements.len());
         }
-        let pieces = self.line_pieces(false, &f.path).ok_or(false)?;
-        let head_pieces = self.line_pieces(true, &f.path).ok_or(false)?;
-        let head_text: &str = head.snapshot.text(&f.path).ok_or(false)?;
-        let i = pieces.iter().position(|p| p.span.start <= f.span.start && f.span.start <= p.span.end).ok_or(false)?;
-        for j in candidates(&pieces, &head_pieces, i).0 {
-            if let Some(mask) = mask_over(f, (base_text, pieces[i].span), (head_text, head_pieces[j].span)) {
-                return Ok(reopen_masked(f, &f.path, head_pieces[j].span, &f.anchor, &mask, pieces[i].span));
+        let path = self.places.file(&f.path).ok_or(false)?;
+        let statements = &base.files[base.file(&f.path).ok_or(false)?].statements;
+        let head_statements = &head.files[head.file(path).ok_or(false)?].statements;
+        let i = smallest_around(statements, Span { end: f.span.start, ..f.span }).ok_or(false)?;
+        for j in candidates(statements, head_statements, i).0 {
+            if let Some(mask) = mask_over(rule, &statements[i], &head_statements[j]) {
+                return Ok(reopen_masked(f, path, head_statements[j].span, &f.anchor, &mask, statements[i].span));
             }
         }
         Err(false)
     }
 
     fn incoming(&mut self, at_head: bool) -> &[u32] {
-        let (head, base) = (self.head, self.base);
+        let (head, base) = (self.places.after(), self.places.before());
         let (at_head_side, at_base_side) = self.incoming.get_or_insert_with(|| (incoming(head), incoming(base)));
         if at_head { at_head_side } else { at_base_side }
     }
@@ -244,9 +164,9 @@ impl<'p> Cx<'p> {
         if rule == "god-module" {
             return self.relocated_module(f);
         }
-        let (base, head) = (self.base, self.head);
+        let (base, head) = (self.places.before(), self.places.after());
         let base_root = base.function_at(&f.path, f.span)?;
-        let head_root = self.image(base_root, true)?;
+        let head_root = self.places.function(base_root)?;
         let base_unit = unit(base, base_root, self.incoming(false));
         let head_unit = unit(head, head_root, self.incoming(true));
         let base_parts: Vec<u32> = base_unit.iter().map(|&id| measure(base, rule, id)).collect();
@@ -273,9 +193,10 @@ impl<'p> Cx<'p> {
 
     /// A file's code lines, summed with the files the change added that only it, or such a file, imports.
     fn relocated_module(&mut self, f: &Finding) -> Option<(Finding, u32)> {
-        let (base, head) = (self.base, self.head);
+        let (base, head) = (self.places.before(), self.places.after());
         let base_file = base.file(&f.path)?;
-        let head_file = head.file(&f.path)?;
+        let head_path = self.places.file(&f.path)?;
+        let head_file = head.file(head_path)?;
         let target = |resolution: &Resolution| match resolution {
             Resolution::File(path) => head.file(path),
             _ => None,
@@ -292,7 +213,7 @@ impl<'p> Cx<'p> {
             next += 1;
             for to in head.resolutions[member].iter().filter_map(target) {
                 let facts = &head.files[to];
-                let added = base.file(&facts.path).is_none() && facts.kind == FileKind::Source;
+                let added = self.places.origin_file(&facts.path).is_none() && facts.kind == FileKind::Source;
                 let only_unit = importers.get(&to).is_some_and(|from| from.iter().all(|f| members.contains(f)));
                 if added && only_unit && !members.contains(&to) {
                     members.push(to);
@@ -309,7 +230,7 @@ impl<'p> Cx<'p> {
         if !kept(base_sum, head_sum, 0, head_sum - parts[0].1) {
             return None;
         }
-        let mut finding = reopen_relocated(f, &f.path, f.span, &f.anchor, base_sum, &parts);
+        let mut finding = reopen_relocated(f, head_path, f.span, &f.anchor, base_sum, &parts);
         for (&file, (_, n)) in members.iter().zip(&parts).skip(1) {
             let span = Span { start: 0, end: 0, line: 1, column: 1 };
             let note = format!("{n} code lines, imported only from this module");
@@ -319,9 +240,9 @@ impl<'p> Cx<'p> {
     }
 }
 
-/// The head kept at least nine tenths of the base measure, and its helpers took a larger share of it.
+/// The head only relocated the base measure, and its helpers took a larger share of it.
 fn kept(base_sum: u32, head_sum: u32, base_helpers: u32, head_helpers: u32) -> bool {
-    base_sum > 0 && head_sum * 10 >= base_sum * KEPT_TENTHS && head_helpers > base_helpers
+    base_sum > 0 && legality::relocates(head_sum, base_sum) && head_helpers > base_helpers
 }
 
 fn reopen_masked(f: &Finding, path: &RepoPath, span: Span, anchor: &str, mask: &str, base_span: Span) -> Finding {
@@ -418,29 +339,25 @@ fn shared(a: &[u64], b: &[u64]) -> usize {
 }
 
 /// The smallest statement that holds all of `span`.
-fn smallest_around(pieces: &[Piece], span: Span) -> Option<usize> {
-    let holds = |p: &Piece| !p.is_marker() && p.span.start <= span.start && span.end <= p.span.end;
-    (0..pieces.len()).filter(|&i| holds(&pieces[i])).min_by_key(|&i| (pieces[i].span.end - pieces[i].span.start, i))
+fn smallest_around(elements: &[Element], span: Span) -> Option<usize> {
+    let holds = |e: &Element| !is_marker(e) && e.span.start <= span.start && span.end <= e.span.end;
+    (0..elements.len()).filter(|&i| holds(&elements[i])).min_by_key(|&i| (elements[i].span.end - elements[i].span.start, i))
 }
 
-/// Each non-blank line, hashed without its whitespace.
-fn line_pieces(text: &str) -> Vec<Piece> {
-    let mut pieces = Vec::new();
-    let mut start = 0;
-    for (number, line) in text.split('\n').enumerate() {
-        let squeezed: String = line.split_whitespace().collect();
-        if !squeezed.is_empty() {
-            let span = Span { start: start as u32, end: (start + line.len()) as u32, line: number as u32 + 1, column: 1 };
-            pieces.push(Piece { hash: xxhash_rust::xxh3::xxh3_64(squeezed.as_bytes()), span });
-        }
-        start += line.len() + 1;
-    }
-    pieces
+/// The element marks a place in a compound statement, such as its end.
+fn is_marker(element: &Element) -> bool {
+    element.span.start >= element.span.end
 }
 
-/// Per base piece, the head piece it aligns with: the longest common subsequence of hashes after
-/// the common prefix and suffix. `None` when the rest is too large to align.
-fn align(base: &[Piece], head: &[Piece]) -> Option<Vec<Option<usize>>> {
+fn sorted_hashes(elements: &[Element]) -> Vec<u64> {
+    let mut sorted: Vec<u64> = elements.iter().map(|e| e.hash).collect();
+    sorted.sort_unstable();
+    sorted
+}
+
+/// Per base element, the head element it aligns with: the longest common subsequence of hashes
+/// after the common prefix and suffix. `None` when the rest is too large to align.
+fn align(base: &[Element], head: &[Element]) -> Option<Vec<Option<usize>>> {
     let mut matches = vec![None; base.len()];
     let prefix = base.iter().zip(head).take_while(|(a, b)| a.hash == b.hash).count();
     let suffix = base[prefix..].iter().rev().zip(head[prefix..].iter().rev()).take_while(|(a, b)| a.hash == b.hash).count();
@@ -481,14 +398,14 @@ fn align(base: &[Piece], head: &[Piece]) -> Option<Vec<Option<usize>>> {
     Some(matches)
 }
 
-/// The head pieces that may have replaced base piece `i`, and how many base pieces the head kept.
-/// An aligned piece is replaced by its match and the new pieces around it, such as a `try`
-/// wrapping it; any other by the new pieces between its aligned neighbours.
-fn candidates(base: &[Piece], head: &[Piece], i: usize) -> (Vec<usize>, usize) {
+/// The head elements that may have replaced base element `i`, and how many base elements the head
+/// kept. An aligned element is replaced by its match and the new elements around it, such as a
+/// `try` wrapping it; any other by the new elements between its aligned neighbours.
+fn candidates(base: &[Element], head: &[Element], i: usize) -> (Vec<usize>, usize) {
     let Some(matches) = align(base, head) else {
-        let base_hashes: BTreeSet<u64> = base.iter().map(|p| p.hash).collect();
+        let base_hashes: BTreeSet<u64> = base.iter().map(|e| e.hash).collect();
         let replaced =
-            (0..head.len()).filter(|&j| !head[j].is_marker() && (!base_hashes.contains(&head[j].hash) || head[j].hash == base[i].hash));
+            (0..head.len()).filter(|&j| !is_marker(&head[j]) && (!base_hashes.contains(&head[j].hash) || head[j].hash == base[i].hash));
         return (replaced.collect(), shared(&sorted_hashes(base), &sorted_hashes(head)));
     };
     let kept = matches.iter().flatten().count();
@@ -505,278 +422,74 @@ fn candidates(base: &[Piece], head: &[Piece], i: usize) -> (Vec<usize>, usize) {
             (from..to).collect()
         }
     };
-    (replaced.into_iter().filter(|&j| !head[j].is_marker()).collect(), kept)
+    (replaced.into_iter().filter(|&j| !is_marker(&head[j])).collect(), kept)
 }
 
-/// The mask the head added over the base statement, when nothing else in it changed.
-fn mask_over(f: &Finding, (base_text, base_span): (&str, Span), (head_text, head_span): (&str, Span)) -> Option<String> {
-    let before = base_text.get(base_span.start as usize..base_span.end as usize)?;
-    let after = head_text.get(head_span.start as usize..head_span.end as usize)?;
-    let (before, base_masks) = strip(&tokens(before));
-    let (after, head_masks) = strip(&tokens(after));
-    if before != after {
+/// The mask the head element adds over the base element, when nothing else in it changed.
+fn mask_over(rule: &str, base: &Element, head: &Element) -> Option<String> {
+    if base.bare != head.bare {
         return None;
     }
-    let base_masks = [base_masks, directives(base_text, base_span, f.rule.name())].concat();
-    let head_masks = [head_masks, directives(head_text, head_span, f.rule.name())].concat();
-    let count = |masks: &[(Mask, String)], kind: Mask| masks.iter().filter(|(k, _)| *k == kind).count();
-    head_masks.iter().find(|(kind, _)| count(&head_masks, *kind) > count(&base_masks, *kind)).map(|(_, label)| label.clone())
+    let count =
+        |masks: &[Mask], kind: &Mask| masks.iter().filter(|m| discriminant(*m) == discriminant(kind) && label(m, rule).is_some()).count();
+    let added = head.masks.iter().find(|m| count(&head.masks, m) > count(&base.masks, m));
+    added.and_then(|m| label(m, rule))
 }
 
-/// What can hide a finding without changing what the code does.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mask {
-    Void,
-    Cast,
-    NonNull,
-    EmptyCatch,
-    /// `@ts-ignore`, `@ts-expect-error`.
-    TypeCheckOff,
-    Suppression,
-}
-
-/// The directives on the statement's lines and in the comment lines right above it.
-fn directives(text: &str, span: Span, rule: &str) -> Vec<(Mask, String)> {
-    let start = text[..span.start as usize].rfind('\n').map_or(0, |n| n + 1);
-    let end = text[span.end as usize..].find('\n').map_or(text.len(), |n| span.end as usize + n);
-    let comment = |line: &&str| ["//", "/*", "*", "<!--"].iter().any(|marker| line.trim_start().starts_with(marker));
-    let above = text[..start.saturating_sub(1)].lines().rev().take_while(comment);
-    let mut masks = Vec::new();
-    for line in text[start..end].lines().chain(above) {
-        for marker in ["@ts-ignore", "@ts-expect-error"] {
-            if line.contains(marker) {
-                masks.push((Mask::TypeCheckOff, format!("`// {marker}`")));
-            }
-        }
-        if let Some((_, rest)) = line.split_once("slopzero-ignore") {
-            let ids = rest.split(':').next().unwrap_or_default().split("-->").next().unwrap_or_default();
-            if ids.split(|c: char| c == ',' || c.is_whitespace()).any(|id| id == rule) {
-                masks.push((Mask::Suppression, format!("`// slopzero-ignore {rule}`")));
-            }
-        }
-    }
-    masks
-}
-
-/// Words, strings and operators; whitespace and comments dropped.
-fn tokens(text: &str) -> Vec<&str> {
-    const OPERATORS: [&str; 10] = ["!==", "===", "...", "!=", "==", "=>", "?.", "??", "&&", "||"];
-    let bytes = text.as_bytes();
-    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let rest = &text[i..];
-        let c = bytes[i];
-        let start = i;
-        if c.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        } else if rest.starts_with("//") {
-            i = rest.find('\n').map_or(bytes.len(), |n| i + n);
-            continue;
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            i = comment.find("*/").map_or(bytes.len(), |n| i + n + 4);
-            continue;
-        } else if matches!(c, b'\'' | b'"' | b'`') {
-            i += 1;
-            while i < bytes.len() && bytes[i] != c {
-                i += if bytes[i] == b'\\' { 2 } else { 1 };
-            }
-            i = (i + 1).min(bytes.len());
-        } else if word(c) {
-            while i < bytes.len() && word(bytes[i]) {
-                i += 1;
-            }
-        } else {
-            i += OPERATORS.iter().find(|op| rest.starts_with(*op)).map_or(1, |op| op.len());
-        }
-        if let Some(token) = text.get(start..i) {
-            out.push(token);
-        }
-    }
-    out
-}
-
-fn is_word(token: &str) -> bool {
-    token.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80)
-}
-
-fn is_string(token: &str) -> bool {
-    token.starts_with(['\'', '"', '`'])
-}
-
-/// The token ends an expression, so `as` after it is a cast and `!` a non-null assertion.
-fn ends_expression(token: &str) -> bool {
-    const KEYWORDS: [&str; 14] =
-        ["return", "typeof", "await", "new", "in", "of", "case", "else", "do", "yield", "void", "delete", "throw", "import"];
-    matches!(token, ")" | "]" | "}") || is_string(token) || (is_word(token) && !KEYWORDS.contains(&token))
-}
-
-/// The tokens without masks, parentheses and semicolons, and the masks taken out, in order.
-fn strip<'t>(tokens: &[&'t str]) -> (Vec<&'t str>, Vec<(Mask, String)>) {
-    let mut out = Vec::new();
-    let mut masks: Vec<(Mask, String)> = Vec::new();
-    // Where the last cast ended, so `as unknown as T` reads as one mask.
-    let mut cast_end = None;
-    let mut i = 0;
-    while i < tokens.len() {
-        let previous = i.checked_sub(1).map(|p| tokens[p]);
-        let next = tokens.get(i + 1).copied();
-        let token = tokens[i];
-        if token == "void" && previous != Some(":") && next.is_some_and(|n| is_word(n) || is_string(n) || n == "(") {
-            masks.push((Mask::Void, "`void`".to_string()));
-            i += 1;
-        } else if token == "as" && previous.is_some_and(ends_expression) && next.is_some() {
-            let end = skip_type(tokens, i + 1);
-            let cast = format!("as {}", tokens[i + 1..end].join(" "));
-            match masks.last_mut() {
-                // `as const` narrows a literal; it hides nothing.
-                _ if next == Some("const") => {}
-                Some((Mask::Cast, label)) if cast_end == Some(i) => *label = format!("{} {cast}`", label.trim_end_matches('`')),
-                _ => masks.push((Mask::Cast, format!("`{cast}`"))),
-            }
-            cast_end = Some(end);
-            i = end;
-        } else if token == "!" && previous.is_some_and(|p| p == ")" || p == "]" || (is_word(p) && ends_expression(p))) {
-            masks.push((Mask::NonNull, "a non-null `!`".to_string()));
-            i += 1;
-        } else if let Some(((from, to), end)) = (token == "try").then(|| empty_try(tokens, i)).flatten() {
-            let (body, inner) = strip(&tokens[from..to]);
-            out.extend(body);
-            masks.push((Mask::EmptyCatch, "an empty `catch`".to_string()));
-            masks.extend(inner);
-            i = end;
-        } else if let Some(end) = (token == ".").then(|| empty_catch_call(tokens, i)).flatten() {
-            masks.push((Mask::EmptyCatch, "an empty `.catch`".to_string()));
-            i = end;
-        } else {
-            if !matches!(token, "(" | ")" | ";") {
-                out.push(token);
-            }
-            i += 1;
-        }
-    }
-    (out, masks)
-}
-
-/// The index after the type that starts at `at`: names, generics, arrays, object and literal types, unions.
-fn skip_type(tokens: &[&str], mut at: usize) -> usize {
-    loop {
-        while matches!(tokens.get(at), Some(&("keyof" | "typeof" | "readonly" | "unique"))) {
-            at += 1;
-        }
-        match tokens.get(at) {
-            Some(&("(" | "{" | "[")) => at = closing(tokens, at) + 1,
-            Some(token) if is_word(token) || is_string(token) => {
-                at += 1;
-                while tokens.get(at) == Some(&".") && tokens.get(at + 1).is_some_and(|t| is_word(t)) {
-                    at += 2;
-                }
-            }
-            _ => return at,
-        }
-        if tokens.get(at) == Some(&"<") {
-            at = closing(tokens, at) + 1;
-        }
-        while tokens.get(at) == Some(&"[") && tokens.get(at + 1) == Some(&"]") {
-            at += 2;
-        }
-        match tokens.get(at) {
-            Some(&("|" | "&")) => at += 1,
-            _ => return at,
-        }
-    }
-}
-
-/// The index of the bracket that closes the one at `at`, or the last index.
-fn closing(tokens: &[&str], at: usize) -> usize {
-    let (open, close) = match tokens[at] {
-        "(" => ("(", ")"),
-        "{" => ("{", "}"),
-        "[" => ("[", "]"),
-        _ => ("<", ">"),
-    };
-    let mut depth = 0;
-    for (k, &token) in tokens.iter().enumerate().skip(at) {
-        if token == open {
-            depth += 1;
-        } else if token == close {
-            depth -= 1;
-            if depth == 0 {
-                return k;
-            }
-        }
-    }
-    tokens.len() - 1
-}
-
-/// `try { … } catch (e) {}`: the body's token range and the index after the statement.
-fn empty_try(tokens: &[&str], at: usize) -> Option<((usize, usize), usize)> {
-    if tokens.get(at + 1) != Some(&"{") {
-        return None;
-    }
-    let close = closing(tokens, at + 1);
-    let mut k = close + 1;
-    if tokens.get(k) != Some(&"catch") {
-        return None;
-    }
-    k += 1;
-    if tokens.get(k) == Some(&"(") {
-        k = closing(tokens, k) + 1;
-    }
-    (tokens.get(k) == Some(&"{") && tokens.get(k + 1) == Some(&"}")).then_some(((at + 2, close), k + 2))
-}
-
-/// `.catch(() => {})`, `.catch((e) => undefined)`, `.catch(function () {})`: the index after it.
-fn empty_catch_call(tokens: &[&str], at: usize) -> Option<usize> {
-    if tokens.get(at + 1) != Some(&"catch") || tokens.get(at + 2) != Some(&"(") {
-        return None;
-    }
-    let mut k = at + 3;
-    let function = tokens.get(k) == Some(&"function");
-    k += usize::from(function);
-    match tokens.get(k) {
-        Some(&"(") => k = closing(tokens, k) + 1,
-        Some(token) if is_word(token) && !function => k += 1,
-        _ => return None,
-    }
-    if !function {
-        if tokens.get(k) != Some(&"=>") {
-            return None;
-        }
-        k += 1;
-    }
-    match tokens.get(k) {
-        Some(&"{") if tokens.get(k + 1) == Some(&"}") => k += 2,
-        Some(&("undefined" | "null")) if !function => k += 1,
-        _ => return None,
-    }
-    (tokens.get(k) == Some(&")")).then_some(k + 1)
+/// How `mask` reads in a message about a finding of `rule`; `None` for a directive naming other rules.
+fn label(mask: &Mask, rule: &str) -> Option<String> {
+    Some(match mask {
+        Mask::Void => "`void`".to_string(),
+        Mask::Cast(cast) => format!("`{cast}`"),
+        Mask::NonNull => "a non-null `!`".to_string(),
+        Mask::EmptyCatch { call: false } => "an empty `catch`".to_string(),
+        Mask::EmptyCatch { call: true } => "an empty `.catch`".to_string(),
+        Mask::TypeCheckOff(marker) => format!("`// {marker}`"),
+        Mask::Suppression(rules) if rules.iter().any(|r| r == rule) => format!("`// slopzero-ignore {rule}`"),
+        Mask::Suppression(_) => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Mask, Span, directives, strip, tokens};
+    use super::{MEASURED, mask_over};
+    use crate::config::{Filters, Policy};
+    use crate::front::FilePolicy;
+    use crate::model::{Element, FileFacts, FileKind, JsxRuntime, Mask, RepoPath};
+    use crate::rules::RULES;
+    use crate::snapshot::Snapshot;
+
+    fn facts(text: &str) -> FileFacts {
+        let snapshot = Snapshot::from_texts(&[("src/a.ts", text)]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, policy: &policy };
+        crate::front::facts(&RepoPath::new("src/a.ts"), text, &file).unwrap()
+    }
+
+    /// The first statement of a function whose body is `body`.
+    fn statement(body: &str) -> Element {
+        facts(&format!("async function run(user: any, row: any, ready: boolean) {{\n  {body}\n}}\n")).functions[0].elements[0].clone()
+    }
 
     /// The masks `head` adds over `base`, when nothing else differs.
     fn added(base: &str, head: &str) -> Option<Vec<Mask>> {
-        let (base_tokens, base_masks) = strip(&tokens(base));
-        let (head_tokens, head_masks) = strip(&tokens(head));
-        (base_tokens == head_tokens).then(|| head_masks.iter().skip(base_masks.len()).map(|(kind, _)| *kind).collect())
+        let (base, head) = (statement(base), statement(head));
+        (base.bare == head.bare).then(|| head.masks[base.masks.len()..].to_vec())
     }
 
     #[test]
-    fn each_mask_is_stripped_and_named() {
+    fn each_mask_is_a_fact_of_its_statement() {
+        let cast = |written: &str| Mask::Cast(written.to_string());
         assert_eq!(added("save()", "void save()"), Some(vec![Mask::Void]));
-        assert_eq!(added("save()", "(save() as any)"), Some(vec![Mask::Cast]));
-        assert_eq!(added("use(row)", "use(row as unknown as Row<string>[])"), Some(vec![Mask::Cast]));
+        assert_eq!(added("save()", "(save() as any)"), Some(vec![cast("as any")]));
+        assert_eq!(added("use(row)", "use(row as unknown as Row<string>[])"), Some(vec![cast("as unknown as Row<string>[]")]));
+        assert_eq!(added("use(row)", "use(<Row>row)"), Some(vec![cast("<Row>")]));
         assert_eq!(added("user.name.length", "user!.name!.length"), Some(vec![Mask::NonNull, Mask::NonNull]));
-        assert_eq!(added("save()", "try { save() } catch (e) {}"), Some(vec![Mask::EmptyCatch]));
-        assert_eq!(added("save()", "save().catch(() => {})"), Some(vec![Mask::EmptyCatch]));
-        assert_eq!(added("save()", "save().catch(function (e) {})"), Some(vec![Mask::EmptyCatch]));
-        let (_, masks) = strip(&tokens("use(row as unknown as Row)"));
-        assert_eq!(masks.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>(), ["`as unknown as Row`"]);
+        assert_eq!(added("save()", "try { save() } catch (e) {}"), Some(vec![Mask::EmptyCatch { call: false }]));
+        assert_eq!(added("save()", "save().catch(() => {})"), Some(vec![Mask::EmptyCatch { call: true }]));
+        assert_eq!(added("save()", "save().catch(function (e) {})"), Some(vec![Mask::EmptyCatch { call: true }]));
+        let label = mask_over("unsafe-argument", &statement("use(row)"), &statement("use(row as unknown as Row)"));
+        assert_eq!(label.as_deref(), Some("`as unknown as Row`"));
     }
 
     #[test]
@@ -784,6 +497,7 @@ mod tests {
         assert_eq!(added("save()", "await save()"), None);
         assert_eq!(added("save()", "save().catch((e) => log(e))"), None);
         assert_eq!(added("save()", "try { save() } catch { report() }"), None);
+        assert_eq!(added("save(1)", "void save(2)"), None, "a literal is part of the code");
         assert_eq!(added("if (!ready) stop()", "if (ready) stop()"), None, "a negation is not a non-null assertion");
         assert_eq!(added("let x: void = f()", "let x: void = f()"), Some(vec![]), "a `void` type is not the operator");
         assert_eq!(added("const modes = ['a', 'b']", "const modes = ['a', 'b'] as const"), Some(vec![]));
@@ -791,15 +505,28 @@ mod tests {
 
     #[test]
     fn directives_name_the_rule_they_hide() {
-        let at = |text: &str| {
-            let start = text.find("save()").unwrap() as u32;
-            Span { start, end: start + 6, line: 2, column: 1 }
-        };
-        let kinds = |masks: Vec<(Mask, String)>| masks.into_iter().map(|(kind, _)| kind).collect::<Vec<_>>();
-        let suppressed = "  // slopzero-ignore floating-promise: fire and forget\n  save()\n";
-        assert_eq!(kinds(directives(suppressed, at(suppressed), "floating-promise")), [Mask::Suppression]);
-        assert_eq!(kinds(directives(suppressed, at(suppressed), "console-log")), []);
-        let ignored = "// @ts-expect-error\nsave()\n";
-        assert_eq!(kinds(directives(ignored, at(ignored), "floating-promise")), [Mask::TypeCheckOff]);
+        let suppressed = statement("// slopzero-ignore floating-promise: fire and forget\n  save()");
+        assert_eq!(suppressed.masks, [Mask::Suppression(vec!["floating-promise".to_string()])]);
+        let label = |rule: &str| mask_over(rule, &statement("save()"), &suppressed);
+        assert_eq!(label("floating-promise").as_deref(), Some("`// slopzero-ignore floating-promise`"));
+        assert_eq!(label("console-log"), None);
+        let ignored = statement("// @ts-expect-error\n  save()");
+        assert_eq!(ignored.masks, [Mask::TypeCheckOff("@ts-expect-error")]);
+        assert_eq!(statement("save() // @ts-ignore").masks, [Mask::TypeCheckOff("@ts-ignore")]);
+        let after_code = facts("function run() {\n  stop() // @ts-ignore\n  save()\n}\n").functions[0].elements[1].clone();
+        assert_eq!(after_code.masks, [], "a directive after other code is that code's");
+    }
+
+    #[test]
+    fn module_statements_carry_masks_without_function_bodies() {
+        let statements = facts("void save()\nexport function run() {\n  save() as any\n}\n").statements;
+        assert_eq!(statements.iter().map(|s| s.masks.clone()).collect::<Vec<_>>(), [vec![Mask::Void], vec![]]);
+    }
+
+    #[test]
+    fn measured_rules_exist() {
+        for id in MEASURED {
+            assert!(RULES.iter().any(|r| r.id == id), "{id} is no rule");
+        }
     }
 }

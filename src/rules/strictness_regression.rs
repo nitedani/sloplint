@@ -2,6 +2,7 @@
 //! at once, with no line of code to review.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, MODULE_ANCHOR};
 use crate::front::local::LineIndex;
 use crate::model::{Program, RepoPath};
@@ -38,7 +39,8 @@ const FLAGS: &[&str] = &[
 const STRICT_FAMILY: &[&str] = &["strictNullChecks", "noImplicitAny"];
 const MAX_EXTENDS: usize = 8;
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    let (head, base) = (places.after(), places.before());
     for (path, text) in head.snapshot.texts() {
         let name = path.file_name();
         if !name.starts_with("tsconfig") || !name.ends_with(".json") || base.snapshot.text(path).is_none() {

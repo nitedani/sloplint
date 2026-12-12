@@ -2,6 +2,7 @@
 //! points at nothing.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::Finding;
 
 pub static RULE: Rule = Rule {
@@ -18,7 +19,7 @@ pub static RULE: Rule = Rule {
     run: Run::Delta(run),
     rewitness: None,
 };
-use crate::model::{FileFacts, Program};
+use crate::model::FileFacts;
 use std::collections::BTreeSet;
 
 /// The names a file declares: its functions, types and exports.
@@ -28,7 +29,8 @@ fn declared(facts: &FileFacts) -> impl Iterator<Item = &str> {
     functions.chain(types).chain(facts.exports.iter().map(|e| e.name.as_str()))
 }
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    let (head, base) = (places.after(), places.before());
     let everywhere: BTreeSet<&str> = head.files.iter().flat_map(declared).collect();
     for facts in &head.files {
         let Some(before) = base.file(&facts.path).map(|f| &base.files[f]) else { continue };

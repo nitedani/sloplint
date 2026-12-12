@@ -2,8 +2,8 @@
 //! used to see now passes as success.
 
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
-use crate::model::Program;
 
 pub static RULE: Rule = Rule {
     id: "softened-failure",
@@ -20,8 +20,8 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
-    for (path, function, before) in super::same_functions(head, base) {
+fn run(places: &Correspondence, out: &mut Vec<Finding>) {
+    for super::Continued { path, function, base_path, before, .. } in super::same_functions(places) {
         if function.throws >= before.throws {
             continue;
         }
@@ -33,7 +33,11 @@ fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
         let message = format!("`{}` throws {} time(s) less and {instead} instead", function.label(), before.throws - function.throws);
         let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, instead, message);
         finding.measure = before.throws - function.throws;
-        finding.witness.push(Witness { path: path.clone(), span: before.span, note: format!("threw {} time(s) at base", before.throws) });
+        finding.witness.push(Witness {
+            path: base_path.clone(),
+            span: before.span,
+            note: format!("threw {} time(s) at base", before.throws),
+        });
         out.push(finding);
     }
 }

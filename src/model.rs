@@ -207,6 +207,9 @@ pub struct FileFacts {
     pub suppressions: Vec<Suppression>,
     /// Every function-like node with a body, in source order.
     pub functions: Vec<Function>,
+    /// The module's own statements as the clone engine reads a body, function bodies left out;
+    /// empty outside `Source` files.
+    pub statements: Vec<Element>,
     /// Interfaces, classes and type aliases, in source order.
     pub types: Vec<TypeDecl>,
     pub shapes: Vec<TypeShape>,
@@ -993,6 +996,28 @@ pub struct Element {
     /// It branches, loops, calls or assigns.
     pub weighted: bool,
     pub span: Span,
+    /// Every name and literal as written and nested function bodies left out, with `masks` taken
+    /// out: two elements that differ only by masks have the same `bare`.
+    pub bare: u64,
+    /// What it adds that can hide a finding without changing what the code does, in source order.
+    pub masks: Vec<Mask>,
+}
+
+/// Code that hides a finding without changing what the code does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mask {
+    /// The `void` operator.
+    Void,
+    /// `as T`, `<T>x` or a chain of them, as written: `as unknown as Row`.
+    Cast(String),
+    /// A non-null `!`.
+    NonNull,
+    /// A `try` whose `catch` is empty, or an empty `.catch(…)` callback.
+    EmptyCatch { call: bool },
+    /// `@ts-ignore` or `@ts-expect-error` on the element's lines or in the comments right above it.
+    TypeCheckOff(&'static str),
+    /// A `slopzero-ignore` directive there, with the rules it names.
+    Suppression(Vec<String>),
 }
 
 /// An interface, a type alias or a type literal with at least four members.

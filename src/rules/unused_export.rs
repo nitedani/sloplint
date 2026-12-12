@@ -1,4 +1,5 @@
 use super::{Category, Lane, Priority, Rule, Run};
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Witness};
 use crate::front::typecheck::exposed_types;
 use crate::model::{Export, ExportSource, FileKind, Liveness, Program};
@@ -51,7 +52,8 @@ fn finding(path: crate::model::RepoPath, export: &Export, message: String) -> Fi
 }
 
 /// In a diff, the witness is where the base imported the export.
-fn rewitness(head: &Program, base: &Program, finding: &mut Finding) {
+fn rewitness(places: &Correspondence, finding: &mut Finding) {
+    let (head, base) = (places.after(), places.before());
     let head_file = head.file(&finding.path).expect("an unused-export finding names a file of the program");
     let export = head.files[head_file].exports.iter().find(|e| e.span == finding.span).expect("and one of its exports");
     let Some(file) = base.file(&finding.path) else { return };

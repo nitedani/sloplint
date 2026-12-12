@@ -2,6 +2,7 @@
 //! and removed from it.
 
 use crate::config::Policy;
+use crate::correspondence::{self, Identity};
 use crate::finding::Span;
 use crate::front::{self, FilePolicy};
 use crate::history::History;
@@ -41,7 +42,7 @@ pub fn trace(program: &Program, policy: &Policy) -> Evolution {
     let objects: Vec<String> = wanted.iter().map(|(blob, _)| blob.to_string()).collect();
     let texts = snapshot::read_blobs(root, &objects);
     // Each revision is reduced to its declarations at once, so the pass never holds every revision's facts.
-    let parsed: BTreeMap<&str, Subjects> = wanted
+    let parsed: BTreeMap<&str, Reduced> = wanted
         .par_iter()
         .filter_map(|(blob, path)| {
             let text = texts.get(*blob)?;
@@ -49,12 +50,12 @@ pub fn trace(program: &Program, policy: &Policy) -> Evolution {
             let jsx = package.map_or(JsxRuntime::Unknown, |p| p.jsx);
             let released = package.is_some_and(|p| p.released());
             let facts = front::facts(path, text, &FilePolicy { kind: FileKind::Source, jsx, released, policy })?;
-            Some((*blob, subjects(&facts)))
+            Some((*blob, Reduced::of(&facts)))
         })
         .collect();
     let mut lineages = vec![Vec::new(); program.files.len()];
     for (file, revs) in &revisions {
-        let chain: Vec<(usize, Option<&Subjects>)> = revs.iter().map(|r| (r.commit, parsed.get(r.blob.as_str()))).collect();
+        let chain: Vec<(usize, Option<&Reduced>)> = revs.iter().map(|r| (r.commit, parsed.get(r.blob.as_str()))).collect();
         lineages[*file] = lineages_of(history, &program.files[*file], &chain);
     }
     Evolution { lineages, blobs_read: texts.len(), blobs_skipped: wanted.len() - texts.len() }
@@ -102,7 +103,39 @@ struct State {
     cognitive: u32,
 }
 
-type Subjects = BTreeMap<Key, (State, Span)>;
+/// Per declaration: what it holds, where it stands, and the function it is, by index.
+type Subjects = BTreeMap<Key, (State, Span, Option<usize>)>;
+
+/// One revision of a file: its declarations, and its functions as `correspondence` pairs them.
+struct Reduced {
+    subjects: Subjects,
+    functions: Vec<Identity>,
+}
+
+impl Reduced {
+    fn of(facts: &FileFacts) -> Self {
+        Reduced { subjects: subjects(facts), functions: correspondence::identities(&facts.functions) }
+    }
+
+    /// The key in `older`, an earlier revision, of declaration `key` of this one; `to_older` holds
+    /// the function of `older` each function of this one continues.
+    fn follow(&self, key: &Key, to_older: &[Option<usize>], older: &Reduced) -> Option<Key> {
+        let (_, _, function) = self.subjects.get(key)?;
+        let Some(function) = function else { return older.subjects.contains_key(key).then(|| key.clone()) };
+        let was = to_older[*function]?;
+        let next = (key.0, older.functions[was].anchor().to_string());
+        (older.subjects.get(&next)?.2 == Some(was)).then_some(next)
+    }
+
+    /// Per function of this revision, the function of `older` it continues.
+    fn to_older(&self, older: &Reduced) -> Vec<Option<usize>> {
+        let mut out = vec![None; self.functions.len()];
+        for (was, is) in correspondence::functions(&older.functions, &self.functions) {
+            out[is] = Some(was);
+        }
+        out
+    }
+}
 
 const FUNCTION: u8 = 0;
 const COMPONENT: u8 = 1;
@@ -123,9 +156,9 @@ fn subject(key: &Key) -> Subject {
 
 /// Every declaration of one revision whose anchor names it alone.
 fn subjects(facts: &FileFacts) -> Subjects {
-    let mut out: BTreeMap<Key, Option<(State, Span)>> = BTreeMap::new();
-    let mut put = |key: Key, state: State, span: Span| {
-        out.entry(key).and_modify(|s| *s = None).or_insert(Some((state, span)));
+    let mut out: BTreeMap<Key, Option<(State, Span, Option<usize>)>> = BTreeMap::new();
+    let mut put = |key: Key, state: State, span: Span, function: Option<usize>| {
+        out.entry(key).and_modify(|s| *s = None).or_insert(Some((state, span, function)));
     };
     let functions = &facts.functions;
     for (i, function) in functions.iter().enumerate() {
@@ -143,23 +176,23 @@ fn subjects(facts: &FileFacts) -> Subjects {
         let (statements, cognitive) = (function.statements, function.cognitive);
         if let Some(component) = facts.components.iter().find(|c| c.function == i) {
             let cells = sorted(component.cells.iter().map(|c| c.name.clone()));
-            put((COMPONENT, function.anchor.clone()), State { cells, statements, cognitive, ..State::default() }, function.span);
+            put((COMPONENT, function.anchor.clone()), State { cells, statements, cognitive, ..State::default() }, function.span, Some(i));
         }
         let state = State { decisions, params, elements, statements, cognitive, ..State::default() };
-        put((FUNCTION, function.anchor.clone()), state, function.span);
+        put((FUNCTION, function.anchor.clone()), state, function.span, Some(i));
     }
     for class in &facts.class_states {
-        put((CLASS, class.anchor.clone()), State { cells: sorted(class.fields.iter().cloned()), ..State::default() }, class.span);
+        put((CLASS, class.anchor.clone()), State { cells: sorted(class.fields.iter().cloned()), ..State::default() }, class.span, None);
     }
     if let Some(first) = facts.module_state_slots.first() {
         let cells = sorted(facts.module_state_slots.iter().map(|s| s.name.clone()));
-        put((MODULE, String::new()), State { cells, ..State::default() }, first.span);
+        put((MODULE, String::new()), State { cells, ..State::default() }, first.span, None);
     }
     for decl in facts.types.iter().filter(|t| !matches!(t.kind, TypeKind::Class { .. })) {
         let mut members: Vec<(String, bool)> = decl.fields.iter().map(|f| (f.name.clone(), f.optional)).collect();
         members.extend(decl.members.iter().filter(|m| !decl.fields.iter().any(|f| &f.name == *m)).map(|m| (m.clone(), false)));
         members.sort();
-        put((TYPE, decl.anchor.clone()), State { members, ..State::default() }, decl.span);
+        put((TYPE, decl.anchor.clone()), State { members, ..State::default() }, decl.span, None);
     }
     out.into_iter().filter_map(|(key, state)| Some((key, state?))).collect()
 }
@@ -171,27 +204,34 @@ fn sorted(items: impl Iterator<Item = String>) -> Vec<String> {
     items
 }
 
-/// The lineages of `head`'s declarations through `chain`, the file's revisions newest first. A
-/// lineage ends, going back, at the commit that created the declaration, at a revision that cannot
-/// be read, or at the window's start: the creating commit is never a step.
-fn lineages_of(history: &History, head: &FileFacts, chain: &[(usize, Option<&Subjects>)]) -> Vec<Lineage> {
+/// The lineages of `head`'s declarations through `chain`, the file's revisions newest first, each
+/// function followed through its renames. A lineage ends, going back, at the commit that created the
+/// declaration, at a revision that cannot be read, or at the window's start: the creating commit is
+/// never a step.
+fn lineages_of(history: &History, head: &FileFacts, chain: &[(usize, Option<&Reduced>)]) -> Vec<Lineage> {
     let Some((_, Some(newest))) = chain.first() else { return Vec::new() };
-    let at_head = subjects(head);
+    let at_head = Reduced::of(head);
+    let to_newest = at_head.to_older(newest);
+    let mut back: Vec<Vec<Option<usize>>> = Vec::new();
+    for pair in chain.windows(2) {
+        let ((_, Some(after)), (_, Some(before))) = (&pair[0], &pair[1]) else { break };
+        back.push(after.to_older(before));
+    }
     let mut out = Vec::new();
-    for (key, (_, span)) in &at_head {
-        if !newest.contains_key(key) {
-            continue;
-        }
+    for (head_key, (_, span, _)) in &at_head.subjects {
+        let Some(mut key) = at_head.follow(head_key, &to_newest, newest) else { continue };
         let mut steps = Vec::new();
-        for pair in chain.windows(2) {
+        for (pair, to_older) in chain.windows(2).zip(&back) {
             let ((commit, Some(after)), (_, Some(before))) = (&pair[0], &pair[1]) else { break };
-            let (Some((after, _)), Some((before, _))) = (after.get(key), before.get(key)) else { break };
-            if after != before && !is_bulk(history, *commit) {
-                steps.push(step(*commit, before, after));
+            let Some(was) = after.follow(&key, to_older, before) else { break };
+            let (now, then) = (&after.subjects[&key].0, &before.subjects[&was].0);
+            if now != then && !is_bulk(history, *commit) {
+                steps.push(step(*commit, then, now));
             }
+            key = was;
         }
         if !steps.is_empty() {
-            out.push(Lineage { subject: subject(key), span: *span, steps });
+            out.push(Lineage { subject: subject(head_key), span: *span, steps });
         }
     }
     out
