@@ -619,7 +619,7 @@ fn the_npm_launcher_runs_the_binary_and_passes_its_exit_code() {
     assert_eq!(code(&node(&[launcher, "--only", "no-such-rule"], td.path())), 2);
 
     assert_eq!(code(&node(&["scripts/prepare-npm.mjs", "--check-sync"], td.path())), 0);
-    let targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"];
+    let targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin", "x86_64-apple-darwin"];
     for target in targets {
         write(td.path(), &format!("binaries/{target}/zeroslop"), "binary");
     }

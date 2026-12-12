@@ -14,8 +14,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          # musl links statically, so one Linux binary runs on glibc and on Alpine alike.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-apple-darwin, os: macos-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
@@ -40,7 +41,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
       - run: node scripts/prepare-npm.mjs --check-sync
       # Each target's binary lands in binaries/<target>/.
       - uses: actions/download-artifact@v4
@@ -60,8 +60,15 @@ jobs:
           done
           (cd release && sha256sum * > SHA256SUMS)
       - run: node scripts/prepare-npm.mjs --binaries binaries --out npm-dist
+      # The first release needs an NPM_TOKEN secret: npm trusts a publisher only for a package that exists.
+      # Once each package trusts this workflow, delete the secret and releases publish through OIDC.
       - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            echo '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > ~/.npmrc
+          fi
           for package in npm-dist/zeroslop-*/; do
             npm publish "$package" --provenance --access public
           done

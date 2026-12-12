@@ -9,8 +9,8 @@ import { parseArgs } from 'node:util'
 
 const ROOT = join(import.meta.dirname, '..')
 const PLATFORMS = [
-  { os: 'linux', cpu: 'x64', target: 'x86_64-unknown-linux-gnu' },
-  { os: 'linux', cpu: 'arm64', target: 'aarch64-unknown-linux-gnu' },
+  { os: 'linux', cpu: 'x64', target: 'x86_64-unknown-linux-musl' },
+  { os: 'linux', cpu: 'arm64', target: 'aarch64-unknown-linux-musl' },
   { os: 'darwin', cpu: 'arm64', target: 'aarch64-apple-darwin' },
   { os: 'darwin', cpu: 'x64', target: 'x86_64-apple-darwin' },
   { os: 'win32', cpu: 'x64', target: 'x86_64-pc-windows-msvc' },
