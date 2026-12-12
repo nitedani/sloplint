@@ -141,7 +141,8 @@ impl Terminal {
         for (why, n) in super::rejected(report.plan, crate::plan::Blunder::would) {
             self.row(MUTED, "    ", &format!("{n} {why}"));
         }
-        for (index, line) in lines.iter().enumerate() {
+        let cap = report.top.unwrap_or(10);
+        for (index, line) in lines.iter().take(cap).enumerate() {
             let path = move_path(report, &moves[line.moves[0]].mv);
             self.row(INK, &format!("  {}. {path}  ", index + 1), &payoff_summary(&line.payoff));
             if !report.summary {
@@ -154,6 +155,9 @@ impl Terminal {
                 let (ours, theirs) = beat_values(dimension, &line.payoff, &next.payoff);
                 self.row(MUTED, "    ", &format!("Beats line {} on {dimension} ({ours} against {theirs})", index + 2));
             }
+        }
+        if lines.len() > cap {
+            self.row(MUTED, "  ", &format!("… {} more line(s) (--format html or --format json)", lines.len() - cap));
         }
     }
 

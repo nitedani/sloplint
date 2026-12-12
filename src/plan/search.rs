@@ -8,12 +8,12 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Positions extended at each ply after the first.
-const WIDTH: usize = 8;
-const PLIES: usize = 3;
+const WIDTH: usize = 32;
+const PLIES: usize = 4;
 /// Positions evaluated in all. The first ply is evaluated in full, so every target gets its best move.
-const BUDGET: u32 = 5_000;
-/// Lines the Plan lists.
-const LINES: usize = 3;
+const BUDGET: u32 = 10_000;
+/// Maximum distinct single-move local cleanup lines appended after all structural lines.
+const MAX_LINES: usize = 50;
 
 /// A Board and its runtime cycles, computed once.
 #[derive(Clone)]
@@ -238,12 +238,12 @@ pub fn dimensions(p: &Payoff) -> [(&'static str, i128, i128); 12] {
     let c = &p.cost;
     [
         more("findings cleared at P1", p.cleared[0].into()),
+        more("files leaving a cycle", (-p.cyclic_files).into()),
+        more("refactor targets cleared", p.targets_cleared.into()),
+        more("states cut", p.states_cut.into()),
         more("findings cleared at P2", p.cleared[1].into()),
         more("findings cleared at P3", p.cleared[2].into()),
         more("findings cleared at P4", p.cleared[3].into()),
-        more("refactor targets cleared", p.targets_cleared.into()),
-        more("files leaving a cycle", (-p.cyclic_files).into()),
-        more("states cut", p.states_cut.into()),
         less("inversions", c.inverted.into()),
         less("names newly exported", c.newly_exported.into()),
         less("callers edited", c.callers.into()),
@@ -366,7 +366,9 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
     let mut chosen: Vec<&Node> = Vec::new();
     for node in &lines {
         let within = |c: &&Node| node.key.iter().all(|e| c.key.contains(e));
-        if chosen.len() < LINES && !chosen.iter().any(within) {
+        let p = &node.total.payoff;
+        let structural = p.cleared[0] > 0 || p.cyclic_files < 0 || p.targets_cleared > 0 || p.states_cut > 0 || node.moves.len() > 1;
+        if !chosen.iter().any(within) && (structural || chosen.len() < MAX_LINES) {
             chosen.push(node);
         }
     }

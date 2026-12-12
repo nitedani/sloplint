@@ -304,7 +304,8 @@ fn plan_section(out: &mut String, report: &Report) {
         return;
     }
     let _ = writeln!(out, "== Plan: {} ==\n", plan_headline(plan));
-    for (n, line) in plan.lines.iter().enumerate() {
+    let cap = report.top.unwrap_or(10);
+    for (n, line) in plan.lines.iter().take(cap).enumerate() {
         let first = &plan.moves[line.moves[0]].mv;
         let _ = writeln!(out, "{}. {}: {}", n + 1, move_path(report, first), payoff_text(&line.payoff));
         if !report.summary {
@@ -317,6 +318,9 @@ fn plan_section(out: &mut String, report: &Report) {
             let (ours, theirs) = beat_values(dimension, &line.payoff, &next.payoff);
             let _ = writeln!(out, "     beats line {} on: {dimension} ({ours} against {theirs})", n + 2);
         }
+    }
+    if plan.lines.len() > cap {
+        let _ = writeln!(out, "… {} more line(s) (--format html or --format json)", plan.lines.len() - cap);
     }
     out.push('\n');
 }
