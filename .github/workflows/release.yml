@@ -88,18 +88,21 @@ jobs:
           if [ -n "$NODE_AUTH_TOKEN" ]; then
             ver=$(node -p "require('./npm-dist/slopzero/package.json').version")
             if ! npm view "slopzero@${ver}" version >/dev/null 2>&1; then
-              npm publish npm-dist/slopzero --provenance --access public
+              npm publish ./npm-dist/slopzero --provenance --access public
             fi
           fi
       # `release-github.yml` (@brillout/release-me) manages the GitHub Release body from CHANGELOG.md.
       # Upload the binary archives to it if it already exists, otherwise create it first.
       - name: Upload release binaries
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" release/* --clobber
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            tag="v$(node -p "require('./npm/slopzero/package.json').version")"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --generate-notes
+            gh release create "$tag" release/* --title "$tag" --generate-notes
           fi
