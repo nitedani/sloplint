@@ -31,6 +31,7 @@ mod generic_imports_specific;
 mod god_module;
 mod hotspot_function;
 mod hub_module;
+mod impossible_states;
 mod inlined_slice_complexity;
 mod interface_churn;
 mod internal_mock;
@@ -39,7 +40,7 @@ mod leaky_seam;
 pub mod lexicon;
 mod misplaced_export;
 mod missing_abort_propagation;
-mod module_cycle;
+pub mod module_cycle;
 mod moved_and_modified;
 mod mutating_query;
 mod near_duplicate;
@@ -331,6 +332,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::import_alias::RULE,
     &front::local::imported_state_mutation::RULE,
     &front::local::impossible_length_check::RULE,
+    &impossible_states::RULE,
     &front::local::in_narrowing::RULE,
     &front::typecheck::INCOMPATIBLE_ACCESSORS,
     &front::typecheck::INCONSISTENT_RETURN,
@@ -398,6 +400,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::race_timer_leak::RULE,
     &front::local::raw_sql::RULE,
     &front::typecheck::REDUCE_INITIALIZER_CAST,
+    &front::local::redundant_array_pass::RULE,
     &front::typecheck::REDUNDANT_BOOLEAN_COMPARISON,
     &front::local::redundant_state_flag::RULE,
     &front::typecheck::REDUNDANT_TYPE_CONSTITUENT,

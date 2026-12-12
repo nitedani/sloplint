@@ -5,7 +5,8 @@ use crate::config::Policy;
 use crate::diff::Reported;
 use crate::finding::{Span, Status};
 use crate::history::HistoryState;
-use crate::model::{Coverage, RepoPath};
+use crate::model::{Coverage, DeclId, Program, RepoPath};
+use crate::plan::Plan;
 use crate::rules::{Lane, Priority, RULES};
 use crate::snapshot::Snapshot;
 use crate::targets::{RefactorTarget, Targets};
@@ -39,6 +40,9 @@ pub struct Report<'a> {
     /// New and worsened findings, in `view::arrange` order.
     pub reported: &'a [Reported],
     pub targets: &'a Targets,
+    pub plan: &'a Plan,
+    /// The head program, for the declarations the plan names.
+    pub program: &'a Program,
     pub inherited: usize,
     pub head: &'a Snapshot,
     pub base: Option<&'a Snapshot>,
@@ -418,6 +422,13 @@ fn position(span: Span) -> Value {
 }
 
 fn json_report(report: &Report) -> Value {
+    let plan = report.plan;
+    let key = |i: usize| report.reported[i].finding.key().as_str().to_string();
+    let mut links: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+    for link in &plan.links {
+        let root = declaration(report.program, link.root);
+        links.entry(link.finding).or_default().push(json!({ "relation": link.relation.as_str(), "root": root }));
+    }
     let findings: Vec<Value> = report
         .listed()
         .map(|(i, r)| {
@@ -441,6 +452,7 @@ fn json_report(report: &Report) -> Value {
                 "message": f.message,
                 "help": rule.help,
                 "witness": witness,
+                "links": links.get(&i).cloned().unwrap_or_default(),
             })
         })
         .collect();
@@ -454,8 +466,9 @@ fn json_report(report: &Report) -> Value {
         .targets
         .list
         .iter()
-        .map(|t| {
-            let causes: Vec<String> = t.causes.iter().map(|&i| report.reported[i].finding.key().as_str().to_string()).collect();
+        .enumerate()
+        .map(|(i, t)| {
+            let causes: Vec<String> = t.causes.iter().map(|&i| key(i)).collect();
             json!({
                 "id": t.id,
                 "path": t.path.as_str(),
@@ -465,7 +478,25 @@ fn json_report(report: &Report) -> Value {
                 "causes": causes,
                 "inside": t.inside_local,
                 "help": t.help,
+                "move": plan.best.get(i).copied().flatten(),
             })
+        })
+        .collect();
+    let moves: Vec<Value> = plan
+        .moves
+        .iter()
+        .map(|m| {
+            let steps: Vec<&str> = m.steps.iter().map(|s| s.text.as_str()).collect();
+            json!({ "kind": m.kind.as_str(), "aims": m.aims.iter().map(|&i| key(i)).collect::<Vec<_>>(), "steps": steps, "text": m.text })
+        })
+        .collect();
+    let lines: Vec<Value> = plan.lines.iter().map(|l| json!({ "moves": l.moves, "beats_next_on": l.beats_next_on })).collect();
+    let clusters: Vec<Value> = plan
+        .clusters
+        .iter()
+        .map(|c| {
+            let findings: Vec<String> = c.findings.iter().map(|&i| key(i)).collect();
+            json!({ "root": declaration(report.program, c.root), "relation": c.relation.as_str(), "findings": findings, "files": c.files })
         })
         .collect();
     let closures: Vec<Value> = report
@@ -481,7 +512,7 @@ fn json_report(report: &Report) -> Value {
         HistoryState::Complete => "complete",
     };
     json!({
-        "schema": 3,
+        "schema": 4,
         "version": env!("CARGO_PKG_VERSION"),
         "base": report.base.map(rev_name),
         "head": rev_name(report.head),
@@ -527,7 +558,20 @@ fn json_report(report: &Report) -> Value {
         "targets": targets,
         "findings": findings,
         "closures": closures,
+        "moves": moves,
+        "plan": {
+            "lines": lines,
+            "stats": { "positions": plan.stats.positions, "blunders": plan.stats.blunders.len(), "capped": plan.stats.capped },
+        },
+        "clusters": clusters,
     })
+}
+
+/// A root declaration: its file and the first name it binds.
+fn declaration(program: &Program, decl: DeclId) -> Value {
+    let (file, index) = program.symbols.decls[decl];
+    let facts = &program.files[file];
+    json!({ "path": facts.path.as_str(), "name": facts.decls[index].names.first() })
 }
 
 fn sarif(report: &Report) -> Value {

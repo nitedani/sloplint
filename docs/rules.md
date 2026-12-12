@@ -133,6 +133,7 @@ What one file's syntax, scopes and control flow show.
 | `long-comment` | P4 | local | comments | A comment over `max` (4) lines on a declaration that is not exported |
 | `narration-comment` | P4 | local | comments | "This function…", "Here we…", or a comment repeating the next line's words |
 | `non-null-assertion` | P4 | local | types | `x!` |
+| `redundant-array-pass` | P4 | local | readability | `.filter(f)[0]`, `.filter(f).length` compared with 0, or `.map(f).flat()`: an array built only to read one thing from it |
 | `repeated-literal` | P4 | local | readability | A string of eight or more characters written five or more times in a file's functions; paths, keys, types, `case` labels and `typeof` checks aside |
 | `rethrow-only-catch` | P4 | local | errors | `catch (e) { throw e }` and nothing else |
 | `roundtrip-conversion` | P4 | local | readability | `String(String(x))`, `Boolean(!!x)`, `Array.from([...x])`, `Object.entries(Object.fromEntries(x))` |
@@ -175,6 +176,7 @@ What the linked program shows: the call graph, clone classes, tests and what the
 | `test-app-source-import` | P2 | local | tests | An example, e2e or test app importing another package's `src/` by a relative path |
 | `data-clump` | P3 | shape | contracts | The same three parameters, by name and type, in a row in three or more functions of one package |
 | `duplicate-type-shape` | P3 | shape | duplication | An object type of four or more members declared again in another file |
+| `impossible-states` | P3 | shape | contracts | Two or more pieces of state (React cells, class fields, module or closure `let`s, optional fields of an object type) that the code never sets in some of the combinations their types allow, such as busy while failed |
 | `internal-mock` | P3 | local | tests | `vi.mock` or `jest.mock` of a module of this repository |
 | `near-duplicate-type` | P3 | shape | duplication | Two object types of four or more fields sharing 80% of them, but not all |
 | `test-only-export` | P3 | local | tests | An export of production code that only tests import |

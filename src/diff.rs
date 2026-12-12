@@ -17,9 +17,8 @@ pub struct Reported {
     pub base_measure: u32,
 }
 
-pub fn full_scan(head: Analysis, policy: &Policy) -> Vec<Reported> {
-    let program = &head.program;
-    head.findings.into_iter().filter_map(|finding| reported(finding, Status::New, 0, program, policy)).collect()
+pub fn full_scan(program: &Program, findings: Vec<Finding>, policy: &Policy) -> Vec<Reported> {
+    findings.into_iter().filter_map(|finding| reported(finding, Status::New, 0, program, policy)).collect()
 }
 
 /// `None` when the policy turns the finding's rule off in the finding's package.
@@ -31,8 +30,13 @@ fn reported(finding: Finding, status: Status, base_measure: u32, head: &Program,
 /// Classifies every head finding against the base, reports the base findings a mask hid or a split
 /// moved again, then adds the delta rules' findings as new. `changed` says whether a file's text
 /// differs between the two snapshots.
-pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn(&RepoPath) -> bool) -> (Vec<Reported>, Vec<Closure>) {
-    let Analysis { program, findings } = head;
+pub fn report(
+    program: &Program,
+    findings: Vec<Finding>,
+    base: &Analysis,
+    policy: &Policy,
+    changed: impl Fn(&RepoPath) -> bool,
+) -> (Vec<Reported>, Vec<Closure>) {
     let mut base_keys: BTreeMap<Key, Vec<&Finding>> = BTreeMap::new();
     for f in &base.findings {
         base_keys.entry(f.key()).or_default().push(f);
@@ -63,7 +67,7 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
         instances.sort_by(|a, b| (!changed(&a.path), &a.path, a.span).cmp(&(!changed(&b.path), &b.path, b.span)));
         for (i, finding) in instances.into_iter().enumerate() {
             let status = if (i as u32) < excess { status } else { Status::Inherited };
-            reported.extend(self::reported(finding, status, base_measure, &program, policy));
+            reported.extend(self::reported(finding, status, base_measure, program, policy));
         }
     }
     for olds in base_keys.into_values() {
@@ -81,20 +85,20 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
         }
     }
     let closed: Vec<&Finding> = vanished.into_values().flatten().map(|(_, f)| f).collect();
-    let audit = closure::audit(&program, &base.program, &closed, &changed);
+    let audit = closure::audit(program, &base.program, &closed, &changed);
     for r in reported.iter_mut().filter(|r| r.status != Status::Inherited) {
         if let Some(rewitness) = r.finding.rule.rule().rewitness {
-            rewitness(&program, &base.program, &mut r.finding);
+            rewitness(program, &base.program, &mut r.finding);
         }
     }
     for reopened in audit.reopened {
-        reported.extend(self::reported(reopened.finding, reopened.status, reopened.base_measure, &program, policy));
+        reported.extend(self::reported(reopened.finding, reopened.status, reopened.base_measure, program, policy));
     }
     for rule in RULES {
         if let Run::Delta(run) = rule.run {
             let mut findings = Vec::new();
-            run(&program, &base.program, &mut findings);
-            reported.extend(findings.into_iter().filter_map(|finding| self::reported(finding, Status::New, 0, &program, policy)));
+            run(program, &base.program, &mut findings);
+            reported.extend(findings.into_iter().filter_map(|finding| self::reported(finding, Status::New, 0, program, policy)));
         }
     }
     (reported, audit.closures)

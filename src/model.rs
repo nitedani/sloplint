@@ -234,6 +234,160 @@ pub struct FileFacts {
     /// Tests of a value against one string literal, in source order.
     #[allow(dead_code, reason = "the v3 streams read it")]
     pub literal_tests: Vec<LiteralTest>,
+    /// Top-level declarations and bare statements, in source order; imports and export lists aside.
+    pub decls: Vec<TopDecl>,
+    /// Pieces of state with small domains and the writes that change them.
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub machines: Vec<StateMachine>,
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub casts: Vec<CastFact>,
+}
+
+/// A top-level declaration of a module, or a bare top-level statement.
+#[derive(Clone, Debug)]
+pub struct TopDecl {
+    /// The names it binds; empty for a statement. `default` for an anonymous default export.
+    pub names: Vec<String>,
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub kind: DeclKind,
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub span: Span,
+    /// Indexes into the file's `exports`.
+    pub exports: Vec<usize>,
+    /// Index into the file's `functions` or `types`, when it is one.
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub function: Option<usize>,
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub type_decl: Option<usize>,
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub init: Init,
+    pub refs: Vec<DeclRef>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeclKind {
+    Function,
+    Class,
+    /// `const`, `using`, `export default <expression>`, `import x = …`.
+    Const,
+    /// `let` and `var`.
+    Let,
+    /// A type alias or an interface.
+    Type,
+    Enum,
+    /// `namespace`, `module`, `declare global`.
+    Namespace,
+    Statement,
+}
+
+/// What evaluating the declaration at module load does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Init {
+    /// A function, a class, a type, a literal, or an object or array of those.
+    Inert,
+    /// A call or `new` whose callee the effect pass proves has no effect outside its result.
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    Creates,
+    /// Anything else: it runs code whose order may matter.
+    Effect,
+}
+
+/// What a declaration references, once per target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclRef {
+    pub target: RefTarget,
+    /// Read as a value somewhere, not only in types.
+    pub value: bool,
+    /// Read as a value while the module loads, not only inside a function body.
+    pub at_load: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RefTarget {
+    /// Index into the same file's `decls`.
+    Local(usize),
+    /// `imports[import]`, the imported name; `*` for a namespace or a whole module.
+    Import { import: usize, name: String },
+}
+
+/// One piece of state with a small domain.
+#[allow(dead_code, reason = "the v4 streams read it")]
+#[derive(Clone, Debug)]
+pub struct Slot {
+    pub name: String,
+    pub domain: SlotDomain,
+    /// The values it may hold when the machine starts.
+    pub start: Vec<SlotValue>,
+    /// The type as written, without `null` and `undefined`.
+    pub type_text: String,
+    pub span: Span,
+    /// Something outside the machine can write it: a setter passed as a value, a public field assigned elsewhere.
+    pub open: bool,
+}
+
+#[allow(dead_code, reason = "the v4 streams read it")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotDomain {
+    Bool,
+    Nullable,
+    Literals(Vec<String>),
+}
+
+#[allow(dead_code, reason = "the v4 streams read it")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SlotValue {
+    False,
+    True,
+    Null,
+    Set,
+    /// Index into the domain's literals.
+    Literal(u16),
+    /// Any value of the domain.
+    Any,
+}
+
+/// The writes one run makes before other code can read the slots.
+#[allow(dead_code, reason = "the v4 streams read it")]
+#[derive(Clone, Debug)]
+pub struct Batch {
+    /// Index into the machine's `slots`, and the value written.
+    pub writes: Vec<(u16, SlotValue)>,
+    pub span: Span,
+}
+
+#[allow(dead_code, reason = "the v4 streams read it")]
+#[derive(Clone, Debug)]
+pub struct StateMachine {
+    pub kind: MachineKind,
+    pub name: String,
+    pub anchor: String,
+    pub span: Span,
+    pub slots: Vec<Slot>,
+    pub batches: Vec<Batch>,
+    /// For `ObjectType`: each construction site's state. No batches.
+    pub constructed: Vec<Vec<SlotValue>>,
+    /// The path enumeration hit its limit; the batches are single writes, which is still sound.
+    pub coarse: bool,
+}
+
+#[allow(dead_code, reason = "the v4 streams read it")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MachineKind {
+    Component,
+    Class,
+    Module,
+    Closure,
+    ObjectType,
+}
+
+/// A cast and the type it names.
+#[allow(dead_code, reason = "the v4 streams read it")]
+#[derive(Clone, Debug)]
+pub struct CastFact {
+    /// Index into the file's `functions`; `None` at module level.
+    pub function: Option<usize>,
+    pub target: TypeRef,
+    pub span: Span,
 }
 
 /// A JSX element naming a component.
@@ -934,6 +1088,20 @@ pub struct Effects(u8);
 impl Effects {
     pub const ASSERTS: Effects = Effects(1);
     pub const RETRIES: Effects = Effects(2);
+    /// Assigns or mutates what it did not create: module state, `this`, a parameter.
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub const WRITES_OUTER: Effects = Effects(4);
+    /// Reads time, randomness, the environment, the network, the DOM or the console.
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub const IO: Effects = Effects(8);
+    /// Awaits or yields.
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub const AWAITS: Effects = Effects(16);
+    /// Calls something the call graph does not resolve and no allowlist names.
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub const UNKNOWN: Effects = Effects(32);
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub const THROWS: Effects = Effects(64);
 
     pub fn has(self, other: Effects) -> bool {
         self.0 & other.0 == other.0
@@ -1050,6 +1218,40 @@ pub struct Program {
     pub geometry: Geometry,
     pub frontier: Frontier,
     pub demand: Demand,
+    pub symbols: SymbolGraph,
+}
+
+/// An index into `SymbolGraph::decls`.
+pub type DeclId = usize;
+
+/// Every top-level declaration of the program and what it uses, resolved across files.
+#[derive(Clone, Debug, Default)]
+pub struct SymbolGraph {
+    /// `(file, index into its decls)`, in file order.
+    pub decls: Vec<(FileId, usize)>,
+    /// Per declaration, what it uses.
+    pub uses: Vec<Vec<Use>>,
+    /// Per declaration, the declarations that use it.
+    #[allow(dead_code, reason = "the v4 streams read it")]
+    pub users: Vec<Vec<DeclId>>,
+    /// Per file, re-exports and imports that load their target whatever the file uses: edges that
+    /// belong to a file, not a declaration.
+    pub file_uses: Vec<Vec<Use>>,
+}
+
+/// A use of a declaration, or of a whole module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Use {
+    /// The declaration reached, through any chain of re-exports; `None` for a namespace, a whole
+    /// module, or a name declared outside the program.
+    pub target: Option<DeclId>,
+    /// The file the import statement names (a barrel, or the target's own file); the user's own
+    /// file for a local use.
+    pub via: FileId,
+    /// The import of the user's file it goes through, by index; `None` for a local use.
+    pub import: Option<usize>,
+    pub value: bool,
+    pub at_load: bool,
 }
 
 /// The declarations every use of which is in the program.

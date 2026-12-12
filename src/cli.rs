@@ -9,6 +9,7 @@ use crate::front::PARSE_ERROR;
 use crate::history;
 use crate::model::{FileKind, Program, RepoPath};
 use crate::output::{self, FileCounts, Format, Report, Sort};
+use crate::plan;
 use crate::program;
 use crate::rules::{RULES, Rule, Run};
 use crate::snapshot::{self, Snapshot};
@@ -207,12 +208,14 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         [config::CONFIG_FILE, config::ALLOW_FILE].iter().any(|f| b.text(&RepoPath::new(*f)) != head_snapshot.text(&RepoPath::new(*f)))
     });
 
+    let program::Analysis { program, findings } = head;
     let (all, closures) = match (&base, &base_snapshot) {
         (Some(base), Some(base_snapshot)) => {
-            let (all, closures) = diff::report(head, base, &policy, |path| head_snapshot.text(path) != base_snapshot.text(path));
+            let changed = |path: &RepoPath| head_snapshot.text(path) != base_snapshot.text(path);
+            let (all, closures) = diff::report(&program, findings, base, &policy, changed);
             (all, Some(closures.into_iter().filter(|c| shown(&c.path)).collect::<Vec<_>>()))
         }
-        _ => (diff::full_scan(head, &policy), None),
+        _ => (diff::full_scan(&program, findings, &policy), None),
     };
     let inherited = all.iter().filter(|r| r.status == Status::Inherited && shown(&r.finding.path)).count();
     let mutable = |r: &Reported| !std::ptr::eq(r.finding.rule.rule(), &PARSE_ERROR);
@@ -231,9 +234,12 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     }
 
     let targets = targets::synthesize(&reported, &extents, &head_snapshot);
+    let plan = plan::run(&program, &reported, &targets);
     let report = Report {
         reported: &reported,
         targets: &targets,
+        plan: &plan,
+        program: &program,
         inherited,
         head: &head_snapshot,
         base: base_snapshot.as_ref(),

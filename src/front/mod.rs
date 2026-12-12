@@ -2,12 +2,15 @@
 
 mod args;
 mod awaits;
+mod casts;
 mod decisions;
+mod decls;
 mod elements;
 mod extract;
 mod fingerprint;
 mod functions;
 pub mod local;
+mod machines;
 mod names;
 mod narrowing;
 mod react;
@@ -102,6 +105,9 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             names: NameUses::default(),
             unions: Vec::new(),
             literal_tests: Vec::new(),
+            decls: Vec::new(),
+            machines: Vec::new(),
+            casts: Vec::new(),
         };
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -150,13 +156,15 @@ fn extract(cx: &local::Cx) -> FileFacts {
     let path = cx.path();
     let module = extract::module(cx);
     let functions = functions::functions(cx, &module.bindings);
+    let types = functions::types(cx, &module.bindings);
+    let decls = decls::decls(cx, &module, &functions, &types);
     FileFacts {
         path: path.clone(),
         kind: cx.kind,
         parsed: true,
         config_paths: if is_tool_config(path, cx.kind) { extract::path_literals(cx) } else { Vec::new() },
         suppressions: suppress::directives(cx),
-        types: functions::types(cx, &module.bindings),
+        types,
         shapes: functions::shapes(cx),
         member_reads: functions::member_reads(cx, &module.bindings),
         env_reads: extract::env_reads(cx),
@@ -171,6 +179,9 @@ fn extract(cx: &local::Cx) -> FileFacts {
         names: names::names(cx),
         unions: unions::unions(cx),
         literal_tests: unions::literal_tests(cx, &functions),
+        machines: machines::machines(cx, &module.bindings, &functions),
+        casts: casts::casts(cx, &module.bindings, &functions),
+        decls,
         functions,
         imports: module.imports,
         exports: module.exports,

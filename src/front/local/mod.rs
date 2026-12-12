@@ -77,6 +77,7 @@ pub mod promise_constructor_antipattern;
 pub mod prototype_pollution_key;
 pub mod race_timer_leak;
 pub mod raw_sql;
+pub mod redundant_array_pass;
 pub mod redundant_state_flag;
 pub mod repeated_condition;
 pub mod repeated_literal;

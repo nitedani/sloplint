@@ -116,7 +116,7 @@ In diff mode `.slopzero.toml` and `.slopzero.allow` come from the base, so a pul
 
 ## Rules
 
-slopzero has 276 rules, all on by default. [docs/rules.md](docs/rules.md) lists each one with its priority, its lane and what it catches, and `slopzero --list-rules` prints them.
+slopzero has 278 rules, all on by default. [docs/rules.md](docs/rules.md) lists each one with its priority, its lane and what it catches, and `slopzero --list-rules` prints them.
 
 | Category | Rules | For example |
 |---|---|---|
@@ -128,8 +128,8 @@ slopzero has 276 rules, all on by default. [docs/rules.md](docs/rules.md) lists 
 | tests | 16 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
 | architecture | 37 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 8 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
-| contracts | 30 | `flag-parameter`, `optionality-regression`, `speculative-option` |
-| readability | 36 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
+| contracts | 31 | `flag-parameter`, `optionality-regression`, `speculative-option` |
+| readability | 37 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
 | integrity | 14 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
 

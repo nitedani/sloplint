@@ -8,6 +8,7 @@ mod frontier;
 mod geometry;
 mod link;
 mod roots;
+mod symbols;
 
 use crate::config::Policy;
 use crate::finding::Finding;
@@ -58,6 +59,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
     let verbatim = |f: FileId| workspace.package_of(&files[f].path).is_some_and(|p| p.verbatim);
     let linker = link::Linker::new(&files, &resolutions);
     let links = link::link(&linker, &globs, &roots.files, verbatim, |f| roots.open[f]);
+    let symbols = symbols::graph(&files, &linker, verbatim);
     let calls = calls::graph(&files, &linker);
     let implementers = linker.implementers();
     let clones = clones::classes(&files, &calls.functions);
@@ -86,6 +88,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
         geometry: Geometry::default(),
         frontier: Frontier::default(),
         demand: Demand::default(),
+        symbols,
     };
     program.evolution = evolution::trace(&program, policy);
     program.geometry = geometry::measure(&program);

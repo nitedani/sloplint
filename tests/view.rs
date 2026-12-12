@@ -69,15 +69,20 @@ fn a_refactor_target_prints_before_local_findings_and_holds_the_ones_inside_it()
 
 /// Production lines: 7 in `big.ts`, 7 in `load.ts`, 1 in `pick.ts`; `route`'s 7 are inside a target.
 #[test]
-fn json_schema_3_carries_lanes_targets_history_and_health() {
+fn json_schema_4_carries_lanes_targets_history_health_and_the_plan() {
     let td = targets_fixture();
     let (_, report) = json(td.path(), &[]);
-    assert_eq!(report["schema"], 3);
+    assert_eq!(report["schema"], 4);
+    let plan = serde_json::json!({ "lines": [], "stats": { "positions": 0, "blunders": 0, "capped": false } });
+    assert_eq!((&report["moves"], &report["plan"], &report["clusters"]), (&serde_json::json!([]), &plan, &serde_json::json!([])));
+    for t in report["targets"].as_array().unwrap() {
+        assert!(t["move"].is_null(), "{t}");
+    }
     assert_eq!(report["summary"]["health"], 53);
     assert_eq!(report["summary"]["by_rule"]["finally-overrides-error"], 1);
     assert_eq!(report["history"], serde_json::json!({ "commits": 0, "state": "not_git", "blobs_read": 0, "blobs_skipped": 0 }));
     for f in report["findings"].as_array().unwrap() {
-        assert!(f["lane"].is_string() && f.get("target").is_some(), "{f}");
+        assert!(f["lane"].is_string() && f.get("target").is_some() && f["links"] == serde_json::json!([]), "{f}");
     }
     assert!(text(td.path(), &[]).contains("\nhealth: 53 (47% of production lines are inside a refactor target)\n"));
 

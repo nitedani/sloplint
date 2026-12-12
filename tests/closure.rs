@@ -140,12 +140,12 @@ fn a_function_moved_to_another_file_unchanged_is_inherited() {
 }
 
 #[test]
-fn diff_output_carries_schema_3_and_is_byte_identical() {
+fn diff_output_carries_schema_4_and_is_byte_identical() {
     let td = repo(&[("src/run.ts", &run_with("save()"))]);
     write(td.path(), "src/run.ts", &run_with("void save()"));
     commit(td.path(), "mask");
     let (_, report) = json(td.path(), &["--diff", "main"]);
-    assert_eq!(report["schema"], 3);
+    assert_eq!(report["schema"], 4);
     for field in ["functions", "closed_functions", "calls", "resolved_calls", "types", "closed_types"] {
         assert!(report["summary"]["coverage"][field].is_u64(), "{field}: {report}");
     }

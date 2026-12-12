@@ -10,6 +10,7 @@ mod history;
 mod markdown;
 mod model;
 mod output;
+mod plan;
 mod program;
 mod rules;
 mod snapshot;

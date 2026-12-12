@@ -100,7 +100,7 @@ fn shortest_through(program: &Program, cycle: &Cycle, (from, edge): &(FileId, Ed
 /// Components with two or more members, or a module that imports itself, except all-generated ones.
 fn cycles(program: &Program) -> Vec<Cycle> {
     let mut out = Vec::new();
-    for members in components(&program.runtime_edges) {
+    for members in components(&program.runtime_edges, |e| e.to) {
         let members: BTreeSet<FileId> = members.into_iter().collect();
         let edges: Vec<(FileId, Edge)> = members
             .iter()
@@ -114,9 +114,9 @@ fn cycles(program: &Program) -> Vec<Cycle> {
     out
 }
 
-/// Tarjan's strongly connected components, with an explicit stack so deep import chains cannot
-/// overflow the call stack.
-fn components(edges: &[Vec<Edge>]) -> Vec<Vec<FileId>> {
+/// Tarjan's strongly connected components of the graph where `to` names each edge's head, with an
+/// explicit stack so deep import chains cannot overflow the call stack.
+pub fn components<E>(edges: &[Vec<E>], to: impl Fn(&E) -> usize) -> Vec<Vec<usize>> {
     const UNVISITED: usize = usize::MAX;
     let mut index = vec![UNVISITED; edges.len()];
     let mut low = vec![0; edges.len()];
@@ -139,10 +139,11 @@ fn components(edges: &[Vec<Edge>]) -> Vec<Vec<FileId>> {
             }
             if let Some(edge) = edges[file].get(child) {
                 work.last_mut().expect("the loop holds a frame").1 += 1;
-                if index[edge.to] == UNVISITED {
-                    work.push((edge.to, 0));
-                } else if on_stack[edge.to] {
-                    low[file] = low[file].min(index[edge.to]);
+                let next = to(edge);
+                if index[next] == UNVISITED {
+                    work.push((next, 0));
+                } else if on_stack[next] {
+                    low[file] = low[file].min(index[next]);
                 }
                 continue;
             }
@@ -186,7 +187,7 @@ mod tests {
     #[test]
     fn finds_components() {
         let edges = graph(&[&[1], &[2], &[0, 3], &[4], &[3], &[]]);
-        assert_eq!(sorted(components(&edges)), vec![vec![0, 1, 2], vec![3, 4]]);
+        assert_eq!(sorted(components(&edges, |e| e.to)), vec![vec![0, 1, 2], vec![3, 4]]);
     }
 
     #[test]
@@ -194,7 +195,7 @@ mod tests {
         let n = 1_000_000;
         let adjacency: Vec<Vec<FileId>> = (0..n).map(|i| vec![(i + 1) % n]).collect();
         let refs: Vec<&[FileId]> = adjacency.iter().map(Vec::as_slice).collect();
-        let components = components(&graph(&refs));
+        let components = components(&graph(&refs), |e| e.to);
         assert_eq!(components.len(), 1);
         assert_eq!(components[0].len(), n);
     }

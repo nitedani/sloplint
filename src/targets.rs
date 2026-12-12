@@ -42,7 +42,7 @@ pub struct Targets {
     pub health: Option<u32>,
 }
 
-/// The sizes targets are measured in, read from the head program before the diff consumes it.
+/// The sizes targets are measured in, read from the head program.
 #[derive(Default)]
 pub struct Extents {
     /// Lines of each top-level declaration, by file and name.

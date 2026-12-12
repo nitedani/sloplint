@@ -249,7 +249,12 @@ fn uses_of<'c>(cx: &'c Cx, binding: &BindingIdentifier) -> impl Iterator<Item = 
 }
 
 fn reads_as_value(cx: &Cx, binding: &BindingIdentifier) -> bool {
-    uses_of(cx, binding).any(|r| r.flags().is_value() && !r.flags().is_value_as_type())
+    uses_of(cx, binding).any(is_value_read)
+}
+
+/// A reference that reads or writes the value, not only its type: `typeof x` in a type is a type.
+pub fn is_value_read(reference: &oxc_semantic::Reference) -> bool {
+    reference.flags().is_value() && !reference.flags().is_value_as_type()
 }
 
 /// `ns.a` and `ns.T` name members; any other use of the namespace escapes with every export.
@@ -257,7 +262,7 @@ fn namespace_members(cx: &Cx, binding: &BindingIdentifier) -> Result<Vec<NameUse
     let mut members = Vec::new();
     let mut escaped = None;
     for reference in uses_of(cx, binding) {
-        let value = reference.flags().is_value() && !reference.flags().is_value_as_type();
+        let value = is_value_read(reference);
         let span = cx.semantic.nodes().kind(reference.node_id()).span();
         let member = match cx.parent(reference.node_id()).1 {
             AstKind::StaticMemberExpression(m) if m.object.span() == span => Some(m.property.name.to_string()),

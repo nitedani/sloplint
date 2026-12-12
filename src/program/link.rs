@@ -2,7 +2,9 @@
 //! each export, which imports run their target, and which files any root reaches.
 
 use crate::finding::Span;
-use crate::model::{Edge, ExportSource, FileFacts, FileId, FileKind, ImportKind, Liveness, Referrer, Resolution, TypeKind, TypeRef, Uses};
+use crate::model::{
+    Edge, Export, ExportSource, FileFacts, FileId, FileKind, ImportKind, Liveness, Referrer, Resolution, TypeKind, TypeRef, Uses,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub struct Links {
@@ -56,9 +58,15 @@ impl<'p> Linker<'p> {
     /// The file that declares what import `import` of `file` names as `name`, and the name it
     /// exports it under there; `None` when that is outside the program or ambiguous.
     pub fn declared(&self, file: FileId, import: usize, name: &str) -> Option<(FileId, &'p str)> {
+        self.origin(file, import, name).map(|(file, index)| (file, self.files[file].exports[index].name.as_str()))
+    }
+
+    /// The export that declares what import `import` of `file` names as `name`, by file and index
+    /// into its `exports`; `None` when that is outside the program or ambiguous.
+    pub fn origin(&self, file: FileId, import: usize, name: &str) -> Option<(FileId, usize)> {
         let target = self.target(file, import)?;
         match self.trace(target, name, &mut Vec::new(), &mut Vec::new()).as_slice() {
-            [Origin::Declared(file, index)] => Some((*file, self.files[*file].exports[*index].name.as_str())),
+            [Origin::Declared(file, index)] => Some((*file, *index)),
             _ => None,
         }
     }
@@ -92,7 +100,8 @@ impl<'p> Linker<'p> {
         out
     }
 
-    fn target(&self, file: FileId, import: usize) -> Option<FileId> {
+    /// The file in the program that import `import` of `file` names.
+    pub fn target(&self, file: FileId, import: usize) -> Option<FileId> {
         self.targets[file][import]
     }
 
@@ -232,16 +241,27 @@ impl<'p> Linker<'p> {
             return true;
         }
         facts.exports.iter().any(|export| match &export.source {
-            ExportSource::Namespace { import } => *import == index,
-            ExportSource::Reexport { import, name } if *import == index && !export.type_only => {
-                let target = self.target(file, index).expect("a linked import has a target");
+            ExportSource::Namespace { import } | ExportSource::Reexport { import, .. } => {
+                *import == index && self.forwards_a_value(file, export)
+            }
+            ExportSource::Local { .. } => false,
+        })
+    }
+
+    /// Whether an export of `file` that passes on an import's name or namespace passes on something
+    /// that exists at runtime.
+    pub fn forwards_a_value(&self, file: FileId, export: &Export) -> bool {
+        match &export.source {
+            ExportSource::Namespace { .. } => true,
+            ExportSource::Reexport { import, name } if !export.type_only => {
+                let target = self.target(file, *import).expect("a linked import has a target");
                 self.trace(target, name, &mut Vec::new(), &mut Vec::new()).iter().any(|origin| match origin {
                     Origin::Declared(f, i) => !self.files[*f].exports[*i].type_only,
                     Origin::Namespace(_) | Origin::Outside => true,
                 })
             }
             _ => false,
-        })
+        }
     }
 
     /// Reachability over every import, type-only ones included: first from production roots,
