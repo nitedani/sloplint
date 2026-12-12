@@ -471,18 +471,35 @@ mod tests {
     }
 
     #[test]
-    fn readme_rule_table_matches_registry() {
+    fn rules_doc_matches_registry() {
         let mut listed = std::collections::BTreeMap::new();
-        for line in include_str!("../../README.md").lines() {
+        for line in include_str!("../../docs/rules.md").lines() {
             let mut cells = line.split('|').map(str::trim).skip(1);
             let (Some(id), Some(priority), Some(category)) = (cells.next(), cells.next(), cells.next()) else { continue };
             let Some(id) = id.strip_prefix('`').and_then(|id| id.strip_suffix('`')) else { continue };
-            assert!(listed.insert(id, (priority, category)).is_none(), "README.md lists `{id}` twice");
+            assert!(listed.insert(id, (priority, category)).is_none(), "docs/rules.md lists `{id}` twice");
         }
         for rule in RULES {
             let expected = (rule.priority.as_str(), rule.category.as_str());
-            assert_eq!(listed.remove(rule.id), Some(expected), "README.md must list `{}` as {expected:?}", rule.id);
+            assert_eq!(listed.remove(rule.id), Some(expected), "docs/rules.md must list `{}` as {expected:?}", rule.id);
         }
-        assert!(listed.is_empty(), "README.md lists rules that do not exist: {listed:?}");
+        assert!(listed.is_empty(), "docs/rules.md lists rules that do not exist: {listed:?}");
+    }
+
+    #[test]
+    fn readme_counts_rules_by_category() {
+        let readme = include_str!("../../README.md");
+        assert!(readme.contains(&format!("zeroslop has {} rules", RULES.len())), "README.md must give the number of rules");
+        let mut counted = std::collections::BTreeMap::new();
+        for line in readme.lines() {
+            let mut cells = line.split('|').map(str::trim).skip(1);
+            let (Some(category), Some(Ok(count))) = (cells.next(), cells.next().map(str::parse::<usize>)) else { continue };
+            counted.insert(category, count);
+        }
+        let mut actual = std::collections::BTreeMap::new();
+        for rule in RULES {
+            *actual.entry(rule.category.as_str()).or_insert(0) += 1;
+        }
+        assert_eq!(counted, actual, "README.md's rule count per category");
     }
 }
