@@ -12,7 +12,9 @@ mod output;
 mod program;
 mod rules;
 mod snapshot;
+mod targets;
 mod update;
+mod view;
 mod workspace;
 
 #[cfg(target_env = "musl")]

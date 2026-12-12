@@ -189,8 +189,8 @@ fn each_snapshot_is_type_checked_as_committed() {
     commit(dir, "make save async");
     for spec in ["main", "main..feature", "main...feature"] {
         let (_, report) = json(dir, &["--diff", spec]);
-        assert_eq!(rules(&report), ["floating-promise", "sync-to-async"], "{spec}: {report}");
-        assert_eq!((&report["findings"][0]["path"], &report["findings"][0]["status"]), (&"src/run.ts".into(), &"new".into()));
+        assert_eq!(rules(&report), ["sync-to-async", "floating-promise"], "shape first: {spec}: {report}");
+        assert_eq!((&report["findings"][1]["path"], &report["findings"][1]["status"]), (&"src/run.ts".into(), &"new".into()));
     }
     assert_eq!(rules(&json(dir, &["--diff", "feature..main"]).1), Vec::<String>::new());
 }
@@ -463,12 +463,19 @@ fn findings_sort_by_priority_and_top_caps_only_the_text() {
     let out = slopzero(td.path(), &["--top", "1"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(code(&out), 1);
-    assert!(text.starts_with("== P1 critical (2) ==\n\nP1[finally-overrides-error]: "), "{text}");
-    assert!(text.contains("showing 1 of 3 finding(s)") && !text.contains("floating-promise"), "{text}");
+    let blockers =
+        "P1 blockers: 2 (finally-overrides-error: 1, floating-promise: 1); slopzero --only finally-overrides-error,floating-promise\n\n";
+    assert!(
+        text.starts_with(&format!(
+            "{blockers}== Local: 3 finding(s) (P1: 2, P3: 1) ==\n\n-- P1 critical (2) --\n\nP1[finally-overrides-error]: "
+        )),
+        "{text}"
+    );
+    assert!(text.contains("showing 1 of 3 finding(s)") && !text.contains("P1[floating-promise]"), "{text}");
     assert!(text.contains("slopzero: 3 finding(s) (P1: 2, P2: 0, P3: 1, P4: 0)"), "{text}");
     let text = String::from_utf8_lossy(&slopzero(td.path(), &[]).stdout).to_string();
-    assert_eq!(text.matches("== P1 critical").count(), 1, "{text}");
-    assert!(text.contains("\n== P3 medium (1) ==\n\nP3[nested-ternary]: "), "{text}");
+    assert_eq!(text.matches("-- P1 critical").count(), 1, "{text}");
+    assert!(text.contains("\n-- P3 medium (1) --\n\nP3[nested-ternary]: "), "{text}");
 }
 
 #[test]

@@ -3,23 +3,36 @@
 
 use crate::config::{self, FailOn, Filters, Policy};
 use crate::diff::{self, Reported};
-use crate::finding::Status;
+use crate::finding::{RuleId, Status};
 use crate::front::PARSE_ERROR;
 use crate::history;
 use crate::model::{FileKind, Program, RepoPath};
 use crate::output::{self, FileCounts, Format, Report, Sort};
 use crate::program;
-use crate::rules::RULES;
+use crate::rules::{RULES, Rule, Run};
 use crate::snapshot::{self, Snapshot};
+use crate::targets::{self, Extents};
 use crate::update;
+use crate::view::{self, LaneFilter};
 use clap::Parser;
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+const RECIPES: &str = concat!(
+    "  slopzero                          everything the default set finds, shape first\n",
+    "  slopzero --lane shape --summary   an architecture review in one screen\n",
+    "  slopzero --diff origin/main       what this change adds (the PR gate)",
+);
+
 #[derive(Parser)]
-#[command(name = "slopzero", version, about = "TypeScript anti-slop linter that gates what a change adds")]
+#[command(
+    name = "slopzero",
+    version,
+    about = "TypeScript anti-slop linter that gates what a change adds",
+    after_help = format!("Recipes:\n{RECIPES}")
+)]
 struct Cli {
     /// Directory to lint. The whole repository is analyzed; findings under this path are shown
     #[arg(default_value = ".")]
@@ -61,13 +74,30 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Sort::Priority)]
     sort: Sort,
 
-    /// Print only the first N findings in text output; the exit code, counts, JSON and SARIF keep all
+    /// Print only the first N refactor targets and findings in text output, 60% of them refactor
+    /// targets; the exit code, counts, JSON and SARIF keep all
     #[arg(long)]
     top: Option<usize>,
+
+    /// Show one lane's findings, in every format; the exit code and counts keep both
+    #[arg(long, value_enum, default_value_t = LaneFilter::All)]
+    lane: LaneFilter,
+
+    /// Print only the overview in text output: a line per refactor target, counts, history and health
+    #[arg(long)]
+    summary: bool,
 
     /// Print every rule and exit
     #[arg(long)]
     list_rules: bool,
+
+    /// Print what a rule checks, its settings and how to suppress or configure it, and exit
+    #[arg(long, value_name = "RULE")]
+    explain: Option<String>,
+
+    /// Write a commented .slopzero.toml at the repository root, print how to run slopzero, and exit
+    #[arg(long)]
+    init: bool,
 
     /// Update slopzero to the latest GitHub release and exit
     #[arg(long)]
@@ -92,6 +122,20 @@ pub fn run() -> ExitCode {
             );
         }
         return ExitCode::SUCCESS;
+    }
+    if let Some(id) = &cli.explain {
+        let Some(rule) = RuleId::parse(id) else {
+            eprintln!("slopzero: `{id}` is not a slopzero rule; slopzero --list-rules prints them");
+            return ExitCode::from(2);
+        };
+        print!("{}", explain(rule.rule()));
+        return ExitCode::SUCCESS;
+    }
+    if cli.init {
+        return init(&cli).unwrap_or_else(|e| {
+            eprintln!("slopzero: {e}");
+            ExitCode::from(2)
+        });
     }
     if cli.update {
         return match update::run(cli.quiet) {
@@ -145,6 +189,9 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
 
     let shown = |path: &RepoPath| path.is_under(&location.prefix);
     let files = file_counts(&head.program, &head_snapshot, &shown);
+    let extents = Extents::of(&head.program, shown);
+    let evolution = &head.program.evolution;
+    let (blobs_read, blobs_skipped) = (evolution.blobs_read, evolution.blobs_skipped);
     let suppressions = directive_counts(&head.program, &shown);
     let suppressions_added = base.as_ref().map(|b| {
         let at_base = directive_counts(&b.program, &shown);
@@ -165,13 +212,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         .filter(|r| r.status != Status::Inherited && shown(&r.finding.path))
         .filter(|r| !mutable(r) || !policy.allow.contains(r.finding.key().as_str()))
         .collect();
-    match cli.sort {
-        Sort::Priority => reported.sort_by(|a, b| priority_key(a).cmp(&priority_key(b))),
-        Sort::Path => reported.sort_by(|a, b| {
-            let (a, b) = (&a.finding, &b.finding);
-            (&a.path, a.span, a.rule).cmp(&(&b.path, b.span, b.rule))
-        }),
-    }
+    view::arrange(&mut reported, cli.sort);
 
     if let Some(target) = &cli.update_allow {
         let keys: BTreeSet<String> = reported.iter().filter(|r| mutable(r)).map(|r| r.finding.key().as_str().to_string()).collect();
@@ -180,8 +221,10 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    let targets = targets::synthesize(&reported, &extents, &head_snapshot);
     let report = Report {
         reported: &reported,
+        targets: &targets,
         inherited,
         head: &head_snapshot,
         base: base_snapshot.as_ref(),
@@ -192,6 +235,11 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         policy_changed,
         sort: cli.sort,
         top: cli.top,
+        lane: cli.lane,
+        rule_cap: cli.only.is_empty() && cli.lane != LaneFilter::Local,
+        summary: cli.summary,
+        blobs_read,
+        blobs_skipped,
     };
     print!("{}", output::render(cli.format, &report));
 
@@ -204,14 +252,69 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
-/// The most critical findings first, each rule's together, the worst first.
-fn priority_key(r: &Reported) -> impl Ord + '_ {
-    let f = &r.finding;
-    let status = match r.status {
-        Status::New => 0,
-        _ => 1,
+/// The rule's card: what it checks, its settings, and the lines that suppress or configure it.
+fn explain(rule: &Rule) -> String {
+    let mut out = format!("{}\n\n{}\n\n", rule.id, rule.summary);
+    let mut field = |name: &str, value: &str| out.push_str(&format!("  {name:<9} {value}\n"));
+    field("priority", &format!("{} ({})", rule.priority.as_str(), rule.priority.label()));
+    field("lane", rule.lane.as_str());
+    field("category", rule.category.as_str());
+    if let Some(max) = rule.max {
+        field("limit", &format!("max = {max}"));
+    }
+    field("help", rule.help);
+    let id = rule.id;
+    if rule.suppressible {
+        out.push_str("\nSuppress one finding, with a reason of two or more words:\n");
+        if !matches!(rule.run, Run::Markdown(_)) {
+            out.push_str(&format!("  // slopzero-ignore {id}: <reason>\n"));
+        }
+        if matches!(rule.run, Run::Markdown(_) | Run::LocalAndMarkdown(..)) {
+            out.push_str(&format!("  <!-- slopzero-ignore {id}: <reason> -->\n"));
+        }
+    } else {
+        out.push_str("\nNo directive can suppress it.\n");
+    }
+    out.push_str(&format!("\nChange it in {}:\n  [rules]\n", config::CONFIG_FILE));
+    let choices = match std::ptr::eq(rule, &PARSE_ERROR) {
+        true => "or \"p1\" … \"p4\"; it cannot be turned off",
+        false => "or \"off\", \"on\", \"p1\" … \"p4\"",
     };
-    (r.priority, f.rule, status, Reverse(f.measure), &f.path, f.span, f.content)
+    match rule.max {
+        Some(max) => out.push_str(&format!("  \"{id}\" = {{ priority = \"p3\", max = {max} }}   # {choices}\n")),
+        None => out.push_str(&format!("  \"{id}\" = \"p3\"   # {choices}\n")),
+    }
+    out
+}
+
+const INIT_CONFIG: &str = r#"# slopzero settings: every rule is on by default, so this file holds only the exceptions.
+# `slopzero --explain <rule>` prints a rule's settings; `slopzero --list-rules` lists every rule.
+
+# fail_on = "p2"                 # p1 (default), p2, p3, p4 or none; --fail-on overrides it
+# exclude = ["scripts/**"]       # added to node_modules, dist, build and the other built-in excludes
+
+[rules]
+# "console-log" = "off"          # off, on, p1, p2, p3 or p4
+# "cognitive-complexity" = { priority = "p2", max = 30 }   # rules with a limit take `max`
+"#;
+
+/// Writes the starter config at the repository root, never over an existing one.
+fn init(cli: &Cli) -> Result<ExitCode, String> {
+    let location = snapshot::locate(&cli.path)?;
+    let path = location.root.join(config::CONFIG_FILE);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("{} already exists; slopzero --init never overwrites it", path.display()),
+        _ => format!("cannot write {}: {e}", path.display()),
+    })?;
+    file.write_all(INIT_CONFIG.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    println!("slopzero: wrote {}\n\nRecipes:\n{RECIPES}\n", path.display());
+    println!("To adopt slopzero in a large codebase, mute what exists today and work through it later:");
+    println!("  slopzero --update-allow {}\n", config::ALLOW_FILE);
+    println!("In CI (GitHub Actions):");
+    println!(
+        "  - uses: actions/checkout@v4\n    with:\n      fetch-depth: 0\n  - run: npx slopzero --diff origin/${{{{ github.base_ref }}}}"
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn file_counts(program: &Program, snapshot: &Snapshot, shown: &impl Fn(&RepoPath) -> bool) -> FileCounts {
