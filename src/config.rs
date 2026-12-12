@@ -238,6 +238,12 @@ pub struct Policy {
 
 impl Policy {
     pub fn load(snapshot: &Snapshot, filters: &Filters) -> Result<Policy, String> {
+        if let Some(reason) = snapshot.control_error(&RepoPath::new(CONFIG_FILE)) {
+            return Err(format!("invalid {CONFIG_FILE}: {reason}"));
+        }
+        if let Some(reason) = snapshot.control_error(&RepoPath::new(ALLOW_FILE)).filter(|_| filters.allow.is_none()) {
+            return Err(format!("invalid {ALLOW_FILE}: {reason}"));
+        }
         let config_text = snapshot.text(&RepoPath::new(CONFIG_FILE)).map_or("", |t| t);
         let config: ConfigFile = toml::from_str(config_text).map_err(|e| format!("invalid {CONFIG_FILE}: {e}"))?;
         let rules = rule_settings(&config.rules, "[rules]")?;

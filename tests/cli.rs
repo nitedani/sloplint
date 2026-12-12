@@ -132,6 +132,57 @@ fn invalid_input_exits_2() {
 }
 
 #[test]
+fn a_config_or_allowlist_that_is_not_utf8_exits_2() {
+    // What Windows PowerShell's `>` writes: UTF-16LE with a byte-order mark.
+    let utf16 = |text: &str| -> Vec<u8> { [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect() };
+    for file in [".zeroslop.toml", ".zeroslop.allow"] {
+        let td = TempDir::new().unwrap();
+        write(td.path(), "src/a.ts", CLEAN);
+        fs::write(td.path().join(file), utf16("strict = true\n")).unwrap();
+        let out = zeroslop(td.path(), &[]);
+        assert_eq!(code(&out), 2, "{file}: {}", String::from_utf8_lossy(&out.stdout));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("invalid {file}: not UTF-8")));
+    }
+}
+
+#[test]
+fn a_change_that_breaks_the_config_exits_2() {
+    let td = repo(&[("src/a.ts", CLEAN), (".zeroslop.toml", "[rules]\n\"type-assertion\" = \"off\"\n")]);
+    write(td.path(), ".zeroslop.toml", "[rules]\n\"type-asertion\" = \"off\"\n");
+    commit(td.path(), "typo");
+    for diff in ["main..feature", "main"] {
+        let out = zeroslop(td.path(), &["--diff", diff]);
+        assert_eq!(code(&out), 2, "{diff}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("`type-asertion` is not a zeroslop rule"));
+    }
+}
+
+#[test]
+fn a_clean_worktree_holds_what_head_holds() {
+    let td = repo(&[
+        ("package.json", "{\"name\":\"app\",\"private\":true,\"main\":\"src/main.ts\"}\n"),
+        (".gitignore", "src/gen/\n"),
+        ("src/main.ts", "import { api } from './gen/api.js'\nexport function main() {\n  return api\n}\n"),
+    ]);
+    let dir = td.path();
+    write(dir, "src/gen/api.ts", "export const api = 1\n");
+    git(dir, &["add", "-f", "src/gen/api.ts"]);
+    std::os::unix::fs::symlink("main.ts", dir.join("src/link.ts")).unwrap();
+    git(dir, &["add", "src/link.ts"]);
+    let vendor = dir.join("vendor");
+    write(&vendor, "vendor.ts", SWALLOW);
+    git(&vendor, &["init", "-q"]);
+    git(&vendor, &["add", "vendor.ts"]);
+    git(&vendor, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "vendor"]);
+    git(dir, &["add", "vendor"]);
+    git(dir, &["commit", "-q", "-m", "generated code, a symlink and a submodule"]);
+    for args in [&["--diff", "HEAD"][..], &[]] {
+        let (status, report) = json(dir, args);
+        assert_eq!((status, rules(&report)), (0, vec![]), "{args:?}: {report}");
+    }
+}
+
+#[test]
 fn output_is_byte_identical_across_runs() {
     let td = TempDir::new().unwrap();
     for i in 0..30 {

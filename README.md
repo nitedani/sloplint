@@ -98,7 +98,7 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `rollback-array` | warn | An `undo`/`rollback`/`cleanups` array of closures replayed in a `catch` |
 | `overlapping-cleanup` | warn | Two cleanup mechanisms (registry, weak map, abort listener, close list) for one object in one function |
 | `wrapper-registry` | warn | A public wrapper factory remembering what it wrapped in a module `WeakMap`/`WeakSet` |
-| `unreleased-reader` | warn | `getReader()`, `tee()` or `clone()` with a path to a normal return that never releases or reads it |
+| `unreleased-reader` | warn | `getReader()`, `tee()` or a `Request`/`Response` `clone()` with a path to a normal return that never releases or reads it |
 | `sequential-await` | warn | `const a = await f(); const b = await g()` where `g` needs nothing from `a` |
 | `await-in-loop` | warn | `await` in a `for..of` whose iterations share no value |
 | `effect-fetch-setstate` | warn | A `useEffect` that loads data through `.then` or an async function into a state setter |

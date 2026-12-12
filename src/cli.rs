@@ -87,7 +87,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     let root = &location.root;
     let (head_snapshot, base_snapshot) = match &cli.diff {
         None => {
-            let mut head = Snapshot::from_worktree(root)?;
+            let mut head = Snapshot::from_worktree(&location)?;
             if location.in_git {
                 head.history = snapshot::history(root, "HEAD", None);
             }
@@ -98,7 +98,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
             let (base, head_rev) = snapshot::revisions(root, spec)?;
             let mut head = match &head_rev {
                 Some(rev) => Snapshot::from_tree(root, rev)?,
-                None => Snapshot::from_worktree(root)?,
+                None => Snapshot::from_worktree(&location)?,
             };
             head.history = snapshot::history(root, head_rev.as_deref().unwrap_or("HEAD"), Some(&base));
             let mut base_snapshot = Snapshot::from_tree(root, &base)?;
@@ -108,6 +108,10 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     };
     let filters = Filters { strict: cli.strict, only: &cli.only, ignore: &cli.ignore, allow: cli.allow.as_deref() };
     let policy = Policy::load(base_snapshot.as_ref().unwrap_or(&head_snapshot), &filters)?;
+    if base_snapshot.is_some() {
+        // The base's policy applies, but a head that breaks it would fail every run once merged.
+        Policy::load(&head_snapshot, &filters).map_err(|e| format!("{e} (in the change)"))?;
+    }
     let (head, base) =
         rayon::join(|| program::analyze(&head_snapshot, &policy), || base_snapshot.as_ref().map(|s| program::analyze(s, &policy)));
 

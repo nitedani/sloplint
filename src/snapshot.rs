@@ -22,6 +22,8 @@ pub struct Snapshot {
     texts: BTreeMap<RepoPath, Arc<str>>,
     /// Files zeroslop would read but did not: over 1 MB, or not UTF-8.
     pub skipped: Vec<RepoPath>,
+    /// Why a `.zeroslop.toml` or `.zeroslop.allow` that exists could not be read.
+    control_errors: BTreeMap<RepoPath, &'static str>,
     /// The latest commits up to this snapshot, newest first; empty outside git.
     pub history: Vec<Commit>,
 }
@@ -40,29 +42,26 @@ pub struct Commit {
 }
 
 impl Snapshot {
-    pub fn from_worktree(root: &Path) -> Result<Self, String> {
+    /// The files on disk; inside git, those `git ls-files` lists, so a clean worktree holds what `HEAD` does.
+    pub fn from_worktree(location: &Location) -> Result<Self, String> {
+        let root = &location.root;
         let mut snapshot = Snapshot::empty(None);
-        let walk = ignore::WalkBuilder::new(root)
-            .hidden(false)
-            .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "node_modules")))
-            .build();
-        for entry in walk {
-            let entry = entry.map_err(|e| format!("failed to walk {}: {e}", root.display()))?;
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
-                continue;
+        if location.in_git {
+            let listing = git(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+            for path in listing.split('\0').filter(|p| !p.is_empty()) {
+                snapshot.read_file(root, RepoPath::new(path))?;
             }
-            let Some(path) = repo_path(root, entry.path()) else { continue };
-            snapshot.paths.insert(path.clone());
-            if !wanted(&path) {
-                continue;
+        } else {
+            let walk = ignore::WalkBuilder::new(root)
+                .hidden(false)
+                .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "node_modules")))
+                .build();
+            for entry in walk {
+                let entry = entry.map_err(|e| format!("failed to walk {}: {e}", root.display()))?;
+                if let Some(path) = repo_path(root, entry.path()) {
+                    snapshot.read_file(root, path)?;
+                }
             }
-            let len = entry.metadata().map_err(|e| format!("failed to stat {path}: {e}"))?.len();
-            if len > MAX_FILE_BYTES {
-                snapshot.skipped.push(path);
-                continue;
-            }
-            let bytes = std::fs::read(entry.path()).map_err(|e| format!("failed to read {path}: {e}"))?;
-            snapshot.insert(path, bytes);
         }
         snapshot.skipped.sort();
         Ok(snapshot)
@@ -87,7 +86,7 @@ impl Snapshot {
                 continue;
             }
             if size.parse::<u64>().map_or(true, |n| n > MAX_FILE_BYTES) {
-                snapshot.skipped.push(path);
+                snapshot.skip(path, "over 1 MB");
                 continue;
             }
             blobs.push((path, object.to_string()));
@@ -100,7 +99,14 @@ impl Snapshot {
     }
 
     fn empty(rev: Option<String>) -> Self {
-        Snapshot { rev, paths: BTreeSet::new(), texts: BTreeMap::new(), skipped: Vec::new(), history: Vec::new() }
+        Snapshot {
+            rev,
+            paths: BTreeSet::new(),
+            texts: BTreeMap::new(),
+            skipped: Vec::new(),
+            control_errors: BTreeMap::new(),
+            history: Vec::new(),
+        }
     }
 
     #[cfg(test)]
@@ -113,13 +119,50 @@ impl Snapshot {
         snapshot
     }
 
+    /// Reads a regular file; symlinks, submodule checkouts and deleted tracked files are skipped.
+    fn read_file(&mut self, root: &Path, path: RepoPath) -> Result<(), String> {
+        if path.as_str().split('/').any(|s| s == "node_modules") {
+            return Ok(());
+        }
+        let full = root.join(path.as_str());
+        let metadata = match std::fs::symlink_metadata(&full) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("failed to stat {path}: {e}")),
+        };
+        if !metadata.is_file() || !self.paths.insert(path.clone()) || !wanted(&path) {
+            return Ok(());
+        }
+        if metadata.len() > MAX_FILE_BYTES {
+            self.skip(path, "over 1 MB");
+            return Ok(());
+        }
+        let bytes = std::fs::read(&full).map_err(|e| format!("failed to read {path}: {e}"))?;
+        self.insert(path, bytes);
+        Ok(())
+    }
+
     fn insert(&mut self, path: RepoPath, bytes: Vec<u8>) {
         match String::from_utf8(bytes) {
             Ok(text) => {
                 self.texts.insert(path, text.into());
             }
-            Err(_) => self.skipped.push(path),
+            Err(_) => self.skip(path, "not UTF-8"),
         }
+    }
+
+    /// A control file that cannot be read is an error, not a missing file.
+    fn skip(&mut self, path: RepoPath, reason: &'static str) {
+        if CONTROL_FILES.contains(&path.as_str()) {
+            self.control_errors.insert(path, reason);
+        } else {
+            self.skipped.push(path);
+        }
+    }
+
+    /// Why `path`, a `.zeroslop.toml` or `.zeroslop.allow` that exists, could not be read.
+    pub fn control_error(&self, path: &RepoPath) -> Option<&'static str> {
+        self.control_errors.get(path).copied()
     }
 
     pub fn text(&self, path: &RepoPath) -> Option<&Arc<str>> {

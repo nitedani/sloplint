@@ -1,11 +1,12 @@
-//! A stream reader, `tee()` branch or `clone()` acquired into a binding, with a path to a normal
-//! return that never releases it. Walks the control-flow graph; a `throw` path is not counted.
+//! A stream reader, `tee()` branch or `Request`/`Response` `clone()` acquired into a binding, with a
+//! path to a normal return that never releases it. Walks the control-flow graph; a `throw` path is
+//! not counted.
 
-use super::Cx;
+use super::{Cx, is_function};
 use crate::finding::{Finding, Level};
 use crate::rules::{Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{BindingPattern, Expression};
+use oxc_ast::ast::{BindingPattern, Expression, TSType};
 use oxc_cfg::graph::Direction;
 use oxc_cfg::graph::visit::EdgeRef;
 use oxc_cfg::{BlockNodeId, EdgeType, InstructionKind};
@@ -15,7 +16,7 @@ use std::collections::BTreeSet;
 
 pub static RULE: Rule = Rule {
     id: "unreleased-reader",
-    summary: "A `getReader()`, `tee()` or `clone()` with a normal exit path that never releases or reads it",
+    summary: "A `getReader()`, `tee()` or `Request`/`Response` `clone()` with a normal exit path that never releases or reads it",
     help: "release it in a `finally` (`releaseLock()` or `cancel()`), or read the branch on every path",
     default: [Level::Warn; 2],
     suppressible: true,
@@ -33,7 +34,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let AstKind::VariableDeclarator(d) = node.kind() else { continue };
         let Some(Expression::CallExpression(call)) = d.init.as_ref().map(|e| e.get_inner_expression()) else { continue };
         let Some(method) = super::callee_name(&call.callee).filter(|m| matches!(*m, "getReader" | "tee" | "clone")) else { continue };
-        if !matches!(&call.callee, Expression::StaticMemberExpression(_)) {
+        let Expression::StaticMemberExpression(callee) = &call.callee else { continue };
+        if method == "clone" && !is_fetch_body(cx, &callee.object) {
             continue;
         }
         let symbols: Vec<SymbolId> = match &d.id {
@@ -43,7 +45,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             }
             _ => continue,
         };
-        let leaked = symbols.iter().find(|s| !escapes(cx, **s) && leaks(cx, node.id(), **s));
+        let leaked = symbols.iter().find(|s| !escapes(cx, node.id(), **s) && leaks(cx, node.id(), **s));
         if let Some(symbol) = leaked {
             let name = cx.semantic.scoping().symbol_name(*symbol);
             out.push(cx.finding(&RULE, node.id(), format!("a path returns without releasing `{name}` from `{method}()`")));
@@ -51,13 +53,56 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
-/// Returned, passed on or stored: the binding's owner is elsewhere.
-fn escapes(cx: &Cx, symbol: SymbolId) -> bool {
+/// A `Request` or `Response` by its declared type or its name (`res`, `upstreamResponse`).
+fn is_fetch_body(cx: &Cx, receiver: &Expression) -> bool {
+    let name = match receiver.get_inner_expression() {
+        Expression::Identifier(id) => {
+            let scoping = cx.semantic.scoping();
+            let symbol = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id());
+            let annotation = symbol.and_then(|s| match cx.semantic.nodes().kind(scoping.symbol_declaration(s)) {
+                AstKind::FormalParameter(p) => p.type_annotation.as_ref(),
+                AstKind::VariableDeclarator(d) => d.type_annotation.as_ref(),
+                _ => None,
+            });
+            if let Some(TSType::TSTypeReference(r)) = annotation.map(|a| &a.type_annotation)
+                && matches!(
+                    r.type_name.span().source_text(cx.text()),
+                    "Request" | "Response" | "globalThis.Request" | "globalThis.Response"
+                )
+            {
+                return true;
+            }
+            id.name.as_str()
+        }
+        Expression::StaticMemberExpression(m) => m.property.name.as_str(),
+        _ => return false,
+    };
+    let lower = name.to_ascii_lowercase();
+    ["req", "request", "res", "resp", "response"].iter().any(|word| {
+        lower
+            .strip_suffix(word)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('_') || name[rest.len()..].starts_with(char::is_uppercase))
+    })
+}
+
+/// Returned, passed on, stored or captured by a closure: the binding's owner is elsewhere.
+fn escapes(cx: &Cx, declarator: NodeId, symbol: SymbolId) -> bool {
+    let owner = cx.enclosing_function(declarator);
     cx.semantic.scoping().get_resolved_references(symbol).any(|r| {
-        !matches!(
-            cx.parent(r.node_id()).1,
-            AstKind::StaticMemberExpression(_) | AstKind::ExpressionStatement(_) | AstKind::AwaitExpression(_)
-        )
+        in_closure(cx, r.node_id(), owner)
+            || !matches!(
+                cx.parent(r.node_id()).1,
+                AstKind::StaticMemberExpression(_) | AstKind::ExpressionStatement(_) | AstKind::AwaitExpression(_)
+            )
+    })
+}
+
+/// Inside a function nested in `owner` that is not called on the spot, as an iterator's `next`.
+fn in_closure(cx: &Cx, reference: NodeId, owner: Option<NodeId>) -> bool {
+    let closure = cx.ancestors(reference).take_while(|(id, _)| Some(*id) != owner).filter(|(_, kind)| is_function(kind)).last();
+    closure.is_some_and(|(function, _)| {
+        let span = cx.semantic.nodes().kind(function).span();
+        !matches!(cx.parent(function).1, AstKind::CallExpression(call) if call.callee.get_inner_expression().span() == span)
     })
 }
 
