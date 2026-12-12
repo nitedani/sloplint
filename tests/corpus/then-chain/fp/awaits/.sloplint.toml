@@ -1,0 +1,2 @@
+[policy]
+async_style = "await-only"

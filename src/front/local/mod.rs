@@ -8,6 +8,7 @@ pub mod boolean_positional_args;
 pub mod callback_pyramid;
 pub mod cognitive_complexity;
 pub mod compat_shim;
+pub mod console_log;
 pub mod double_cast;
 pub mod dropped_error_cause;
 pub mod duplicate_store_factory;
@@ -22,20 +23,27 @@ pub mod long_comment;
 pub mod long_condition;
 pub mod mixed_positional_options;
 pub mod mixed_responsibility_name;
+pub mod module_state;
 pub mod monkey_patch;
 pub mod narration_comment;
 pub mod nested_call_chain;
 pub mod nested_ternary;
 pub mod non_null_assertion;
 pub mod overlapping_cleanup;
+pub mod plain_error_throw;
+pub mod private_hash;
+pub mod raw_sql;
+pub mod reexport_only_module;
 pub mod rollback_array;
 pub mod self_snapshot;
 pub mod sequential_await;
 pub mod side_effect_ternary;
 pub mod silent_guard;
 pub mod swallowed_error;
+pub mod tailwind_arbitrary_px;
 pub mod tautological_assertion;
 pub mod tautological_jsdoc;
+pub mod then_chain;
 pub mod then_truthiness;
 pub mod time_in_test;
 pub mod todo_without_link;
@@ -55,6 +63,7 @@ pub mod wrapper_registry;
 
 use super::FilePolicy;
 use super::fingerprint;
+use crate::config::Conventions;
 use crate::finding::{Finding, RuleId, Span};
 use crate::model::{FileKind, JsxRuntime, RepoPath};
 use crate::rules::Rule;
@@ -104,7 +113,12 @@ impl<'s, 'a> Cx<'s, 'a> {
 
     /// The configured limit of a rule that has one.
     pub fn max(&self, rule: &'static Rule) -> u32 {
-        self.policy.policy.max(rule)
+        self.policy.policy.max(rule, self.path)
+    }
+
+    /// The `[policy]` that applies to this file.
+    pub fn conventions(&self) -> Conventions {
+        self.policy.policy.conventions(self.path)
     }
 
     pub fn text(&self) -> &'a str {

@@ -1,0 +1,3 @@
+[policy]
+global_state = "getGlobalObject"
+module_state_allowed = ["constants-and-allowed/src/globals/**"]

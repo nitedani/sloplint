@@ -121,6 +121,8 @@ fn invalid_input_exits_2() {
         "[rules]\n\"swallowed-error\" = \"fatal\"\n",
         "[rules]\n\"parse-error\" = \"off\"\n",
         "exclude = [\"[\"]\n",
+        "[policy]\nno_console_log = 1\n",
+        "[[package]]\npath = \"packages/a\"\nprofile = \"service\"\n",
     ] {
         write(dir, ".sloplint.toml", config);
         assert_eq!(code(&sloplint(dir, &[])), 2, "{config}");
@@ -444,4 +446,90 @@ fn a_new_copy_of_duplicated_code_is_reported_at_the_copy() {
     assert_eq!(rules(&report), ["duplicate-code"], "{report}");
     let finding = &report["findings"][0];
     assert_eq!((finding["status"].as_str(), finding["path"].as_str()), (Some("new"), Some("src/c.ts")));
+}
+
+const SCARRED: &str = "export function load(read: () => string) {\n  try {\n    return read()\n  } catch {}\n  try {\n    return read()\n  } catch {}\n  return ''\n}\n";
+
+/// A repo whose `main` holds `src/load.ts` with `text`, changed once per subject in `commits`.
+fn patched(text: &str, commits: &[&str]) -> TempDir {
+    let td = repo(&[("src/load.ts", text)]);
+    git(td.path(), &["checkout", "-q", "main"]);
+    for (i, subject) in commits.iter().enumerate() {
+        write(td.path(), "src/load.ts", &format!("{text}// {i}\n"));
+        commit(td.path(), subject);
+    }
+    td
+}
+
+#[test]
+fn a_scarred_file_patched_again_and_again_is_reported() {
+    let fixes = ["fix: empty input", "Fix the race condition on reload", "hotfix", "Add a fallback for old files", "fix(load): retry", "Handle the edge case of a BOM"];
+    let td = patched(SCARRED, &fixes);
+    let (_, report) = json(td.path(), &["--only", "patch-pileup", "--fail-on", "none"]);
+    assert_eq!(rules(&report), ["patch-pileup"], "{report}");
+    let finding = &report["findings"][0];
+    assert_eq!(finding["measure"], 6);
+    let notes: Vec<&str> = finding["witness"].as_array().unwrap().iter().map(|w| w["note"].as_str().unwrap()).collect();
+    assert_eq!(notes.len(), 5);
+    assert!(notes[0].ends_with(" Handle the edge case of a BOM"), "{notes:?}");
+
+    git(td.path(), &["checkout", "-q", "-b", "another-fix"]);
+    write(td.path(), "src/load.ts", &format!("{SCARRED}// again\n"));
+    commit(td.path(), "fix: another workaround");
+    let (_, report) = json(td.path(), &["--diff", "main", "--only", "patch-pileup", "--fail-on", "none"]);
+    assert_eq!(report["findings"][0]["status"], "worsened", "{report}");
+
+    let features = ["Add loading", "Support streams", "Rename the reader", "Document load", "Add a cache", "Test the loader"];
+    let td = patched(SCARRED, &features);
+    let (_, report) = json(td.path(), &["--only", "patch-pileup", "--fail-on", "none"]);
+    assert_eq!(rules(&report), Vec::<String>::new(), "feature commits are not patches");
+    git(td.path(), &["checkout", "-q", "-b", "rework"]);
+    for i in 0..4 {
+        write(td.path(), "src/load.ts", &format!("{SCARRED}// rework {i}
+"));
+        commit(td.path(), &format!("Rework step {i}"));
+    }
+    let (_, report) = json(td.path(), &["--diff", "main", "--only", "patch-pileup", "--fail-on", "none"]);
+    assert_eq!(rules(&report), ["patch-pileup"], "four commits of one branch on a scarred file: {report}");
+    let (_, report) = json(patched(CLEAN, &fixes).path(), &["--only", "patch-pileup", "--fail-on", "none"]);
+    assert_eq!(rules(&report), Vec::<String>::new(), "clean code carries no marks");
+
+    let plain = TempDir::new().unwrap();
+    write(plain.path(), "src/load.ts", SCARRED);
+    let (status, report) = json(plain.path(), &["--only", "patch-pileup", "--fail-on", "none"]);
+    assert_eq!((status, rules(&report)), (0, Vec::<String>::new()), "outside git there is no history");
+}
+
+const IGNORED: &str = "export function load(read: () => string) {\n  // sloplint-ignore swallowed-error: the cache is optional\n  try {\n    return read()\n  } catch {\n    return ''\n  }\n}\n";
+
+#[test]
+fn an_added_suppression_is_reported_and_a_moved_one_is_not() {
+    let td = repo(&[("src/load.ts", IGNORED)]);
+    let dir = td.path();
+    write(dir, "src/load.ts", &format!("// Reads text.\n\n{IGNORED}"));
+    let (_, report) = json(dir, &["--diff", "main", "--only", "suppression-added", "--fail-on", "none"]);
+    assert_eq!(rules(&report), Vec::<String>::new(), "{report}");
+    write(dir, "src/other.ts", &IGNORED.replace("load", "loadOther"));
+    let (_, report) = json(dir, &["--diff", "main", "--only", "suppression-added", "--fail-on", "none"]);
+    assert_eq!(rules(&report), ["suppression-added"], "{report}");
+    assert_eq!(report["findings"][0]["path"], "src/other.ts");
+}
+
+const ADD_SPEC: &str = "import { add } from './add'\n\ntest('adds', () => {\n  expect(add(1, 2)).toBe(3)\n})\n";
+
+#[test]
+fn restricted_unit_specs_need_a_trailer() {
+    let td = repo(&[(".sloplint.toml", "[policy]\nunit_specs = \"restricted\"\n"), ("src/add.ts", CLEAN), ("src/add.test.ts", ADD_SPEC)]);
+    let dir = td.path();
+    let only = ["--diff", "main", "--only", "unit-spec-policy", "--fail-on", "none"];
+    write(dir, "src/add.test.ts", &format!("{ADD_SPEC}\ntest('adds zero', () => {{\n  expect(add(0, 1)).toBe(1)\n}})\n"));
+    write(dir, "src/sum.test.ts", &ADD_SPEC.replace("adds", "sums"));
+    let (_, report) = json(dir, &only);
+    let found: Vec<(&str, &str)> = report["findings"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap(), f["message"].as_str().unwrap())).collect();
+    assert_eq!(found, [("src/add.test.ts", "this change adds the test 'adds zero'"), ("src/sum.test.ts", "this change adds a test file")]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "Cover sums\n\nUnit-spec: src/sum.test.ts — the parser has no e2e entry"]);
+    let (_, report) = json(dir, &only);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["findings"][0]["path"], "src/add.test.ts");
 }

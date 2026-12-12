@@ -12,15 +12,18 @@ pub mod lexicon;
 mod module_cycle;
 mod mutating_query;
 mod near_duplicate;
+mod patch_pileup;
 mod pr_oversized;
 mod pure_forwarder;
 mod single_implementation_interface;
 mod stacked_retry;
 pub mod suppression;
+mod suppression_added;
 mod tangle;
 mod test_app_source_import;
 mod test_only_export;
 mod test_without_assertion;
+mod unit_spec_policy;
 mod unresolved_import;
 mod unused_export;
 mod unused_file;
@@ -50,6 +53,9 @@ pub enum Run {
     Local(front::LocalCheck),
     /// Reads the linked program of one snapshot.
     Program(fn(&Program, &mut Vec<Finding>)),
+    /// Reads the linked program and what the `Local` and `Program` rules found in it, before
+    /// suppressions.
+    Findings(fn(&Program, &[Finding], &mut Vec<Finding>)),
     /// Compares the head program with the base; runs in diff mode only.
     Delta(fn(&Program, &Program, &mut Vec<Finding>)),
     /// Emitted by the pipeline itself.
@@ -67,6 +73,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::cognitive_complexity::RULE,
     &front::local::compat_shim::RULE,
     &complexity_regression::RULE,
+    &front::local::console_log::RULE,
     &deleted_assertion::RULE,
     &front::local::double_cast::RULE,
     &front::local::dropped_error_cause::RULE,
@@ -90,6 +97,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::mixed_positional_options::RULE,
     &front::local::mixed_responsibility_name::RULE,
     &module_cycle::RULE,
+    &front::local::module_state::RULE,
     &front::local::monkey_patch::RULE,
     &mutating_query::RULE,
     &front::local::narration_comment::RULE,
@@ -99,8 +107,13 @@ pub static RULES: &[&Rule] = &[
     &front::local::non_null_assertion::RULE,
     &front::local::overlapping_cleanup::RULE,
     &front::PARSE_ERROR,
+    &patch_pileup::RULE,
+    &front::local::plain_error_throw::RULE,
     &pr_oversized::RULE,
+    &front::local::private_hash::RULE,
     &pure_forwarder::RULE,
+    &front::local::raw_sql::RULE,
+    &front::local::reexport_only_module::RULE,
     &front::local::rollback_array::RULE,
     &front::local::self_snapshot::RULE,
     &front::local::sequential_await::RULE,
@@ -108,13 +121,16 @@ pub static RULES: &[&Rule] = &[
     &front::local::silent_guard::RULE,
     &single_implementation_interface::RULE,
     &stacked_retry::RULE,
+    &suppression_added::RULE,
     &front::local::swallowed_error::RULE,
+    &front::local::tailwind_arbitrary_px::RULE,
     &tangle::RULE,
     &front::local::tautological_assertion::RULE,
     &front::local::tautological_jsdoc::RULE,
     &test_app_source_import::RULE,
     &test_only_export::RULE,
     &test_without_assertion::RULE,
+    &front::local::then_chain::RULE,
     &front::local::then_truthiness::RULE,
     &front::local::time_in_test::RULE,
     &front::local::todo_without_link::RULE,
@@ -122,6 +138,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::ts_ignore::RULE,
     &front::local::type_assertion::RULE,
     &front::local::uncleared_interval::RULE,
+    &unit_spec_policy::RULE,
     &front::local::unload_listener::RULE,
     &front::local::unreasoned_disable::RULE,
     &front::local::unreleased_reader::RULE,

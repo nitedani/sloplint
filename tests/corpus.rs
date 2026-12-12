@@ -1,11 +1,14 @@
 //! Runs every case under `tests/corpus/<rule>/{tp,fp}/` and asserts its exact finding set. A
 //! `// ^ rule-id [rule-id…]` comment expects one finding of each rule starting on the line above.
-//! A case is a file or a directory, copied alone into an empty root.
+//! A case is a file or a directory, copied alone into an empty root; a directory's own
+//! `.sloplint.toml` becomes the root's.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const CONFIG: &str = ".sloplint.toml";
 
 fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
@@ -86,6 +89,9 @@ fn corpus() {
                 cases += 1;
                 let root = tempfile::tempdir().unwrap();
                 copy(&case, &root.path().join(case.file_name().unwrap()));
+                if case.join(CONFIG).is_file() {
+                    fs::copy(case.join(CONFIG), root.path().join(CONFIG)).unwrap();
+                }
                 let expected = expected(root.path());
                 let has_rule = expected.keys().any(|(_, _, id)| *id == rule);
                 if side == "tp" && !has_rule {

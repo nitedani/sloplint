@@ -86,15 +86,24 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     let location = snapshot::locate(&cli.path)?;
     let root = &location.root;
     let (head_snapshot, base_snapshot) = match &cli.diff {
-        None => (Snapshot::from_worktree(root)?, None),
+        None => {
+            let mut head = Snapshot::from_worktree(root)?;
+            if location.in_git {
+                head.history = snapshot::history(root, "HEAD", None);
+            }
+            (head, None)
+        }
         Some(_) if !location.in_git => return Err(format!("--diff needs a git repository; {} is not in one", root.display())),
         Some(spec) => {
-            let (base, head) = snapshot::revisions(root, spec)?;
-            let head = match head {
-                Some(rev) => Snapshot::from_tree(root, &rev)?,
+            let (base, head_rev) = snapshot::revisions(root, spec)?;
+            let mut head = match &head_rev {
+                Some(rev) => Snapshot::from_tree(root, rev)?,
                 None => Snapshot::from_worktree(root)?,
             };
-            (head, Some(Snapshot::from_tree(root, &base)?))
+            head.history = snapshot::history(root, head_rev.as_deref().unwrap_or("HEAD"), Some(&base));
+            let mut base_snapshot = Snapshot::from_tree(root, &base)?;
+            base_snapshot.history = snapshot::history(root, &base, None);
+            (head, Some(base_snapshot))
         }
     };
     let filters = Filters { strict: cli.strict, only: &cli.only, ignore: &cli.ignore, allow: cli.allow.as_deref() };

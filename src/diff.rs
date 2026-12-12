@@ -22,7 +22,7 @@ pub fn full_scan(head: Analysis, policy: &Policy) -> Vec<Reported> {
 }
 
 fn reported(finding: Finding, status: Status, base_measure: u32, head: &Program, policy: &Policy) -> Reported {
-    let level = policy.level(finding.rule, head.profile(&finding.path));
+    let level = policy.level(finding.rule, &finding.path, head.profile(&finding.path));
     Reported { finding, level, status, base_measure }
 }
 

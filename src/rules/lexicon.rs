@@ -46,3 +46,18 @@ pub const FAKE_TIMERS: &[&str] = &["useFakeTimers", "install"];
 
 /// Methods that add an event listener.
 pub const LISTENS: &[&str] = &["addEventListener", "on"];
+
+/// The first word of a commit subject that patches rather than builds: `Revert "…"`, `patch: …`.
+const PATCH_LEADS: &[&str] = &["patch", "revert"];
+/// Words anywhere in a commit subject that patch: `fix: …`, `Add a fallback for …`.
+const PATCH_WORDS: &[&str] = &["fix", "fixed", "fixes", "hotfix", "workaround", "fallback", "flaky", "bandaid"];
+const PATCH_PHRASES: &[[&str; 2]] = &[["edge", "case"], ["race", "condition"]];
+
+/// Whether a commit subject describes a patch on a defect: a fix, a revert, a workaround.
+pub fn patches(subject: &str) -> bool {
+    let lower = subject.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.first().is_some_and(|w| PATCH_LEADS.contains(w))
+        || words.iter().any(|w| PATCH_WORDS.contains(w))
+        || words.windows(2).any(|pair| PATCH_PHRASES.iter().any(|p| p[..] == *pair))
+}

@@ -84,7 +84,14 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
             run(&program, &mut findings);
         }
     }
-    let active = |rule, path: &RepoPath| policy.level(rule, program.profile(path)) != Level::Off;
+    let mut accrued = Vec::new();
+    for rule in RULES {
+        if let Run::Findings(run) = rule.run {
+            run(&program, &findings, &mut accrued);
+        }
+    }
+    findings.extend(accrued);
+    let active = |rule, path: &RepoPath| policy.level(rule, path, program.profile(path)) != Level::Off;
     findings.retain(|f| active(f.rule, &f.path));
     let mut findings = suppression::apply(&program.files, findings, active);
     findings.retain(|f| active(f.rule, &f.path));
