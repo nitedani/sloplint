@@ -58,10 +58,10 @@ P2 target  src/cart.ts  `total`  4 line(s)
 
 -- P1 critical (1) --
 
-P1[floating-promise]: Promises must be awaited, add void operator to ignore.
+P1[floating-promise]: the promise from `saveCart(..)` is neither awaited nor caught, so if it rejects, the error goes unhandled: Node's default is to crash the process, and a browser only logs it; `await` it, add `.catch(..)`, or mark a deliberate fire-and-forget with `void`
   --> src/index.ts:4:1
     4 | saveCart(items)
-   = note: src/index.ts:4:1: This unhandled promise-like value has type `Promise<void>`.
+   = note: src/index.ts:4:1: This unhandled promise-like value has type `Promise<boolean>`.
    = help: await it, return it, or handle its rejection with `.catch`
 
 -- P3 medium (1) --
@@ -72,9 +72,18 @@ P3[swallowed-error]: this `catch` has no binding and a path through it finishes 
    = help: rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// slopzero-ignore swallowed-error: <why>`
 
 slopzero: 3 finding(s) (P1: 1, P2: 1, P3: 1, P4: 0): 1 shape in 1 refactor target(s), 2 local; 2 files analyzed, 0 generated, 0 skipped, 0 unparsed; 0 suppression(s)
+coverage: 0 of 2 functions and 1 of 1 types are closed (every use visible)
 history: 1 commits read
-health: 85 (15% of production lines are inside a refactor target)
+health: 83 (17% of production lines are inside a refactor target)
 ```
+
+### Moves, the Plan and clusters
+
+A refactor target also shows a `move:` when slopzero finds an edit that clears its findings: moving the declarations two modules both need into a module neither imports, splitting a module, or replacing state flags that are never set together with one union type. slopzero applies every move to a model of the repository's modules and imports before printing it, and rejects one that would grow an import cycle, make a finding worse, export a new name from an entry point, change what code runs while a module loads, call an API the package's tsconfig target lacks, or move code without clearing anything. A target whose every candidate was rejected says why.
+
+The `== Plan ==` section, before the refactor targets, lists the three best sequences of up to three moves: what each clears, how many files leave a cycle, and what it beats the next one on. A move can make another possible, such as breaking a cycle before splitting a module in it. Findings in several files that come from one declaration, such as a type that many functions take, print together as a cluster under `== Clusters ==`.
+
+All of it prints in a plain run, with no flag; `--format json` has the same data under `moves`, `plan`, `clusters`, `targets[].move` and `findings[].links`.
 
 ## Priorities
 
@@ -96,6 +105,7 @@ slopzero --fail-on p2           # exit 1 on P1 and P2 findings
 slopzero --strict               # exit 1 on any finding, and allow one-line comments only
 slopzero --only swallowed-error,floating-promise   # or --ignore
 slopzero --format json          # or sarif; --sort path orders by file
+slopzero --format html > slopzero.html   # one page with filters, no network needed
 slopzero --update               # install the latest release now
 ```
 

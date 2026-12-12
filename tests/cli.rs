@@ -989,3 +989,48 @@ fn the_npm_launcher_prefers_a_newer_updated_binary() {
     assert_eq!(code(&out), 2);
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not installed"), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn json_head_names_the_commit_the_worktree_is_on() {
+    let td = repo(&[("src/ok.ts", CLEAN)]);
+    let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(td.path()).output().unwrap();
+    let sha = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    assert_eq!(sha.len(), 40);
+    assert_eq!(json(td.path(), &[]).1["head"], sha.as_str());
+    assert_eq!(json(td.path(), &["--diff", "main"]).1["head"], sha.as_str());
+    let outside = TempDir::new().unwrap();
+    write(outside.path(), "src/ok.ts", CLEAN);
+    assert_eq!(json(outside.path(), &[]).1["head"], "worktree");
+}
+
+#[test]
+fn html_is_one_self_contained_page_with_every_text_escaped() {
+    let td = TempDir::new().unwrap();
+    let wide = "export function wide(a: string, b: string, c: string, d: string, e: string, f: string) {\n  return [a, b, c, d, e, f].join(a == b ? '' : ',')\n}\n";
+    write(td.path(), "src/<img src=x onerror=alert(1)>.ts", wide);
+    write(td.path(), "src/load.ts", LOST_ERROR);
+    let out = slopzero(td.path(), &["--format", "html"]);
+    assert_eq!(code(&out), 1, "the exit code does not depend on the format");
+    let html = String::from_utf8(out.stdout).unwrap();
+    assert!(html.starts_with("<!doctype html>\n<html lang=\"en\">") && html.ends_with("</html>\n"), "{html}");
+    for part in [
+        "<section id=\"summary\">",
+        "<meter ",
+        "<section id=\"targets\">",
+        "<details class=\"target\"><summary><span class=\"badge p3\">P3</span> <code>src/&lt;img src=x onerror=alert(1)&gt;.ts</code>",
+        "<details class=\"inside\"><summary>1 local finding(s) inside</summary>",
+        "<section id=\"local\">",
+        "<input type=\"search\" id=\"q\"",
+        "<tr data-priority=\"P1\" data-rule=\"finally-overrides-error\">",
+        "P1 blockers: 1 (finally-overrides-error: 1)",
+    ] {
+        assert!(html.contains(part), "{part} in {html}");
+    }
+    assert!(!html.contains("<img"), "a path is text, never markup: {html}");
+    for external in ["<link", "<script src", "@import", "url(", "http://", "https://"] {
+        assert!(!html.contains(external), "{external}: the page loads nothing from elsewhere");
+    }
+    for tag in ["section", "details", "table", "ul", "script", "style"] {
+        assert_eq!(html.matches(&format!("<{tag}")).count(), html.matches(&format!("</{tag}>")).count(), "<{tag}> is closed");
+    }
+}

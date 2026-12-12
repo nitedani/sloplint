@@ -11,7 +11,7 @@ pub static RULE: Rule = Rule {
     summary: "A `.map`, `.filter`, `.find`, `.some`, `.every`, `.flatMap` or `.reduce` callback with a block body that returns nothing, or a `.map` whose result is thrown away",
     help: "return the value from the callback, or use `for…of` when nothing is built",
     profile: None,
-    priority: Priority::P1,
+    priority: Priority::P3,
     category: Category::Correctness,
     lane: Lane::Local,
     shadows: &[],

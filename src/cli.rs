@@ -88,7 +88,8 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = LaneFilter::All)]
     lane: LaneFilter,
 
-    /// Print only the overview in text output: a line per refactor target, counts, history and health
+    /// Print only the overview in text output: a line per refactor target and Plan line, every
+    /// rule's count, history and health
     #[arg(long)]
     summary: bool,
 
@@ -242,6 +243,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         program: &program,
         inherited,
         head: &head_snapshot,
+        commit: head_commit(&location, &head_snapshot),
         base: base_snapshot.as_ref(),
         policy: &policy,
         files,
@@ -268,6 +270,15 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     };
     let failed = fail_on.threshold().is_some_and(|threshold| reported.iter().any(|r| r.priority <= threshold));
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+/// The commit `HEAD` names when the head is a git repository's worktree.
+fn head_commit(location: &snapshot::Location, head: &Snapshot) -> Option<String> {
+    let worktree = location.in_git && head.rev.is_none();
+    worktree
+        .then(|| snapshot::git(&location.root, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok())
+        .flatten()
+        .map(|sha| sha.trim().to_string())
 }
 
 /// The rule's card: what it checks, its settings, and the lines that suppress or configure it.

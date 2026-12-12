@@ -22,12 +22,11 @@ What one file's syntax, scopes and control flow show.
 | `identical-operands` | P1 | local | correctness | `a.x === a.x`, `n - n`, `x !== x` (a NaN test, `Number.isNaN(x)`): the same expression without calls on both sides of a comparison, `-`, `/`, `%`, `&`, `\|` or `^` |
 | `ignored-pure-return` | P1 | local | correctness | `s.trim();`, `xs.toSorted();`, `s.replace(/a/g, b);`, `xs.filter(f);` as a statement: a call that returns a new string or array and changes nothing |
 | `impossible-length-check` | P1 | local | correctness | `xs.length < 0`, `xs.length >= 0`, or `0 > seen.size` on a `new Set` or `new Map`: always false or always true |
-| `map-without-return` | P1 | local | correctness | A `.map`, `.filter`, `.find`, `.some`, `.every`, `.flatMap` or `.reduce` callback with a block body and no `return`, or a `.map` whose array is thrown away |
 | `parse-error` | P1 | local | integrity | A file or workspace manifest the parser rejects; it cannot be turned off |
 | `promise-constructor-antipattern` | P1 | local | async | A `new Promise` that only forwards another promise; an `async` executor is `async-promise-executor` |
 | `stale-check-after-await` | P1 | local | async | `if (!this.ready) { await init(); this.ready = true }`: shared state (`this.x`, `ref.current`, module state) checked before an `await` and relied on after it |
 | `stub-implementation` | P1 | local | correctness | A production function that only throws `not implemented`, or whose empty body or bare `return` carries a `TODO`, `stub` or `placeholder` comment |
-| `tautological-assertion` | P1 | local | tests | `expect(x).toBe(x)`, a literal against a literal, `assert.equal(a, a)` |
+| `tautological-assertion` | P1 | local | tests | An assertion that cannot fail: `expect(x).toBe(x)`, `assert.equal(a, a)`, a literal against an equal literal (or an unequal one under `.not`), `expect(true).toBeTruthy()` |
 | `test-mode-branch` | P1 | local | integrity | Production code reading `NODE_ENV === 'test'`, `VITEST`, `JEST_WORKER_ID`, `PLAYWRIGHT`, `CYPRESS` or `IS_TEST` |
 | `unawaited-async-assertion` | P1 | local | tests | `expect(…).resolves`, `expect(…).rejects` or `assert.rejects(…)` as a bare statement in a test: it never fails the test |
 | `uncleared-interval` | P1 | local | lifecycle | `setInterval(..)` whose handle is thrown away |
@@ -98,6 +97,7 @@ What one file's syntax, scopes and control flow show.
 | `log-and-rethrow` | P3 | local | errors | A `catch` that only logs the error and throws it again, under a caller that logs it too |
 | `long-condition` | P3 | local | readability | An `if` test with more than three `&&`/`\|\|` |
 | `low-cohesion-class` | P3 | shape | architecture | A class of four or more methods whose members split into groups that never touch each other |
+| `map-without-return` | P3 | local | correctness | A `.map`, `.filter`, `.find`, `.some`, `.every`, `.flatMap` or `.reduce` callback with a block body and no `return`, or a `.map` whose array is thrown away |
 | `micro-helper-fragmentation` | P3 | local | readability | A function that calls five or more one-line helpers in a row, each used only there |
 | `mirrored-expectation` | P3 | local | tests | `expect(f(x)).toEqual(f(x))`: a test whose expected value is computed the way the actual one is; determinism tests aside |
 | `mixed-positional-options` | P3 | shape | contracts | `(a, { b }, c)`; callbacks, overload implementations and subclass methods aside |

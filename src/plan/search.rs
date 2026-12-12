@@ -1,8 +1,476 @@
 //! The search: candidates filtered for blunders, scored by a payoff of proven effects only, ordered
 //! without weights, and the best lines of up to three interacting moves.
 
-use super::{Board, Cluster, Link, Move, Plan, PlanCx};
+use super::recheck::{self, Verdict};
+use super::{Blunder, Board, Cluster, Cost, Edit, Generator, Line, Link, ModuleId, Move, Payoff, Plan, PlanCx, Proof, Scored, blunder};
+use crate::model::{DeclId, FileId};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub fn search(_board: &Board, _cx: &PlanCx, _candidates: Vec<Move>, _links: Vec<Link>, _clusters: Vec<Cluster>) -> Plan {
-    Plan::default()
+/// Positions extended at each ply after the first.
+const WIDTH: usize = 8;
+const PLIES: usize = 3;
+/// Positions evaluated in all. The first ply is evaluated in full, so every target gets its best move.
+const BUDGET: u32 = 5_000;
+/// Lines the Plan lists.
+const LINES: usize = 3;
+
+/// A Board and its runtime cycles, computed once.
+#[derive(Clone)]
+pub struct Position<'p> {
+    pub board: Board<'p>,
+    /// The Board's `components`.
+    pub cycles: Vec<Vec<ModuleId>>,
+}
+
+impl<'p> Position<'p> {
+    pub fn new(board: Board<'p>) -> Self {
+        let cycles = board.components();
+        Position { board, cycles }
+    }
+
+    /// The position after `mv`'s edits.
+    pub fn after(&self, mv: &Move) -> Position<'p> {
+        let mut board = self.board.clone();
+        for edit in &mv.edits {
+            board.apply(edit.clone());
+        }
+        Position::new(board)
+    }
+
+    /// Modules inside a runtime cycle.
+    pub fn cyclic_files(&self) -> u32 {
+        self.cycles.iter().map(|c| c.len() as u32).sum()
+    }
+}
+
+/// What a position proves against an earlier one.
+#[derive(Clone, Debug, Default)]
+pub struct Outcome {
+    pub payoff: Payoff,
+    /// By index into the reported findings, sorted.
+    pub clears: Vec<usize>,
+    pub carries: Vec<usize>,
+    pub touches: Vec<usize>,
+    /// The first rule whose rechecked measure grew.
+    pub worse: Option<&'static str>,
+}
+
+impl Outcome {
+    /// A finding cleared, a file out of a cycle or a state cut.
+    pub fn gains(&self) -> bool {
+        !self.clears.is_empty() || self.payoff.cyclic_files < 0 || self.payoff.states_cut > 0
+    }
+}
+
+/// The effect of `moves`, played in order from `before`, on the position `after` they leave.
+pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx, links: &[Link]) -> Outcome {
+    let program = cx.program;
+    let symbols = &program.symbols;
+    let edits = || moves.iter().flat_map(|m| &m.edits);
+    let moved: BTreeSet<DeclId> =
+        edits().filter_map(|e| if let Edit::Move { decls, .. } = e { Some(decls) } else { None }).flatten().copied().collect();
+    let present = |d: &DeclId| before.board.members(before.board.home(*d)).binary_search(d).is_ok();
+    let deleted: BTreeSet<DeclId> = edits()
+        .filter_map(|e| if let Edit::Delete { decls } = e { Some(decls) } else { None })
+        .flatten()
+        .copied()
+        .filter(present)
+        .collect();
+    let mut edited = edited_modules(&before.board, moves);
+    edited.extend(edited_modules(&after.board, moves));
+    let mut affected = edited.clone();
+    for cycle in before.cycles.iter().chain(&after.cycles).filter(|c| c.iter().any(|m| edited.contains(m))) {
+        affected.extend(cycle);
+    }
+    let aims: BTreeSet<usize> = moves.iter().flat_map(|m| m.aims.iter().copied()).collect();
+    let inside = |decls: &BTreeSet<DeclId>, i: usize| {
+        let finding = &cx.reported[i].finding;
+        decls.iter().any(|&d| {
+            let (file, index) = symbols.decls[d];
+            program.files[file].path == finding.path && program.files[file].decls[index].span.contains(finding.span)
+        })
+    };
+
+    let mut clears = BTreeSet::new();
+    let mut worse = None;
+    for (i, r) in cx.reported.iter().enumerate() {
+        let near = aims.contains(&i) || program.file(&r.finding.path).is_some_and(|f| affected.contains(&f));
+        if !near {
+            continue;
+        }
+        if inside(&deleted, i) {
+            clears.insert(i);
+            continue;
+        }
+        match (recheck::recheck(&before.board, &r.finding), recheck::recheck(&after.board, &r.finding)) {
+            (Some(was), Some(Verdict::Cleared)) if was != Verdict::Cleared => {
+                clears.insert(i);
+            }
+            (Some(was), Some(Verdict::Worse(now))) if worse.is_none() && measure(was) < now => worse = Some(r.finding.rule.name()),
+            _ => {}
+        }
+    }
+    let carries: BTreeSet<usize> = match moved.is_empty() {
+        true => BTreeSet::new(),
+        false => (0..cx.reported.len()).filter(|&i| !clears.contains(&i) && inside(&moved, i)).collect(),
+    };
+    let edited_decls: BTreeSet<DeclId> = edits()
+        .flat_map(|e| match e {
+            Edit::Move { decls, .. } | Edit::Retarget { decls, .. } | Edit::Delete { decls } => decls.clone(),
+            Edit::Invert { user, target } => vec![*user, *target],
+            Edit::CutImport { .. } | Edit::Unite { .. } | Edit::Rewrite { .. } => Vec::new(),
+        })
+        .collect();
+    let touches: BTreeSet<usize> = links
+        .iter()
+        .filter(|l| edited_decls.contains(&l.root) && !clears.contains(&l.finding) && !carries.contains(&l.finding))
+        .map(|l| l.finding)
+        .collect();
+
+    let mut cleared = [0; 4];
+    for &i in &clears {
+        cleared[cx.reported[i].priority as usize] += 1;
+    }
+    let targets_cleared = cx.targets.list.iter().filter(|t| t.causes.iter().all(|i| clears.contains(i))).count() as u32;
+    let states_cut = moves
+        .iter()
+        .map(|m| match m.proof {
+            Proof::States { raw, reachable, .. } => raw.saturating_sub(reachable),
+            _ => 0,
+        })
+        .sum();
+    let payoff = Payoff {
+        cleared,
+        targets_cleared,
+        cyclic_files: after.cyclic_files() as i32 - before.cyclic_files() as i32,
+        states_cut,
+        carried: carries.len() as u32,
+        touched: touches.len() as u32,
+        cost: cost(before, after, moves, (&moved, &deleted), edited),
+    };
+    let sorted = |set: BTreeSet<usize>| set.into_iter().collect();
+    Outcome { payoff, clears: sorted(clears), carries: sorted(carries), touches: sorted(touches), worse }
+}
+
+fn measure(verdict: Verdict) -> u32 {
+    match verdict {
+        Verdict::Cleared => 0,
+        Verdict::Stays(m) | Verdict::Worse(m) => m,
+    }
+}
+
+/// The modules the moves' edits change, by their homes on `board`.
+pub fn edited_modules(board: &Board, moves: &[&Move]) -> BTreeSet<ModuleId> {
+    let mut modules = BTreeSet::new();
+    for edit in moves.iter().flat_map(|m| &m.edits) {
+        match edit {
+            Edit::Move { from, to, .. } => modules.extend([*from, *to]),
+            Edit::Retarget { importer, via, .. } => modules.extend([*importer, *via]),
+            Edit::Invert { user, target } => modules.extend([board.home(*user), board.home(*target)]),
+            Edit::Delete { decls } => modules.extend(decls.iter().map(|d| board.home(*d))),
+            Edit::CutImport { file, .. } | Edit::Unite { file, .. } | Edit::Rewrite { file, .. } => {
+                modules.insert(*file);
+            }
+        }
+    }
+    modules
+}
+
+/// What a person edits to make the moves: `gone` holds the declarations they move and delete.
+fn cost(
+    before: &Position,
+    after: &Position,
+    moves: &[&Move],
+    gone: (&BTreeSet<DeclId>, &BTreeSet<DeclId>),
+    mut files: BTreeSet<ModuleId>,
+) -> Cost {
+    let (moved, deleted) = gone;
+    let program = before.board.program();
+    let symbols = &program.symbols;
+    let (was, now) = (&before.board, &after.board);
+    let local_targets = moved.iter().flat_map(|&d| symbols.uses[d].iter().filter(|u| u.import.is_none()).filter_map(|u| u.target));
+    let exposed: BTreeSet<DeclId> = moved.iter().copied().chain(local_targets).collect();
+    let newly_exported = exposed
+        .iter()
+        .filter(|&&d| {
+            let (file, index) = symbols.decls[d];
+            program.files[file].decls[index].exports.is_empty() && symbols.users[d].iter().any(|&u| now.home(u) != now.home(d))
+        })
+        .count() as u16;
+    let mut callers: BTreeSet<DeclId> = BTreeSet::new();
+    for &d in moved.iter().chain(deleted) {
+        let rehomed = |u: DeclId| was.home(u) != was.home(d) || now.home(u) != now.home(d);
+        callers.extend(symbols.users[d].iter().copied().filter(|&u| !moved.contains(&u) && !deleted.contains(&u) && rehomed(u)));
+    }
+    let mut inverted = 0;
+    for edit in moves.iter().flat_map(|m| &m.edits) {
+        if let Edit::Invert { user, .. } = edit {
+            inverted += 1;
+            callers.extend(&symbols.users[*user]);
+        }
+    }
+    files.extend(callers.iter().map(|&u| now.home(u)));
+    let lines_moved = moved
+        .iter()
+        .map(|&d| {
+            let (file, index) = symbols.decls[d];
+            let span = program.files[file].decls[index].span;
+            let text = program.snapshot.text(&program.files[file].path).map_or("", |t| t);
+            text.get(span.start as usize..span.end as usize).map_or(1, |body| body.matches('\n').count() as u32 + 1)
+        })
+        .sum();
+    Cost {
+        inverted,
+        newly_exported,
+        callers: callers.len() as u32,
+        files_edited: files.len() as u32,
+        decls_moved: moved.len() as u32,
+        lines_moved,
+    }
+}
+
+/// The order's dimensions, best first: a name for `beats_next_on`, the value with more better, and
+/// the value as printed.
+pub fn dimensions(p: &Payoff) -> [(&'static str, i128, i128); 12] {
+    let more = |name, value: i128| (name, value, value);
+    let less = |name, value: i128| (name, -value, value);
+    let c = &p.cost;
+    [
+        more("findings cleared at P1", p.cleared[0].into()),
+        more("findings cleared at P2", p.cleared[1].into()),
+        more("findings cleared at P3", p.cleared[2].into()),
+        more("findings cleared at P4", p.cleared[3].into()),
+        more("refactor targets cleared", p.targets_cleared.into()),
+        more("files leaving a cycle", (-p.cyclic_files).into()),
+        more("states cut", p.states_cut.into()),
+        less("inversions", c.inverted.into()),
+        less("names newly exported", c.newly_exported.into()),
+        less("callers edited", c.callers.into()),
+        less("files edited", c.files_edited.into()),
+        less("lines moved", c.lines_moved.into()),
+    ]
+}
+
+/// Benefit before cost, one dimension at a time; the better payoff orders first.
+pub fn compare(a: &Payoff, b: &Payoff) -> Ordering {
+    let (a, b) = (dimensions(a), dimensions(b));
+    a.iter().zip(&b).map(|(x, y)| y.1.cmp(&x.1)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+}
+
+/// The first dimension that differs, when `a` is the better there.
+pub fn beats_on(a: &Payoff, b: &Payoff) -> Option<&'static str> {
+    dimensions(a).iter().zip(&dimensions(b)).find(|(x, y)| x.1 != y.1).filter(|(x, y)| x.1 > y.1).map(|(x, _)| x.0)
+}
+
+/// `a` clears every finding `b` clears, cuts as much and costs no more in any dimension.
+fn dominates(a: &Outcome, b: &Outcome) -> bool {
+    let (pa, pb) = (&a.payoff, &b.payoff);
+    let (ca, cb) = (&pa.cost, &pb.cost);
+    let costs: [(u32, u32); 6] = [
+        (ca.inverted.into(), cb.inverted.into()),
+        (ca.newly_exported.into(), cb.newly_exported.into()),
+        (ca.callers, cb.callers),
+        (ca.files_edited, cb.files_edited),
+        (ca.decls_moved, cb.decls_moved),
+        (ca.lines_moved, cb.lines_moved),
+    ];
+    b.clears.iter().all(|i| a.clears.binary_search(i).is_ok())
+        && pa.cyclic_files <= pb.cyclic_files
+        && pa.states_cut >= pb.states_cut
+        && costs.iter().all(|(x, y)| x <= y)
+}
+
+/// A line of moves and the position it leaves.
+struct Node<'p> {
+    moves: Vec<Move>,
+    /// Each move's outcome on the position before it.
+    steps: Vec<Outcome>,
+    position: Position<'p>,
+    /// Against the start.
+    total: Outcome,
+    /// Every edit of the line, sorted: positions reached in another order are the same.
+    key: Vec<Edit>,
+}
+
+/// Every candidate the generators offer, checked and scored; the best move per target; the best
+/// lines of up to `PLIES` moves, regenerating the candidates on each position a line reaches.
+pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: Vec<Link>, clusters: Vec<Cluster>) -> Plan {
+    let start = Position::new(board);
+    let targets = cx.targets.list.len();
+    let mut plan = Plan { best: vec![None; targets], blocked: vec![None; targets], ..Plan::default() };
+    let cluster_of = cluster_index(&clusters);
+    let mut seen: BTreeSet<Vec<Edit>> = BTreeSet::new();
+    let mut rejected: Vec<(usize, Blunder, Move)> = Vec::new();
+    let mut first: Vec<Node> = Vec::new();
+    let candidates: Vec<Move> = generators.iter().flat_map(|g| g.generate(&start.board, cx)).collect();
+    for (i, candidate) in candidates.into_iter().enumerate() {
+        plan.stats.positions += 1;
+        match play(&start, &start, &[], &candidate, cx, &links) {
+            Ok(node) if seen.insert(node.key.clone()) => first.push(node),
+            Ok(_) => {}
+            Err(blunder) => rejected.push((i, blunder, candidate)),
+        }
+    }
+    first.sort_by(|a, b| order(a, b, cx));
+    let survivors = undominated(first, cx);
+    for node in &survivors {
+        let index = plan.moves.len();
+        plan.moves.push(scored(&node.moves[0], &node.steps[0]));
+        for t in targets_of(&node.moves[0], cx) {
+            plan.best[t].get_or_insert(index);
+        }
+    }
+    for (_, blunder, candidate) in &rejected {
+        for t in targets_of(candidate, cx).into_iter().filter(|&t| plan.best[t].is_none()) {
+            plan.blocked[t].get_or_insert_with(|| blunder.clone());
+        }
+    }
+    plan.stats.blunders = rejected.into_iter().map(|(i, blunder, _)| (i, blunder)).collect();
+
+    let mut plies: Vec<Vec<Node>> = vec![survivors];
+    while plies.len() < PLIES {
+        let mut next: Vec<Node> = Vec::new();
+        'extend: for node in plies.last().into_iter().flatten().take(WIDTH) {
+            for candidate in generators.iter().flat_map(|g| g.generate(&node.position.board, cx)) {
+                let repeated = node.moves.iter().any(|m| m.kind == candidate.kind && m.edits == candidate.edits);
+                if repeated || !interacts(&node.position.board, &node.moves, &candidate, &cluster_of) {
+                    continue;
+                }
+                let mut key = node.key.clone();
+                key.extend(candidate.edits.iter().cloned());
+                key.sort();
+                if seen.contains(&key) {
+                    continue;
+                }
+                if plan.stats.positions >= BUDGET {
+                    plan.stats.capped = true;
+                    break 'extend;
+                }
+                seen.insert(key);
+                plan.stats.positions += 1;
+                // A move that gains nothing on this position only adds cost to the line.
+                if let Ok(child) = play(&start, &node.position, &node.moves, &candidate, cx, &links)
+                    && child.steps[0].gains()
+                {
+                    next.push(Node { steps: [node.steps.clone(), child.steps].concat(), ..child });
+                }
+            }
+        }
+        next.sort_by(|a, b| order(a, b, cx));
+        plies.push(next);
+    }
+    let mut lines: Vec<Node> = plies.into_iter().flatten().collect();
+    lines.sort_by(|a, b| order(a, b, cx));
+
+    let mut chosen: Vec<&Node> = Vec::new();
+    for node in &lines {
+        let within = |c: &&Node| node.key.iter().all(|e| c.key.contains(e));
+        if chosen.len() < LINES && !chosen.iter().any(within) {
+            chosen.push(node);
+        }
+    }
+    for (n, node) in chosen.iter().enumerate() {
+        let moves = node.moves.iter().zip(&node.steps).map(|(mv, step)| index_of(&mut plan.moves, mv, step)).collect();
+        let beats_next_on = chosen.get(n + 1).and_then(|next| beats_on(&node.total.payoff, &next.total.payoff));
+        plan.lines.push(Line { moves, payoff: node.total.payoff.clone(), beats_next_on });
+    }
+    plan.links = links;
+    plan.clusters = clusters;
+    plan
+}
+
+/// The line `prior` then `candidate`, or the blunder `candidate` is on `at`.
+fn play<'p>(
+    start: &Position<'p>,
+    at: &Position<'p>,
+    prior: &[Move],
+    candidate: &Move,
+    cx: &PlanCx,
+    links: &[Link],
+) -> Result<Node<'p>, Blunder> {
+    let position = at.after(candidate);
+    let step = outcome(at, &position, &[candidate], cx, links);
+    if let Some(blunder) = blunder::check(at, &position, candidate, &step, cx) {
+        return Err(blunder);
+    }
+    let mut moves = prior.to_vec();
+    moves.push(candidate.clone());
+    let total = match prior.is_empty() {
+        true => step.clone(),
+        false => outcome(start, &position, &moves.iter().collect::<Vec<_>>(), cx, links),
+    };
+    let mut key: Vec<Edit> = moves.iter().flat_map(|m| m.edits.iter().cloned()).collect();
+    key.sort();
+    Ok(Node { moves, steps: vec![step], position, total, key })
+}
+
+/// Lines by payoff, then by where their first move starts, then by their edits.
+fn order(a: &Node, b: &Node, cx: &PlanCx) -> Ordering {
+    let by_anchor = || anchor(&a.moves[0], cx).cmp(&anchor(&b.moves[0], cx));
+    compare(&a.total.payoff, &b.total.payoff).then_with(by_anchor).then_with(|| a.key.cmp(&b.key))
+}
+
+/// The path of the move's first target, else of its first aim, and where its first step starts.
+fn anchor<'a>(mv: &Move, cx: &'a PlanCx) -> (Option<&'a str>, Option<(FileId, u32)>) {
+    let path = mv.aims.first().map(|&i| match cx.targets.of.get(i).copied().flatten() {
+        Some(t) => cx.targets.list[t].path.as_str(),
+        None => cx.reported[i].finding.path.as_str(),
+    });
+    (path, mv.steps.iter().find_map(|s| s.at).map(|(file, span)| (file, span.start)))
+}
+
+/// Drops each move that a better-ordered move for a common target dominates.
+fn undominated<'p>(ranked: Vec<Node<'p>>, cx: &PlanCx) -> Vec<Node<'p>> {
+    let targets: Vec<BTreeSet<usize>> = ranked.iter().map(|n| targets_of(&n.moves[0], cx)).collect();
+    let dominated: Vec<bool> = (0..ranked.len())
+        .map(|b| (0..b).any(|a| !targets[a].is_disjoint(&targets[b]) && dominates(&ranked[a].total, &ranked[b].total)))
+        .collect();
+    ranked.into_iter().zip(dominated).filter(|(_, d)| !d).map(|(n, _)| n).collect()
+}
+
+/// The refactor targets the move's aims cause or sit inside.
+pub fn targets_of(mv: &Move, cx: &PlanCx) -> BTreeSet<usize> {
+    mv.aims.iter().filter_map(|&i| cx.targets.of.get(i).copied().flatten()).collect()
+}
+
+/// Per finding, the clusters it is in.
+fn cluster_index(clusters: &[Cluster]) -> BTreeMap<usize, Vec<usize>> {
+    let mut of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (c, cluster) in clusters.iter().enumerate() {
+        for &f in &cluster.findings {
+            of.entry(f).or_default().push(c);
+        }
+    }
+    of
+}
+
+/// Moves interact when their edits share a module or their aims share a cluster.
+fn interacts(board: &Board, line: &[Move], candidate: &Move, cluster_of: &BTreeMap<usize, Vec<usize>>) -> bool {
+    let line: Vec<&Move> = line.iter().collect();
+    let clusters = |moves: &[&Move]| -> BTreeSet<usize> {
+        moves.iter().flat_map(|m| &m.aims).filter_map(|i| cluster_of.get(i)).flatten().copied().collect()
+    };
+    !edited_modules(board, &[candidate]).is_disjoint(&edited_modules(board, &line)) || !clusters(&[candidate]).is_disjoint(&clusters(&line))
+}
+
+fn scored(mv: &Move, step: &Outcome) -> Scored {
+    Scored {
+        mv: mv.clone(),
+        payoff: step.payoff.clone(),
+        clears: step.clears.clone(),
+        carries: step.carries.clone(),
+        touches: step.touches.clone(),
+    }
+}
+
+/// The index of `mv` among the plan's moves, added when only a line plays it.
+fn index_of(moves: &mut Vec<Scored>, mv: &Move, step: &Outcome) -> usize {
+    match moves.iter().position(|s| s.mv.kind == mv.kind && s.mv.edits == mv.edits) {
+        Some(i) => i,
+        None => {
+            moves.push(scored(mv, step));
+            moves.len() - 1
+        }
+    }
 }

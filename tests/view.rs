@@ -73,7 +73,7 @@ fn json_schema_4_carries_lanes_targets_history_health_and_the_plan() {
     let td = targets_fixture();
     let (_, report) = json(td.path(), &[]);
     assert_eq!(report["schema"], 4);
-    let plan = serde_json::json!({ "lines": [], "stats": { "positions": 0, "blunders": 0, "capped": false } });
+    let plan = serde_json::json!({ "lines": [], "stats": { "positions": 0, "blunders": 0, "rejected": {}, "capped": false } });
     assert_eq!((&report["moves"], &report["plan"], &report["clusters"]), (&serde_json::json!([]), &plan, &serde_json::json!([])));
     for t in report["targets"].as_array().unwrap() {
         assert!(t["move"].is_null(), "{t}");
@@ -146,7 +146,19 @@ fn summary_fits_one_screen() {
     let td = targets_fixture();
     let out = text(td.path(), &["--summary"]);
     assert!(out.contains("\nP2  src/big.ts  `route`  7 line(s)  cognitive-complexity, too-many-positional; 5 local inside\n"), "{out}");
-    assert!(out.contains("\ntop rules: finally-overrides-error 1, nested-ternary 1\n"), "{out}");
+    let top = out.lines().find_map(|l| l.strip_prefix("top rules: ")).unwrap_or_else(|| panic!("{out}"));
+    let counts: serde_json::Map<String, serde_json::Value> = top
+        .split(", ")
+        .map(|pair| pair.rsplit_once(' ').unwrap())
+        .map(|(rule, n)| (rule.to_string(), n.parse::<u64>().unwrap().into()))
+        .collect();
+    assert_eq!(
+        serde_json::Value::Object(counts),
+        json(td.path(), &[]).1["summary"]["by_rule"],
+        "every reported rule, as JSON counts them: {out}"
+    );
+    let all = "nested-ternary 2, cognitive-complexity 1, deep-nesting 1, finally-overrides-error 1, loose-equality 1, swallowed-error 1, too-many-positional 1, unthrowing-try 1";
+    assert_eq!(top, all, "the findings folded into the target and its causes count too");
     assert!(out.contains("\nhistory: none") && out.contains("\nhealth: 53 "), "{out}");
     assert!(!out.contains("  --> "), "{out}");
 }
@@ -213,7 +225,7 @@ fn the_history_line_says_how_much_history_the_run_read() {
 fn every_format_is_byte_identical_across_runs() {
     let td = noisy_fixture();
     write(td.path(), "src/big.ts", ROUTE);
-    for args in [&["--format", "text"][..], &["--format", "json"], &["--format", "sarif"], &["--summary"]] {
+    for args in [&["--format", "text"][..], &["--format", "json"], &["--format", "sarif"], &["--format", "html"], &["--summary"]] {
         let first = slopzero(td.path(), args).stdout;
         for _ in 0..5 {
             assert_eq!(slopzero(td.path(), args).stdout, first, "{args:?}");
