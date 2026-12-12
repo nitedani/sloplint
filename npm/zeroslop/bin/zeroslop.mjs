@@ -22,7 +22,7 @@ function binary() {
   if (process.env.ZEROSLOP_BIN) return process.env.ZEROSLOP_BIN
   const platform = `${process.platform} ${process.arch}`
   const name = PACKAGES[platform]
-  if (!name) fail(`no prebuilt binary for ${platform}; run \`cargo install --git https://github.com/nitedani/sloplint\` and set ZEROSLOP_BIN to the binary`)
+  if (!name) fail(`no prebuilt binary for ${platform}; run \`cargo install --git https://github.com/nitedani/zeroslop\` and set ZEROSLOP_BIN to the binary`)
   const file = process.platform === 'win32' ? 'zeroslop.exe' : 'zeroslop'
   try {
     return createRequire(import.meta.url).resolve(`${name}/bin/${file}`)

@@ -39,8 +39,6 @@ pub struct Commit {
     pub paths: Vec<RepoPath>,
     /// Part of the change under review in diff mode.
     pub branch: bool,
-    /// The paths its `Unit-spec: <path> — <why>` trailers name.
-    pub unit_specs: Vec<String>,
 }
 
 impl Snapshot {
@@ -186,7 +184,7 @@ const HISTORY_DEPTH: &str = "200";
 /// The latest commits up to `rev` in one `git log`, those after `base` marked as the branch's.
 /// Empty when git cannot read a history, as in a repository without commits.
 pub fn history(root: &Path, rev: &str, base: Option<&str>) -> Vec<Commit> {
-    let format = "--format=%x1e%H%x1f%s%x1f%(trailers:key=Unit-spec,valueonly,separator=%x1d)";
+    let format = "--format=%x1e%H%x1f%s";
     let args = ["log", "-n", HISTORY_DEPTH, "--no-merges", "--no-renames", "--numstat", format, rev, "--"];
     let Ok(log) = git(root, &args) else { return Vec::new() };
     let branch = base.map(|base| git(root, &["log", "--no-merges", "--format=%H", &format!("{base}..{rev}"), "--"]));
@@ -195,13 +193,12 @@ pub fn history(root: &Path, rev: &str, base: Option<&str>) -> Vec<Commit> {
         .filter_map(|entry| {
             let (header, numstat) = entry.split_once('\n').unwrap_or((entry, ""));
             let mut fields = header.split('\x1f');
-            let (sha, subject, trailers) = (fields.next()?, fields.next()?, fields.next().unwrap_or(""));
+            let (sha, subject) = (fields.next()?, fields.next()?);
             Some(Commit {
                 sha: sha.to_string(),
                 subject: subject.to_string(),
                 paths: numstat.lines().filter_map(|l| l.splitn(3, '\t').nth(2)).map(RepoPath::new).collect(),
                 branch: branch.contains(sha),
-                unit_specs: trailers.split('\x1d').filter_map(|t| t.split_whitespace().next()).map(String::from).collect(),
             })
         })
         .collect()

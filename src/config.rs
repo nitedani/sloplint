@@ -43,8 +43,6 @@ struct ConfigFile {
     rules: BTreeMap<String, RuleSetting>,
     #[serde(default)]
     roots: RootsConfig,
-    #[serde(default)]
-    policy: PolicyTable,
     /// `[[package]]` tables, applied in order to the files their `path` matches.
     #[serde(default, rename = "package")]
     packages: Vec<PackageConfig>,
@@ -80,44 +78,6 @@ struct PackageConfig {
     profile: Option<Profile>,
     #[serde(default)]
     rules: BTreeMap<String, RuleSetting>,
-    #[serde(default)]
-    policy: PolicyTable,
-}
-
-/// A repository's conventions; each one turns on an opt-in rule.
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct PolicyTable {
-    unit_specs: Option<UnitSpecs>,
-    no_raw_sql: Option<bool>,
-    no_private_hash: Option<bool>,
-    require_assert_usage: Option<bool>,
-    global_state: Option<GlobalState>,
-    module_state_allowed: Option<Vec<String>>,
-    async_style: Option<AsyncStyle>,
-    no_reexport_only: Option<Vec<String>>,
-    no_console_log: Option<bool>,
-    no_arbitrary_px: Option<bool>,
-    strict_types: Option<bool>,
-    strict_nullish_style: Option<bool>,
-}
-
-#[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
-enum UnitSpecs {
-    Restricted,
-}
-
-#[derive(Deserialize, Clone, Copy)]
-enum GlobalState {
-    #[serde(rename = "getGlobalObject")]
-    GetGlobalObject,
-}
-
-#[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "kebab-case")]
-enum AsyncStyle {
-    AwaitOnly,
 }
 
 /// `"warn"`, or `{ level = "warn", max = 20 }` for a rule with a limit.
@@ -152,97 +112,6 @@ pub struct Filters<'a> {
     pub allow: Option<&'a Path>,
 }
 
-/// The `[policy]` that applies to one file: the root table, then every `[[package]]` matching it.
-#[derive(Clone, Default)]
-pub struct Conventions {
-    unit_specs: Option<UnitSpecs>,
-    no_raw_sql: Option<bool>,
-    no_private_hash: Option<bool>,
-    require_assert_usage: Option<bool>,
-    global_state: Option<GlobalState>,
-    module_state_allowed: Option<GlobSet>,
-    async_style: Option<AsyncStyle>,
-    no_reexport_only: Option<GlobSet>,
-    no_console_log: Option<bool>,
-    no_arbitrary_px: Option<bool>,
-    strict_types: Option<bool>,
-    strict_nullish_style: Option<bool>,
-}
-
-/// Whether a file's conventions turn an opt-in rule on.
-type TurnsOn = fn(&Conventions) -> bool;
-
-/// Each opt-in rule, and when its convention applies.
-const POLICY_RULES: &[(&str, TurnsOn)] = &[
-    ("boolean-coercion-trap", |c| c.strict_types == Some(true)),
-    ("console-log", |c| c.no_console_log == Some(true)),
-    ("module-state", |c| c.global_state.is_some()),
-    ("non-instance-assignment", |c| c.strict_types == Some(true)),
-    ("nullish-default-opportunity", |c| c.strict_nullish_style == Some(true)),
-    ("optional-chain-opportunity", |c| c.strict_nullish_style == Some(true)),
-    ("plain-error-throw", |c| c.require_assert_usage == Some(true)),
-    ("private-hash", |c| c.no_private_hash == Some(true)),
-    ("raw-sql", |c| c.no_raw_sql == Some(true)),
-    ("reexport-only-module", |c| c.no_reexport_only.is_some()),
-    ("tailwind-arbitrary-px", |c| c.no_arbitrary_px == Some(true)),
-    ("then-chain", |c| c.async_style.is_some()),
-    ("unchecked-rejection-parameter", |c| c.strict_types == Some(true)),
-    ("unit-spec-policy", |c| c.unit_specs.is_some()),
-    ("unsafe-any-leak", |c| c.strict_types == Some(true)),
-    ("unsafe-argument", |c| c.strict_types == Some(true)),
-];
-
-impl Conventions {
-    fn compile(table: PolicyTable, at: &str) -> Result<Self, String> {
-        Ok(Conventions {
-            unit_specs: table.unit_specs,
-            no_raw_sql: table.no_raw_sql,
-            no_private_hash: table.no_private_hash,
-            require_assert_usage: table.require_assert_usage,
-            global_state: table.global_state,
-            module_state_allowed: table.module_state_allowed.map(|g| glob_set(&g, &format!("{at}.module_state_allowed"))).transpose()?,
-            async_style: table.async_style,
-            no_reexport_only: table.no_reexport_only.map(|g| glob_set(&g, &format!("{at}.no_reexport_only"))).transpose()?,
-            no_console_log: table.no_console_log,
-            no_arbitrary_px: table.no_arbitrary_px,
-            strict_types: table.strict_types,
-            strict_nullish_style: table.strict_nullish_style,
-        })
-    }
-
-    /// `other`'s settings over these.
-    fn then(self, other: &Conventions) -> Self {
-        Conventions {
-            unit_specs: other.unit_specs.or(self.unit_specs),
-            no_raw_sql: other.no_raw_sql.or(self.no_raw_sql),
-            no_private_hash: other.no_private_hash.or(self.no_private_hash),
-            require_assert_usage: other.require_assert_usage.or(self.require_assert_usage),
-            global_state: other.global_state.or(self.global_state),
-            module_state_allowed: other.module_state_allowed.clone().or(self.module_state_allowed),
-            async_style: other.async_style.or(self.async_style),
-            no_reexport_only: other.no_reexport_only.clone().or(self.no_reexport_only),
-            no_console_log: other.no_console_log.or(self.no_console_log),
-            no_arbitrary_px: other.no_arbitrary_px.or(self.no_arbitrary_px),
-            strict_types: other.strict_types.or(self.strict_types),
-            strict_nullish_style: other.strict_nullish_style.or(self.strict_nullish_style),
-        }
-    }
-
-    fn enables(&self, rule: RuleId) -> bool {
-        POLICY_RULES.iter().any(|(id, on)| *id == rule.name() && on(self))
-    }
-
-    /// `module_state_allowed`: where module-level state may live.
-    pub fn allows_module_state(&self, path: &RepoPath) -> bool {
-        self.module_state_allowed.as_ref().is_some_and(|g| g.is_match(path.as_str()))
-    }
-
-    /// `no_reexport_only`: files that must declare something of their own.
-    pub fn forbids_reexport_only(&self, path: &RepoPath) -> bool {
-        self.no_reexport_only.as_ref().is_some_and(|g| g.is_match(path.as_str()))
-    }
-}
-
 /// A `[rules]` table, validated.
 #[derive(Default)]
 struct RuleSettings {
@@ -256,13 +125,11 @@ struct PackagePolicy {
     path: GlobSet,
     profile: Option<Profile>,
     rules: RuleSettings,
-    conventions: Conventions,
 }
 
 pub struct Policy {
     exclude: GlobSet,
     rules: RuleSettings,
-    conventions: Conventions,
     packages: Vec<PackagePolicy>,
     only: BTreeSet<RuleId>,
     ignore: BTreeSet<RuleId>,
@@ -286,14 +153,12 @@ impl Policy {
         let config_text = snapshot.text(&RepoPath::new(CONFIG_FILE)).map_or("", |t| t);
         let config: ConfigFile = toml::from_str(config_text).map_err(|e| format!("invalid {CONFIG_FILE}: {e}"))?;
         let rules = rule_settings(&config.rules, "[rules]")?;
-        let conventions = Conventions::compile(config.policy, "[policy]")?;
         let mut packages = Vec::new();
         for (i, package) in config.packages.into_iter().enumerate() {
             let at = format!("[[package]] {}", i + 1);
             let rules = rule_settings(&package.rules, &at)?;
             let path = glob_set(&[package.path.clone(), format!("{}/**", package.path)], &format!("{at} path"))?;
-            let conventions = Conventions::compile(package.policy, &at)?;
-            packages.push(PackagePolicy { path, profile: package.profile, rules, conventions });
+            packages.push(PackagePolicy { path, profile: package.profile, rules });
         }
         let mut layers: Vec<Layer> = Vec::new();
         for (i, layer) in config.layers.into_iter().enumerate() {
@@ -323,7 +188,7 @@ impl Policy {
             digest.update(part.as_bytes());
             digest.update(&[0]);
         }
-        Ok(Policy { exclude, rules, conventions, packages, only, ignore, strict, entries, layers, allow, digest: digest.digest() })
+        Ok(Policy { exclude, rules, packages, only, ignore, strict, entries, layers, allow, digest: digest.digest() })
     }
 
     /// The level of `rule` at `path`, in a package of `profile` unless a `[[package]]` says otherwise.
@@ -336,9 +201,6 @@ impl Policy {
         if let Some(level) = configured.or(self.rules.levels.get(&rule)) {
             return *level;
         }
-        if self.conventions(path).enables(rule) {
-            return Level::Error;
-        }
         let profile = self.packages_of(path).rev().find_map(|p| p.profile).unwrap_or(profile);
         rule.rule().default[profile as usize]
     }
@@ -349,11 +211,6 @@ impl Policy {
         let rule = RuleId::of(rule);
         let configured = self.packages_of(path).rev().find_map(|p| p.rules.max.get(&rule));
         configured.or(self.rules.max.get(&rule)).copied().unwrap_or(default)
-    }
-
-    /// The `[policy]` that applies at `path`.
-    pub fn conventions(&self, path: &RepoPath) -> Conventions {
-        self.packages_of(path).fold(self.conventions.clone(), |c, p| c.then(&p.conventions))
     }
 
     fn packages_of(&self, path: &RepoPath) -> impl DoubleEndedIterator<Item = &PackagePolicy> {
@@ -467,53 +324,20 @@ rules = { "silent-guard" = "error" }
     }
 
     #[test]
-    fn policy_turns_on_its_rules_as_errors() {
-        let config = policy(
-            r#"
-[rules]
-"then-chain" = "warn"
-
-[policy]
-no_console_log = true
-async_style = "await-only"
-no_reexport_only = ["**/index.ts"]
-
-[[package]]
-path = "scripts"
-policy = { no_console_log = false }
-"#,
-        )
-        .unwrap();
-        for (rule, expected) in
-            [("console-log", Level::Error), ("then-chain", Level::Warn), ("reexport-only-module", Level::Error), ("raw-sql", Level::Off)]
-        {
-            assert_eq!(level(&config, rule, "src/a.ts"), expected, "{rule}");
-        }
-        assert_eq!(level(&config, "console-log", "scripts/release.ts"), Level::Off);
-        assert!(config.conventions(&RepoPath::new("src/index.ts")).forbids_reexport_only(&RepoPath::new("src/index.ts")));
-        assert_eq!(level(&policy("").unwrap(), "console-log", "src/a.ts"), Level::Off);
+    fn every_rule_is_enabled_by_default() {
+        let off: Vec<&str> = crate::rules::RULES.iter().filter(|r| r.default == [Level::Off; 2]).map(|r| r.id).collect();
+        assert!(off.is_empty(), "rules off in every profile: {off:?}");
     }
 
     #[test]
-    fn every_opt_in_rule_has_a_policy_key() {
-        let keyed: Vec<&str> = super::POLICY_RULES.iter().map(|(id, _)| *id).collect();
-        let opt_in: Vec<&str> = crate::rules::RULES.iter().filter(|r| r.default == [Level::Off; 2]).map(|r| r.id).collect();
-        assert_eq!(keyed, opt_in);
-    }
-
-    #[test]
-    fn invalid_policy_and_packages_are_rejected() {
+    fn invalid_config_and_packages_are_rejected() {
         for config in [
-            "[policy]\nno_console_log = \"yes\"\n",
-            "[policy]\nasync_style = \"any\"\n",
-            "[policy]\nunit_specs = \"free\"\n",
-            "[policy]\ntypo = true\n",
-            "[policy]\nno_reexport_only = [\"[\"]\n",
+            "[policy]\nno_console_log = true\n",
             "[[package]]\nprofile = \"app\"\n",
             "[[package]]\npath = \"a\"\nprofile = \"service\"\n",
             "[[package]]\npath = \"a\"\ntypo = 1\n",
             "[[package]]\npath = \"a\"\nrules = { \"no-such-rule\" = \"warn\" }\n",
-            "[[package]]\npath = \"a\"\npolicy = { typo = true }\n",
+            "[[package]]\npath = \"a\"\npolicy = { no_console_log = true }\n",
             "[[package]]\npath = \"[\"\n",
             "[[layer]]\nname = \"ui\"\npaths = []\n",
             "[[layer]]\nname = \"ui\"\npaths = [\"a\"]\n[[layer]]\nname = \"ui\"\npaths = [\"b\"]\n",

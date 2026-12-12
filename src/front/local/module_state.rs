@@ -8,11 +8,11 @@ use oxc_semantic::NodeId;
 
 pub static RULE: Rule = Rule {
     id: "module-state",
-    summary: "Mutable state at module level: a reassigned `let`, or a `Map`, `Set`, array or object the file changes (`[policy] global_state`)",
-    help: "keep the state on the object `getGlobalObject()` returns, so every copy of the module shares it",
-    default: [Level::Off; 2],
+    summary: "Mutable state at module level: a reassigned `let`, or a `Map`, `Set`, array or object the file changes",
+    help: "pass state explicitly, hold it on an instance, or scope it to a request/context",
+    default: [Level::Warn; 2],
     priority: Priority::P2,
-    category: Category::Policy,
+    category: Category::Architecture,
     shadows: &[],
     suppressible: true,
     max: None,
@@ -21,7 +21,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    if cx.kind != FileKind::Source || cx.conventions().allows_module_state(cx.path()) {
+    if cx.kind != FileKind::Source {
         return;
     }
     for statement in &cx.semantic.nodes().program().body {

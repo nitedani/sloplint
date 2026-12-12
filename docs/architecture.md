@@ -60,6 +60,6 @@ In diff mode `.zeroslop.toml` and `.zeroslop.allow` come from the base: a change
 ## Adding a rule
 
 1. Pick how it runs. A rule that reads one file's syntax is `Run::Local` and lives in `src/front/local/`; one that needs other files is `Run::Program` in `src/rules/`, reading only `Program`; one that compares base and head is `Run::Delta`; a rule of the type checker is `Run::TypeAware` with its tsrs names and lives in `src/front/typecheck.rs`.
-2. Declare a `pub static RULE: Rule` with a kebab-case id that names the defect, a summary, a help line, a default per profile, a priority and a category, and the more generic rules its finding replaces on the same span (`shadows`). A rule a repository opts into defaults to `[Level::Off; 2]` and gets a key in the `[policy]` table and in `POLICY_RULES`.
+2. Declare a `pub static RULE: Rule` with a kebab-case id that names the defect, a summary, a help line, a default per profile, a priority and a category, and the more generic rules its finding replaces on the same span (`shadows`). Every rule is on by default, in at least one profile: zeroslop is one opinionated rule set, and `.zeroslop.toml` only turns rules down.
 3. Add it to `RULES` in id order, and to the README table with its priority and default.
 4. Add corpus cases in `tests/corpus/<id>/tp/` and `fp/`: a file or a directory, where `// ^ <id>` expects a finding starting on the line above and a directory's own `.zeroslop.toml` applies. Diff-mode and history behavior gets a test in `tests/cli.rs`.

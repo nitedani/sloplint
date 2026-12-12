@@ -7,11 +7,11 @@ use oxc_ast::ast::Expression;
 
 pub static RULE: Rule = Rule {
     id: "then-chain",
-    summary: "A `.then(…)` or `.catch(…)` chain in source code (`[policy] async_style = \"await-only\"`)",
+    summary: "A `.then(…)` or `.catch(…)` chain in source code",
     help: "`await` the promise inside an `async` function, with `try`/`catch` for its failure",
-    default: [Level::Off; 2],
+    default: [Level::Warn; 2],
     priority: Priority::P3,
-    category: Category::Policy,
+    category: Category::Async,
     shadows: &[],
     suppressible: true,
     max: None,

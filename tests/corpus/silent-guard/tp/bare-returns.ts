@@ -1,6 +1,6 @@
 export function render(config: { dsn?: string }, send: (dsn: string) => void) {
   if (!config.dsn) return
-  // ^ silent-guard
+  // ^ silent-guard boolean-coercion-trap
   send(config.dsn)
 }
 export function sizes(items: Array<string | null>) {

@@ -257,7 +257,7 @@ fn sarif(report: &Report) -> Value {
             "tool": { "driver": {
                 "name": "zeroslop",
                 "version": env!("CARGO_PKG_VERSION"),
-                "informationUri": "https://github.com/nitedani/sloplint",
+                "informationUri": "https://github.com/nitedani/zeroslop",
                 "rules": rules,
             } },
             "results": results,

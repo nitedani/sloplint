@@ -1,9 +1,9 @@
 export function isThenable(x: any) {
   // ^ any-type
   if (x.then) return true
-  // ^ then-truthiness
+  // ^ then-truthiness unsafe-any-leak
   if (x && x.then) return true
-  // ^ then-truthiness
+  // ^ then-truthiness unsafe-any-leak optional-chain-opportunity
   return !!x?.then
-  // ^ then-truthiness
+  // ^ then-truthiness unsafe-any-leak
 }

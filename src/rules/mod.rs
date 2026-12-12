@@ -30,7 +30,6 @@ mod temporal_coupling;
 mod test_app_source_import;
 mod test_only_export;
 mod test_without_assertion;
-mod unit_spec_policy;
 mod unresolved_import;
 mod unused_export;
 mod unused_file;
@@ -118,7 +117,6 @@ pub enum Category {
     Readability,
     Comments,
     Integrity,
-    Policy,
 }
 
 impl Category {
@@ -136,7 +134,6 @@ impl Category {
             Category::Readability => "readability",
             Category::Comments => "comments",
             Category::Integrity => "integrity",
-            Category::Policy => "policy",
         }
     }
 }
@@ -249,9 +246,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::param_mutation::RULE,
     &front::PARSE_ERROR,
     &patch_pileup::RULE,
-    &front::local::plain_error_throw::RULE,
     &pr_oversized::RULE,
-    &front::local::private_hash::RULE,
     &front::local::promise_constructor_antipattern::RULE,
     &prop_drilling::RULE,
     &pure_forwarder::RULE,
@@ -259,7 +254,6 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::REDUCE_INITIALIZER_CAST,
     &front::typecheck::REDUNDANT_BOOLEAN_COMPARISON,
     &front::typecheck::REDUNDANT_TYPE_CONSTITUENT,
-    &front::local::reexport_only_module::RULE,
     &front::typecheck::REJECT_NON_ERROR,
     &front::local::repeated_literal::RULE,
     &front::typecheck::RETURN_THIS_TYPE,
@@ -278,7 +272,6 @@ pub static RULES: &[&Rule] = &[
     &suppression_added::RULE,
     &surface_growth::RULE,
     &front::local::swallowed_error::RULE,
-    &front::local::tailwind_arbitrary_px::RULE,
     &tangle::RULE,
     &front::local::tautological_assertion::RULE,
     &front::local::tautological_jsdoc::RULE,
@@ -299,7 +292,6 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::UNBOUND_METHOD,
     &front::typecheck::UNCHECKED_REJECTION_PARAMETER,
     &front::local::uncleared_interval::RULE,
-    &unit_spec_policy::RULE,
     &front::local::unload_listener::RULE,
     &front::typecheck::UNNECESSARY_CONDITION,
     &front::typecheck::UNNECESSARY_QUALIFIER,

@@ -12,5 +12,6 @@ export function keys(target: object): string[] {
 
 function internal(handler: Function): void {
   handler()
+  // ^ unsafe-any-leak
 }
 export const run = (): void => internal(() => undefined)

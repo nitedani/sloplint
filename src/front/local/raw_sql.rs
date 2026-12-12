@@ -6,11 +6,11 @@ use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
     id: "raw-sql",
-    summary: "Raw SQL (`$queryRaw`, `$executeRaw`, their `Unsafe` forms, or a `sql` template) with no `// raw:` reason (`[policy] no_raw_sql`)",
+    summary: "Raw SQL (`$queryRaw`, `$executeRaw`, their `Unsafe` forms, or a `sql` template) with no `// raw:` reason",
     help: "use the query builder, or say why it cannot express this in a `// raw: <why>` comment on the line above",
-    default: [Level::Off; 2],
-    priority: Priority::P3,
-    category: Category::Policy,
+    default: [Level::Warn; 2],
+    priority: Priority::P2,
+    category: Category::Correctness,
     shadows: &[],
     suppressible: true,
     max: None,

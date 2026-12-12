@@ -8,6 +8,7 @@ export function load(read: () => string) {
 export function parse(read: () => string) {
   try {
     return JSON.parse(read())
+    // ^ unsafe-any-leak
   } catch (error) {
     throw new SyntaxError(`bad config: ${String(error)}`)
   }

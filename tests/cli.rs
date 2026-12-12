@@ -121,7 +121,7 @@ fn invalid_input_exits_2() {
         "[rules]\n\"swallowed-error\" = \"fatal\"\n",
         "[rules]\n\"parse-error\" = \"off\"\n",
         "exclude = [\"[\"]\n",
-        "[policy]\nno_console_log = 1\n",
+        "[policy]\nno_console_log = true\n",
         "[[package]]\npath = \"packages/a\"\nprofile = \"service\"\n",
     ] {
         write(dir, ".zeroslop.toml", config);
@@ -341,11 +341,11 @@ const APP: &str = "{ \"name\": \"app\", \"private\": true, \"main\": \"src/index
 
 #[test]
 fn removing_the_last_importer_reports_the_export_with_its_base_importer() {
-    let index = "import { kept, dropped } from './lib'\n\nconsole.log(kept(), dropped())\n";
+    let index = "import { kept, dropped } from './lib'\n\nconsole.info(kept(), dropped())\n";
     let lib = "export const kept = () => 1\nexport const dropped = () => 2\n";
     let td = repo(&[("package.json", APP), ("src/index.ts", index), ("src/lib.ts", lib)]);
     let dir = td.path();
-    write(dir, "src/index.ts", "import { kept } from './lib'\n\nconsole.log(kept())\n");
+    write(dir, "src/index.ts", "import { kept } from './lib'\n\nconsole.info(kept())\n");
     let (status, report) = json(dir, &["--diff", "main"]);
     assert_eq!((status, rules(&report)), (1, vec!["unused-export".to_string()]), "{report}");
     let finding = &report["findings"][0];
@@ -715,26 +715,6 @@ fn an_added_suppression_is_reported_and_a_moved_one_is_not() {
     let (_, report) = json(dir, &["--diff", "main", "--only", "suppression-added", "--fail-on", "none"]);
     assert_eq!(rules(&report), ["suppression-added"], "{report}");
     assert_eq!(report["findings"][0]["path"], "src/other.ts");
-}
-
-const ADD_SPEC: &str = "import { add } from './add'\n\ntest('adds', () => {\n  expect(add(1, 2)).toBe(3)\n})\n";
-
-#[test]
-fn restricted_unit_specs_need_a_trailer() {
-    let td = repo(&[(".zeroslop.toml", "[policy]\nunit_specs = \"restricted\"\n"), ("src/add.ts", CLEAN), ("src/add.test.ts", ADD_SPEC)]);
-    let dir = td.path();
-    let only = ["--diff", "main", "--only", "unit-spec-policy", "--fail-on", "none"];
-    write(dir, "src/add.test.ts", &format!("{ADD_SPEC}\ntest('adds zero', () => {{\n  expect(add(0, 1)).toBe(1)\n}})\n"));
-    write(dir, "src/sum.test.ts", &ADD_SPEC.replace("adds", "sums"));
-    let (_, report) = json(dir, &only);
-    let found: Vec<(&str, &str)> =
-        report["findings"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap(), f["message"].as_str().unwrap())).collect();
-    assert_eq!(found, [("src/add.test.ts", "this change adds the test 'adds zero'"), ("src/sum.test.ts", "this change adds a test file")]);
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "Cover sums\n\nUnit-spec: src/sum.test.ts — the parser has no e2e entry"]);
-    let (_, report) = json(dir, &only);
-    assert_eq!(report["findings"].as_array().unwrap().len(), 1, "{report}");
-    assert_eq!(report["findings"][0]["path"], "src/add.test.ts");
 }
 
 fn node(args: &[&str], dir: &Path) -> Output {

@@ -10,10 +10,11 @@ export function relay(source: Promise<number>): Promise<number> {
   return new Promise((resolve, reject) => {
     // ^ promise-constructor-antipattern
     source.then(resolve, reject)
+    // ^ then-chain
   })
 }
 
 export function relayChained(source: Promise<number>): Promise<number> {
   return new Promise((resolve, reject) => source.then(resolve).catch(reject))
-  // ^ promise-constructor-antipattern
+  // ^ promise-constructor-antipattern then-chain
 }

@@ -13,6 +13,7 @@ class Base {
 export class Logger extends Base {
   handle({ type }: { type: string }, next: () => void) {
     console.log(type)
+    // ^ console-log
     return super.handle({ type }, next)
   }
 }

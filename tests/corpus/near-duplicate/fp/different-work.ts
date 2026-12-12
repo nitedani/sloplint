@@ -7,8 +7,11 @@ export async function createInvoice(invoice: { id: string; total: number }) {
   const response = await send('/invoices', { body })
   if (!response.ok) throw new Error('create failed')
   const created = await response.json()
+  // ^ unsafe-any-leak
   console.info('created', created.id)
+  // ^ unsafe-any-leak
   return created
+  // ^ unsafe-any-leak
 }
 
 export async function archiveInvoices(ids: string[]) {

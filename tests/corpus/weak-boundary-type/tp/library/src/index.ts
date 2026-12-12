@@ -1,6 +1,7 @@
 export function on(event: string, handler: Function): void {
   // ^ weak-boundary-type
   handler(event)
+  // ^ unsafe-any-leak
 }
 
 export function configure(options: {}): string {

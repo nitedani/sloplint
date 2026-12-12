@@ -83,10 +83,10 @@ type_rule!(
     BOOLEAN_COERCION_TRAP,
     "boolean-coercion-trap",
     ["strict-boolean-expressions"],
-    Off,
+    Warn,
     P3,
     Types,
-    "A number, string or nullable value used as a condition, where `0` and `''` read as false",
+    "A number or string, nullable or not, used as a condition, where `0` and `''` read as false",
     "compare explicitly: `!== 0`, `!== ''`, `!= null`"
 );
 
@@ -295,7 +295,7 @@ type_rule!(
     NON_INSTANCE_ASSIGNMENT,
     "non-instance-assignment",
     ["no-unsafe-class-instance-assignment"],
-    Off,
+    Warn,
     P2,
     Types,
     "A plain object assigned where a class instance is expected, so `instanceof` and private fields fail",
@@ -306,7 +306,7 @@ type_rule!(
     NULLISH_DEFAULT_OPPORTUNITY,
     "nullish-default-opportunity",
     ["prefer-nullish-coalescing"],
-    Off,
+    Warn,
     P4,
     Readability,
     "`a || b` or `a ? a : b` for a default, which also replaces `0`, `''` and `false`",
@@ -329,7 +329,7 @@ type_rule!(
     OPTIONAL_CHAIN_OPPORTUNITY,
     "optional-chain-opportunity",
     ["prefer-optional-chain"],
-    Off,
+    Warn,
     P4,
     Readability,
     "`a && a.b && a.b.c`: a chain of guards that `?.` says in one",
@@ -440,7 +440,7 @@ type_rule!(
     UNCHECKED_REJECTION_PARAMETER,
     "unchecked-rejection-parameter",
     ["use-unknown-in-catch-callback-variable"],
-    Off,
+    Warn,
     P3,
     Errors,
     "A `.catch` or rejection callback whose parameter is not typed `unknown`, though anything can be thrown",
@@ -517,7 +517,7 @@ type_rule!(
     UNSAFE_ANY_LEAK,
     "unsafe-any-leak",
     ["no-unsafe-assignment", "no-unsafe-call", "no-unsafe-member-access", "no-unsafe-return"],
-    Off,
+    Warn,
     P2,
     Types,
     "An `any` assigned, called, read from or returned, so type checking stops there",
@@ -528,7 +528,7 @@ type_rule!(
     UNSAFE_ARGUMENT,
     "unsafe-argument",
     ["no-unsafe-argument"],
-    Off,
+    Warn,
     P2,
     Types,
     "An `any` passed as an argument to a typed parameter",
@@ -627,8 +627,11 @@ static CHECKER: Mutex<()> = Mutex::new(());
 const MISSING_TYPES: &[&str] =
     &["TS2304", "TS2305", "TS2307", "TS2503", "TS2580", "TS2582", "TS2591", "TS2593", "TS2688", "TS2724", "TS2792", "TS7016", "TS7026"];
 
+/// The rules that would report every parameter of a JavaScript file, where each one is `any`.
+static NEED_ANNOTATIONS: [&Rule; 2] = [&UNSAFE_ANY_LEAK, &UNSAFE_ARGUMENT];
+
 /// The rules a missing type misleads: the checker reads it as `any`, which these take at face value.
-static NEED_EVERY_TYPE: [&Rule; 16] = [
+static NEED_EVERY_TYPE: [&Rule; 17] = [
     &BOOLEAN_COERCION_TRAP,
     &DUPLICATE_TYPE_CONSTITUENT,
     &IMPLIED_EVAL,
@@ -638,6 +641,7 @@ static NEED_EVERY_TYPE: [&Rule; 16] = [
     &OBJECT_TO_STRING,
     &REDUNDANT_TYPE_CONSTITUENT,
     &REJECT_NON_ERROR,
+    &UNCHECKED_REJECTION_PARAMETER,
     &UNNECESSARY_TYPE_ASSERTION,
     &UNNECESSARY_TYPE_CONVERSION,
     &UNSAFE_ANY_LEAK,
@@ -706,7 +710,10 @@ fn options(tsrs: &str) -> Value {
         "no-confusing-void-expression" => {
             flags(&[("ignoreArrowShorthand", true), ("ignoreVoidOperator", true), ("ignoreVoidReturningFunctions", true)])
         }
-        "strict-boolean-expressions" => flags(&[("allowNumber", false), ("allowString", false)]),
+        // The trap is `0` and `''`; `any` and an optional boolean hold neither.
+        "strict-boolean-expressions" => {
+            flags(&[("allowNumber", false), ("allowString", false), ("allowAny", true), ("allowNullableBoolean", true)])
+        }
         // `[...text]` splits a string into code points on purpose.
         "no-misused-spread" => Value::Object(JsonMap::from_iter([("allow".into(), Value::Array(vec![Value::String("string".into())]))])),
         _ => Value::Null,
@@ -823,6 +830,9 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
         frames.retain(|(rule, _)| !blind.iter().any(|r| std::ptr::eq(*r, *rule)));
         if program.file(&path).is_some_and(|file| partial[file]) {
             frames.retain(|(rule, _)| !NEED_EVERY_TYPE.iter().any(|r| std::ptr::eq(*r, *rule)));
+        }
+        if SourceType::from_path(path.as_str()).is_ok_and(|t| t.is_javascript()) {
+            frames.retain(|(rule, _)| !NEED_ANNOTATIONS.iter().any(|r| std::ptr::eq(*r, *rule)));
         }
         let Some(text) = program.snapshot.text(&path) else { continue };
         let allocator = Allocator::default();

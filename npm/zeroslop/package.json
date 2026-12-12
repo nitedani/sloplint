@@ -16,7 +16,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/nitedani/sloplint"
+    "url": "https://github.com/nitedani/zeroslop"
   },
   "optionalDependencies": {
     "zeroslop-linux-x64": "0.2.0",

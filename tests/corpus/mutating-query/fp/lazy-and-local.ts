@@ -1,9 +1,13 @@
 import { Component } from 'react'
 
 const lengths = new Map<string, number>()
+// ^ module-state
 let config: { debug: boolean } | undefined
+// ^ module-state
 let instance: object | null = null
+// ^ module-state
 const failures = new Set<unknown>()
+// ^ module-state
 
 export function getLength(key: string) {
   let length = lengths.get(key)
@@ -63,6 +67,7 @@ export function getHandler() {
 }
 
 const loaded = new Set<string>()
+// ^ module-state
 
 // The returned method writes when it is called, not when the query runs.
 export function getLoader() {

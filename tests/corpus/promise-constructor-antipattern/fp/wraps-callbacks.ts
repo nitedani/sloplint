@@ -10,5 +10,6 @@ export function withTimeout(source: Promise<number>, ms: number): Promise<number
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('timed out')), ms)
     source.then(resolve, reject).finally(() => clearTimeout(timer))
+    // ^ then-chain
   })
 }

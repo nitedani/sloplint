@@ -4,5 +4,6 @@ export function install(request: { json(): Promise<unknown> }) {
   Object.defineProperty(globalThis, 'fetchPatched', { value: true })
   Array.prototype.at = function () {
       return this
+      // ^ unsafe-any-leak
   }
 }

@@ -4,6 +4,7 @@ export async function readJson(url: string) {
   // ^ unreleased-reader
   if (res.status === 204) return undefined
   return copy.json()
+  // ^ unsafe-any-leak
 }
 
 export async function readText(upstream: Response) {

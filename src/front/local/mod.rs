@@ -46,11 +46,8 @@ pub mod non_null_assertion;
 pub mod over_mocked_test;
 pub mod overlapping_cleanup;
 pub mod param_mutation;
-pub mod plain_error_throw;
-pub mod private_hash;
 pub mod promise_constructor_antipattern;
 pub mod raw_sql;
-pub mod reexport_only_module;
 pub mod repeated_literal;
 pub mod rollback_array;
 pub mod self_snapshot;
@@ -61,7 +58,6 @@ pub mod speculative_option;
 pub mod stateless_class;
 pub mod stringly_typed_params;
 pub mod swallowed_error;
-pub mod tailwind_arbitrary_px;
 pub mod tautological_assertion;
 pub mod tautological_jsdoc;
 pub mod then_chain;
@@ -88,7 +84,6 @@ pub mod zombie_branch;
 
 use super::FilePolicy;
 use super::fingerprint;
-use crate::config::Conventions;
 use crate::finding::{Finding, RuleId, Span};
 use crate::model::{FileKind, JsxRuntime, RepoPath};
 use crate::rules::Rule;
@@ -139,11 +134,6 @@ impl<'s, 'a> Cx<'s, 'a> {
     /// The configured limit of a rule that has one.
     pub fn max(&self, rule: &'static Rule) -> u32 {
         self.policy.policy.max(rule, self.path)
-    }
-
-    /// The `[policy]` that applies to this file.
-    pub fn conventions(&self) -> Conventions {
-        self.policy.policy.conventions(self.path)
     }
 
     pub fn text(&self) -> &'a str {

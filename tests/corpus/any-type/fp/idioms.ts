@@ -3,6 +3,7 @@ export function run(job: () => void) {
     job()
   } catch (error: any) {
     throw new Error(String(error.message), { cause: error })
+    // ^ unsafe-any-leak
   }
 }
 export function memo<F extends (...args: any[]) => any>(fn: F): F {

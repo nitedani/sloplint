@@ -1,165 +1,241 @@
 # zeroslop
 
-A TypeScript and JavaScript anti-slop linter in one static binary. It parses with [oxc](https://oxc.rs), so rules see scopes, bindings and control flow, not text, and type-checks with [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker in Rust, inside the same binary: no Node and no `typescript` install. As a PR gate it analyzes both the base and the head and reports only the findings the head adds: existing slop never blocks a PR, and slop that only moved is not new.
+**An opinionated TypeScript linter for code that reads like it was written with care.**
+
+zeroslop catches the code that compiles, passes review and slowly rots a codebase: errors swallowed in a `catch`, promises nobody awaits, tests that prove nothing, logic pasted three times, exports nobody imports, types that quietly turn into `any`. Every rule is on from the first run, and every finding says how much it matters, from **P1** (a runtime bug) to **P4** (polish).
+
+- **Zero config.** One opinionated rule set, the same for every repository. `.zeroslop.toml` exists for the exceptions, not the setup.
+- **One native binary.** Written in Rust. Parses with [oxc](https://oxc.rs), so rules see scopes, bindings, control flow and the module graph, not text, and type-checks with [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker in Rust, built into the same binary. No Node, no `typescript` package, no `node_modules` needed.
+- **The whole program.** Imports resolve the way TypeScript resolves them, across workspace packages; rules follow calls, re-exports and copies from file to file.
+- **Ranked by priority.** Findings come sorted from critical to polish, so `--top 20` is a review in itself.
+- **A fair PR gate.** `--diff main` analyzes the base and the head and reports only what the change adds: existing debt never blocks a PR, and code that only moved is not new.
 
 ## Quick start
 
 ```bash
 npx zeroslop                 # or: pnpm dlx zeroslop
-npx zeroslop --diff main     # what this branch adds over main
+npx zeroslop --diff main     # only what this branch adds over main
+npx zeroslop --top 20        # the 20 findings that matter most
 ```
 
 The npm package runs a prebuilt binary for Linux (x64, arm64), macOS (arm64, x64) and Windows (x64). Elsewhere, or to build from source (with cmake and a C compiler):
 
 ```bash
-cargo install --git https://github.com/nitedani/sloplint
+cargo install --git https://github.com/nitedani/zeroslop
 ```
+
+## What it reports
+
+```text
+$ zeroslop
+== P1 critical (2) ==
+
+error[P1][swallowed-error]: this `catch` has no binding and a path through it finishes normally
+  --> src/cart.ts:9:5
+    9 |   } catch {
+   = help: rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// zeroslop-ignore swallowed-error: <why>`
+
+== P2 high (1) ==
+
+error[P2][unused-export]: no other module imports `Item`; this module uses it, so drop `export`
+  --> src/cart.ts:1:18
+    1 | export interface Item {
+   = help: delete it, or drop `export` when the module uses it itself
+
+== P1 critical (2) ==
+
+warn[P1][floating-promise]: Promises must be awaited, add void operator to ignore.
+  --> src/index.ts:4:3
+    4 |   saveCart(items)
+   = note: src/index.ts:4:3: This unhandled promise-like value has type `Promise<void>`.
+   = help: await it, return it, or handle its rejection with `.catch`
+
+== P4 low (1) ==
+
+warn[P4][console-log]: `console.log` in source code
+  --> src/index.ts:5:3
+    5 |   console.log(total(items))
+   = help: use the project's logger, or remove the debugging output
+
+zeroslop: 2 error(s), 2 warning(s) (P1: 2, P2: 1, P3: 0, P4: 1); 2 files analyzed, 0 generated, 0 skipped, 0 unparsed; 0 suppression(s)
+```
+
+Errors come first, then warnings; within each, findings run from P1 to P4, each rule's together, the worst first.
+
+| Priority | Means |
+|---|---|
+| **P1** critical | The program is or may be wrong at runtime, an error is lost, a resource leaks, a test proves nothing, or a check is defeated |
+| **P2** high | Rot that makes the next change harder or less safe: coupling, duplication, type erosion, broken contracts |
+| **P3** medium | One function or file harder to read than it must be |
+| **P4** low | Polish |
 
 ## Usage
 
 ```bash
-# Lint the whole repository
-zeroslop .
+zeroslop                      # lint the repository
+zeroslop packages/app         # the whole repository is analyzed, findings under the path are shown
 
-# PR gate: what this branch adds over its merge-base with main (worktree included)
-zeroslop --diff main
-
-# Two commits, or the merge-base of two commits against the second
+zeroslop --diff main          # what this branch adds over its merge-base with main, worktree included
 zeroslop --diff origin/main..HEAD
 zeroslop --diff main...feature
 
-# One package of a monorepo: the whole repository is analyzed, findings under the path are shown
-zeroslop packages/app --diff main
-
+zeroslop --top 20             # print the 20 most important findings
+zeroslop --sort path          # order by file instead of priority
 zeroslop --strict             # fail on warnings too, and allow one-line comments only (long-comment)
-zeroslop --only swallowed-error
-zeroslop --top 20             # the 20 most important findings
+zeroslop --only swallowed-error,floating-promise
+zeroslop --ignore console-log
+zeroslop --format json        # or sarif, for code scanning
 zeroslop --list-rules
 ```
 
-Findings come errors first, then by priority, P1 (critical: a runtime bug, a lost error, a leak, a test that proves nothing) to P4 (low: polish), each rule's together; `--sort path` orders them by file instead, and `--top 20` prints only the first 20 while the exit code, the counts, JSON and SARIF keep all.
-
-`--format text` (the default) prints each finding with its priority, line and help; `--format json` gives every finding with its key, priority, category, status (`new`, `worsened`) and witnesses; `--format sarif` gives SARIF 2.1.0 for code scanning, with each finding's key as its fingerprint.
+`--format json` gives every finding with its key, priority, category, status (`new`, `worsened`) and witnesses, plus a per-priority summary; `--format sarif` gives SARIF 2.1.0 with each finding's key as its fingerprint and its priority as its rank. `--top` shortens only the text output: the exit code, the counts, JSON and SARIF keep every finding.
 
 Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also in a repository with no TypeScript or JavaScript; `1` when something is; `2` for a wrong flag, rule id, config, allowlist or git revision.
 
+### In CI
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0              # the merge-base must be in the clone
+- run: npx zeroslop --diff origin/${{ github.base_ref }}
+```
+
+In diff mode `.zeroslop.toml` and `.zeroslop.allow` are read from the base, so a PR cannot lower its own bar; its edits apply once it merges.
+
 ## Rules
+
+`off / error` gives the default in an app and in a library. A package is a library when its manifest has `exports`, `main`, `module` or `bin` and is not `private`.
+
+### Structural rules
+
+What one file's syntax, scopes and control flow show.
 
 | Rule | Priority | Default | What it catches |
 |---|---|---|---|
-| `swallowed-error` | P1 | error | An empty `catch`, a `catch` path that ends without using the error (`void e` and `_ = e` do not count), `.catch(() => {})`, `.catch(noop)`, `.then(ok, () => null)`; tests aside |
-| `side-effect-ternary` | P3 | error | `ok ? resolve() : reject()` as a statement |
-| `then-truthiness` | P2 | error | `if (x.then)`, `x && x.then`, `!!x?.then` on a value typed `any`, `unknown` or generic, instead of `typeof x.then === 'function'` |
-| `unused-export` | P2 | error | An export no other module imports, types and re-exports included, in a module that is not an entry point |
-| `unused-file` | P2 | error | A file no entry point, framework convention, script or test reaches |
-| `unused-binding` | P3 | error | A local, import or type nothing reads; `_`-prefixed names, parameters and exported names do not count |
-| `module-cycle` | P2 | error | Modules that import each other at runtime; `import type`, type-only uses and `import()` do not count |
-| `internal-mock` | P2 | error | `vi.mock` or `jest.mock` of a module of this repository |
-| `dropped-error-cause` | P2 | error | `throw new X(..)` in a `catch` without `{ cause }` or a mention of the caught error |
-| `callback-pyramid` | P2 | error | Function literals passed as arguments, nested three deep (`describe`/`it` blocks aside) |
-| `flatmap-filter` | P3 | error | `flatMap(x => c ? [] : [x])` to filter; `Object.fromEntries(x.flatMap(..))` |
-| `nested-ternary` | P3 | error | A conditional inside another conditional's consequent or inside `??`, or a third case chained in the alternates; `a ? x : b ? y : z` is fine |
-| `long-condition` | P3 | error | An `if` test with more than three `&&`/`\|\|` |
-| `history-comment` | P4 | error | `previously`, `no longer`, `used to`, `this PR`… in a comment with no URL; a dependency or browser version such as `react@19.2.0` is not history |
-| `tautological-jsdoc` | P4 | error | `@param reader the reader`, `@returns` repeating the function's name |
-| `workaround-without-link` | P3 | error | `workaround`, `hack`, `FIXME`, `XXX`… with no link anywhere in the comment block around it |
-| `compat-shim` | P2 | error | `legacy`/`compat`/`shim` names, files and comments; `export const old = current`; `@deprecated` before 1.0; one function taking two argument orders |
-| `mixed-positional-options` | P3 | error | `(a, { b }, c)`; callbacks, overload implementations and subclass methods aside |
-| `import-alias` | P4 | error | `import { a as b }` when nothing in the file is named `a`, no other module's `a` is imported and `a` is no global such as `setTimeout`; `import { strict as assert } from 'node:assert'` aside |
-| `any-type` | P2 | error | `any` outside tests, except a `catch` parameter, `T extends (...args: any[]) => any` or `Record<string, any>`, and overload implementations |
-| `double-cast` | P2 | error | `as any`, `<any>x`, `as unknown as T`, outside tests |
-| `ts-ignore` | P2 | error | `@ts-ignore`, `@ts-nocheck`, a bare `@ts-expect-error`, at the start of a comment only |
-| `unreasoned-disable` | P2 | error | `eslint-disable*`, `oxlint-disable*` without `-- reason`; `biome-ignore` without `: reason` |
-| `time-in-test` | P3 | error | `setTimeout`, `sleep`, `delay`, `waitForTimeout` with a delay, in a test without fake timers |
-| `wall-clock-assertion` | P3 | error | `Date.now()` or `performance.now()` inside `expect(..)` |
-| `tautological-assertion` | P1 | error | `expect(x).toBe(x)`, a literal against a literal, `assert.equal(a, a)` |
 | `focused-test` | P1 | error | `.only` on `it`, `test`, `describe` |
-| `pure-forwarder` | P3 | error | A module-level function that only returns a call of another with its own parameters, unchanged; entry-point exports, values and `obj.method(x)` aside |
-| `mutating-query` | P2 | error | A `get*`/`is*`/`has*`/`can*`/`should*`/`find*`/`compute*` function that writes state it does not own; `OrCreate`/`OrInit`/`ensure` names and lazy caches (`??=`, `if (!x) x = …`, `if (x) return x`) aside |
-| `duplicate-code` | P2 | error | The same statements, up to renamed locals and literal values: two whole function bodies, or a run of six or more three times; one finding per set of copies |
-| `test-app-source-import` | P2 | error | An example, e2e or test app importing another package's `src/` by a relative path |
-| `monkey-patch` | P2 | off / error | A method of a parameter or import replaced, a global added, another class's prototype patched; a `Symbol.for(..)` key with `configurable: true` and `g.x ??= {}` aside |
-| `unload-listener` | P2 | off / error | A `pagehide`, `beforeunload` or `unload` listener |
-| `uncleared-interval` | P1 | warn / error | `setInterval(..)` whose handle is thrown away |
-| `test-only-export` | P3 | warn | An export of production code that only tests import |
-| `silent-guard` | P2 | warn | `if (!x) return` (or `return null`, `continue`) on a value not typed `unknown`, with no comment, outside `parse*`/`validate*`/`is*` |
-| `nested-call-chain` | P3 | warn | A call argument that is a call with three or more arguments holding calls |
-| `cognitive-complexity` | P2 | warn | SonarSource cognitive complexity over `max` (20), each function, arrow and callback scored alone |
-| `narration-comment` | P4 | warn | "This function…", "Here we…", or a comment repeating the next line's words |
-| `long-comment` | P4 | warn | A comment over `max` (4) lines on a declaration that is not exported |
-| `ai-prose-comment` | P4 | warn | `ensure`, `robust`, `seamless`, `comprehensive`, `leverage`, `Note that` |
-| `todo-without-link` | P4 | warn | A `TODO` with no link; `TODO/<label>` aside |
-| `alibi-comment` | P3 | warn | "just in case", "to be safe", "defensive" on a guard, `catch` or fallback |
-| `too-many-positional` | P3 | warn | More than three positional parameters |
-| `boolean-positional-args` | P3 | warn | A call with two or more boolean literals |
-| `mixed-responsibility-name` | P3 | warn | `loadAndValidateAndSave` |
-| `type-assertion` | P3 | warn | `as T`, except `as const` |
-| `non-null-assertion` | P3 | warn | `x!` |
-| `weak-assertions` | P3 | warn | A test whose every assertion is `toBeTruthy`, `toBeDefined`, `not.toThrow` or a bare `toHaveBeenCalled()` |
-| `self-snapshot` | P3 | warn | `toMatchSnapshot()` on a computed value outside `e2e` |
 | `leaked-listener` | P1 | warn | `addEventListener`/`.on` with an inline handler in a function, without `signal`, `once` or a returned disposer |
-| `rollback-array` | P3 | warn | An `undo`/`rollback`/`cleanups` array of closures replayed in a `catch` |
-| `overlapping-cleanup` | P2 | warn | Two cleanup mechanisms (registry, weak map, abort listener, close list) for one object in one function |
-| `wrapper-registry` | P2 | warn | A public wrapper factory remembering what it wrapped in a module `WeakMap`/`WeakSet` |
+| `parse-error` | P1 | error | A file or workspace manifest the parser rejects; it cannot be turned off |
+| `promise-constructor-antipattern` | P1 | warn | `new Promise(async …)`, whose throws reject nothing, or a `new Promise` that only forwards another promise |
+| `swallowed-error` | P1 | error | An empty `catch`, a `catch` path that ends without using the error (`void e` and `_ = e` do not count), `.catch(() => {})`, `.catch(noop)`, `.then(ok, () => null)`; tests aside |
+| `tautological-assertion` | P1 | error | `expect(x).toBe(x)`, a literal against a literal, `assert.equal(a, a)` |
+| `uncleared-interval` | P1 | warn / error | `setInterval(..)` whose handle is thrown away |
 | `unreleased-reader` | P1 | warn | `getReader()`, `tee()` or a `Request`/`Response` `clone()` with a path to a normal return that never releases or reads it |
-| `sequential-await` | P3 | warn | `const a = await f(); const b = await g()` where `g` needs nothing from `a` |
-| `await-in-loop` | P3 | warn | `await` in a `for..of` whose iterations share no value |
-| `effect-fetch-setstate` | P2 | warn | A `useEffect` that loads data through `.then` or an async function into a state setter |
+| `any-type` | P2 | error | `any` outside tests, except a `catch` parameter, `T extends (...args: any[]) => any` or `Record<string, any>`, and overload implementations |
+| `boolean-state-soup` | P2 | warn | Three or more boolean states that always change together, one at a time true: one state spread over several flags |
+| `callback-pyramid` | P2 | error | Function literals passed as arguments, nested three deep (`describe`/`it` blocks aside) |
+| `cognitive-complexity` | P2 | warn | SonarSource cognitive complexity over `max` (20), each function, arrow and callback scored alone |
+| `compat-shim` | P2 | error | `legacy`/`compat`/`shim` names, files and comments; `export const old = current`; `@deprecated` before 1.0; one function taking two argument orders |
+| `double-cast` | P2 | error | `as any`, `<any>x`, `as unknown as T`, outside tests |
+| `dropped-error-cause` | P2 | error | `throw new X(..)` in a `catch` without `{ cause }` or a mention of the caught error |
 | `duplicate-store-factory` | P2 | warn | Two components in a file calling the same `create*` store factory in `useMemo` |
+| `effect-fetch-setstate` | P2 | warn | A `useEffect` that loads data through `.then` or an async function into a state setter |
+| `invalid-suppression` | P2 | error | A `zeroslop-ignore` with an unknown rule or no reason |
+| `low-cohesion-module` | P2 | warn | A file of more than 200 lines that holds three or more groups of exported code that never use each other |
+| `module-state` | P2 | warn | A module-level `let` that is reassigned, or a module-level `Map`, `Set`, array or object the file changes, outside tests |
+| `monkey-patch` | P2 | off / error | A method of a parameter or import replaced, a global added, another class's prototype patched; a `Symbol.for(..)` key with `configurable: true` and `g.x ??= {}` aside |
+| `overlapping-cleanup` | P2 | warn | Two cleanup mechanisms (registry, weak map, abort listener, close list) for one object in one function |
+| `param-mutation` | P2 | warn | A function that writes to a parameter's fields or elements (`p.x = ..`, `p.push(..)`, `delete p.x`) when its name does not say so (`set*`, `add*`, `update*`, `register*`…) |
+| `raw-sql` | P2 | warn | `$queryRaw`, `$executeRaw`, their `Unsafe` forms or a `sql` template with no `// raw: <why>` on its line or the line above |
+| `silent-guard` | P2 | warn | `if (!x) return` (or `return null`, `continue`) on a value not typed `unknown`, with no comment, outside `parse*`/`validate*`/`is*` |
+| `speculative-option` | P2 | warn | An option of a function that no call passes: a choice nobody makes |
+| `then-truthiness` | P2 | error | `if (x.then)`, `x && x.then`, `!!x?.then` on a value typed `any`, `unknown` or generic, instead of `typeof x.then === 'function'` |
+| `ts-ignore` | P2 | error | `@ts-ignore`, `@ts-nocheck`, a bare `@ts-expect-error`, at the start of a comment only |
+| `unload-listener` | P2 | off / error | A `pagehide`, `beforeunload` or `unload` listener |
+| `unreasoned-disable` | P2 | error | `eslint-disable*`, `oxlint-disable*` without `-- reason`; `biome-ignore` without `: reason` |
 | `unstable-store-args` | P2 | warn | Inline or ternary-picked functions passed to `useSyncExternalStore` |
+| `weak-boundary-type` | P2 | off / warn | An exported signature that takes or returns `Function`, `Object`, `{}` or `Record<string, any>` |
+| `wrapper-registry` | P2 | warn | A public wrapper factory remembering what it wrapped in a module `WeakMap`/`WeakSet` |
+| `zombie-branch` | P2 | warn | A branch that can never run: its condition is a private `const` set to `true` or `false`, or a parameter every caller passes the same literal |
+| `alibi-comment` | P3 | warn | "just in case", "to be safe", "defensive" on a guard, `catch` or fallback |
+| `await-in-loop` | P3 | warn | `await` in a `for..of` whose iterations share no value |
+| `boolean-naming` | P3 | warn | Double negatives: `isNotReady`, `hasNoItems`, `!noCache`, `!isDisabled` aside |
+| `boolean-positional-args` | P3 | warn | A call with two or more boolean literals |
+| `deep-nesting` | P3 | warn | Loops, branches, `switch` and `try` nested five or more deep inside one function |
+| `defensive-fallback-chain` | P3 | warn | `a?.b?.c?.d ?? ''` on a path the same function also reads without `?.`: a guess about what may be missing |
+| `empty-string-sentinel` | P3 | warn | `return ''` in a `catch` or as a missing-value guard (`if (!x) return ''`), outside `format*`, `render*`, `to*`… functions |
+| `feature-envy` | P3 | warn | A method that uses five or more members of one parameter and nothing of its own class |
+| `flag-parameter` | P3 | warn | A boolean parameter whose only use picks between two different things the function does |
+| `flatmap-filter` | P3 | error | `flatMap(x => c ? [] : [x])` to filter; `Object.fromEntries(x.flatMap(..))` |
+| `hot-path-allocation` | P3 | warn | `new Intl.*`, `new TextEncoder()`, `new TextDecoder()` or a `Set`/`Map` of literals inside a loop, built from nothing the loop changes |
+| `in-narrowing` | P3 | warn | `'p' in x` in an `if` or `?:` test, where `x` is typed as a union of this repository's types |
+| `log-and-rethrow` | P3 | warn | A `catch` that only logs the error and throws it again, under a caller that logs it too |
+| `long-condition` | P3 | error | An `if` test with more than three `&&`/`\ |
+| `micro-helper-fragmentation` | P3 | warn | A function that calls five or more one-line helpers in a row, each used only there |
+| `mixed-positional-options` | P3 | error | `(a, { b }, c)`; callbacks, overload implementations and subclass methods aside |
+| `mixed-responsibility-name` | P3 | warn | `loadAndValidateAndSave` |
+| `nested-call-chain` | P3 | warn | A call argument that is a call with three or more arguments holding calls |
+| `nested-ternary` | P3 | error | A conditional inside another conditional's consequent or inside `??`, or a third case chained in the alternates; `a ? x : b ? y : z` is fine |
+| `non-null-assertion` | P3 | warn | `x!` |
+| `over-mocked-test` | P3 | warn | A test with three or more modules of this repository mocked that asserts only what the mocks were called with |
+| `rollback-array` | P3 | warn | An `undo`/`rollback`/`cleanups` array of closures replayed in a `catch` |
+| `self-snapshot` | P3 | warn | `toMatchSnapshot()` on a computed value outside `e2e` |
+| `sequential-await` | P3 | warn | `const a = await f(); const b = await g()` where `g` needs nothing from `a` |
+| `side-effect-ternary` | P3 | error | `ok ? resolve() : reject()` as a statement |
+| `stringly-typed-params` | P3 | warn | An exported function with three required parameters in a row that are all `string`, or all `number` |
+| `then-chain` | P3 | warn | A `.then(…)` or `.catch(…)` chain outside tests, once per chain |
+| `time-in-test` | P3 | error | `setTimeout`, `sleep`, `delay`, `waitForTimeout` with a delay, in a test without fake timers |
+| `too-many-positional` | P3 | warn | More than three positional parameters |
+| `trivial-test` | P3 | warn | A test that asserts but calls nothing imported, defined outside it or handed to it: `expect(typeof parse).toBe('function')` |
+| `type-assertion` | P3 | warn | `as T`, except `as const` |
+| `unused-binding` | P3 | error | A local, import or type nothing reads; `_`-prefixed names, parameters and exported names do not count |
+| `unused-suppression` | P3 | error | A `zeroslop-ignore` that hides nothing |
+| `variable-shadowing` | P3 | warn | A block declares a variable of the same name as one of its function's, which is read before and after the block |
+| `wall-clock-assertion` | P3 | error | `Date.now()` or `performance.now()` inside `expect(..)` |
+| `weak-assertions` | P3 | warn | A test whose every assertion is `toBeTruthy`, `toBeDefined`, `not.toThrow` or a bare `toHaveBeenCalled()` |
+| `workaround-without-link` | P3 | error | `workaround`, `hack`, `FIXME`, `XXX`… with no link anywhere in the comment block around it |
+| `ai-prose-comment` | P4 | warn | `ensure`, `robust`, `seamless`, `comprehensive`, `leverage`, `Note that` |
+| `console-log` | P4 | warn | `console.log(…)` outside tests, scripts, command lines (`bin/`, `cli/`, a `#!` file) and examples |
+| `early-let-mutation` | P4 | warn | `let x;` then `if (…) x = a; else x = b;`: a mutable binding for what is one expression |
+| `else-after-exit` | P4 | warn | An `else` after an `if` branch that always returns, throws, breaks or continues |
+| `history-comment` | P4 | error | `previously`, `no longer`, `used to`, `this PR`… in a comment with no URL; a dependency or browser version such as `react@19.2.0` is not history |
 | `hoist-regex` | P4 | warn | A constant regex built inside a function (`g`/`y` regexes aside) |
+| `import-alias` | P4 | error | `import { a as b }` when nothing in the file is named `a`, no other module's `a` is imported and `a` is no global such as `setTimeout`; `import { strict as assert } from 'node:assert'` aside |
+| `long-comment` | P4 | warn | A comment over `max` (4) lines on a declaration that is not exported |
+| `narration-comment` | P4 | warn | "This function…", "Here we…", or a comment repeating the next line's words |
+| `repeated-literal` | P4 | warn | A string of eight or more characters written five or more times in a file's functions; paths, keys, types, `case` labels and `typeof` checks aside |
+| `stateless-class` | P4 | warn | A class of only static methods, or of one method that uses no state, used only to call them |
+| `tautological-jsdoc` | P4 | error | `@param reader the reader`, `@returns` repeating the function's name |
+| `todo-without-link` | P4 | warn | A `TODO` with no link; `TODO/<label>` aside |
+
+### Semantic rules
+
+What the linked program shows: the call graph, clone classes, tests and what they reach.
+
+| Rule | Priority | Default | What it catches |
+|---|---|---|---|
+| `test-without-assertion` | P1 | warn | A test of three or more statements that asserts nothing, through its helpers, callbacks and page objects included |
+| `duplicate-code` | P2 | error | The same statements, up to renamed locals and literal values: two whole function bodies, or a run of six or more three times; one finding per set of copies |
+| `internal-mock` | P2 | error | `vi.mock` or `jest.mock` of a module of this repository |
+| `mutating-query` | P2 | error | A `get*`/`is*`/`has*`/`can*`/`should*`/`find*`/`compute*` function that writes state it does not own; `OrCreate`/`OrInit`/`ensure` names and lazy caches (`??=`, `if (!x) x = …`, `if (x) return x`) aside |
+| `near-duplicate` | P2 | warn | Functions of eight or more statements that share 80% of them |
+| `stacked-retry` | P2 | warn | A retry loop or `retry(…)` callback around a function that already retries |
+| `test-app-source-import` | P2 | error | An example, e2e or test app importing another package's `src/` by a relative path |
+| `data-clump` | P3 | warn | The same three parameters, by name and type, in a row in three or more functions of one package |
+| `duplicate-type-shape` | P3 | warn | An object type of four or more members declared again in another file |
+| `test-only-export` | P3 | warn | An export of production code that only tests import |
+| `sibling-naming` | P4 | warn | A file exporting functions named with three synonyms for one verb: `getUser`, `fetchPosts`, `loadComments` |
+
+### Architecture rules
+
+How modules, packages and layers depend on each other.
+
+| Rule | Priority | Default | What it catches |
+|---|---|---|---|
+| `layer-inversion` | P1 | warn | An import that reaches past another package's `exports` into its files, or up a `[[layer]]` the config forbids |
+| `field-leak` | P2 | warn | Another module reads a `private`, `protected` or `_`-prefixed member of a class or interface of this repository, on a receiver typed by annotation, `new Class()` or the class itself; subclasses and tests aside |
+| `forwarding-chain` | P2 | warn | Three or more pure forwarders in a row |
+| `module-cycle` | P2 | error | Modules that import each other at runtime; `import type`, type-only uses and `import()` do not count |
+| `patch-pileup` | P2 | warn | A source file that keeps being patched (five fixes, reverts or workarounds in the last 200 commits; seven commits, half of them patches; or four commits on the branch) and carries the marks: a function of cognitive complexity 15 or more, or two findings such as `silent-guard`, `swallowed-error`, `compat-shim` or `double-cast` |
 | `tangle` | P2 | warn | A directory and its subdirectory that import each other at runtime, barrel re-exports aside |
 | `unresolved-import` | P2 | warn | A relative, absolute or alias import that reaches no file |
-| `near-duplicate` | P2 | warn | Functions of eight or more statements that share 80% of them |
-| `duplicate-type-shape` | P3 | warn | An object type of four or more members declared again in another file |
-| `forwarding-chain` | P2 | warn | Three or more pure forwarders in a row |
-| `test-without-assertion` | P1 | warn | A test of three or more statements that asserts nothing, through its helpers, callbacks and page objects included |
-| `single-implementation-interface` | P3 | warn | An interface or abstract class that one class implements and no entry point exports |
-| `stacked-retry` | P2 | warn | A retry loop or `retry(…)` callback around a function that already retries |
-| `field-leak` | P2 | warn | Another module reads a `private`, `protected` or `_`-prefixed member of a class or interface of this repository, on a receiver typed by annotation, `new Class()` or the class itself; subclasses and tests aside |
-| `param-mutation` | P2 | warn | A function that writes to a parameter's fields or elements (`p.x = ..`, `p.push(..)`, `delete p.x`) when its name does not say so (`set*`, `add*`, `update*`, `register*`…) |
-| `empty-string-sentinel` | P3 | warn | `return ''` in a `catch` or as a missing-value guard (`if (!x) return ''`), outside `format*`, `render*`, `to*`… functions |
-| `sibling-naming` | P4 | warn | A file exporting functions named with three synonyms for one verb: `getUser`, `fetchPosts`, `loadComments` |
-| `boolean-naming` | P3 | warn | Double negatives: `isNotReady`, `hasNoItems`, `!noCache`, `!isDisabled` aside |
-| `hot-path-allocation` | P3 | warn | `new Intl.*`, `new TextEncoder()`, `new TextDecoder()` or a `Set`/`Map` of literals inside a loop, built from nothing the loop changes |
-| `trivial-test` | P3 | warn | A test that asserts but calls nothing imported, defined outside it or handed to it: `expect(typeof parse).toBe('function')` |
-| `repeated-literal` | P4 | warn | A string of eight or more characters written five or more times in a file's functions; paths, keys, types, `case` labels and `typeof` checks aside |
-| `in-narrowing` | P3 | warn | `'p' in x` in an `if` or `?:` test, where `x` is typed as a union of this repository's types |
-| `patch-pileup` | P2 | warn | A source file that keeps being patched (five fixes, reverts or workarounds in the last 200 commits; seven commits, half of them patches; or four commits on the branch) and carries the marks: a function of cognitive complexity 15 or more, or two findings such as `silent-guard`, `swallowed-error`, `compat-shim` or `double-cast` |
-| `complexity-regression` | P2 | warn | A function whose cognitive complexity rose by 5 or more, to 10 or more (diff mode) |
-| `deleted-assertion` | P2 | warn | A test that lost assertions (diff mode) |
-| `pr-oversized` | P3 | warn | A change over 100 source files or 2,500 lines of production code (diff mode) |
-| `surface-growth` | P2 | warn | An exported type that gains four or more members, or a file that gains eight or more exports, in one change (diff mode) |
-| `suppression-added` | P2 | warn | A `zeroslop-ignore` directive the change adds (diff mode) |
-| `promise-constructor-antipattern` | P1 | warn | `new Promise(async …)`, whose throws reject nothing, or a `new Promise` that only forwards another promise |
-| `layer-inversion` | P1 | warn | An import that reaches past another package's `exports` into its files, or up a `[[layer]]` the config forbids |
-| `zombie-branch` | P2 | warn | A branch that can never run: its condition is a private `const` set to `true` or `false`, or a parameter every caller passes the same literal |
-| `weak-boundary-type` | P2 | off / warn | An exported signature that takes or returns `Function`, `Object`, `{}` or `Record<string, any>` |
-| `speculative-option` | P2 | warn | An option of a function that no call passes: a choice nobody makes |
-| `boolean-state-soup` | P2 | warn | Three or more boolean states that always change together, one at a time true: one state spread over several flags |
-| `low-cohesion-module` | P2 | warn | A file of more than 200 lines that holds three or more groups of exported code that never use each other |
-| `deep-nesting` | P3 | warn | Loops, branches, `switch` and `try` nested five or more deep inside one function |
-| `variable-shadowing` | P3 | warn | A block declares a variable of the same name as one of its function's, which is read before and after the block |
-| `stringly-typed-params` | P3 | warn | An exported function with three required parameters in a row that are all `string`, or all `number` |
-| `flag-parameter` | P3 | warn | A boolean parameter whose only use picks between two different things the function does |
-| `data-clump` | P3 | warn | The same three parameters, by name and type, in a row in three or more functions of one package |
-| `micro-helper-fragmentation` | P3 | warn | A function that calls five or more one-line helpers in a row, each used only there |
-| `feature-envy` | P3 | warn | A method that uses five or more members of one parameter and nothing of its own class |
-| `prop-drilling` | P3 | warn | A value passed unchanged through four or more functions, over two or more files, before one reads it |
+| `unused-export` | P2 | error | An export no other module imports, types and re-exports included, in a module that is not an entry point |
+| `unused-file` | P2 | error | A file no entry point, framework convention, script or test reaches |
 | `barrel-bloat` | P3 | warn / off | An internal `index` file that re-exports ten or more modules, whose importers each use one or two of them |
+| `prop-drilling` | P3 | warn | A value passed unchanged through four or more functions, over two or more files, before one reads it |
+| `pure-forwarder` | P3 | error | A module-level function that only returns a call of another with its own parameters, unchanged; entry-point exports, values and `obj.method(x)` aside |
+| `single-implementation-interface` | P3 | warn | An interface or abstract class that one class implements and no entry point exports |
 | `temporal-coupling` | P3 | warn | Two files with no import between them that change in the same commits most of the time |
-| `defensive-fallback-chain` | P3 | warn | `a?.b?.c?.d ?? ''` on a path the same function also reads without `?.`: a guess about what may be missing |
-| `log-and-rethrow` | P3 | warn | A `catch` that only logs the error and throws it again, under a caller that logs it too |
-| `over-mocked-test` | P3 | warn | A test with three or more modules of this repository mocked that asserts only what the mocks were called with |
-| `else-after-exit` | P4 | warn | An `else` after an `if` branch that always returns, throws, breaks or continues |
-| `early-let-mutation` | P4 | warn | `let x;` then `if (…) x = a; else x = b;`: a mutable binding for what is one expression |
-| `stateless-class` | P4 | warn | A class of only static methods, or of one method that uses no state, used only to call them |
-| `parse-error` | P1 | error | A file or workspace manifest the parser rejects; it cannot be turned off |
-| `invalid-suppression` | P2 | error | A `zeroslop-ignore` with an unknown rule or no reason |
-| `unused-suppression` | P3 | error | A `zeroslop-ignore` that hides nothing |
-| `generated-marker-added` | P1 | error | A hand-written file that gains a generated-code marker (diff mode) |
-
-`off / error` gives the default in an app and in a library. A package is a library when its manifest has `exports`, `main`, `module` or `bin` and is not `private`.
 
 Imports resolve the way TypeScript does (tsconfig `paths` and `extends`, package `imports`, `.js` naming a `.ts` file) and workspace packages (`pnpm-workspace.yaml`, `workspaces`) resolve to their source through `exports`, `main` or `types`, all without `node_modules`. A relative import of a build output, such as a root shim's `require('./dist/x.js')`, resolves to its source too.
 
@@ -167,80 +243,79 @@ Imports resolve the way TypeScript does (tsconfig `paths` and `extends`, package
 
 Generated files are parsed but not linted: `@generated`, `auto-generated`, `do not edit` and similar in the leading comment, `*.gen.ts` and `*.generated.ts(x)`, files `.gitattributes` marks `linguist-generated`, files an `.openapi-generator/FILES` manifest lists, and the build output under a tsconfig `outDir`.
 
-### Type-aware rules
+### Diff rules
 
-These read the types TypeScript infers, through [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker ported to Rust and built into the binary: no Node, no `typescript` package, no `node_modules` needed. Each snapshot is checked as committed, with the repository's `tsconfig.json` (a strict one when there is none) and the types of installed packages when `node_modules` is there. They run on production source files. A type the checker cannot find (a package that is not installed, a missing `@types/node`) reads as `any`, so in a file that reads one, itself or through its imports, the rules `any` could mislead stay silent: `implied-eval`, `unnecessary-type-assertion`, `redundant-type-constituent`, `duplicate-type-constituent`, `object-to-string`, `unsorted-array-sort`, `inconsistent-return`, `reject-non-error`, `unsafe-type-assertion`, `unsafe-template-value`, `unnecessary-type-conversion`, and the policy rules `unsafe-any-leak`, `unsafe-argument`, `non-instance-assignment`, `boolean-coercion-trap` and `nullish-default-opportunity`. `unnecessary-condition` leaves alone what TypeScript cannot judge: a property or reassigned variable a call may have changed, an index read, a global some runtimes lack, and `while (true)`; a rule that needs `strictNullChecks` stays silent in files without it.
+These compare the base with the head, so they run with `--diff` only.
 
 | Rule | Priority | Default | What it catches |
 |---|---|---|---|
-| `implied-eval` | P1 | error | A string of code passed to `setTimeout`, `setInterval` or `new Function` |
-| `unnecessary-condition` | P3 | warn | A condition, `?.`, `??` or `== null` the types prove is always the same |
-| `exhaustive-union` | P2 | warn | A `switch` on a union or enum that misses some of its members |
-| `floating-promise` | P1 | warn | A promise that is neither awaited, returned, voided nor caught |
-| `misused-promise` | P1 | warn | A promise used as a condition, or an async function passed where a void callback is expected |
-| `await-non-promise` | P3 | warn | `await` on a value whose type is not Promise-like |
-| `unnecessary-type-assertion` | P4 | warn | An `as T` or `!` that does not change the expression's type |
-| `redundant-type-constituent` | P3 | warn | A union or intersection member another member overrides: `string \| any`, `unknown & T` |
-| `duplicate-type-constituent` | P4 | warn | A union or intersection that repeats a member |
-| `throw-non-error` | P3 | warn | Throwing a string, a number or a plain object instead of an `Error` |
-| `object-to-string` | P2 | warn | An object without its own `toString()` turned into a string: `[object Object]` |
-| `for-in-array` | P2 | warn | `for..in` over an array |
-| `unsorted-array-sort` | P2 | warn | `.sort()` without a comparator on an array that is not of strings |
-| `unbound-method` | P2 | warn | A class method that uses `this`, taken off its object without binding it |
+| `generated-marker-added` | P1 | error | A hand-written file that gains a generated-code marker (diff mode) |
+| `complexity-regression` | P2 | warn | A function whose cognitive complexity rose by 5 or more, to 10 or more (diff mode) |
+| `deleted-assertion` | P2 | warn | A test that lost assertions (diff mode) |
+| `suppression-added` | P2 | warn | A `zeroslop-ignore` directive the change adds (diff mode) |
+| `surface-growth` | P2 | warn | An exported type that gains four or more members, or a file that gains eight or more exports, in one change (diff mode) |
+| `pr-oversized` | P3 | warn | A change over 100 source files or 2,500 lines of production code (diff mode) |
+
+### Type-aware rules
+
+These read the types TypeScript infers, through tsrs, the TypeScript 7.1 checker built into the binary. Each snapshot is checked as committed, with the repository's `tsconfig.json` (a strict one when there is none) and the types of installed packages when `node_modules` is there. They run on production source files.
+
+A type the checker cannot find (a package that is not installed, a missing `@types/node`) reads as `any`, so in a file that reads one, itself or through its imports, the rules `any` could mislead stay silent: `implied-eval`, `unnecessary-type-assertion`, `redundant-type-constituent`, `duplicate-type-constituent`, `object-to-string`, `unsorted-array-sort`, `inconsistent-return`, `reject-non-error`, `unsafe-type-assertion`, `unsafe-template-value`, `unnecessary-type-conversion`, `unsafe-any-leak`, `unsafe-argument`, `non-instance-assignment`, `boolean-coercion-trap`, `unchecked-rejection-parameter` and `nullish-default-opportunity`. In a JavaScript file every parameter is `any`, so `unsafe-any-leak` and `unsafe-argument` skip it. `unnecessary-condition` leaves alone what TypeScript cannot judge: a property or reassigned variable a call may have changed, an index read, a global some runtimes lack, and `while (true)`; a rule that needs `strictNullChecks` stays silent in files without it.
+
+| Rule | Priority | Default | What it catches |
+|---|---|---|---|
 | `array-delete` | P1 | warn | `delete items[i]` on an array, which leaves a hole |
-| `unsafe-unary-minus` | P1 | warn | `-x` on a value that is not a number or a bigint |
-| `unawaited-return-in-try` | P1 | warn | `return promise` without `await` inside `try`, so a rejection skips the `catch` |
+| `floating-promise` | P1 | warn | A promise that is neither awaited, returned, voided nor caught |
+| `implied-eval` | P1 | error | A string of code passed to `setTimeout`, `setInterval` or `new Function` |
+| `misused-promise` | P1 | warn | A promise used as a condition, or an async function passed where a void callback is expected |
 | `misused-spread` | P1 | warn | A promise, `Map`, function, array or class instance spread into an object |
 | `mixed-plus-operands` | P1 | warn | `+` on an object, a symbol, or a number and a bigint; number and string is fine |
-| `useless-default-assignment` | P2 | warn | A default for a value the types say is never `undefined` |
+| `unawaited-return-in-try` | P1 | warn | `return promise` without `await` inside `try`, so a rejection skips the `catch` |
+| `unsafe-unary-minus` | P1 | warn | `-x` on a value that is not a number or a bigint |
 | `confusing-void-expression` | P2 | warn | The result of a call that returns nothing used as a value; `() => log(x)` is fine |
+| `exhaustive-union` | P2 | warn | A `switch` on a union or enum that misses some of its members |
+| `for-in-array` | P2 | warn | `for..in` over an array |
 | `inconsistent-return` | P2 | warn | A function that returns a value on some paths and nothing on others, unless it declares its return type |
+| `non-instance-assignment` | P2 | warn | A plain object where a class instance is expected |
+| `object-to-string` | P2 | warn | An object without its own `toString()` turned into a string: `[object Object]` |
 | `reject-non-error` | P2 | warn | A promise rejected with a value that is not an `Error` |
-| `unsafe-type-assertion` | P2 | warn | An `as T` that narrows to a type the checker cannot prove; it replaces `type-assertion` there |
-| `unsafe-template-value` | P2 | warn | An object, array or symbol in a template literal |
+| `unbound-method` | P2 | warn | A class method that uses `this`, taken off its object without binding it |
+| `unsafe-any-leak` | P2 | warn | An `any` assigned, called, read from or returned |
+| `unsafe-argument` | P2 | warn | An `any` passed to a typed parameter |
 | `unsafe-enum-comparison` | P2 | warn | An enum compared with a raw value or another enum |
+| `unsafe-template-value` | P2 | warn | An object, array or symbol in a template literal |
+| `unsafe-type-assertion` | P2 | warn | An `as T` that narrows to a type the checker cannot prove; it replaces `type-assertion` there |
+| `unsorted-array-sort` | P2 | warn | `.sort()` without a comparator on an array that is not of strings |
+| `useless-default-assignment` | P2 | warn | A default for a value the types say is never `undefined` |
 | `async-without-await` | P3 | warn | An `async` function with no `await` |
+| `await-non-promise` | P3 | warn | `await` on a value whose type is not Promise-like |
+| `boolean-coercion-trap` | P3 | warn | A number or string, nullable or not, as a condition, where `0` and `''` read as false |
 | `deprecated-use` | P3 | warn | A use of something marked `@deprecated` |
-| `single-use-type-parameter` | P3 | warn | A type parameter used once, such as `parse<T>(raw: string): T` |
-| `unnecessary-type-conversion` | P3 | warn | `String(str)`, `!!bool`, `+num`: a conversion to the type the value has |
+| `generated-empty-object-type` | P3 | warn | A type that resolves to `{}`, such as `Omit<{ a: number }, 'a'>` |
 | `incompatible-accessors` | P3 | warn | A getter whose type its setter does not accept |
 | `mixed-enum` | P3 | warn | An enum with both number and string members |
+| `redundant-type-constituent` | P3 | warn | A union or intersection member another member overrides: `string \ |
+| `single-use-type-parameter` | P3 | warn | A type parameter used once, such as `parse<T>(raw: string): T` |
+| `throw-non-error` | P3 | warn | Throwing a string, a number or a plain object instead of an `Error` |
+| `unchecked-rejection-parameter` | P3 | warn | A `.catch` callback parameter not typed `unknown` |
+| `unnecessary-condition` | P3 | warn | A condition, `?.`, `??` or `== null` the types prove is always the same |
+| `unnecessary-type-conversion` | P3 | warn | `String(str)`, `!!bool`, `+num`: a conversion to the type the value has |
 | `unsafe-enum-assignment` | P3 | warn | A raw value or another enum's member where an enum is expected |
-| `generated-empty-object-type` | P3 | warn | A type that resolves to `{}`, such as `Omit<{ a: number }, 'a'>` |
-| `redundant-boolean-comparison` | P4 | warn | A boolean compared with `true` or `false` |
-| `unnecessary-template-expression` | P4 | warn | `${name}` alone in a template literal |
-| `unnecessary-type-arguments` | P4 | warn | A type argument equal to the parameter's default |
-| `unnecessary-qualifier` | P4 | warn | A namespace or enum qualifier inside that namespace or enum |
-| `meaningless-void` | P4 | warn | `void` on a call that returns nothing, or on a value |
+| `duplicate-type-constituent` | P4 | warn | A union or intersection that repeats a member |
 | `filter-first` | P4 | warn | `.filter(..)[0]` instead of `.find(..)` |
 | `index-membership` | P4 | warn | `indexOf(x) !== -1` instead of `.includes(x)` |
 | `manual-starts-ends-with` | P4 | warn | A prefix or suffix check by index, `slice` or regex instead of `startsWith`/`endsWith` |
-| `reduce-initializer-cast` | P4 | warn | `reduce(.., [] as T[])` instead of `reduce<T[]>(.., [])` |
-| `return-this-type` | P4 | warn | A method returning `this` typed as its class instead of `this` |
+| `meaningless-void` | P4 | warn | `void` on a call that returns nothing, or on a value |
 | `mutable-private-field` | P4 | warn | A private field never reassigned after construction but not `readonly` |
-
-### Policy rules
-
-Off until `[policy]` in `.zeroslop.toml` turns them on, as errors unless `[rules]` sets another level.
-
-| Rule | Priority | Default | What it catches | Turned on by |
-|---|---|---|---|---|
-| `unit-spec-policy` | P3 | off | A test file or `it`/`test` block the change adds, unless a commit of the change has a `Unit-spec: <path> — <why>` trailer naming it (diff mode) | `unit_specs = "restricted"` |
-| `raw-sql` | P3 | off | `$queryRaw`, `$executeRaw`, their `Unsafe` forms or a `sql` template with no `// raw: <why>` on its line or the line above | `no_raw_sql = true` |
-| `private-hash` | P4 | off | A `#private` class member | `no_private_hash = true` |
-| `plain-error-throw` | P3 | off | `throw new Error(…)` or `throw new TypeError(…)` outside tests | `require_assert_usage = true` |
-| `module-state` | P2 | off | A module-level `let` that is reassigned, or a module-level `Map`, `Set`, array or object the file changes, outside tests and `module_state_allowed` | `global_state = "getGlobalObject"` |
-| `then-chain` | P3 | off | A `.then(…)` or `.catch(…)` chain outside tests, once per chain | `async_style = "await-only"` |
-| `reexport-only-module` | P3 | off | A file the globs match whose every statement is `export … from` | `no_reexport_only = ["src/**/index.ts"]` |
-| `console-log` | P4 | off | `console.log(…)` outside tests | `no_console_log = true` |
-| `tailwind-arbitrary-px` | P4 | off | An arbitrary pixel value such as `w-[13px]` in a JSX `className` or `class` | `no_arbitrary_px = true` |
-| `unsafe-any-leak` | P2 | off | An `any` assigned, called, read from or returned | `strict_types = true` |
-| `unsafe-argument` | P2 | off | An `any` passed to a typed parameter | `strict_types = true` |
-| `non-instance-assignment` | P2 | off | A plain object where a class instance is expected | `strict_types = true` |
-| `boolean-coercion-trap` | P3 | off | A number, string or nullable value as a condition, where `0` and `''` read as false | `strict_types = true` |
-| `unchecked-rejection-parameter` | P3 | off | A `.catch` callback parameter not typed `unknown` | `strict_types = true` |
-| `optional-chain-opportunity` | P4 | off | `a && a.b && a.b.c` instead of `a?.b?.c` | `strict_nullish_style = true` |
-| `nullish-default-opportunity` | P4 | off | `a \|\| b` for a default, which also replaces `0`, `''` and `false` | `strict_nullish_style = true` |
+| `nullish-default-opportunity` | P4 | warn | `a \ |
+| `optional-chain-opportunity` | P4 | warn | `a && a.b && a.b.c` instead of `a?.b?.c` |
+| `reduce-initializer-cast` | P4 | warn | `reduce(.., [] as T[])` instead of `reduce<T[]>(.., [])` |
+| `redundant-boolean-comparison` | P4 | warn | A boolean compared with `true` or `false` |
+| `return-this-type` | P4 | warn | A method returning `this` typed as its class instead of `this` |
+| `unnecessary-qualifier` | P4 | warn | A namespace or enum qualifier inside that namespace or enum |
+| `unnecessary-template-expression` | P4 | warn | `${name}` alone in a template literal |
+| `unnecessary-type-arguments` | P4 | warn | A type argument equal to the parameter's default |
+| `unnecessary-type-assertion` | P4 | warn | An `as T` or `!` that does not change the expression's type |
 
 ## Suppressions
 
@@ -249,30 +324,29 @@ Off until `[policy]` in `.zeroslop.toml` turns them on, as errors unless `[rules
 try { statSync(path); return true } catch { return false }
 ```
 
-A directive covers the statement or declaration after it, or the one it ends, and names its rules and a reason of two or more words. Block, JSDoc and JSX (`{/* … */}`) comments work too.
+A directive covers the statement or declaration after it, or the one it ends, and names its rules and a reason of two or more words. Block, JSDoc and JSX (`{/* … */}`) comments work too. A directive with no reason is `invalid-suppression`, one that hides nothing is `unused-suppression`, and in diff mode each one a change adds is `suppression-added`.
 
-## Config (`.zeroslop.toml`)
+To adopt zeroslop on a large codebase, `zeroslop --update-allow .zeroslop.allow` writes the key of every current finding; listed findings are not reported. Keys hold no line numbers, so unrelated edits do not invalidate them, and the entry of a fixed finding disappears on the next update.
+
+## Configuration
+
+Nothing is required. A `.zeroslop.toml` at the repository root handles the exceptions:
 
 ```toml
 strict = false               # true: fail on warnings
 exclude = ["scripts/**"]     # added to node_modules, dist, build and the other built-in excludes
 
 [rules]
-"side-effect-ternary" = "warn"   # off | warn | error
+"console-log" = "off"        # off | warn | error
 "cognitive-complexity" = { level = "warn", max = 30 }   # rules with a limit take `max`
 
 [roots]
 entries = ["src/plugins/*.ts"]   # files something outside the repository loads
 
-[policy]                     # repository conventions, each turning on a policy rule
-no_console_log = true
-async_style = "await-only"
-
 [[package]]                  # applies to the files `path` matches, later tables over earlier ones
 path = "packages/ui"
 profile = "library"          # app | library: which defaults apply
-rules = { "console-log" = "off" }
-policy = { no_arbitrary_px = true }
+rules = { "module-state" = "off" }
 
 [[layer]]                    # top layer first: a layer may import the ones listed after it, not before
 name = "ui"
@@ -282,6 +356,12 @@ name = "domain"
 paths = ["src/domain"]
 ```
 
-Unknown keys, values and rule ids are errors, and so is `max` on a rule without a limit. In diff mode `.zeroslop.toml` and `.zeroslop.allow` are read from the base, so a PR cannot lower its own bar; its edits apply once it merges.
+Unknown keys, values and rule ids are errors, and so is `max` on a rule without a limit.
 
-`zeroslop --update-allow .zeroslop.allow` writes the key of every current finding; listed findings are not reported. Keys hold no line numbers, so unrelated edits do not invalidate them.
+## How it works
+
+zeroslop builds a complete model of the repository at one moment, a *program*: every file parsed, every import resolved, every exported name traced to its declaration, the call graph and the clone classes. Every rule runs on that program, and in diff mode on two of them, the base and the head, whose findings are subtracted by key. [docs/architecture.md](docs/architecture.md) walks through the pipeline and how to add a rule.
+
+## License
+
+MIT

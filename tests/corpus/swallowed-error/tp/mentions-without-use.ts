@@ -1,4 +1,5 @@
 let _: unknown
+// ^ module-state
 export function a(f: () => number) {
   try {
     return f()

@@ -1,2 +1,0 @@
-[policy]
-no_reexport_only = ["**/index.ts"]

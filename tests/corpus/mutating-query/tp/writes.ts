@@ -1,6 +1,9 @@
 let lastUser: string | undefined
+// ^ module-state
 const seen = new Set<string>()
+// ^ module-state
 let total = 0
+// ^ module-state
 
 export function getUser(id: string) {
 // ^ mutating-query

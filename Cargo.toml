@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.100"
 description = "TypeScript anti-slop linter: scopes, control flow and the module graph, gating only what a PR adds"
 license = "MIT"
-repository = "https://github.com/nitedani/sloplint"
+repository = "https://github.com/nitedani/zeroslop"
 keywords = ["linter", "static-analysis", "anti-slop", "typescript", "oxc"]
 categories = ["development-tools", "command-line-utilities"]
 

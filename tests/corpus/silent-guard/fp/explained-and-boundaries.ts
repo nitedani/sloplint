@@ -1,6 +1,7 @@
 export function render(config: { dsn?: string }, send: (dsn: string) => void) {
   // Sentry stays off in local dev, where no DSN is set.
   if (!config.dsn) return
+  // ^ boolean-coercion-trap
   send(config.dsn)
 }
 export function parsePort(raw: string | undefined) {

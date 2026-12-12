@@ -6,5 +6,6 @@ export function install(request: { json(): Promise<unknown> }) {
   Array.prototype.at = function () {
     // ^ monkey-patch
     return this
+    // ^ unsafe-any-leak
   }
 }

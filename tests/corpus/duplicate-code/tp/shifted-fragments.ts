@@ -41,6 +41,7 @@ export async function third(id: string, limit: number) {
 export async function fourth(id: string, limit: number) {
   const started = Date.now()
   if (!limit) return 0
+  // ^ boolean-coercion-trap
   console.count(id)
   const page = await load(id)
   const items = page.items.filter((item) => item.length > 0)

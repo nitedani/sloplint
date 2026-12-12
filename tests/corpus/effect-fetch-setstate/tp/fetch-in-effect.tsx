@@ -4,7 +4,7 @@ export function User({ id }: { id: string }) {
   useEffect(() => {
     // ^ effect-fetch-setstate
     fetch(`/api/users/${id}`)
-    // ^ floating-promise
+    // ^ floating-promise then-chain
       .then((r) => r.text())
       .then((text) => setName(text))
   }, [id])

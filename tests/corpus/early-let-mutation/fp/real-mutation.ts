@@ -7,6 +7,7 @@ export function label(count: number): string {
 export async function load(cached: string | undefined, fetchIt: () => Promise<string>): Promise<string> {
   let text: string
   if (cached) {
+  // ^ boolean-coercion-trap
     text = cached
   } else {
     text = await fetchIt()

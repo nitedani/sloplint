@@ -7,11 +7,11 @@ use oxc_ast::ast::Expression;
 
 pub static RULE: Rule = Rule {
     id: "console-log",
-    summary: "`console.log(…)` in source code (`[policy] no_console_log`)",
+    summary: "`console.log(…)` in source code, outside scripts, command lines and examples",
     help: "use the project's logger, or remove the debugging output",
-    default: [Level::Off; 2],
+    default: [Level::Warn; 2],
     priority: Priority::P4,
-    category: Category::Policy,
+    category: Category::Readability,
     shadows: &[],
     suppressible: true,
     max: None,
@@ -19,8 +19,12 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
+/// Directories of programs whose output is the console: scripts, command lines, examples.
+const CONSOLE_DIRS: &[&str] = &["scripts", "bin", "cli", "examples", "example", "demo", "demos"];
+
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    if cx.kind != FileKind::Source {
+    let console_program = cx.text().starts_with("#!") || cx.path().as_str().split('/').rev().skip(1).any(|d| CONSOLE_DIRS.contains(&d));
+    if cx.kind != FileKind::Source || console_program {
         return;
     }
     for node in cx.nodes() {
