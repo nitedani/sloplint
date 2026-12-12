@@ -1,0 +1,1 @@
+{ "name": "app", "exports": { ".": "./src/store.ts" } }

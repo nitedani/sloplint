@@ -1,0 +1,1 @@
+{ "name": "app", "exports": { "./a": "./src/a.ts", "./b": "./src/b.ts", "./c": "./src/c.ts" }, "dependencies": { "kv-store": "1.0.0" } }

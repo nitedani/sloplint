@@ -1,0 +1,1 @@
+{ "name": "app", "exports": { "./a": "./src/a.ts", "./b": "./src/b.ts", "./c": "./src/c.ts", "./d": "./src/d.ts" } }
