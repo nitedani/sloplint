@@ -9,7 +9,6 @@ mod broken_markdown_table;
 mod call_site_ritual;
 mod cast_and_probe;
 mod complexity_regression;
-#[allow(dead_code, reason = "W11 swaps these in for the local rules")]
 mod constant_parameter;
 mod data_clump;
 mod dead_default;
@@ -62,7 +61,6 @@ mod sibling_adapter_clone;
 mod sibling_naming;
 mod single_implementation_interface;
 mod softened_failure;
-#[allow(dead_code, reason = "W11 swaps these in for the local rules")]
 mod speculative_option;
 mod stacked_retry;
 mod stale_comment_reference;
@@ -274,7 +272,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::CONFUSING_VOID_EXPRESSION,
     &front::local::console_log::RULE,
     &front::local::constant_binary_expression::RULE,
-    &front::local::constant_parameter::RULE,
+    &constant_parameter::RULE,
     &front::local::control_flow_as_table::RULE,
     &data_clump::RULE,
     &dead_default::RULE,
@@ -425,7 +423,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::SINGLE_USE_TYPE_PARAMETER,
     &front::local::skipped_test::RULE,
     &softened_failure::RULE,
-    &front::local::speculative_option::RULE,
+    &speculative_option::RULE,
     &stacked_retry::RULE,
     &front::local::stale_check_after_await::RULE,
     &stale_comment_reference::RULE,

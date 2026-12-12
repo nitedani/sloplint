@@ -6,5 +6,5 @@ test('slugs a title', () => {
 })
 
 test('is deterministic', () => {
-  expect(slug('Hello World')).toEqual(slug('Hello World'))
+  expect(slug('Quick Fox')).toEqual(slug('Quick Fox'))
 })

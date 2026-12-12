@@ -38,7 +38,6 @@ const LOG_MAIN: &str =
     "import { log } from './log'\n\nfunction start() {\n  log('a', { level: 'warn' })\n  log('b', {})\n  log('c')\n}\n\nstart()\n";
 
 #[test]
-#[ignore = "needs W8's Frontier and Demand: enable when they land"]
 fn phantom_option_member_reports_an_option_no_call_passes() {
     let td = app(&[("src/log.ts", LOG), ("src/main.ts", LOG_MAIN)]);
     let expected = [
@@ -52,10 +51,9 @@ fn phantom_option_member_reports_an_option_no_call_passes() {
 
 const RUN: &str = "export interface RunOptions {\n  dir: string\n  dryRun?: boolean\n}\n\n\
     export function run(options: RunOptions) {\n  if (options.dryRun) return 'dry'\n  return options.dir\n}\n";
-const RUN_MAIN: &str = "import { run } from './run'\n\nconsole.log(run({ dir: '.' }))\n";
+const RUN_MAIN: &str = "import { run } from './run'\n\nfunction start() {\n  console.log(run({ dir: '.' }))\n}\n\nstart()\n";
 
 #[test]
-#[ignore = "needs W8's Frontier and Demand: enable when they land"]
 fn phantom_option_member_reports_an_optional_member_read_and_never_set() {
     let td = app(&[("src/run.ts", RUN), ("src/main.ts", RUN_MAIN)]);
     let expected = ["src/run.ts:3 `RunOptions.dryRun` is optional and read, but nothing sets it", "  src/run.ts:7 read here"];
@@ -88,7 +86,6 @@ const ROWS: &str = "export interface Row {\n  id: string\n  asOf?: number\n}\n\n
 const ROWS_MAIN: &str = "import { rows } from './rows'\n\nconsole.log(rows(Date.now()).map(row => row.id))\n";
 
 #[test]
-#[ignore = "needs W8's Frontier and Demand: enable when they land"]
 fn write_only_field_reports_a_member_written_and_never_read() {
     let td = app(&[("src/rows.ts", ROWS), ("src/main.ts", ROWS_MAIN)]);
     let expected = ["src/rows.ts:3 `Row.asOf` is written and never read", "  src/rows.ts:7 written here"];

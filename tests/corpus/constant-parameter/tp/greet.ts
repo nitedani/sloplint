@@ -3,4 +3,6 @@ function greet(name: string, greeting: string) {
   return `${greeting}, ${name}`
 }
 
-export const all = [greet('Ada', 'Hello'), greet('Alan', 'Hello'), greet('Grace', 'Hello')]
+export function all() {
+  return [greet('Ada', 'Hello'), greet('Alan', 'Hello'), greet('Grace', 'Hello')]
+}

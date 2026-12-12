@@ -1,13 +1,8 @@
-function connect(
-  url: string,
-  {
-    retries = 3,
-    timeout = 1000,
-    // ^ speculative-option
-  }: { retries?: number; timeout?: number },
-): string {
-  return `${url}?retries=${retries}&timeout=${timeout}`
+function connect(url: string, timeout = 1000): string {
+// ^ speculative-option
+  return `${url}?timeout=${timeout}`
 }
 
-export const primary = connect('a', { retries: 5 })
-export const replica = connect('b', {})
+export function run() {
+  return [connect('a'), connect('b'), connect('c')]
+}
