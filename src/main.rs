@@ -3,6 +3,7 @@
 mod cli;
 mod closure;
 mod config;
+mod correspondence;
 mod diff;
 mod finding;
 mod flow;

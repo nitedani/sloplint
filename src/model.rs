@@ -269,12 +269,10 @@ pub struct TopDecl {
     pub names: Vec<String>,
     #[allow(dead_code, reason = "the v4 streams read it")]
     pub kind: DeclKind,
-    #[allow(dead_code, reason = "the v4 streams read it")]
     pub span: Span,
     /// Indexes into the file's `exports`.
     pub exports: Vec<usize>,
     /// Index into the file's `functions` or `types`, when it is one.
-    #[allow(dead_code, reason = "the v4 streams read it")]
     pub function: Option<usize>,
     #[allow(dead_code, reason = "the v4 streams read it")]
     pub type_decl: Option<usize>,

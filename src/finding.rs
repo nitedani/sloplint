@@ -121,7 +121,9 @@ pub struct Finding {
     pub span: Span,
     /// The chain of enclosing named declarations, `<module>` at top level.
     pub anchor: String,
-    /// Hash of the rule's subject in normalized form: no positions, local names numbered.
+    /// Hash of the subject the rule names: normalized code (no positions, local names numbered), a
+    /// piece of text, or the path of a file the finding is about as a whole. Several findings of
+    /// one rule may share a subject.
     pub content: u64,
     /// How bad the finding is when more is meaningful; 1 otherwise.
     pub measure: u32,
@@ -151,6 +153,11 @@ impl Finding {
     pub fn at_file(rule: &'static Rule, path: &RepoPath, message: String) -> Self {
         let span = Span { start: 0, end: 0, line: 1, column: 1 };
         Finding::new(rule, path, span, MODULE_ANCHOR, path.as_str(), message)
+    }
+
+    /// The content, or `None` for a finding about its whole file, whose content is its path's hash.
+    pub fn subject(&self) -> Option<u64> {
+        (self.content != xxhash_rust::xxh3::xxh3_64(self.path.as_str().as_bytes())).then_some(self.content)
     }
 
     pub fn key(&self) -> Key {

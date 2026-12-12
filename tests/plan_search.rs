@@ -9,6 +9,8 @@ mod cli;
 mod closure;
 #[path = "../src/config.rs"]
 mod config;
+#[path = "../src/correspondence.rs"]
+mod correspondence;
 #[path = "../src/diff.rs"]
 mod diff;
 #[path = "../src/finding.rs"]

@@ -3,6 +3,7 @@
 
 use crate::closure::{self, Closure, Reopened};
 use crate::config::Policy;
+use crate::correspondence::Correspondence;
 use crate::finding::{Finding, Key, RuleId, Status};
 use crate::model::{Program, RepoPath};
 use crate::program::Analysis;
@@ -44,6 +45,9 @@ pub fn delta(head: &Program, base: &Program) -> Vec<Finding> {
     findings
 }
 
+/// A base finding, with its share of its key's measure.
+type Share<'f> = (u32, &'f Finding);
+
 /// Classifies every head finding against the base, reports the base findings a mask hid or a split
 /// moved again, and reports the delta rules' findings as new. `findings` went through the gate, the
 /// delta rules' included. `changed` says whether a file's text differs between the two snapshots.
@@ -64,8 +68,8 @@ pub fn report(
         head_keys.entry(f.key()).or_default().push(f);
     }
     let mut reported = Vec::new();
-    // Per rule and content, each base finding whose key is gone, with its share of its key's measure.
-    let mut vanished: BTreeMap<(RuleId, u64), Vec<(u32, &Finding)>> = BTreeMap::new();
+    // Per rule and subject, each base finding whose key is gone.
+    let mut vanished: BTreeMap<(RuleId, Option<u64>), Vec<Share>> = BTreeMap::new();
     for (key, mut instances) in head_keys {
         let olds = base_keys.remove(&key).unwrap_or_default();
         let base_count = olds.len() as u32;
@@ -73,7 +77,7 @@ pub fn report(
         let head_count = instances.len() as u32;
         let head_measure: u32 = instances.iter().map(|f| f.measure).sum();
         if base_count > head_count {
-            let gone = vanished.entry((instances[0].rule, instances[0].content)).or_default();
+            let gone = vanished.entry((instances[0].rule, instances[0].subject())).or_default();
             gone.extend(olds[head_count as usize..].iter().map(|f| (base_measure / base_count, *f)));
         }
         let excess = match head_measure > base_measure {
@@ -90,14 +94,16 @@ pub fn report(
     }
     for olds in base_keys.into_values() {
         let measure = olds.iter().map(|f| f.measure).sum::<u32>() / olds.len() as u32;
-        vanished.entry((olds[0].rule, olds[0].content)).or_default().extend(olds.iter().map(|f| (measure, *f)));
+        vanished.entry((olds[0].rule, olds[0].subject())).or_default().extend(olds.iter().map(|f| (measure, *f)));
     }
-    // Slop that only moved (a renamed file or function) keeps its content hash: it is inherited,
-    // unless it also grew, such as a clone whose new copy now comes first.
+    // Slop that only moved (a renamed file or function) keeps its rule and subject, and stays in the
+    // declaration or file that corresponds to its base one: it is inherited, unless it also grew,
+    // such as a clone whose new copy now comes first.
+    let places = Correspondence::between(&base.program, program);
     reported.sort_by(|a, b| (&a.finding.path, a.finding.span).cmp(&(&b.finding.path, b.finding.span)));
     for r in reported.iter_mut().filter(|r| r.status == Status::New) {
-        let Some(gone) = vanished.get_mut(&(r.finding.rule, r.finding.content)) else { continue };
-        if let Some(i) = gone.iter().position(|(measure, _)| *measure >= r.finding.measure) {
+        let Some(gone) = vanished.get_mut(&(r.finding.rule, r.finding.subject())) else { continue };
+        if let Some(i) = gone.iter().position(|(measure, old)| *measure >= r.finding.measure && places.corresponds(old, &r.finding)) {
             gone.swap_remove(i);
             r.status = Status::Inherited;
         }
