@@ -16,7 +16,8 @@ use crate::rules::lexicon;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentTarget, BindingPattern, ClassElement, Expression, FormalParameters, IdentifierReference,
-    MethodDefinitionKind, SimpleAssignmentTarget, Statement, TSAccessibility, TSSignature, TSType, TSTypeAnnotation, TSTypeName,
+    MemberExpression, MethodDefinitionKind, SimpleAssignmentTarget, Statement, TSAccessibility, TSSignature, TSType, TSTypeAnnotation,
+    TSTypeName,
 };
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -29,28 +30,30 @@ pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
         index.functions().iter().enumerate().filter_map(|(i, n)| Some((binding(cx, *n)?, i))).collect();
     let resolve = Resolve { cx, by_symbol: &by_symbol, bindings };
     let mut functions: Vec<Function> = index.functions().iter().map(|n| function(cx, *n)).collect();
-    // Per function, what a lazy cache checks before filling itself: the tests of `if (…) return`,
-    // the targets of `??=` and `||=`, and the objects of `.get(…)` and `.has(…)` lookups so far.
-    let mut guards: Vec<Vec<&str>> = vec![Vec::new(); functions.len()];
+    // Per function, the values a lazy cache checks before filling itself: what the tests of
+    // `if (…) return`, the targets of `??=` and `||=`, and the objects of `.get(…)` and `.has(…)`
+    // lookups so far read.
+    let mut guards: Vec<Vec<ValueKey>> = vec![Vec::new(); functions.len()];
     let parents: Vec<Option<usize>> = functions.iter().map(|f| f.parent).collect();
     for node in cx.nodes() {
         let Some(owner) = index.owner(node.id()) else { continue };
-        let guarded = |target: &str| {
+        let guarded = |target: Option<ValueKey>| {
+            let Some(target) = target else { return false };
             let mut checked = std::iter::successors(Some(owner), |f| parents[*f]).flat_map(|f| &guards[f]);
-            checked.any(|g| g.contains(target)) || memo_guarded(cx, node.id(), target)
+            checked.any(|g| *g == target) || memo_guarded(cx, node.id(), &target)
         };
         let function = &mut functions[owner];
         match node.kind() {
-            AstKind::IfStatement(s) if returns(&s.consequent) => guards[owner].push(source(cx, s.test.span())),
+            AstKind::IfStatement(s) if returns(&s.consequent) => guards[owner].extend(keys_in(cx, node.id(), s.test.span())),
             AstKind::CallExpression(call) => {
                 let Some(name) = local::callee_name(&call.callee) else { continue };
-                let object = call.callee.get_inner_expression().as_member_expression().map(|m| source(cx, m.object().span()));
+                let object = call.callee.get_inner_expression().as_member_expression().map(|m| m.object());
                 let (receiver, memo_guarded) = match object {
                     None => (Owner::NoReceiver, false),
-                    Some(object) => (resolve.owner_of(&call.callee, owner), guarded(object)),
+                    Some(object) => (resolve.owner_of(&call.callee, owner), guarded(value_key(cx, object))),
                 };
                 if let Some(object) = object.filter(|_| matches!(name, "get" | "has")) {
-                    guards[owner].push(object);
+                    guards[owner].extend(keys_in(cx, node.id(), object.span()));
                 }
                 let span = cx.span(call.span.start, call.span.end);
                 let root = local::root_name(&call.callee).map(String::from);
@@ -91,7 +94,7 @@ pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
                 };
                 let lazy = e.operator.is_logical() || fills_itself(cx, e) || guarded(written_object(cx, &e.left));
                 if e.operator.is_logical() {
-                    guards[owner].push(source(cx, e.left.span()));
+                    guards[owner].extend(keys_in(cx, node.id(), e.left.span()));
                 }
                 push_write(cx, function, target, e.left.span(), lazy);
             }
@@ -167,21 +170,105 @@ fn source<'a>(cx: &Cx<'_, 'a>, span: Span) -> &'a str {
     &cx.text()[span.start as usize..span.end as usize]
 }
 
+/// A value by identity: the binding, global or `this` a member chain starts from, and the members
+/// along it, a computed one by its text: `this.cache` and `cache[key]`.
+#[derive(Clone, PartialEq, Eq)]
+struct ValueKey<'a> {
+    root: Root<'a>,
+    members: Vec<&'a str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Root<'a> {
+    Binding(SymbolId),
+    Global(&'a str),
+    This,
+}
+
+fn root<'a>(cx: &Cx<'_, 'a>, id: &IdentifierReference<'a>) -> Root<'a> {
+    cx.index().symbol(id).map_or(Root::Global(id.name.as_str()), Root::Binding)
+}
+
+/// The member a member expression reads: `cache` in `this.cache`, `[key]` in `cache[key]`.
+fn member<'a>(cx: &Cx<'_, 'a>, m: &MemberExpression<'a>) -> &'a str {
+    match m {
+        MemberExpression::StaticMemberExpression(s) => s.property.name.as_str(),
+        m => source(cx, Span::new(m.object().span().end, m.span().end)),
+    }
+}
+
+/// The value an expression names, or `None` for one that is no name, `this` or member chain.
+fn value_key<'a>(cx: &Cx<'_, 'a>, expression: &Expression<'a>) -> Option<ValueKey<'a>> {
+    let mut members = Vec::new();
+    let mut current = expression.get_inner_expression();
+    let root = loop {
+        let m = match current {
+            Expression::Identifier(id) => break root(cx, id),
+            Expression::ThisExpression(_) => break Root::This,
+            Expression::ChainExpression(c) => c.expression.as_member_expression()?,
+            e => e.as_member_expression()?,
+        };
+        members.push(member(cx, m));
+        current = m.object().get_inner_expression();
+    };
+    members.reverse();
+    Some(ValueKey { root, members })
+}
+
+/// Every value read inside `span`, which holds a subtree that follows `from`: each name and
+/// `this`, and each member chain on them.
+fn keys_in<'a>(cx: &Cx<'_, 'a>, from: NodeId, span: Span) -> Vec<ValueKey<'a>> {
+    let nodes = cx.semantic.nodes();
+    let inside = |id: NodeId| span.contains_inclusive(nodes.kind(id).span());
+    let ids = (from.index() + 1..nodes.len()).map(NodeId::from_usize).skip_while(|id| !inside(*id)).take_while(|id| inside(*id));
+    let mut keys = Vec::new();
+    for id in ids {
+        let root = match nodes.kind(id) {
+            AstKind::IdentifierReference(r) => root(cx, r),
+            AstKind::ThisExpression(_) => Root::This,
+            _ => continue,
+        };
+        let mut key = ValueKey { root, members: Vec::new() };
+        let mut child = id;
+        loop {
+            keys.push(key.clone());
+            let (parent, kind) = cx.parent(child);
+            let object = nodes.kind(child).span();
+            let read = match kind {
+                AstKind::StaticMemberExpression(m) if m.object.get_inner_expression().span() == object => m.property.name.as_str(),
+                AstKind::ComputedMemberExpression(m) if m.object.get_inner_expression().span() == object => {
+                    source(cx, Span::new(m.object.span().end, m.span.end))
+                }
+                AstKind::PrivateFieldExpression(m) if m.object.get_inner_expression().span() == object => {
+                    source(cx, Span::new(m.object.span().end, m.span.end))
+                }
+                _ => break,
+            };
+            if !inside(parent) {
+                break;
+            }
+            key.members.push(read);
+            child = parent;
+        }
+    }
+    keys
+}
+
 /// A write or call on `target` inside a check of it: `if (!target) …`, `target ?? …`, `target || …`.
-fn memo_guarded(cx: &Cx, node: NodeId, target: &str) -> bool {
+fn memo_guarded(cx: &Cx, node: NodeId, target: &ValueKey) -> bool {
     let span = cx.semantic.nodes().kind(node).span();
-    cx.ancestors(node).take_while(|(_, k)| !local::is_function(k)).any(|(_, kind)| match kind {
-        AstKind::IfStatement(s) => s.consequent.span().contains_inclusive(span) && source(cx, s.test.span()).contains(target),
-        AstKind::LogicalExpression(e) => e.right.span().contains_inclusive(span) && source(cx, e.left.span()) == target,
+    cx.ancestors(node).take_while(|(_, k)| !local::is_function(k)).any(|(id, kind)| match kind {
+        AstKind::IfStatement(s) => s.consequent.span().contains_inclusive(span) && keys_in(cx, id, s.test.span()).contains(target),
+        AstKind::LogicalExpression(e) => e.right.span().contains_inclusive(span) && value_key(cx, &e.left).as_ref() == Some(target),
         _ => false,
     })
 }
 
 /// The object a write changes: `this.cache` in `this.cache[key] = v`, `x` in `x = v`.
-fn written_object<'a>(cx: &Cx<'_, 'a>, target: &AssignmentTarget) -> &'a str {
-    match target.as_member_expression() {
-        Some(m) => source(cx, m.object().span()),
-        None => source(cx, target.span()),
+fn written_object<'a>(cx: &Cx<'_, 'a>, target: &AssignmentTarget<'a>) -> Option<ValueKey<'a>> {
+    match target {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => Some(ValueKey { root: root(cx, id), members: Vec::new() }),
+        target => value_key(cx, target.as_member_expression()?.object()),
     }
 }
 
@@ -718,5 +805,30 @@ fn type_name_ref(cx: &Cx, bindings: &ImportBindings, name: &TSTypeName) -> Optio
             Some(TypeRef { name: q.right.name.to_string(), import })
         }
         TSTypeName::ThisExpression(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::{Filters, Policy};
+    use crate::front::FilePolicy;
+    use crate::model::{FileKind, JsxRuntime, RepoPath};
+    use crate::snapshot::Snapshot;
+
+    /// A check of `cacheSize` guards no write to `cache`; a check of `cache` itself does.
+    #[test]
+    fn a_memo_guard_names_the_value_it_checks() {
+        let text = "let cache: Map<string, number> | undefined\nlet cacheSize = 0\n\
+            export function reset() {\n  if (cacheSize) return\n  cache = undefined\n}\n\
+            export function fill() {\n  if (!cacheSize) {\n    cache = new Map()\n  }\n}\n\
+            export function lazy() {\n  if (cache) return cache\n  cache = new Map()\n}\n\
+            export function init() {\n  if (!cache) {\n    cache = new Map()\n  }\n}\n";
+        let snapshot = Snapshot::from_texts(&[("src/a.ts", text)]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, policy: &policy };
+        let facts = crate::front::facts(&RepoPath::new("src/a.ts"), text, &file).unwrap();
+        let guarded: Vec<(&str, Vec<bool>)> =
+            facts.functions.iter().map(|f| (f.label(), f.writes.iter().map(|w| w.memo_guarded).collect())).collect();
+        assert_eq!(guarded, [("reset", vec![false]), ("fill", vec![false]), ("lazy", vec![true]), ("init", vec![true])]);
     }
 }
