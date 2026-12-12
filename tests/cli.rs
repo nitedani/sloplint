@@ -980,3 +980,48 @@ fn the_npm_launcher_runs_the_binary_and_passes_its_exit_code() {
     assert_eq!(meta["optionalDependencies"]["slopzero-linux-arm64"], env!("CARGO_PKG_VERSION"));
     assert!(td.path().join("dist/slopzero/README.md").is_file());
 }
+
+#[test]
+fn a_cargo_build_never_checks_for_updates() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/ok.ts", CLEAN);
+    let cache = td.path().join("cache");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_slopzero"));
+    for name in ["CI", "GITHUB_ACTIONS", "BUILDKITE", "GITLAB_CI", "CIRCLECI", "JENKINS_URL", "SLOPZERO_NO_UPDATE"] {
+        command.env_remove(name);
+    }
+    let out = command.current_dir(td.path()).env("XDG_CACHE_HOME", &cache).output().unwrap();
+    assert_eq!(code(&out), 0);
+    assert!(!cache.exists(), "a binary under target/ wrote its update stamp");
+}
+
+#[test]
+fn update_fails_with_exit_2_unless_quiet() {
+    let update = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_slopzero")).args(args).env("PATH", "").output().unwrap();
+    let out = update(&["--update"]);
+    assert_eq!(code(&out), 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot run curl"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = update(&["--update", "--quiet"]);
+    assert_eq!((code(&out), out.stdout.len(), out.stderr.len()), (0, 0, 0));
+}
+
+#[test]
+fn the_npm_launcher_prefers_a_newer_updated_binary() {
+    let td = TempDir::new().unwrap();
+    let bin = td.path().join("cache/slopzero/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_slopzero"), bin.join(if cfg!(windows) { "slopzero.exe" } else { "slopzero" })).unwrap();
+    let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("npm/slopzero/bin/slopzero.mjs");
+    let run = || {
+        let mut command = Command::new("node");
+        command.arg(&launcher).arg("--list-rules").env_remove("SLOPZERO_BIN");
+        command.env("XDG_CACHE_HOME", td.path().join("cache")).env("LOCALAPPDATA", td.path().join("cache")).output().unwrap()
+    };
+    fs::write(bin.join("version"), "999.0.0\n").unwrap();
+    assert_eq!(code(&run()), 0);
+    // An older update falls back to the platform package, which isn't installed here.
+    fs::write(bin.join("version"), "0.0.0\n").unwrap();
+    let out = run();
+    assert_eq!(code(&out), 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not installed"), "{}", String::from_utf8_lossy(&out.stderr));
+}

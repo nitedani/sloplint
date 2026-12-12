@@ -62,9 +62,12 @@ slopzero --fail-on p2           # exit 1 on P1 and P2 findings
 slopzero --strict               # exit 1 on any finding, and allow one-line comments only
 slopzero --only swallowed-error,floating-promise   # or --ignore
 slopzero --format json          # or sarif; --sort path orders by file
+slopzero --update               # install the latest release now
 ```
 
 `--diff main` compares the worktree with its merge-base with `main`; `A..B` and `A...B` work as in git. Code that only moved is not new. `--top` shortens only the text output.
+
+slopzero also looks for a new release in the background, at most once an hour and never in CI; `SLOPZERO_NO_UPDATE=1` turns that off.
 
 ## CI
 

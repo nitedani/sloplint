@@ -10,6 +10,7 @@ use crate::output::{self, FileCounts, Format, Report, Sort};
 use crate::program;
 use crate::rules::RULES;
 use crate::snapshot::{self, Snapshot};
+use crate::update;
 use clap::Parser;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +67,14 @@ struct Cli {
     /// Print every rule and exit
     #[arg(long)]
     list_rules: bool,
+
+    /// Update slopzero to the latest GitHub release and exit
+    #[arg(long)]
+    update: bool,
+
+    /// Print nothing while updating; the background check passes it
+    #[arg(long, hide = true)]
+    quiet: bool,
 }
 
 pub fn run() -> ExitCode {
@@ -76,6 +85,16 @@ pub fn run() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if cli.update {
+        return match update::run(cli.quiet) {
+            Err(e) if !cli.quiet => {
+                eprintln!("slopzero: {e}");
+                ExitCode::from(2)
+            }
+            _ => ExitCode::SUCCESS,
+        };
+    }
+    update::maybe_spawn_background();
     lint(&cli).unwrap_or_else(|e| {
         eprintln!("slopzero: {e}");
         ExitCode::from(2)
