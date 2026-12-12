@@ -421,3 +421,27 @@ fn a_change_too_large_to_review_is_reported_once() {
     let (_, report) = json(dir, &["--diff", "main", "--only", "pr-oversized", "--fail-on", "none"]);
     assert_eq!(rules(&report), ["pr-oversized"], "{report}");
 }
+
+const SIZE_OF: &str = "declare const cache: Map<string, number>\ndeclare function measure(key: string): number\n\nexport function sizeOf(key: string) {\n  let size = cache.get(key)\n  if (size === undefined) {\n    size = measure(key)\n    cache.set(key, size)\n  }\n  console.debug(key, size)\n  return size * 2\n}\n";
+
+#[test]
+fn a_new_copy_of_duplicated_code_is_reported_at_the_copy() {
+    let td = repo(&[("src/a.ts", SIZE_OF), ("src/b.ts", &SIZE_OF.replace("sizeOf", "lengthOf"))]);
+    let dir = td.path();
+    write(dir, "src/c.ts", &SIZE_OF.replace("sizeOf", "widthOf"));
+    let (_, report) = json(dir, &["--diff", "main", "--fail-on", "none"]);
+    assert_eq!(rules(&report), ["duplicate-code"], "{report}");
+    let finding = &report["findings"][0];
+    assert_eq!((finding["status"].as_str(), finding["path"].as_str()), (Some("worsened"), Some("src/c.ts")));
+    assert_eq!((finding["measure"].as_u64(), finding["base_measure"].as_u64()), (Some(3), Some(2)));
+
+    // Two copies of a fragment are not yet a class; the third makes one, reported at itself.
+    let fragment = |name: &str, lead: &str| SIZE_OF.replace("sizeOf", name).replace("  return size * 2\n", &format!("  return {lead}\n"));
+    let td = repo(&[("src/a.ts", &fragment("sizeOf", "size")), ("src/b.ts", &fragment("lengthOf", "[size]"))]);
+    let dir = td.path();
+    write(dir, "src/c.ts", &fragment("widthOf", "{ size }"));
+    let (_, report) = json(dir, &["--diff", "main", "--fail-on", "none"]);
+    assert_eq!(rules(&report), ["duplicate-code"], "{report}");
+    let finding = &report["findings"][0];
+    assert_eq!((finding["status"].as_str(), finding["path"].as_str()), (Some("new"), Some("src/c.ts")));
+}

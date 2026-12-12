@@ -1,5 +1,6 @@
 //! The edge: the only module that names the parser. Everything it returns is plain data.
 
+mod elements;
 mod extract;
 mod fingerprint;
 mod functions;
@@ -72,6 +73,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             suppressions: Vec::new(),
             functions: Vec::new(),
             types: Vec::new(),
+            shapes: Vec::new(),
         };
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -96,6 +98,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
         suppressions: suppress::directives(&cx),
         functions: functions::functions(&cx, &module.bindings),
         types: functions::types(&cx, &module.bindings),
+        shapes: functions::shapes(&cx),
     };
     let mut findings = Vec::new();
     if kind != FileKind::Generated {

@@ -114,6 +114,116 @@ pub fn content(semantic: &Semantic, root: NodeId) -> u64 {
     hasher.digest()
 }
 
+/// One element of the clone engine: the subtree at `root` without the subtrees at `skip`. Like
+/// `content`, except that names declared in `unit` are blinded, which `locals` numbers in the order
+/// the unit first reads them, and literals keep only their kind.
+pub struct Element {
+    pub hash: u64,
+    /// The unit's names it reads, in order, by their number in `locals`.
+    pub locals: Vec<u32>,
+    /// It branches, loops, calls or assigns.
+    pub weighted: bool,
+}
+
+pub fn element(semantic: &Semantic, root: NodeId, unit: NodeId, skip: &[NodeId], locals: &mut Vec<SymbolId>) -> Element {
+    let nodes = semantic.nodes();
+    let scoping = semantic.scoping();
+    let first = root.index();
+    let declared_in_unit = |symbol: SymbolId| {
+        let decl = scoping.symbol_declaration(symbol);
+        decl == unit || nodes.ancestor_ids(decl).take_while(|a| a.index() >= unit.index()).any(|a| a == unit)
+    };
+    let mut depths: Vec<u32> = Vec::new();
+    let mut skipping: Option<u32> = None;
+    let mut out = Element { hash: 0, locals: Vec::new(), weighted: false };
+    let mut hasher = Xxh3::new();
+    for index in first..nodes.len() {
+        let id = NodeId::from_usize(index);
+        let depth = if index == first {
+            0
+        } else {
+            let parent = nodes.parent_id(id).index();
+            if parent < first {
+                break;
+            }
+            depths[parent - first] + 1
+        };
+        depths.push(depth);
+        match skipping {
+            Some(d) if depth > d => continue,
+            _ => skipping = None,
+        }
+        if index != first && skip.contains(&id) {
+            skipping = Some(depth);
+            continue;
+        }
+        let kind = nodes.kind(id);
+        hasher.update(&depth.to_le_bytes());
+        hasher.update(&[tag(&kind)]);
+        let mut local = |symbol: SymbolId, out: &mut Element| {
+            let n = locals.iter().position(|s| *s == symbol).unwrap_or_else(|| {
+                locals.push(symbol);
+                locals.len() - 1
+            });
+            out.locals.push(n as u32);
+        };
+        out.weighted |= match &kind {
+            AstKind::VariableDeclarator(d) => d.init.is_some(),
+            kind => is_weighted(kind),
+        };
+        match kind {
+            AstKind::IdentifierReference(r) => {
+                let symbol = r.reference_id.get().and_then(|rid| scoping.get_reference(rid).symbol_id());
+                match symbol.filter(|s| declared_in_unit(*s)) {
+                    Some(symbol) => local(symbol, &mut out),
+                    None => text(&mut hasher, r.name.as_str()),
+                }
+            }
+            AstKind::BindingIdentifier(b) => match b.symbol_id.get().filter(|s| declared_in_unit(*s)) {
+                Some(symbol) => local(symbol, &mut out),
+                None => text(&mut hasher, b.name.as_str()),
+            },
+            AstKind::IdentifierName(n) => text(&mut hasher, n.name.as_str()),
+            AstKind::PrivateIdentifier(n) => text(&mut hasher, n.name.as_str()),
+            AstKind::JSXIdentifier(n) => text(&mut hasher, n.name.as_str()),
+            AstKind::BinaryExpression(e) => text(&mut hasher, e.operator.as_str()),
+            AstKind::LogicalExpression(e) => text(&mut hasher, e.operator.as_str()),
+            AstKind::UnaryExpression(e) => text(&mut hasher, e.operator.as_str()),
+            AstKind::AssignmentExpression(e) => text(&mut hasher, e.operator.as_str()),
+            AstKind::UpdateExpression(e) => {
+                text(&mut hasher, e.operator.as_str());
+                hasher.update(&[u8::from(e.prefix)]);
+            }
+            _ => {}
+        }
+    }
+    out.hash = hasher.digest();
+    out
+}
+
+fn is_weighted(kind: &AstKind) -> bool {
+    matches!(
+        kind,
+        AstKind::CallExpression(_)
+            | AstKind::NewExpression(_)
+            | AstKind::AssignmentExpression(_)
+            | AstKind::UpdateExpression(_)
+            | AstKind::ConditionalExpression(_)
+            | AstKind::IfStatement(_)
+            | AstKind::SwitchStatement(_)
+            | AstKind::ForStatement(_)
+            | AstKind::ForInStatement(_)
+            | AstKind::ForOfStatement(_)
+            | AstKind::WhileStatement(_)
+            | AstKind::DoWhileStatement(_)
+    )
+}
+
+/// The hash of an element that marks a place in a compound statement: its end, `else`, `catch`.
+pub fn marker(kind: &AstKind, place: u8) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(&[tag(kind), place])
+}
+
 fn text(hasher: &mut Xxh3, s: &str) {
     hasher.update(s.as_bytes());
     hasher.update(&[0xff]);

@@ -194,6 +194,7 @@ pub struct FileFacts {
     pub functions: Vec<Function>,
     /// Interfaces, classes and type aliases, in source order.
     pub types: Vec<TypeDecl>,
+    pub shapes: Vec<TypeShape>,
 }
 
 /// A function declaration, arrow, method, accessor, constructor or callback.
@@ -233,6 +234,32 @@ pub struct Function {
     pub asserts_calls: Vec<AssertCall>,
     /// A loop that catches errors and goes round again.
     pub retry_loop: bool,
+    /// The body as the clone engine reads it; empty outside `Source` files.
+    pub elements: Vec<Element>,
+}
+
+/// One statement of a body, or one place in a compound statement, for the clone engine.
+#[derive(Clone, Debug)]
+pub struct Element {
+    /// Node kinds, operators and the names it does not declare; its own names blinded, literals
+    /// reduced to their kind.
+    pub hash: u64,
+    /// The body's own names it reads, in order, each numbered where the body first reads it.
+    pub locals: Vec<u32>,
+    /// It branches, loops, calls or assigns.
+    pub weighted: bool,
+    pub span: Span,
+}
+
+/// An interface, a type alias or a type literal with at least four members.
+#[derive(Clone, Debug)]
+pub struct TypeShape {
+    pub name: Option<String>,
+    pub span: Span,
+    pub anchor: String,
+    /// Of its members' names and types, sorted.
+    pub hash: u64,
+    pub members: u32,
 }
 
 impl Function {
@@ -390,6 +417,25 @@ pub struct CallGraph {
     pub summaries: Vec<Summary>,
 }
 
+/// Code that appears in several places in the same shape, up to a one-to-one renaming of locals.
+#[derive(Clone, Debug)]
+pub struct CloneClass {
+    /// Of the members' element hashes.
+    pub content: u64,
+    /// Elements in each member.
+    pub length: usize,
+    /// Sorted by function, then position.
+    pub members: Vec<CloneMember>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CloneMember {
+    pub function: FunctionId,
+    /// Where in the function's elements it starts.
+    pub start: usize,
+    pub span: Span,
+}
+
 /// An import that reads an export, at the import's position in the importing file; or a root
 /// that exports it to the outside world, at the root's own export.
 #[derive(Clone, Debug)]
@@ -438,6 +484,8 @@ pub struct Program {
     /// Per interface or class, by file and index into its `types`: the classes that implement or
     /// extend it.
     pub implementers: BTreeMap<(FileId, usize), Vec<(FileId, usize)>>,
+    /// Code that appears in several places in the same shape.
+    pub clones: Vec<CloneClass>,
     /// The texts the program was built from.
     pub snapshot: Snapshot,
 }

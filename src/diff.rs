@@ -41,13 +41,15 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
         head_keys.entry(f.key()).or_default().push(f);
     }
     let mut reported = Vec::new();
-    let mut vanished: BTreeMap<(RuleId, u64), u32> = BTreeMap::new();
+    // Per rule and content, the measure of each base finding whose key is gone.
+    let mut vanished: BTreeMap<(RuleId, u64), Vec<u32>> = BTreeMap::new();
     for (key, mut instances) in head_keys {
         let (base_count, base_measure, ..) = base_keys.remove(&key).unwrap_or((0, 0, instances[0].rule, 0));
         let head_count = instances.len() as u32;
         let head_measure: u32 = instances.iter().map(|f| f.measure).sum();
         if base_count > head_count {
-            *vanished.entry((instances[0].rule, instances[0].content)).or_default() += base_count - head_count;
+            let gone = vanished.entry((instances[0].rule, instances[0].content)).or_default();
+            gone.extend(std::iter::repeat_n(base_measure / base_count, (base_count - head_count) as usize));
         }
         let excess = match head_measure > base_measure {
             false => 0,
@@ -61,14 +63,16 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
             reported.push(self::reported(finding, status, base_measure, &program, policy));
         }
     }
-    for (count, _, rule, content) in base_keys.into_values() {
-        *vanished.entry((rule, content)).or_default() += count;
+    for (count, measure, rule, content) in base_keys.into_values() {
+        vanished.entry((rule, content)).or_default().extend(std::iter::repeat_n(measure / count, count as usize));
     }
-    // Slop that only moved (a renamed file or function) keeps its content hash: it is inherited.
+    // Slop that only moved (a renamed file or function) keeps its content hash: it is inherited,
+    // unless it also grew, such as a clone whose new copy now comes first.
     reported.sort_by(|a, b| (&a.finding.path, a.finding.span).cmp(&(&b.finding.path, b.finding.span)));
     for r in reported.iter_mut().filter(|r| r.status == Status::New) {
-        if let Some(count) = vanished.get_mut(&(r.finding.rule, r.finding.content)).filter(|c| **c > 0) {
-            *count -= 1;
+        let Some(gone) = vanished.get_mut(&(r.finding.rule, r.finding.content)) else { continue };
+        if let Some(i) = gone.iter().position(|measure| *measure >= r.finding.measure) {
+            gone.swap_remove(i);
             r.status = Status::Inherited;
         }
     }

@@ -2,12 +2,13 @@
 //! whether it only forwards, and what a class implements. Calls into other files stay names of
 //! imports here; the program links them.
 
+use super::elements;
 use super::extract::ImportBindings;
 use super::fingerprint;
 use super::local::{self, Cx, cognitive_complexity};
 use crate::rules::lexicon;
 use crate::model::{
-    AssertCall, BodyShape, Call, Callee, Function, Owner, Param, TypeDecl, TypeKind, TypeRef, Write,
+    AssertCall, BodyShape, Call, Callee, FileKind, Function, Owner, Param, TypeDecl, TypeKind, TypeRef, TypeShape, Write,
 };
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -253,6 +254,7 @@ fn function(cx: &Cx, node: NodeId, owners: &Owners, exported: &BTreeMap<SymbolId
         writes: Vec::new(),
         asserts_calls: Vec::new(),
         retry_loop: false,
+        elements: if cx.kind == FileKind::Source { elements::elements(cx, node) } else { Vec::new() },
     }
 }
 
@@ -469,6 +471,42 @@ fn body_shape(cx: &Cx, node: NodeId, params: &[Param], resolve: &Resolve) -> Bod
                 && matches!(expression.get_inner_expression(), Expression::Identifier(id) if Some(id.name.as_str()) == param.name.as_deref())
         });
     BodyShape::Forward { callee: resolve.callee(&call.callee), args_verbatim }
+}
+
+const MIN_SHAPE_MEMBERS: usize = 4;
+
+/// Interfaces and type literals of four or more members, each by its sorted members' text.
+pub fn shapes(cx: &Cx) -> Vec<TypeShape> {
+    if cx.kind != FileKind::Source {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for node in cx.nodes() {
+        let (name, members, span) = match node.kind() {
+            AstKind::TSInterfaceDeclaration(d) => (Some(d.id.name.to_string()), &d.body.body, d.span),
+            AstKind::TSTypeLiteral(literal) => match cx.parent(node.id()).1 {
+                AstKind::TSTypeAliasDeclaration(alias) => (Some(alias.id.name.to_string()), &literal.members, alias.span),
+                _ => (None, &literal.members, literal.span),
+            },
+            _ => continue,
+        };
+        if members.len() < MIN_SHAPE_MEMBERS {
+            continue;
+        }
+        let mut texts: Vec<String> = members
+            .iter()
+            .map(|m| source(cx, m.span()).chars().filter(|c| !c.is_whitespace()).collect::<String>().trim_end_matches([';', ',']).to_string())
+            .collect();
+        texts.sort();
+        out.push(TypeShape {
+            name,
+            span: cx.span(span.start, span.end),
+            anchor: fingerprint::anchor(cx.semantic, node.id()),
+            hash: xxhash_rust::xxh3::xxh3_64(texts.join("\n").as_bytes()),
+            members: members.len() as u32,
+        });
+    }
+    out
 }
 
 /// A reference to a class or type by name, with the import it comes through.

@@ -2,12 +2,15 @@
 
 mod complexity_regression;
 mod deleted_assertion;
+mod duplicate_code;
+mod duplicate_type_shape;
 mod forwarding_chain;
 mod generated_marker_added;
 mod internal_mock;
 pub mod lexicon;
 mod module_cycle;
 mod mutating_query;
+mod near_duplicate;
 mod pr_oversized;
 mod pure_forwarder;
 mod single_implementation_interface;
@@ -66,7 +69,9 @@ pub static RULES: &[&Rule] = &[
     &deleted_assertion::RULE,
     &front::local::double_cast::RULE,
     &front::local::dropped_error_cause::RULE,
+    &duplicate_code::RULE,
     &front::local::duplicate_store_factory::RULE,
+    &duplicate_type_shape::RULE,
     &front::local::effect_fetch_setstate::RULE,
     &front::local::flatmap_filter::RULE,
     &front::local::focused_test::RULE,
@@ -86,6 +91,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::monkey_patch::RULE,
     &mutating_query::RULE,
     &front::local::narration_comment::RULE,
+    &near_duplicate::RULE,
     &front::local::nested_call_chain::RULE,
     &front::local::nested_ternary::RULE,
     &front::local::non_null_assertion::RULE,
