@@ -92,8 +92,10 @@ fn json_schema_2_carries_lanes_targets_history_and_health() {
 /// 500 findings of `boolean-naming` and one each of three other rules, all P3 and local.
 fn noisy_fixture() -> TempDir {
     let td = TempDir::new().unwrap();
-    let noisy: String = (0..500).map(|i| format!("export function f{i}(isNotReady: boolean) {{\n  return isNotReady\n}}\n")).collect();
-    write(td.path(), "src/noisy.ts", &noisy);
+    for file in 0..50 {
+        let noisy: String = (0..10).map(|i| format!("export const isNotReady{}_{} = true\n", file, i)).collect();
+        write(td.path(), &format!("src/noisy_{file}.ts"), &noisy);
+    }
     write(td.path(), "src/pick.ts", PICK);
     write(td.path(), "src/fail.ts", "export function fail() {\n  throw 'failed'\n}\n");
     write(
@@ -188,12 +190,14 @@ fn the_history_line_says_how_much_history_the_run_read() {
     let td = repo(&[("src/a.ts", PICK)]);
     write(td.path(), "src/b.ts", PICK);
     commit(td.path(), "second");
-    assert!(text(td.path(), &[]).contains("\nhistory: 2 commits read\n"));
+    write(td.path(), "src/c.ts", PICK);
+    commit(td.path(), "third");
+    assert!(text(td.path(), &[]).contains("\nhistory: 3 commits read\n"));
     assert_eq!(json(td.path(), &[]).1["history"]["state"], "complete");
 
     let shallow = TempDir::new().unwrap();
     let source = format!("file://{}", td.path().display());
-    let out = Command::new("git").args(["clone", "-q", "--depth", "1", &source, "."]).current_dir(shallow.path()).output().unwrap();
+    let out = Command::new("git").args(["clone", "-q", "--depth", "2", &source, "."]).current_dir(shallow.path()).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let out = text(shallow.path(), &[]);
     assert!(out.contains("\nhistory: 1 commits read (shallow clone — run `git fetch --unshallow` for full history)\n"), "{out}");

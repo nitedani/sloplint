@@ -1,5 +1,4 @@
 export interface Store {
-// ^ unused-export
   get(key: string): string | undefined
 }
 

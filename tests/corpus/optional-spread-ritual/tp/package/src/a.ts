@@ -11,6 +11,7 @@ export function toA(a?: string, b?: string, c?: string, d?: string, e?: string) 
 }
 
 export function toA2(f?: string, g?: string, h?: string) {
+// ^ too-many-positional
   return {
     ...(f === undefined ? {} : { f }),
     ...(g === undefined ? {} : { g }),
