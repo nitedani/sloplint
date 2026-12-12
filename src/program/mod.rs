@@ -65,7 +65,7 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
     let resolver = Resolver::new(snapshot, &workspace);
     let resolutions: Vec<Vec<Resolution>> =
         files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve(&f.path, &i.specifier)).collect()).collect();
-    let roots = roots::find(snapshot, &workspace, &resolver, &files, policy);
+    let roots = roots::find(snapshot, &workspace, &resolver, &files, policy)?;
     let verbatim = |f: FileId| workspace.package_of(&files[f].path).is_some_and(|p| p.verbatim);
     let imports = link::imports(&files, &resolutions, glob_targets(&files, &workspace), verbatim);
     let linker = link::Linker::new(&files, &imports);

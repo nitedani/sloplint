@@ -6,7 +6,7 @@ use crate::front::{Entry, Resolver};
 use crate::model::{FileFacts, FileId, FileKind, RepoPath};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Package, Workspace};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -100,7 +100,14 @@ impl Builder<'_> {
     }
 }
 
-pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, files: &[FileFacts], policy: &Policy) -> Roots {
+/// Fails on a `files` glob in a `package.json` that does not parse.
+pub fn find(
+    snapshot: &Snapshot,
+    workspace: &Workspace,
+    resolver: &Resolver,
+    files: &[FileFacts],
+    policy: &Policy,
+) -> Result<Roots, String> {
     let mut roots = Builder { files, roots: BTreeSet::new() };
     roots.add_where(|facts| {
         matches!(facts.kind, FileKind::Config | FileKind::Declaration | FileKind::Generated)
@@ -131,8 +138,13 @@ pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, fil
                 continue;
             }
             if trimmed.contains('*') || trimmed.contains('?') {
-                let globs = package_globs(package, &[trimmed]);
-                roots.add_where(|f| globs.is_match(f.path.as_str()));
+                let glob = package_glob(package, trimmed).map_err(|e| {
+                    let manifest =
+                        if package.dir.is_empty() { "package.json".to_string() } else { format!("{}/package.json", package.dir) };
+                    format!("invalid {manifest}: `files` lists `{listed}`, which is not a glob: {}", e.kind())
+                })?;
+                let glob = glob.compile_matcher();
+                roots.add_where(|f| glob.is_match(f.path.as_str()));
             } else if let Some(path) = workspace::join(&package.dir, trimmed).map(RepoPath::new).filter(workspace::is_source) {
                 roots.add_path(&path);
             }
@@ -215,7 +227,7 @@ pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, fil
     let package = |f: &FileFacts| workspace.package_of(&f.path).map(|p| p.dir.as_str());
     let open = files.iter().map(|f| open.contains(&package(f))).collect();
     let templated = files.iter().map(|f| templated.contains(&package(f))).collect();
-    Roots { files: roots.roots, open, templated }
+    Ok(Roots { files: roots.roots, open, templated })
 }
 
 /// The file targets of a `package.json` `imports` or `exports` map, under every condition however nested.
@@ -231,10 +243,15 @@ fn condition_targets(value: &Value) -> Vec<&str> {
 fn package_globs(package: &Package, patterns: &[&str]) -> GlobSet {
     let mut set = GlobSetBuilder::new();
     for pattern in patterns {
-        let full = if package.dir.is_empty() { pattern.to_string() } else { format!("{}/{pattern}", package.dir) };
-        set.add(GlobBuilder::new(&full).literal_separator(true).build().expect("convention globs are valid"));
+        set.add(package_glob(package, pattern).expect("convention globs are valid"));
     }
     set.build().expect("a set of valid globs builds")
+}
+
+/// `pattern`, relative to the package's directory.
+fn package_glob(package: &Package, pattern: &str) -> Result<Glob, globset::Error> {
+    let full = if package.dir.is_empty() { pattern.to_string() } else { format!("{}/{pattern}", package.dir) };
+    GlobBuilder::new(&full).literal_separator(true).build()
 }
 
 /// The `src` of every `<script type="module">` in an HTML page.
@@ -256,4 +273,24 @@ fn module_scripts(html: &str) -> Vec<&str> {
         }
     }
     sources
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::{Filters, Policy};
+    use crate::snapshot::Snapshot;
+
+    fn analyze(files: &str) -> Result<(), String> {
+        let manifest = format!(r#"{{ "name": "lib", "version": "1.0.0", "files": ["{files}"] }}"#);
+        let snapshot = Snapshot::from_texts(&[("package.json", manifest.as_str()), ("src/a.ts", "export const a = 1\n")]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        crate::program::analyze(&snapshot, &policy).map(|_| ())
+    }
+
+    #[test]
+    fn a_files_glob_that_does_not_parse_is_a_manifest_error() {
+        let error = analyze("src/[*.ts").unwrap_err();
+        assert_eq!(error, "invalid package.json: `files` lists `src/[*.ts`, which is not a glob: unclosed character class; missing ']'");
+        assert_eq!(analyze("src/[.ts"), Ok(()), "a path without a wildcard is a file name");
+    }
 }
