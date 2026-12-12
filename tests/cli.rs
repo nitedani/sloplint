@@ -647,7 +647,11 @@ fn a_scarred_file_patched_again_and_again_is_reported() {
         );
         commit(td.path(), &format!("Rework step {i}"));
     }
-    assert_eq!(pileups(td.path(), &["--diff", "main"]).len(), 1, "four commits of one branch on a scarred file");
+    assert_eq!(
+        pileups(td.path(), &["--diff", "main"]).len(),
+        0,
+        "one PR branch's own commits collapse and do not count as repeated historical patches"
+    );
     assert!(pileups(patched(CLEAN, &fixes).path(), &[]).is_empty(), "clean code carries no marks");
 
     let plain = TempDir::new().unwrap();

@@ -86,7 +86,7 @@ type_rule!(
     CONFUSING_VOID_EXPRESSION,
     "confusing-void-expression",
     ["no-confusing-void-expression"],
-    P2,
+    P4,
     Types,
     Local,
     "The result of a call that returns nothing, used as a value",

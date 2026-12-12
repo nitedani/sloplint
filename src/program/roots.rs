@@ -124,15 +124,23 @@ pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, fil
                 roots.add_path(&path);
             }
         }
-        // npm publishes each file `files` names, so a consumer can import it.
+        // npm publishes each file or glob `files` names, so a consumer can import it.
         for listed in package.manifest["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
-            if let Some(path) = workspace::join(&package.dir, listed).map(RepoPath::new).filter(workspace::is_source) {
+            let trimmed = listed.trim_start_matches("./");
+            if trimmed.starts_with('!') || trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('*') || trimmed.contains('?') {
+                let globs = package_globs(package, &[trimmed]);
+                roots.add_where(|f| globs.is_match(f.path.as_str()));
+            } else if let Some(path) = workspace::join(&package.dir, trimmed).map(RepoPath::new).filter(workspace::is_source) {
                 roots.add_path(&path);
             }
         }
         for script in package.manifest["scripts"].as_object().into_iter().flat_map(|s| s.values()) {
             for token in script.as_str().unwrap_or_default().split(|c: char| c.is_whitespace() || "&|;'\"`=".contains(c)) {
-                if workspace::is_source(&RepoPath::new(token))
+                let is_rel_path = token.starts_with("./") || token.starts_with("../");
+                if (workspace::is_source(&RepoPath::new(token)) || is_rel_path)
                     && let Some(path) = resolver.source_of(package, token)
                 {
                     roots.add_path(&path);

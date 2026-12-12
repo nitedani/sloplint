@@ -237,8 +237,8 @@ fn cutting_the_cycle_first_makes_the_split_legal() {
     let line = &plan.lines[0].payoff;
     assert_eq!(
         (line.cyclic_files, line.cleared),
-        (-2, [0, 2, 0, 0]),
-        "the cut leaves 2 files out of cycles; `equal` held a P2 loose-equality and a P2 unused-export"
+        (-2, [0, 3, 0, 0]),
+        "the cut clears P2 module-cycle and leaves 2 files out of cycles; `equal` held a P2 loose-equality and a P2 unused-export"
     );
     assert_eq!(plan.best[react_target], Some(0));
     assert_eq!(plan.moves[0].mv.kind, MoveKind::BreakCycle);
@@ -254,7 +254,7 @@ fn the_plan_prints_by_default_in_text_json_and_html() {
     let text = output::render(Format::Text, &report);
     for line in [
         "== Plan: 1 best line(s) of 3 position(s); 1 move(s) rejected (1 would grow a cycle) ==\n",
-        "\n1. src/react.ts: clears 2 finding(s) (P2 ×2), 2 file(s) leave a cycle, carries 1 finding(s) with the code\n",
+        "\n1. src/react.ts: clears 3 finding(s) (P2 ×3), 2 file(s) leave a cycle, carries 1 finding(s) with the code\n",
         "\n     a. break-cycle: move `isReact` from src/stream.ts into src/react.ts   cycle 2 → 0 files (1 positions, exhaustive)\n",
         "\n     b. split-module: split `render` off src/stream.ts and delete `equal`   2 parts, the largest 10 lines, 1 names cross\n",
         "\n   move: break-cycle: move `isReact` from src/stream.ts into src/react.ts   cycle 2 → 0 files (1 positions, exhaustive)\n",

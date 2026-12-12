@@ -57,7 +57,7 @@ What one file's syntax, scopes and control flow show.
 | `predicate-returns-non-boolean` | P2 | shape | contracts | An `is*`, `has*`, `can*` or `should*` function declared or written to return a string, number, object or array |
 | `prototype-pollution-key` | P2 | local | correctness | `for (const k in src) target[k] = src[k]`, or a loop over `Object.keys`/`Object.entries`, writing into a parameter's object with no `__proto__`, `constructor` or `hasOwn` check; tests aside |
 | `race-timer-leak` | P2 | local | async | `Promise.race` against a `setTimeout` that nothing clears |
-| `raw-sql` | P2 | local | correctness | `$queryRaw`, `$executeRaw`, their `Unsafe` forms or a `sql` template with no `// raw: <why>` on its line or the line above |
+| `raw-sql` | P2 | local | correctness | SQL spliced from values passed to `$queryRawUnsafe`, `unsafe`, `raw`, `query`, `execute` or `exec` without bound placeholders or `// raw: <why>` |
 | `redundant-state-flag` | P2 | local | correctness | `hasError` or `isItemsEmpty` kept beside the `error` or `items` it describes; set in a `catch` aside |
 | `repeated-condition` | P2 | local | correctness | The same test twice in one `if`/`else if` chain or one `&&`/`\|\|` chain |
 | `skipped-test` | P2 | local | tests | `it.skip`, `describe.skip`, `xit`, `xdescribe`, `xtest`, `test.fixme` |
@@ -133,7 +133,7 @@ What one file's syntax, scopes and control flow show.
 | `long-comment` | P4 | local | comments | A comment over `max` (4) lines on a declaration that is not exported |
 | `narration-comment` | P4 | local | comments | "This function…", "Here we…", or a comment repeating the next line's words |
 | `non-null-assertion` | P4 | local | types | `x!` |
-| `redundant-array-pass` | P4 | local | readability | `.filter(f)[0]`, `.filter(f).length` compared with 0, or `.map(f).flat()`: an array built only to read one thing from it |
+| `redundant-array-pass` | P4 | local | readability | `.filter(f).length` compared with 0, or `.map(f).flat()`: an array built only to read one thing from it |
 | `repeated-literal` | P4 | local | readability | A string of eight or more characters written five or more times in a file's functions; paths, keys, types, `case` labels and `typeof` checks aside |
 | `rethrow-only-catch` | P4 | local | errors | `catch (e) { throw e }` and nothing else |
 | `roundtrip-conversion` | P4 | local | readability | `String(String(x))`, `Boolean(!!x)`, `Array.from([...x])`, `Object.entries(Object.fromEntries(x))` |
@@ -323,7 +323,7 @@ A type the checker cannot find (a package that is not installed, a missing `@typ
 | `mixed-plus-operands` | P1 | local | correctness | `+` on an object, a symbol, or a number and a bigint; number and string is fine |
 | `unawaited-return-in-try` | P1 | local | async | `return promise` without `await` inside `try`, so a rejection skips the `catch` |
 | `unsafe-unary-minus` | P1 | local | correctness | `-x` on a value that is not a number or a bigint |
-| `confusing-void-expression` | P2 | local | types | The result of a call that returns nothing used as a value; `() => log(x)` is fine |
+| `confusing-void-expression` | P4 | local | types | The result of a call that returns nothing used as a value; `() => log(x)` is fine |
 | `exhaustive-union` | P2 | local | types | A `switch` on a union or enum that misses some of its members |
 | `for-in-array` | P2 | local | correctness | `for..in` over an array |
 | `inconsistent-return` | P2 | local | correctness | A function that returns a value on some paths and nothing on others, unless it declares its return type |
