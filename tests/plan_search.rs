@@ -17,6 +17,8 @@ mod finding;
 mod flow;
 #[path = "../src/front/mod.rs"]
 mod front;
+#[path = "../src/gate.rs"]
+mod gate;
 #[path = "../src/history.rs"]
 mod history;
 #[path = "../src/markdown.rs"]

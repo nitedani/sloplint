@@ -1,6 +1,7 @@
-//! What a PR adds: the head's findings minus the base's, by key and measure. Rules never see this.
+//! What a PR adds: the head's findings minus the base's, by key and measure, and the delta rules'
+//! findings, which compare the two.
 
-use crate::closure::{self, Closure};
+use crate::closure::{self, Closure, Reopened};
 use crate::config::Policy;
 use crate::finding::{Finding, Key, RuleId, Status};
 use crate::model::{Program, RepoPath};
@@ -17,19 +18,35 @@ pub struct Reported {
     pub base_measure: u32,
 }
 
+/// `findings` went through the gate, so the policy gives each one a priority.
 pub fn full_scan(program: &Program, findings: Vec<Finding>, policy: &Policy) -> Vec<Reported> {
-    findings.into_iter().filter_map(|finding| reported(finding, Status::New, 0, program, policy)).collect()
+    findings.into_iter().map(|finding| reported(finding, Status::New, 0, program, policy)).collect()
+}
+
+fn reported(finding: Finding, status: Status, base_measure: u32, head: &Program, policy: &Policy) -> Reported {
+    let priority = priority(&finding, head, policy).expect("the gate keeps only findings of active rules");
+    Reported { finding, priority, status, base_measure }
 }
 
 /// `None` when the policy turns the finding's rule off in the finding's package.
-fn reported(finding: Finding, status: Status, base_measure: u32, head: &Program, policy: &Policy) -> Option<Reported> {
-    let priority = policy.priority(finding.rule, &finding.path, head.profile(&finding.path))?;
-    Some(Reported { finding, priority, status, base_measure })
+fn priority(finding: &Finding, head: &Program, policy: &Policy) -> Option<Priority> {
+    policy.priority(finding.rule, &finding.path, head.profile(&finding.path))
+}
+
+/// The delta rules' findings on the change from `base` to `head`, for the gate.
+pub fn delta(head: &Program, base: &Program) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for rule in RULES {
+        if let Run::Delta(run) = rule.run {
+            run(head, base, &mut findings);
+        }
+    }
+    findings
 }
 
 /// Classifies every head finding against the base, reports the base findings a mask hid or a split
-/// moved again, then adds the delta rules' findings as new. `changed` says whether a file's text
-/// differs between the two snapshots.
+/// moved again, and reports the delta rules' findings as new. `findings` went through the gate, the
+/// delta rules' included. `changed` says whether a file's text differs between the two snapshots.
 pub fn report(
     program: &Program,
     findings: Vec<Finding>,
@@ -37,6 +54,7 @@ pub fn report(
     policy: &Policy,
     changed: impl Fn(&RepoPath) -> bool,
 ) -> (Vec<Reported>, Vec<Closure>) {
+    let (delta, findings): (Vec<Finding>, Vec<Finding>) = findings.into_iter().partition(|f| matches!(f.rule.rule().run, Run::Delta(_)));
     let mut base_keys: BTreeMap<Key, Vec<&Finding>> = BTreeMap::new();
     for f in &base.findings {
         base_keys.entry(f.key()).or_default().push(f);
@@ -67,7 +85,7 @@ pub fn report(
         instances.sort_by(|a, b| (!changed(&a.path), &a.path, a.span).cmp(&(!changed(&b.path), &b.path, b.span)));
         for (i, finding) in instances.into_iter().enumerate() {
             let status = if (i as u32) < excess { status } else { Status::Inherited };
-            reported.extend(self::reported(finding, status, base_measure, program, policy));
+            reported.push(self::reported(finding, status, base_measure, program, policy));
         }
     }
     for olds in base_keys.into_values() {
@@ -91,15 +109,14 @@ pub fn report(
             rewitness(program, &base.program, &mut r.finding);
         }
     }
+    // A reopened finding skips the gate, or the directive that masked it would hide it again; the
+    // code that took over its measure may sit where the policy turns its rule off.
     for reopened in audit.reopened {
-        reported.extend(self::reported(reopened.finding, reopened.status, reopened.base_measure, program, policy));
-    }
-    for rule in RULES {
-        if let Run::Delta(run) = rule.run {
-            let mut findings = Vec::new();
-            run(program, &base.program, &mut findings);
-            reported.extend(findings.into_iter().filter_map(|finding| self::reported(finding, Status::New, 0, program, policy)));
+        if let Some(priority) = priority(&reopened.finding, program, policy) {
+            let Reopened { finding, status, base_measure } = reopened;
+            reported.push(Reported { finding, priority, status, base_measure });
         }
     }
+    reported.extend(delta.into_iter().map(|finding| self::reported(finding, Status::New, 0, program, policy)));
     (reported, audit.closures)
 }

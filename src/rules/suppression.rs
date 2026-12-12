@@ -42,11 +42,12 @@ struct Directive<'f> {
 }
 
 /// Drops the findings a valid directive covers, then reports directives that are invalid or cover
-/// nothing. A directive naming a rule that is not active is never called unused.
+/// nothing. `judged` says whether `findings` holds every finding a rule can have at a path: a
+/// directive naming a rule it does not is never called unused.
 pub fn apply<'p>(
     suppressions: impl Iterator<Item = (&'p RepoPath, &'p [Suppression])>,
     findings: Vec<Finding>,
-    active: impl Fn(RuleId, &RepoPath) -> bool,
+    judged: impl Fn(RuleId, &RepoPath) -> bool,
 ) -> Vec<Finding> {
     let mut reported = Vec::new();
     let mut directives: BTreeMap<&RepoPath, Vec<Directive>> = BTreeMap::new();
@@ -69,7 +70,7 @@ pub fn apply<'p>(
         }
     }
     for (path, ds) in &directives {
-        for d in ds.iter().filter(|d| !d.used && d.rules.iter().all(|r| active(*r, path))) {
+        for d in ds.iter().filter(|d| !d.used && d.rules.iter().all(|r| judged(*r, path))) {
             let message = format!("this directive hides no `{}` finding", names(&d.rules));
             reported.push(directive_finding(&UNUSED, path, d.suppression, message));
         }

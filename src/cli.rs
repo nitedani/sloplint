@@ -6,6 +6,7 @@ use crate::config::{self, FailOn, Filters, Policy};
 use crate::diff::{self, Reported};
 use crate::finding::{RuleId, Status};
 use crate::front::PARSE_ERROR;
+use crate::gate;
 use crate::history;
 use crate::model::{FileKind, Program, RepoPath};
 use crate::output::terminal::Terminal;
@@ -204,8 +205,12 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         Policy::load(&head_snapshot, &filters).map_err(|e| format!("{e} (in the change)"))?;
     }
     let (head, base) =
-        rayon::join(|| program::analyze(&head_snapshot, &policy), || base_snapshot.as_ref().map(|s| program::analyze(s, &policy)));
-    let (head, base) = (head?, base.transpose()?);
+        rayon::join(|| program::build(&head_snapshot, &policy), || base_snapshot.as_ref().map(|s| program::analyze(s, &policy)));
+    let ((program, mut raw), base) = (head?, base.transpose()?);
+    if let Some(base) = &base {
+        raw.extend(diff::delta(&program, &base.program));
+    }
+    let head = program::Analysis { findings: gate::gate(&program, raw, &policy), program };
     if let Some(path) = &cli.dump_flow {
         print!("{}", crate::flow::dump::dump(&head.program, path));
         return Ok(ExitCode::SUCCESS);

@@ -1,4 +1,4 @@
-//! Builds one snapshot's program and runs every rule on it. Knows nothing of diffs.
+//! Builds one snapshot's program and runs every rule that reads one snapshot on it. Knows nothing of diffs.
 
 pub mod calls;
 pub mod clones;
@@ -15,9 +15,10 @@ mod symbols;
 use crate::config::Policy;
 use crate::finding::Finding;
 use crate::front::{self, FileAnalysis, FilePolicy, PARSE_ERROR, Resolver};
+use crate::gate;
 use crate::markdown::{self, Markdown};
-use crate::model::{Demand, Doc, Evolution, FileFacts, FileId, Frontier, Geometry, JsxRuntime, Program, RepoPath, Resolution};
-use crate::rules::{RULES, Run, suppression};
+use crate::model::{Demand, Doc, Evolution, FileFacts, FileId, Frontier, Geometry, JsxRuntime, Program, Resolution};
+use crate::rules::{RULES, Run};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Workspace};
 use globset::GlobBuilder;
@@ -26,11 +27,19 @@ use rayon::prelude::*;
 
 pub struct Analysis {
     pub program: Program,
-    /// After suppressions, without findings of rules the policy turns off.
+    /// What the policy reports of the rules' findings: see [`gate::gate`].
     pub findings: Vec<Finding>,
 }
 
+/// The snapshot's program, and the findings the policy reports.
 pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String> {
+    let (program, raw) = build(snapshot, policy)?;
+    let findings = gate::gate(&program, raw, policy);
+    Ok(Analysis { program, findings })
+}
+
+/// The snapshot's program, and every finding its rules make before the policy picks.
+pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Finding>), String> {
     let workspace = Workspace::discover(snapshot);
     let inputs: Vec<_> = snapshot.texts().filter(|(path, _)| workspace::is_source(path) && !policy.is_excluded(path)).collect();
     let analyses: Vec<FileAnalysis> = inputs
@@ -107,27 +116,10 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
     findings.extend(front::typecheck::check(&program, policy)?);
     for rule in RULES {
         if let Run::Program(run) = rule.run {
-            let mut found = Vec::new();
-            run(&program, &mut found);
-            // A program rule with a limit reports every candidate with its measure; the policy's limit picks.
-            found.retain(|f| rule.max.is_none() || f.measure >= policy.max(rule, &f.path));
-            findings.extend(found);
+            run(&program, &mut findings);
         }
     }
-    let active = |rule, path: &RepoPath| policy.priority(rule, path, program.profile(path)).is_some();
-    findings.retain(|f| active(f.rule, &f.path));
-    let mut findings = shadow(findings);
-    let mut accrued = Vec::new();
-    for rule in RULES {
-        if let Run::Findings(run) = rule.run {
-            run(&program, &findings, &mut accrued);
-        }
-    }
-    accrued.retain(|f| active(f.rule, &f.path));
-    findings.extend(accrued);
-    let mut findings = suppression::apply(program.suppressions(), findings, active);
-    findings.retain(|f| active(f.rule, &f.path));
-    Ok(Analysis { program, findings })
+    Ok((program, findings))
 }
 
 /// Runs the `Markdown` checks on each Markdown file the policy does not exclude.
@@ -143,18 +135,6 @@ fn read_docs(snapshot: &Snapshot, policy: &Policy, findings: &mut Vec<Finding>) 
         docs.push(Doc { path: path.clone(), suppressions: doc.directives() });
     }
     docs
-}
-
-/// Without each finding that another rule's finding replaces: one that lists it in `shadows` and
-/// covers its span in the same file. Runs before suppressions, so hiding the specific finding does
-/// not bring back the generic one.
-fn shadow(findings: Vec<Finding>) -> Vec<Finding> {
-    let shadowers: Vec<&Finding> = findings.iter().filter(|f| !f.rule.rule().shadows.is_empty()).collect();
-    let shadowed: Vec<bool> = findings
-        .iter()
-        .map(|b| shadowers.iter().any(|a| a.path == b.path && a.rule.rule().shadows.contains(&b.rule.name()) && a.span.contains(b.span)))
-        .collect();
-    findings.into_iter().zip(shadowed).filter(|(_, shadowed)| !shadowed).map(|(f, _)| f).collect()
 }
 
 /// The files each `import.meta.glob` pattern matches: relative to the importer, or to the

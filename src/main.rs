@@ -7,6 +7,7 @@ mod diff;
 mod finding;
 mod flow;
 mod front;
+mod gate;
 mod graph;
 mod history;
 mod markdown;
