@@ -3,7 +3,7 @@ async function save(n: number): Promise<void> {
 }
 export function saveAll(numbers: number[]) {
   numbers.forEach(async (n) => {
-  // ^ misused-promise
+  // ^ misused-promise dropped-callback-promise
     await save(n)
   })
 }
