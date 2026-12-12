@@ -7,8 +7,9 @@ pub static RULE: Rule = Rule {
     id: "side-effect-ternary",
     summary: "A conditional expression used as a statement, run only for its side effects",
     help: "write an `if`/`else`",
-    default: Level::Error,
+    default: [Level::Error; 2],
     suppressible: true,
+    max: None,
     run: Run::Local(check),
     rewitness: None,
 };

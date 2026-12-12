@@ -1,0 +1,6 @@
+import { expect, test } from 'vitest'
+test('records when it ran', () => {
+  const before = Date.now()
+  const ran = { at: Date.now() }
+  expect(ran.at).toBeGreaterThanOrEqual(before)
+})

@@ -142,6 +142,9 @@ impl Resolver {
             Err(ResolveError::Builtin { .. }) => return Resolution::Builtin,
             Err(_) => {}
         }
+        if specifier.starts_with('.') {
+            return self.built_relative(from, specifier).map_or(Resolution::Unresolved, Resolution::File);
+        }
         if specifier.contains(':') {
             return Resolution::External(specifier.to_string());
         }
@@ -152,6 +155,15 @@ impl Resolver {
             }
             _ => Resolution::External(name.to_string()),
         }
+    }
+
+    /// A relative import of a build output, as a root-level shim (`require('./dist/x.js')`) has:
+    /// the source it is built from.
+    fn built_relative(&self, from: &RepoPath, specifier: &str) -> Option<RepoPath> {
+        let package = self.packages.iter().filter(|p| from.is_under(&p.dir)).max_by_key(|p| p.dir.len())?;
+        let path = workspace::join(workspace::parent(from.as_str()), specifier)?;
+        let in_package = if package.dir.is_empty() { path.as_str() } else { path.strip_prefix(&format!("{}/", package.dir))? };
+        self.source_of(package, in_package)
     }
 
     /// Whether the importer gets the workspace package `name`: it asks for a local copy, for any
@@ -465,5 +477,21 @@ mod tests {
             assert_eq!(resolve(&r, "main.ts", specifier), file(expected), "{specifier}");
         }
         assert_eq!(resolve(&r, "main.ts", "vike-react"), Resolution::Unresolved, "no `.` export");
+    }
+
+    #[test]
+    fn a_relative_import_of_a_build_output_reaches_its_source() {
+        let r = resolver(&[
+            ("packages/vike-react/package.json", r#"{ "name": "vike-react" }"#),
+            ("packages/vike-react/RenderErrorPage.js", ""),
+            ("packages/vike-react/src/components/RenderErrorPage.tsx", ""),
+            ("packages/vike-react/src/server.ts", ""),
+        ]);
+        let shim = "packages/vike-react/RenderErrorPage.js";
+        let source = file("packages/vike-react/src/components/RenderErrorPage.tsx");
+        assert_eq!(resolve(&r, shim, "./dist/components/RenderErrorPage.js"), source);
+        assert_eq!(resolve(&r, shim, "./build/server.js"), file("packages/vike-react/src/server.ts"));
+        assert_eq!(resolve(&r, shim, "./lib/esm/server.js"), file("packages/vike-react/src/server.ts"));
+        assert_eq!(resolve(&r, shim, "./dist/missing.js"), Resolution::Unresolved);
     }
 }

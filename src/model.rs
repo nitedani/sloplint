@@ -1,6 +1,7 @@
 //! The facts every stage after the parser reads. No parser type and no rule verdict appears here.
 
 use crate::finding::Span;
+use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -31,6 +32,13 @@ impl fmt::Display for RepoPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// Which default severities apply to a package: a library's exports are someone else's API.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile {
+    App = 0,
+    Library = 1,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -215,6 +223,7 @@ pub enum Liveness {
 
 /// One snapshot, extracted, resolved and linked. Read-only once built.
 pub struct Program {
+    pub workspace: Workspace,
     /// Sorted by path.
     pub files: Vec<FileFacts>,
     /// Per file, per import, in the same order.
@@ -231,5 +240,9 @@ pub struct Program {
 impl Program {
     pub fn file(&self, path: &RepoPath) -> Option<FileId> {
         self.files.binary_search_by(|f| f.path.cmp(path)).ok()
+    }
+
+    pub fn profile(&self, path: &RepoPath) -> Profile {
+        self.workspace.package_of(path).map_or(Profile::App, |p| p.profile)
     }
 }

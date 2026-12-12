@@ -1,0 +1,32 @@
+use super::Cx;
+use crate::finding::{Finding, Level};
+use crate::rules::{Rule, Run};
+use oxc_ast::AstKind;
+use oxc_span::GetSpan;
+use oxc_syntax::operator::LogicalOperator;
+
+pub static RULE: Rule = Rule {
+    id: "nested-ternary",
+    summary: "A conditional expression inside another conditional's branch, or inside `??`",
+    help: "use `if`/`else` or a `switch`, one branch per case",
+    default: [Level::Error; 2],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check),
+    rewitness: None,
+};
+
+fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    for node in cx.nodes() {
+        let AstKind::ConditionalExpression(inner) = node.kind() else { continue };
+        let nested = match cx.parent(node.id()).1 {
+            AstKind::ConditionalExpression(outer) => !outer.test.span().contains_inclusive(inner.span),
+            AstKind::LogicalExpression(outer) => outer.operator == LogicalOperator::Coalesce,
+            _ => false,
+        };
+        if nested {
+            let message = "this conditional is nested in another conditional".to_string();
+            out.push(cx.finding(&RULE, node.id(), message));
+        }
+    }
+}

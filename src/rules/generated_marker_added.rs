@@ -7,8 +7,9 @@ pub static RULE: Rule = Rule {
     id: "generated-marker-added",
     summary: "A hand-written file gains a generated-code marker, which hides it from every rule",
     help: "remove the marker; only a generator's output carries one",
-    default: Level::Error,
+    default: [Level::Error; 2],
     suppressible: false,
+    max: None,
     run: Run::Delta(run),
     rewitness: None,
 };

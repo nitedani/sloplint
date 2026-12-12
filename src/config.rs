@@ -3,7 +3,8 @@
 
 use crate::finding::{Level, RuleId};
 use crate::front::PARSE_ERROR;
-use crate::model::RepoPath;
+use crate::rules::Rule;
+use crate::model::{Profile, RepoPath};
 use crate::snapshot::Snapshot;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
@@ -39,9 +40,24 @@ struct ConfigFile {
     #[serde(default)]
     exclude: Vec<String>,
     #[serde(default)]
-    rules: BTreeMap<String, Level>,
+    rules: BTreeMap<String, RuleSetting>,
     #[serde(default)]
     roots: RootsConfig,
+}
+
+/// `"warn"`, or `{ level = "warn", max = 20 }` for a rule with a limit.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RuleSetting {
+    Level(Level),
+    Table(RuleTable),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleTable {
+    level: Option<Level>,
+    max: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -54,6 +70,8 @@ struct RootsConfig {
 
 /// The rule filters given on the command line.
 pub struct Filters<'a> {
+    /// `--strict`.
+    pub strict: bool,
     pub only: &'a [String],
     pub ignore: &'a [String],
     pub allow: Option<&'a Path>,
@@ -62,9 +80,10 @@ pub struct Filters<'a> {
 pub struct Policy {
     exclude: GlobSet,
     levels: BTreeMap<RuleId, Level>,
+    max: BTreeMap<RuleId, u32>,
     only: BTreeSet<RuleId>,
     ignore: BTreeSet<RuleId>,
-    /// `strict = true`: fail on warnings, like `--strict`.
+    /// `--strict` or `strict = true`: fail on warnings and tighten the limits that have a strict value.
     pub strict: bool,
     pub entries: GlobSet,
     pub allow: BTreeSet<String>,
@@ -77,12 +96,21 @@ impl Policy {
         let config_text = snapshot.text(&RepoPath::new(CONFIG_FILE)).map_or("", |t| t);
         let config: ConfigFile = toml::from_str(config_text).map_err(|e| format!("invalid {CONFIG_FILE}: {e}"))?;
         let mut levels = BTreeMap::new();
-        for (id, level) in &config.rules {
+        let mut max = BTreeMap::new();
+        for (id, setting) in &config.rules {
             let rule = RuleId::parse(id).ok_or_else(|| format!("{CONFIG_FILE}: `{id}` is not a sloplint rule"))?;
-            if *level == Level::Off && is_parse_error(rule) {
+            let (level, limit) = match setting {
+                RuleSetting::Level(level) => (Some(*level), None),
+                RuleSetting::Table(table) => (table.level, table.max),
+            };
+            if level == Some(Level::Off) && is_parse_error(rule) {
                 return Err(format!("{CONFIG_FILE}: `{id}` cannot be turned off"));
             }
-            levels.insert(rule, *level);
+            if limit.is_some() && rule.rule().max.is_none() {
+                return Err(format!("{CONFIG_FILE}: `{id}` takes no `max`"));
+            }
+            levels.extend(level.map(|l| (rule, l)));
+            max.extend(limit.map(|m| (rule, m)));
         }
         let mut exclude = GlobSetBuilder::new();
         for pattern in BUILT_IN_EXCLUDES.iter().copied().chain(config.exclude.iter().map(String::as_str)) {
@@ -110,28 +138,37 @@ impl Policy {
             .map(String::from)
             .collect();
         let mut digest = xxhash_rust::xxh3::Xxh3::new();
-        for part in [config_text, &allow_text, &filters.only.join(","), &filters.ignore.join(",")] {
+        let strict = filters.strict || config.strict;
+        for part in [config_text, &allow_text, &filters.only.join(","), &filters.ignore.join(","), &strict.to_string()] {
             digest.update(part.as_bytes());
             digest.update(&[0]);
         }
         Ok(Policy {
             exclude,
             levels,
+            max,
             only,
             ignore,
-            strict: config.strict,
+            strict,
             entries,
             allow,
             digest: digest.digest(),
         })
     }
 
-    pub fn level(&self, rule: RuleId) -> Level {
+    /// The level of `rule` in a package of `profile`.
+    pub fn level(&self, rule: RuleId, profile: Profile) -> Level {
         let filtered = (!self.only.is_empty() && !self.only.contains(&rule)) || self.ignore.contains(&rule);
         if filtered && !is_parse_error(rule) {
             return Level::Off;
         }
-        self.levels.get(&rule).copied().unwrap_or(rule.rule().default)
+        self.levels.get(&rule).copied().unwrap_or(rule.rule().default[profile as usize])
+    }
+
+    /// The limit of a rule that has one: the config's `max`, else the rule's default.
+    pub fn max(&self, rule: &'static Rule) -> u32 {
+        let default = rule.max.expect("only rules with a limit ask for it");
+        self.max.get(&RuleId::of(rule)).copied().unwrap_or(default)
     }
 
     pub fn is_excluded(&self, path: &RepoPath) -> bool {

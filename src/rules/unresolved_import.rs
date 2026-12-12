@@ -6,8 +6,9 @@ pub static RULE: Rule = Rule {
     id: "unresolved-import",
     summary: "A relative, absolute or alias import that reaches no file in the repository",
     help: "fix the specifier, or add the file it names",
-    default: Level::Warn,
+    default: [Level::Warn; 2],
     suppressible: true,
+    max: None,
     run: Run::Program(run),
     rewitness: None,
 };

@@ -1,15 +1,65 @@
 //! Rules that pattern-match one file's syntax, and the context they share.
 
+pub mod ai_prose_comment;
+pub mod alibi_comment;
+pub mod any_type;
+pub mod await_in_loop;
+pub mod boolean_positional_args;
+pub mod callback_pyramid;
+pub mod cognitive_complexity;
+pub mod compat_shim;
+pub mod double_cast;
+pub mod dropped_error_cause;
+pub mod duplicate_store_factory;
+pub mod effect_fetch_setstate;
+pub mod flatmap_filter;
+pub mod focused_test;
+pub mod history_comment;
+pub mod hoist_regex;
+pub mod import_alias;
+pub mod leaked_listener;
+pub mod long_comment;
+pub mod long_condition;
+pub mod mixed_positional_options;
+pub mod mixed_responsibility_name;
+pub mod monkey_patch;
+pub mod narration_comment;
+pub mod nested_call_chain;
+pub mod nested_ternary;
+pub mod non_null_assertion;
+pub mod overlapping_cleanup;
+pub mod rollback_array;
+pub mod self_snapshot;
+pub mod sequential_await;
 pub mod side_effect_ternary;
+pub mod silent_guard;
 pub mod swallowed_error;
+pub mod tautological_assertion;
+pub mod tautological_jsdoc;
 pub mod then_truthiness;
+pub mod time_in_test;
+pub mod todo_without_link;
+pub mod too_many_positional;
+pub mod ts_ignore;
+pub mod type_assertion;
+pub mod uncleared_interval;
+pub mod unload_listener;
+pub mod unreasoned_disable;
+pub mod unreleased_reader;
+pub mod unstable_store_args;
 pub mod unused_binding;
+pub mod wall_clock_assertion;
+pub mod weak_assertions;
+pub mod workaround_without_link;
+pub mod wrapper_registry;
 
+use super::FilePolicy;
 use super::fingerprint;
 use crate::finding::{Finding, RuleId, Span};
-use crate::model::{JsxRuntime, RepoPath};
+use crate::model::{FileKind, JsxRuntime, RepoPath};
 use crate::rules::Rule;
 use oxc_ast::AstKind;
+use oxc_ast::ast::{Argument, CallExpression, Comment, Expression, PropertyKey};
 use oxc_semantic::{AstNode, NodeId, Semantic};
 use oxc_span::GetSpan;
 
@@ -19,12 +69,78 @@ pub struct Cx<'s, 'a> {
     pub semantic: &'s Semantic<'a>,
     path: &'s RepoPath,
     lines: &'s LineIndex<'s>,
+    pub kind: FileKind,
     pub jsx: JsxRuntime,
+    policy: &'s FilePolicy<'s>,
 }
 
 impl<'s, 'a> Cx<'s, 'a> {
-    pub fn new(semantic: &'s Semantic<'a>, path: &'s RepoPath, lines: &'s LineIndex<'s>, jsx: JsxRuntime) -> Self {
-        Cx { semantic, path, lines, jsx }
+    pub fn new(
+        semantic: &'s Semantic<'a>,
+        path: &'s RepoPath,
+        lines: &'s LineIndex<'s>,
+        kind: FileKind,
+        policy: &'s FilePolicy<'s>,
+    ) -> Self {
+        Cx { semantic, path, lines, kind, jsx: policy.jsx, policy }
+    }
+
+    pub fn path(&self) -> &'s RepoPath {
+        self.path
+    }
+
+    /// The file's package has reached 1.0 and is published.
+    pub fn released(&self) -> bool {
+        self.policy.released
+    }
+
+    pub fn is_test(&self) -> bool {
+        self.kind == FileKind::Test
+    }
+
+    pub fn strict(&self) -> bool {
+        self.policy.policy.strict
+    }
+
+    /// The configured limit of a rule that has one.
+    pub fn max(&self, rule: &'static Rule) -> u32 {
+        self.policy.policy.max(rule)
+    }
+
+    pub fn text(&self) -> &'a str {
+        self.semantic.source_text()
+    }
+
+    /// Each comment with its text between the delimiters.
+    pub fn comments(&self) -> impl Iterator<Item = (&'s Comment, &'a str)> + '_ {
+        let text = self.text();
+        self.semantic.comments().iter().map(move |c| (c, c.content_span().source_text(text)))
+    }
+
+    /// Ancestors of `node`, nearest first, without itself.
+    pub fn ancestors(&self, node: NodeId) -> impl Iterator<Item = (NodeId, AstKind<'a>)> + '_ {
+        let nodes = self.semantic.nodes();
+        nodes.ancestor_ids(node).map(move |id| (id, nodes.kind(id)))
+    }
+
+    /// The nearest function-like node around `node`.
+    pub fn enclosing_function(&self, node: NodeId) -> Option<NodeId> {
+        self.ancestors(node).find(|(_, kind)| is_function(kind)).map(|(id, _)| id)
+    }
+
+    /// A finding about a span of text that is no node, such as a comment: anchored at the
+    /// innermost declaration around it, keyed by `subject`.
+    pub fn text_finding(&self, rule: &'static Rule, start: u32, end: u32, subject: &str, message: String) -> Finding {
+        let around = self
+            .nodes()
+            .filter(|n| {
+                let span = n.kind().span();
+                span.start <= start && end <= span.end
+            })
+            .last()
+            .map(|n| n.id());
+        let anchor = around.map_or_else(|| crate::finding::MODULE_ANCHOR.to_string(), |n| fingerprint::anchor(self.semantic, n));
+        Finding::new(rule, self.path, self.span(start, end), &anchor, subject, message)
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = &'s AstNode<'a>> {
@@ -58,6 +174,266 @@ impl<'s, 'a> Cx<'s, 'a> {
             witness: Vec::new(),
         }
     }
+}
+
+pub fn is_function(kind: &AstKind) -> bool {
+    matches!(kind, AstKind::Function(_) | AstKind::ArrowFunctionExpression(_))
+}
+
+impl<'s, 'a> Cx<'s, 'a> {
+    /// A function literal passed straight to a call or a JSX attribute: `items.map(x => …)`, `onClick={() => …}`.
+    pub fn is_callback(&self, function: NodeId) -> bool {
+        let span = self.semantic.nodes().kind(function).span();
+        match self.parent(function).1 {
+            AstKind::CallExpression(call) => call.callee.span() != span,
+            AstKind::NewExpression(_) | AstKind::JSXExpressionContainer(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Names of overload signatures: a function or method of that name with a body implements them.
+    pub fn overloaded_names(&self) -> std::collections::BTreeSet<&'a str> {
+        let mut names = std::collections::BTreeSet::new();
+        for node in self.nodes() {
+            match node.kind() {
+                AstKind::Function(f) if f.body.is_none() => names.extend(f.id.as_ref().map(|id| id.name.as_str())),
+                AstKind::MethodDefinition(m) if m.value.body.is_none() => {
+                    names.extend(key_name(&m.key));
+                }
+                _ => {}
+            }
+        }
+        names
+    }
+
+    /// A signature its author does not choose alone: a callback whose caller fixes the parameters,
+    /// an overload implementation, or a method of a class that implements or extends another.
+    pub fn signature_is_imposed(&self, function: NodeId, overloaded: &std::collections::BTreeSet<&str>) -> bool {
+        if self.is_callback(function) {
+            return true;
+        }
+        let nodes = self.semantic.nodes();
+        if let AstKind::Function(f) = nodes.kind(function)
+            && f.id.as_ref().is_some_and(|id| overloaded.contains(id.name.as_str()))
+        {
+            return true;
+        }
+        let (method, parent) = self.parent(function);
+        let (AstKind::MethodDefinition(_) | AstKind::PropertyDefinition(_)) = parent else { return false };
+        if let AstKind::MethodDefinition(m) = parent
+            && key_name(&m.key).is_some_and(|n| overloaded.contains(n))
+        {
+            return true;
+        }
+        self.ancestors(method).find_map(|(_, kind)| match kind {
+            AstKind::Class(class) => Some(class.heritage.is_some() || !class.implements.is_empty()),
+            _ => None,
+        }) == Some(true)
+    }
+
+    /// The name a function goes by: its own, its variable's, its method's or property's.
+    pub fn function_name(&self, function: NodeId) -> Option<&'a str> {
+        if let AstKind::Function(f) = self.semantic.nodes().kind(function)
+            && let Some(id) = &f.id
+        {
+            return Some(id.name.as_str());
+        }
+        match self.parent(function).1 {
+            AstKind::VariableDeclarator(d) => d.id.get_binding_identifier().map(|id| id.name.as_str()),
+            AstKind::MethodDefinition(m) => key_name(&m.key),
+            AstKind::PropertyDefinition(p) => key_name(&p.key),
+            AstKind::ObjectProperty(p) => key_name(&p.key),
+            _ => None,
+        }
+    }
+
+    /// Whether `node` lies inside `outer`'s span.
+    pub fn within(&self, node: NodeId, outer: oxc_span::Span) -> bool {
+        let span = self.semantic.nodes().kind(node).span();
+        outer.start <= span.start && span.end <= outer.end
+    }
+}
+
+impl<'s, 'a> Cx<'s, 'a> {
+    /// Whether the comment at `index` or the comment on the line just after it holds a URL.
+    pub fn links_nearby(&self, index: usize) -> bool {
+        let comments = self.semantic.comments();
+        let text = self.text();
+        let body = |c: &Comment| c.content_span().source_text(text);
+        if has_url(body(&comments[index])) {
+            return true;
+        }
+        comments.get(index + 1).is_some_and(|next| {
+            let between = &text[comments[index].span.end as usize..next.span.start as usize];
+            between.trim().is_empty() && between.matches('\n').count() == 1 && has_url(body(next))
+        })
+    }
+
+    /// The node a comment documents: the outermost node starting at the first token after it.
+    pub fn commented_node(&self, comment: &Comment) -> Option<NodeId> {
+        self.nodes()
+            .filter(|n| !matches!(n.kind(), AstKind::Program(_)) && n.kind().span().start == comment.attached_to)
+            .max_by_key(|n| (n.kind().span().end, std::cmp::Reverse(n.id())))
+            .map(|n| n.id())
+    }
+
+    /// A comment that is the only thing on its line or lines.
+    pub fn stands_alone(&self, comment: &Comment) -> bool {
+        let text = self.text();
+        let line_start = text[..comment.span.start as usize].rfind('\n').map_or(0, |i| i + 1);
+        text[line_start..comment.span.start as usize].trim().is_empty()
+    }
+
+    /// Each comment's text with sloplint rule ids blanked out: naming `compat-shim` in a
+    /// directive is not a compatibility shim.
+    pub fn prose(&self) -> impl Iterator<Item = (&'s Comment, String)> + '_ {
+        self.comments().map(|(comment, body)| {
+            let mut text = body.to_string();
+            for rule in crate::rules::RULES {
+                text = text.replace(rule.id, "");
+            }
+            (comment, text)
+        })
+    }
+
+    pub fn comment_finding(&self, rule: &'static Rule, comment: &Comment, message: String) -> Finding {
+        let body = comment.content_span().source_text(self.text());
+        self.text_finding(rule, comment.span.start, comment.span.end, body.trim(), message)
+    }
+}
+
+/// The property names along a callee: `test.describe.only` → `test`, `describe`, `only`;
+/// `it.each(rows)` → `it`, `each`.
+pub fn callee_chain<'a>(callee: &Expression<'a>) -> Vec<&'a str> {
+    let mut chain = Vec::new();
+    let mut current = callee.get_inner_expression();
+    loop {
+        match current {
+            Expression::Identifier(id) => {
+                chain.push(id.name.as_str());
+                break;
+            }
+            Expression::StaticMemberExpression(m) => {
+                chain.push(m.property.name.as_str());
+                current = m.object.get_inner_expression();
+            }
+            Expression::CallExpression(c) => current = c.callee.get_inner_expression(),
+            _ => break,
+        }
+    }
+    chain.reverse();
+    chain
+}
+
+/// Modifiers that keep `it`/`test` a test block.
+const TEST_MODIFIERS: &[&str] = &["only", "skip", "each", "concurrent", "todo", "fails", "failing", "sequential", "fixme", "for"];
+
+/// `it(…)`, `test.only(…)`, `it.each(rows)(…)`: a call that declares one test.
+pub fn is_test_call(call: &CallExpression) -> bool {
+    let chain = callee_chain(&call.callee);
+    matches!(chain.first(), Some(&("it" | "test"))) && chain[1..].iter().all(|m| TEST_MODIFIERS.contains(m))
+}
+
+/// One `expect(subject)…matcher(args)` assertion.
+pub struct Assertion<'b, 'a> {
+    pub matcher: &'a str,
+    pub negated: bool,
+    pub subject: Option<&'b Expression<'a>>,
+    pub arguments: &'b [Argument<'a>],
+}
+
+/// The assertion a call makes when it is the matcher of an `expect(…)` chain.
+pub fn assertion<'b, 'a>(call: &'b CallExpression<'a>) -> Option<Assertion<'b, 'a>> {
+    let Expression::StaticMemberExpression(matcher) = &call.callee else { return None };
+    let mut negated = false;
+    let mut object = matcher.object.get_inner_expression();
+    while let Expression::StaticMemberExpression(m) = object {
+        match m.property.name.as_str() {
+            "not" => negated = !negated,
+            "resolves" | "rejects" => {}
+            _ => return None,
+        }
+        object = m.object.get_inner_expression();
+    }
+    let Expression::CallExpression(expect) = object else { return None };
+    if callee_chain(&expect.callee).first() != Some(&"expect") {
+        return None;
+    }
+    let subject = expect.arguments.first().and_then(Argument::as_expression);
+    Some(Assertion { matcher: matcher.property.name.as_str(), negated, subject, arguments: &call.arguments })
+}
+
+/// The text of a comment without delimiters and JSDoc stars, one entry per line.
+pub fn comment_lines(body: &str) -> Vec<&str> {
+    body.lines().map(|l| l.trim().trim_start_matches('*').trim()).collect()
+}
+
+/// A property key written as a name or a string: `a` in `{ a: 1 }`, `'a'` in `{ 'a': 1 }`.
+pub fn key_name<'a>(key: &PropertyKey<'a>) -> Option<&'a str> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+        PropertyKey::StaticStringLiteral(s) => s.value.as_str(),
+        _ => None,
+    }
+}
+
+/// Lowercase words of an identifier: `loadAndSave` → `load`, `and`, `save`; `MAX_BYTES` → `max`, `bytes`.
+pub fn words(name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let boundary = c.is_uppercase()
+            && !current.is_empty()
+            && (chars[i - 1].is_lowercase() || chars.get(i + 1).is_some_and(|n| n.is_lowercase()));
+        if boundary {
+            out.push(std::mem::take(&mut current));
+        }
+        current.extend(c.to_lowercase());
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Whether `phrase` occurs in lowercase `text` with a word boundary on both sides.
+pub fn has_phrase(text: &str, phrase: &str) -> bool {
+    text.match_indices(phrase).any(|(i, _)| {
+        let before = text[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        let after = text[i + phrase.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+        before && after
+    })
+}
+
+/// The name a call goes by: `f` in `f()`, `m` in `a.b.m()`.
+pub fn callee_name<'a>(callee: &Expression<'a>) -> Option<&'a str> {
+    match callee.get_inner_expression() {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+        _ => None,
+    }
+}
+
+/// The identifier a member chain or call chain starts from: `describe` in `describe.each(rows)(…)`.
+pub fn root_name<'a>(e: &Expression<'a>) -> Option<&'a str> {
+    match e.get_inner_expression() {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(m) => root_name(&m.object),
+        Expression::ComputedMemberExpression(m) => root_name(&m.object),
+        Expression::CallExpression(c) => root_name(&c.callee),
+        _ => None,
+    }
+}
+
+pub fn has_url(text: &str) -> bool {
+    text.contains("://") || text.contains("github.com/") || text.contains("/issues/") || text.contains("/pull/")
 }
 
 /// Byte offset to 1-based line and column, columns counted in characters.

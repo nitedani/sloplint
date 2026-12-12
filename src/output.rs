@@ -3,7 +3,7 @@
 use crate::config::Policy;
 use crate::diff::Reported;
 use crate::finding::{Level, Span, Status};
-use crate::model::RepoPath;
+use crate::model::{Profile, RepoPath};
 use crate::rules::RULES;
 use crate::snapshot::Snapshot;
 use serde_json::{Value, json};
@@ -59,7 +59,7 @@ fn text(report: &Report) -> String {
     let (mut errors, mut warnings) = (0, 0);
     for r in report.reported {
         let f = &r.finding;
-        let level = report.policy.level(f.rule);
+        let level = r.level;
         match level {
             Level::Error => errors += 1,
             _ => warnings += 1,
@@ -129,7 +129,7 @@ fn json_report(report: &Report) -> Value {
                 .collect();
             json!({
                 "rule": f.rule.name(),
-                "level": report.policy.level(f.rule).as_str(),
+                "level": r.level.as_str(),
                 "status": r.status.as_str(),
                 "key": f.key().as_str(),
                 "measure": f.measure,
@@ -169,7 +169,7 @@ fn sarif(report: &Report) -> Value {
                 "id": r.id,
                 "shortDescription": { "text": r.summary },
                 "help": { "text": r.help },
-                "defaultConfiguration": { "level": sarif_level(r.default) },
+                "defaultConfiguration": { "level": sarif_level(r.default[Profile::App as usize]) },
             })
         })
         .collect();
@@ -200,7 +200,7 @@ fn sarif(report: &Report) -> Value {
             json!({
                 "ruleId": f.rule.name(),
                 "ruleIndex": RULES.iter().position(|rule| rule.id == f.rule.name()),
-                "level": sarif_level(report.policy.level(f.rule)),
+                "level": sarif_level(r.level),
                 "message": { "text": f.message },
                 "locations": [location(&f.path, f.span)],
                 "relatedLocations": related,

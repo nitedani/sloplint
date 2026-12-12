@@ -6,6 +6,7 @@ pub mod local;
 mod resolve;
 mod suppress;
 
+use crate::config::Policy;
 use crate::finding::{Finding, Level, MODULE_ANCHOR};
 use crate::model::{FileFacts, FileKind, JsxRuntime, RepoPath};
 use crate::rules::{RULES, Rule, Run};
@@ -21,16 +22,20 @@ pub static PARSE_ERROR: Rule = Rule {
     id: "parse-error",
     summary: "A file the TypeScript parser rejects; no other rule can see into it",
     help: "fix the syntax error",
-    default: Level::Error,
+    default: [Level::Error; 2],
     suppressible: false,
+    max: None,
     run: Run::Core,
     rewitness: None,
 };
 
 /// What the edge needs to know about a file beyond its text.
-pub struct FilePolicy {
+pub struct FilePolicy<'p> {
     pub kind: FileKind,
     pub jsx: JsxRuntime,
+    /// The package is published at 1.0 or later, so it has users of old forms to migrate.
+    pub released: bool,
+    pub policy: &'p Policy,
 }
 
 pub struct FileAnalysis {
@@ -68,11 +73,12 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
         return FileAnalysis { facts, findings: vec![finding] };
     }
     let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
-    let cx = local::Cx::new(&semantic, path, &lines, policy.jsx);
     let kind = match policy.kind {
-        FileKind::Source if extract::has_module_level_tests(&cx) => FileKind::Test,
+        FileKind::Source if extract::has_module_level_tests(&semantic) => FileKind::Test,
+        FileKind::Source if extract::is_ambient(&semantic) => FileKind::Declaration,
         kind => kind,
     };
+    let cx = local::Cx::new(&semantic, path, &lines, kind, policy);
     let module = extract::module(&cx);
     let facts = FileFacts {
         path: path.clone(),

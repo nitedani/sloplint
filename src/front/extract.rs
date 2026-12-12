@@ -10,7 +10,7 @@ use oxc_ast::ast::{
     Expression, ImportDeclarationSpecifier, ImportOrExportKind, ModuleDeclaration, Statement, StringLiteral,
     TSModuleReference,
 };
-use oxc_semantic::{NodeId, SymbolId};
+use oxc_semantic::{NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
 use std::collections::BTreeMap;
 
@@ -408,12 +408,32 @@ fn symbol_is_read(cx: &Cx, symbol: SymbolId) -> bool {
 }
 
 /// A `describe`, `it` or `test` call at the top level, as test files have.
-pub fn has_module_level_tests(cx: &Cx) -> bool {
-    cx.semantic.nodes().program().body.iter().any(|statement| {
+pub fn has_module_level_tests(semantic: &Semantic) -> bool {
+    semantic.nodes().program().body.iter().any(|statement| {
         let Statement::ExpressionStatement(s) = statement else { return false };
         let Expression::CallExpression(call) = s.expression.get_inner_expression() else { return false };
         matches!(callee_root(&call.callee), Some("describe" | "it" | "test"))
     })
+}
+
+/// A file of `declare global` or `declare module` augmentations and types, with no runtime code:
+/// TypeScript loads it through `include`, so no import reaches it.
+pub fn is_ambient(semantic: &Semantic) -> bool {
+    let body = &semantic.nodes().program().body;
+    let augments = |s: &Statement| matches!(s, Statement::TSGlobalDeclaration(_) | Statement::TSExternalModuleDeclaration(_));
+    let ambient = |s: &Statement| match s {
+        Statement::TSTypeAliasDeclaration(_) | Statement::TSInterfaceDeclaration(_) => true,
+        Statement::ImportDeclaration(d) => d.import_kind == ImportOrExportKind::Type,
+        Statement::ExportDeclaration(d) => d.declaration.is_type() || d.declaration.declare(),
+        Statement::ExportNamedDeclaration(d) => d.specifiers.is_empty(),
+        Statement::VariableDeclaration(d) => d.declare,
+        Statement::FunctionDeclaration(f) => f.declare,
+        Statement::ClassDeclaration(c) => c.declare,
+        Statement::TSNamespaceDeclaration(n) => n.declare,
+        Statement::TSEnumDeclaration(e) => e.declare,
+        s => augments(s),
+    };
+    body.iter().any(augments) && body.iter().all(ambient)
 }
 
 /// The identifier a call chain starts from: `describe` in `describe.each(rows)(…)`.

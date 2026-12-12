@@ -2,25 +2,34 @@
 
 use crate::config::Policy;
 use crate::finding::{Finding, Key, Level, RuleId, Status};
-use crate::model::RepoPath;
+use crate::model::{Program, RepoPath};
 use crate::program::Analysis;
 use crate::rules::{RULES, Run};
 use std::collections::BTreeMap;
 
 pub struct Reported {
     pub finding: Finding,
+    /// The policy's level for the finding's rule in the finding's package.
+    pub level: Level,
     pub status: Status,
     /// The base's total measure under the same key; 0 when new.
     pub base_measure: u32,
 }
 
-pub fn full_scan(head: Analysis) -> Vec<Reported> {
-    head.findings.into_iter().map(|finding| Reported { finding, status: Status::New, base_measure: 0 }).collect()
+pub fn full_scan(head: Analysis, policy: &Policy) -> Vec<Reported> {
+    let program = &head.program;
+    head.findings.into_iter().map(|finding| reported(finding, Status::New, 0, program, policy)).collect()
+}
+
+fn reported(finding: Finding, status: Status, base_measure: u32, head: &Program, policy: &Policy) -> Reported {
+    let level = policy.level(finding.rule, head.profile(&finding.path));
+    Reported { finding, level, status, base_measure }
 }
 
 /// Classifies every head finding against the base, then adds the delta rules' findings as new.
 /// `changed` says whether a file's text differs between the two snapshots.
 pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn(&RepoPath) -> bool) -> Vec<Reported> {
+    let Analysis { program, findings } = head;
     let mut base_keys: BTreeMap<Key, (u32, u32, RuleId, u64)> = BTreeMap::new();
     for f in &base.findings {
         let entry = base_keys.entry(f.key()).or_insert((0, 0, f.rule, f.content));
@@ -28,7 +37,7 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
         entry.1 += f.measure;
     }
     let mut head_keys: BTreeMap<Key, Vec<Finding>> = BTreeMap::new();
-    for f in head.findings {
+    for f in findings {
         head_keys.entry(f.key()).or_default().push(f);
     }
     let mut reported = Vec::new();
@@ -49,7 +58,7 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
         instances.sort_by(|a, b| (!changed(&a.path), &a.path, a.span).cmp(&(!changed(&b.path), &b.path, b.span)));
         for (i, finding) in instances.into_iter().enumerate() {
             let status = if (i as u32) < excess { status } else { Status::Inherited };
-            reported.push(Reported { finding, status, base_measure });
+            reported.push(self::reported(finding, status, base_measure, &program, policy));
         }
     }
     for (count, _, rule, content) in base_keys.into_values() {
@@ -65,19 +74,15 @@ pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn
     }
     for r in reported.iter_mut().filter(|r| r.status != Status::Inherited) {
         if let Some(rewitness) = r.finding.rule.rule().rewitness {
-            rewitness(&head.program, &base.program, &mut r.finding);
+            rewitness(&program, &base.program, &mut r.finding);
         }
     }
     for rule in RULES {
         if let Run::Delta(run) = rule.run {
             let mut findings = Vec::new();
-            run(&head.program, &base.program, &mut findings);
-            reported.extend(
-                findings
-                    .into_iter()
-                    .filter(|f| policy.level(f.rule) != Level::Off)
-                    .map(|finding| Reported { finding, status: Status::New, base_measure: 0 }),
-            );
+            run(&program, &base.program, &mut findings);
+            let new = findings.into_iter().map(|finding| self::reported(finding, Status::New, 0, &program, policy));
+            reported.extend(new.filter(|r| r.level != Level::Off));
         }
     }
     reported

@@ -20,8 +20,9 @@ pub static RULE: Rule = Rule {
     id: "swallowed-error",
     summary: "A caught error is dropped: an empty `catch`, a `catch` path that never uses the error, or a rejection handler returning a constant",
     help: "rethrow (with `{ cause }`), return or log the error; a deliberate ignore needs `// sloplint-ignore swallowed-error: <why>`",
-    default: Level::Error,
+    default: [Level::Error; 2],
     suppressible: true,
+    max: None,
     run: Run::Local(check),
     rewitness: None,
 };

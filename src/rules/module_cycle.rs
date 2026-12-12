@@ -7,8 +7,9 @@ pub static RULE: Rule = Rule {
     id: "module-cycle",
     summary: "Modules that import each other at runtime, so load order decides which one sees the other half-initialized",
     help: "move what both sides need into a module neither imports, or make one side import only types",
-    default: Level::Error,
+    default: [Level::Error; 2],
     suppressible: true,
+    max: None,
     run: Run::Program(run),
     rewitness: Some(rewitness),
 };

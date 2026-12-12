@@ -8,8 +8,9 @@ pub static RULE: Rule = Rule {
     id: "tangle",
     summary: "A directory and its subdirectory that import each other at runtime",
     help: "move what the subdirectory needs from its parent down into it, or into a sibling both import",
-    default: Level::Warn,
+    default: [Level::Warn; 2],
     suppressible: true,
+    max: None,
     run: Run::Program(run),
     rewitness: None,
 };

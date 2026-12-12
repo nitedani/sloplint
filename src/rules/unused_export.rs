@@ -6,8 +6,9 @@ pub static RULE: Rule = Rule {
     id: "unused-export",
     summary: "An export of a module no root loads from outside, which no other module imports",
     help: "delete it, or drop `export` when the module uses it itself",
-    default: Level::Error,
+    default: [Level::Error; 2],
     suppressible: true,
+    max: None,
     run: Run::Program(run),
     rewitness: Some(rewitness),
 };

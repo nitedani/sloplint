@@ -10,8 +10,9 @@ pub static RULE: Rule = Rule {
     id: "then-truthiness",
     summary: "`x.then` tested for truthiness to detect a promise, on a value whose type allows anything",
     help: "check `typeof x.then === 'function'`",
-    default: Level::Error,
+    default: [Level::Error; 2],
     suppressible: true,
+    max: None,
     run: Run::Local(check),
     rewitness: None,
 };

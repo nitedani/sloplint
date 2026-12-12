@@ -1,6 +1,6 @@
 //! The repository's workspace packages and what kind of file each path is.
 
-use crate::model::{FileKind, JsxRuntime, RepoPath};
+use crate::model::{FileKind, JsxRuntime, Profile, RepoPath};
 use crate::snapshot::Snapshot;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
@@ -45,6 +45,7 @@ pub struct Package {
     pub jsx: JsxRuntime,
     /// tsconfig `verbatimModuleSyntax`: every import without `type` is kept at runtime.
     pub verbatim: bool,
+    pub profile: Profile,
 }
 
 pub struct Workspace {
@@ -89,6 +90,7 @@ impl Workspace {
             let Some(manifest) = manifest else { continue };
             let tsconfig = tsconfig(snapshot, dir, &mut errors);
             let name = manifest["name"].as_str().map(String::from);
+            let profile = profile(&manifest);
             packages.push(Package {
                 dir: dir.to_string(),
                 name,
@@ -98,6 +100,7 @@ impl Workspace {
                 root_dir: tsconfig.root_dir,
                 jsx: tsconfig.jsx,
                 verbatim: tsconfig.verbatim,
+                profile,
             });
         }
         packages.sort_by(|a, b| a.dir.cmp(&b.dir));
@@ -143,6 +146,13 @@ fn build_root(out_dir: &str) -> &str {
     }
 }
 
+/// A published manifest with an entry point is a library; anything else is an app.
+fn profile(manifest: &Value) -> Profile {
+    let published = manifest["private"].as_bool() != Some(true);
+    let entry = ["exports", "main", "module", "bin"].iter().any(|f| !manifest[*f].is_null());
+    if published && entry { Profile::Library } else { Profile::App }
+}
+
 fn read_json(snapshot: &Snapshot, path: &str, errors: &mut Vec<(RepoPath, String)>) -> Option<Value> {
     let path = RepoPath::new(path);
     let text = snapshot.text(&path)?;
@@ -150,6 +160,12 @@ fn read_json(snapshot: &Snapshot, path: &str, errors: &mut Vec<(RepoPath, String
 }
 
 impl Package {
+    /// Published, at version 1.0 or later.
+    pub fn released(&self) -> bool {
+        let major = self.manifest["version"].as_str().and_then(|v| v.split('.').next()?.parse::<u32>().ok());
+        self.manifest["private"].as_bool() != Some(true) && major.is_some_and(|m| m >= 1)
+    }
+
     /// The version range this package's manifest asks for `name`, if it lists it.
     pub fn dependency(&self, name: &str) -> Option<&str> {
         DEPENDENCY_FIELDS.iter().find_map(|field| self.manifest[*field][name].as_str())
@@ -440,6 +456,21 @@ mod tests {
         let ui = ws.packages.iter().find(|p| p.dir == "packages/ui").unwrap();
         assert_eq!((ui.out_dir.as_deref(), ui.root_dir.as_deref()), (Some("out"), Some("packages/ui/lib-src")));
         assert_eq!(ws.errors.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["apps/bad/package.json"]);
+    }
+
+    #[test]
+    fn infers_the_profile_from_the_manifest() {
+        let ws = workspace(&[
+            ("lib/package.json", r#"{ "name": "lib", "exports": "./index.js" }"#),
+            ("cli/package.json", r#"{ "name": "cli", "bin": "./cli.js" }"#),
+            ("private/package.json", r#"{ "name": "p", "private": true, "main": "./index.js" }"#),
+            ("app/package.json", r#"{ "name": "app", "dependencies": {} }"#),
+        ]);
+        let profiles: Vec<_> = ws.packages.iter().map(|p| (p.dir.as_str(), p.profile)).collect();
+        assert_eq!(
+            profiles,
+            [("app", Profile::App), ("cli", Profile::Library), ("lib", Profile::Library), ("private", Profile::App)]
+        );
     }
 
     #[test]

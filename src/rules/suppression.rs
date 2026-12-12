@@ -9,8 +9,9 @@ pub static INVALID: Rule = Rule {
     id: "invalid-suppression",
     summary: "A `sloplint-ignore` directive names an unknown or unsuppressible rule, or gives no reason of two or more words",
     help: "write `// sloplint-ignore <rule>[, <rule>]: <reason>` with registered rule ids",
-    default: Level::Error,
+    default: [Level::Error; 2],
     suppressible: false,
+    max: None,
     run: Run::Core,
     rewitness: None,
 };
@@ -19,8 +20,9 @@ pub static UNUSED: Rule = Rule {
     id: "unused-suppression",
     summary: "A `sloplint-ignore` directive hides no finding",
     help: "delete the directive",
-    default: Level::Error,
+    default: [Level::Error; 2],
     suppressible: false,
+    max: None,
     run: Run::Core,
     rewitness: None,
 };
@@ -33,7 +35,7 @@ struct Directive<'f> {
 
 /// Drops the findings a valid directive covers, then reports directives that are invalid or cover
 /// nothing. A directive naming a rule that is not active is never called unused.
-pub fn apply(files: &[FileFacts], findings: Vec<Finding>, active: impl Fn(RuleId) -> bool) -> Vec<Finding> {
+pub fn apply(files: &[FileFacts], findings: Vec<Finding>, active: impl Fn(RuleId, &RepoPath) -> bool) -> Vec<Finding> {
     let mut reported = Vec::new();
     let mut directives: BTreeMap<&RepoPath, Vec<Directive>> = BTreeMap::new();
     for file in files {
@@ -55,7 +57,7 @@ pub fn apply(files: &[FileFacts], findings: Vec<Finding>, active: impl Fn(RuleId
         }
     }
     for (path, ds) in &directives {
-        for d in ds.iter().filter(|d| !d.used && d.rules.iter().all(|r| active(*r))) {
+        for d in ds.iter().filter(|d| !d.used && d.rules.iter().all(|r| active(*r, path))) {
             let message = format!("this directive hides no `{}` finding", names(&d.rules));
             reported.push(directive_finding(&UNUSED, path, d.suppression, message));
         }

@@ -6,8 +6,9 @@ pub static RULE: Rule = Rule {
     id: "test-only-export",
     summary: "An export of production code that only tests and stories import",
     help: "test it through the code that uses it, or delete it if nothing does",
-    default: Level::Warn,
+    default: [Level::Warn; 2],
     suppressible: true,
+    max: None,
     run: Run::Program(run),
     rewitness: None,
 };

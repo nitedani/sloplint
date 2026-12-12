@@ -1,0 +1,54 @@
+use super::Cx;
+use crate::finding::{Finding, Level};
+use crate::rules::{Rule, Run};
+use oxc_ast::AstKind;
+use oxc_ast::ast::{Argument, BindingPattern, Expression, ObjectPropertyKind};
+
+pub static RULE: Rule = Rule {
+    id: "dropped-error-cause",
+    summary: "A `catch` throws a new error that neither carries `{ cause }` nor mentions the caught one",
+    help: "pass the caught error as `{ cause }` so its stack and message survive",
+    default: [Level::Error; 2],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check),
+    rewitness: None,
+};
+
+fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    for node in cx.nodes() {
+        let AstKind::ThrowStatement(throw) = node.kind() else { continue };
+        let Expression::NewExpression(new) = throw.argument.get_inner_expression() else { continue };
+        let clause = cx.ancestors(node.id()).take_while(|(_, k)| !super::is_function(k)).find_map(|(_, k)| match k {
+            AstKind::CatchClause(c) => Some(c),
+            _ => None,
+        });
+        let Some(clause) = clause else { continue };
+        if new.arguments.iter().any(has_cause) {
+            continue;
+        }
+        let caught = match clause.param.as_ref().map(|p| &p.pattern) {
+            Some(BindingPattern::BindingIdentifier(id)) => id.symbol_id.get(),
+            Some(_) => continue,
+            None => None,
+        };
+        let mentioned = caught.is_some_and(|symbol| {
+            cx.semantic.scoping().get_resolved_references(symbol).any(|r| cx.within(r.node_id(), new.span))
+        });
+        if !mentioned {
+            let message = "this error replaces the caught one without `{ cause }`".to_string();
+            out.push(cx.finding(&RULE, node.id(), message));
+        }
+    }
+}
+
+fn has_cause(argument: &Argument) -> bool {
+    let Some(Expression::ObjectExpression(object)) = argument.as_expression().map(|e| e.get_inner_expression()) else {
+        return false;
+    };
+    object.properties.iter().any(|p| match p {
+        ObjectPropertyKind::ObjectProperty(p) => super::key_name(&p.key) == Some("cause"),
+        ObjectPropertyKind::SpreadProperty(_) => true,
+        ObjectPropertyKind::MethodProperty(_) => false,
+    })
+}

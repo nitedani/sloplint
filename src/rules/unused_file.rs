@@ -6,8 +6,9 @@ pub static RULE: Rule = Rule {
     id: "unused-file",
     summary: "A source file that no entry point, framework convention, script or test reaches",
     help: "delete it, or import it from the code that should run it",
-    default: Level::Error,
+    default: [Level::Error; 2],
     suppressible: true,
+    max: None,
     run: Run::Program(run),
     rewitness: None,
 };

@@ -6,7 +6,7 @@ mod roots;
 use crate::config::Policy;
 use crate::finding::{Finding, Level};
 use crate::front::{self, FileAnalysis, FilePolicy, PARSE_ERROR, Resolver};
-use crate::model::{FileFacts, FileId, JsxRuntime, Program, Resolution};
+use crate::model::{FileFacts, FileId, JsxRuntime, Program, RepoPath, Resolution};
 use crate::rules::{RULES, Run, suppression};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Workspace};
@@ -29,8 +29,10 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
     let analyses: Vec<FileAnalysis> = inputs
         .par_iter()
         .map(|(path, text)| {
-            let jsx = workspace.package_of(path).map_or(JsxRuntime::Unknown, |p| p.jsx);
-            front::analyze_file(path, text, &FilePolicy { kind: workspace.kind(path, text), jsx })
+            let package = workspace.package_of(path);
+            let jsx = package.map_or(JsxRuntime::Unknown, |p| p.jsx);
+            let released = package.is_some_and(|p| p.released());
+            front::analyze_file(path, text, &FilePolicy { kind: workspace.kind(path, text), jsx, released, policy })
         })
         .collect();
     let mut files = Vec::with_capacity(analyses.len());
@@ -53,6 +55,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
     let verbatim = |f: FileId| workspace.package_of(&files[f].path).is_some_and(|p| p.verbatim);
     let links = link::link(&files, &resolutions, &globs, &roots.files, verbatim, |f| roots.open[f]);
     let program = Program {
+        workspace,
         files,
         resolutions,
         roots: roots.files,
@@ -65,10 +68,10 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
             run(&program, &mut findings);
         }
     }
-    let active = |rule| policy.level(rule) != Level::Off;
-    findings.retain(|f| active(f.rule));
+    let active = |rule, path: &RepoPath| policy.level(rule, program.profile(path)) != Level::Off;
+    findings.retain(|f| active(f.rule, &f.path));
     let mut findings = suppression::apply(&program.files, findings, active);
-    findings.retain(|f| active(f.rule));
+    findings.retain(|f| active(f.rule, &f.path));
     Analysis { program, findings }
 }
 

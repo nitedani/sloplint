@@ -1,0 +1,133 @@
+//! A stream reader, `tee()` branch or `clone()` acquired into a binding, with a path to a normal
+//! return that never releases it. Walks the control-flow graph; a `throw` path is not counted.
+
+use super::Cx;
+use crate::finding::{Finding, Level};
+use crate::rules::{Rule, Run};
+use oxc_ast::AstKind;
+use oxc_ast::ast::{BindingPattern, Expression};
+use oxc_cfg::graph::Direction;
+use oxc_cfg::graph::visit::EdgeRef;
+use oxc_cfg::{BlockNodeId, EdgeType, InstructionKind};
+use oxc_semantic::{NodeId, SymbolId};
+use oxc_span::{GetSpan, Span};
+use std::collections::BTreeSet;
+
+pub static RULE: Rule = Rule {
+    id: "unreleased-reader",
+    summary: "A `getReader()`, `tee()` or `clone()` with a normal exit path that never releases or reads it",
+    help: "release it in a `finally` (`releaseLock()` or `cancel()`), or read the branch on every path",
+    default: [Level::Warn; 2],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check),
+    rewitness: None,
+};
+
+/// Calls that hand the stream back or drain it.
+const RELEASES: &[&str] = &["releaseLock", "cancel", "json", "text", "arrayBuffer", "blob", "formData", "bytes", "pipeTo", "pipeThrough", "getReader"];
+
+fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    for node in cx.nodes() {
+        let AstKind::VariableDeclarator(d) = node.kind() else { continue };
+        let Some(Expression::CallExpression(call)) = d.init.as_ref().map(|e| e.get_inner_expression()) else { continue };
+        let Some(method) = super::callee_name(&call.callee).filter(|m| matches!(*m, "getReader" | "tee" | "clone")) else { continue };
+        if !matches!(&call.callee, Expression::StaticMemberExpression(_)) {
+            continue;
+        }
+        let symbols: Vec<SymbolId> = match &d.id {
+            BindingPattern::BindingIdentifier(id) => id.symbol_id.get().into_iter().collect(),
+            BindingPattern::ArrayPattern(p) => p.elements.iter().filter_map(|e| e.as_binding_pattern()?.get_binding_identifier()?.symbol_id.get()).collect(),
+            _ => continue,
+        };
+        let leaked = symbols.iter().find(|s| !escapes(cx, **s) && leaks(cx, node.id(), **s));
+        if let Some(symbol) = leaked {
+            let name = cx.semantic.scoping().symbol_name(*symbol);
+            out.push(cx.finding(&RULE, node.id(), format!("a path returns without releasing `{name}` from `{method}()`")));
+        }
+    }
+}
+
+/// Returned, passed on or stored: the binding's owner is elsewhere.
+fn escapes(cx: &Cx, symbol: SymbolId) -> bool {
+    cx.semantic.scoping().get_resolved_references(symbol).any(|r| {
+        !matches!(cx.parent(r.node_id()).1, AstKind::StaticMemberExpression(_) | AstKind::ExpressionStatement(_) | AstKind::AwaitExpression(_))
+    })
+}
+
+fn release_sites(cx: &Cx, symbol: SymbolId) -> BTreeSet<BlockNodeId> {
+    let nodes = cx.semantic.nodes();
+    cx.semantic
+        .scoping()
+        .get_resolved_references(symbol)
+        .filter(|r| matches!(cx.parent(r.node_id()).1, AstKind::StaticMemberExpression(m) if RELEASES.contains(&m.property.name.as_str())))
+        .map(|r| nodes.cfg_id(r.node_id()))
+        .collect()
+}
+
+/// Bodies of `try` statements whose `finally` releases the binding: a `return` inside one
+/// runs the release on its way out.
+fn finally_guarded(cx: &Cx, symbol: SymbolId) -> Vec<Span> {
+    let releases: Vec<Span> = cx
+        .semantic
+        .scoping()
+        .get_resolved_references(symbol)
+        .map(|r| cx.semantic.nodes().kind(r.node_id()).span())
+        .collect();
+    cx.nodes()
+        .filter_map(|n| match n.kind() {
+            AstKind::TryStatement(t) => {
+                let finalizer = t.finalizer.as_ref()?.span;
+                releases.iter().any(|r| finalizer.contains_inclusive(*r)).then_some(t.block.span)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn leaks(cx: &Cx, declarator: NodeId, symbol: SymbolId) -> bool {
+    let Some(cfg) = cx.semantic.cfg() else { return false };
+    let released = release_sites(cx, symbol);
+    let guarded = finally_guarded(cx, symbol);
+    let in_guarded_try = |node: Option<NodeId>| {
+        node.is_some_and(|id| {
+            let span = cx.semantic.nodes().kind(id).span();
+            guarded.iter().any(|g| g.contains_inclusive(span))
+        })
+    };
+    let start = cx.semantic.nodes().cfg_id(declarator);
+    let mut seen = BTreeSet::from([start]);
+    let mut stack = vec![start];
+    while let Some(block_id) = stack.pop() {
+        if released.contains(&block_id) {
+            continue;
+        }
+        let block = cfg.basic_block(block_id);
+        if block.is_unreachable() {
+            continue;
+        }
+        let mut settled = false;
+        for instruction in block.instructions() {
+            match instruction.kind {
+                InstructionKind::Throw => settled = true,
+                InstructionKind::Return(_) if in_guarded_try(instruction.node_id) => settled = true,
+                InstructionKind::Return(_) | InstructionKind::ImplicitReturn if !settled => return true,
+                _ => {}
+            }
+        }
+        if settled {
+            continue;
+        }
+        let successors = cfg
+            .graph()
+            .edges_directed(block_id, Direction::Outgoing)
+            .filter(|e| matches!(e.weight(), EdgeType::Jump | EdgeType::Normal | EdgeType::Backedge | EdgeType::Finalize | EdgeType::Join))
+            .map(|e| e.target());
+        for next in successors {
+            if seen.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    false
+}

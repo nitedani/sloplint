@@ -1,2 +1,2 @@
-export const legacy = () => 2
+export const stale = () => 2
 // ^ unused-file

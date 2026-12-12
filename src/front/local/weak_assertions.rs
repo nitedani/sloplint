@@ -1,0 +1,44 @@
+use super::{Cx, assertion, is_test_call};
+use crate::finding::{Finding, Level};
+use crate::rules::{Rule, Run};
+use oxc_ast::AstKind;
+use std::collections::BTreeMap;
+
+pub static RULE: Rule = Rule {
+    id: "weak-assertions",
+    summary: "A test whose every assertion is weak: `toBeTruthy`, `toBeDefined`, `not.toThrow`, a bare `toHaveBeenCalled()`",
+    help: "assert the exact value or the arguments the code produced",
+    default: [Level::Warn; 2],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check),
+    rewitness: None,
+};
+
+fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if !cx.is_test() {
+        return;
+    }
+    // Per test block: (its node, assertions, weak ones).
+    let mut tests: BTreeMap<usize, (oxc_semantic::NodeId, usize, usize)> = BTreeMap::new();
+    for node in cx.nodes() {
+        let AstKind::CallExpression(call) = node.kind() else { continue };
+        let Some(a) = assertion(call) else { continue };
+        let test = cx.ancestors(node.id()).find(|(_, k)| matches!(k, AstKind::CallExpression(c) if is_test_call(c)));
+        let Some((test, _)) = test else { continue };
+        let weak = match a.matcher {
+            "toBeTruthy" | "toBeDefined" => !a.negated,
+            "toThrow" => a.negated,
+            "toHaveBeenCalled" => !a.negated && a.arguments.is_empty(),
+            _ => false,
+        };
+        let entry = tests.entry(test.index()).or_insert((test, 0, 0));
+        entry.1 += 1;
+        entry.2 += usize::from(weak);
+    }
+    for (test, total, weak) in tests.into_values() {
+        if total == weak {
+            out.push(cx.finding(&RULE, test, format!("all {total} assertions of this test are weak")));
+        }
+    }
+}

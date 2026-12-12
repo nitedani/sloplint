@@ -10,5 +10,6 @@ export function loadOrFail(read: () => string) {
     return read()
   } catch {
     throw new Error('could not load the config')
+    // ^ dropped-error-cause
   }
 }

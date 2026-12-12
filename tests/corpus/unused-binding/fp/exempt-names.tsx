@@ -7,8 +7,8 @@ declare global {
   }
 }
 
-export function Card<T>({ title, ...rest }: { title: string; children?: ReactNode }, _unused?: T) {
-  const { hidden, ...props } = rest as { hidden?: boolean; id?: string }
+export function Card<T>(_unused: T, { title, ...rest }: { title: string; hidden?: boolean; id?: string; children?: ReactNode }) {
+  const { hidden, ...props } = rest
   const _ignored = 1
   const handler = function named() {}
   handler()

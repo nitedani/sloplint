@@ -70,7 +70,9 @@ pub fn run() -> ExitCode {
     let cli = Cli::parse();
     if cli.list_rules {
         for rule in RULES {
-            println!("{:<24} {:<5} {}", rule.id, rule.default.as_str(), rule.summary);
+            let [app, library] = rule.default;
+            let level = if app == library { app.as_str().to_string() } else { format!("{}/{}", app.as_str(), library.as_str()) };
+            println!("{:<32} {:<10} {}", rule.id, level, rule.summary);
         }
         return ExitCode::SUCCESS;
     }
@@ -95,7 +97,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
             (head, Some(Snapshot::from_tree(root, &base)?))
         }
     };
-    let filters = Filters { only: &cli.only, ignore: &cli.ignore, allow: cli.allow.as_deref() };
+    let filters = Filters { strict: cli.strict, only: &cli.only, ignore: &cli.ignore, allow: cli.allow.as_deref() };
     let policy = Policy::load(base_snapshot.as_ref().unwrap_or(&head_snapshot), &filters)?;
     let (head, base) = rayon::join(
         || program::analyze(&head_snapshot, &policy),
@@ -117,7 +119,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         (Some(base), Some(base_snapshot)) => {
             diff::report(head, base, &policy, |path| head_snapshot.text(path) != base_snapshot.text(path))
         }
-        _ => diff::full_scan(head),
+        _ => diff::full_scan(head, &policy),
     };
     let inherited = all.iter().filter(|r| r.status == Status::Inherited && shown(&r.finding.path)).count();
     let mutable = |r: &Reported| !std::ptr::eq(r.finding.rule.rule(), &PARSE_ERROR);
@@ -151,12 +153,12 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     };
     print!("{}", output::render(cli.format, &report));
 
-    let threshold = match (cli.strict || policy.strict, cli.fail_on) {
+    let threshold = match (policy.strict, cli.fail_on) {
         (_, FailOn::None) => return Ok(ExitCode::SUCCESS),
         (true, _) | (false, FailOn::Warn) => Level::Warn,
         (false, FailOn::Error) => Level::Error,
     };
-    let failed = reported.iter().any(|r| policy.level(r.finding.rule) >= threshold);
+    let failed = reported.iter().any(|r| r.level >= threshold);
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 

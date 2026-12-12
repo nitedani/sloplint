@@ -6,8 +6,8 @@ export { theme } from '../theme.js'
 // ^ unresolved-import
 
 export async function load() {
-  const legacy = require('./legacy')
+  const stale = require('./stale')
   // ^ unresolved-import
-  return [helper, config, legacy, await import('./lazy')]
+  return [helper, config, stale, await import('./lazy')]
   // ^ unresolved-import
 }

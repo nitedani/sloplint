@@ -75,6 +75,19 @@ fn exit_codes_follow_fail_on() {
 }
 
 #[test]
+fn limits_come_from_the_config_and_strict() {
+    let note = "// Timestamps are UTC.\n// Levels are lowercase.\nfunction level(line: string) {\n  return line\n}\nexport const levels = [level]\n";
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/log.ts", note);
+    assert!(rules(&json(td.path(), &[]).1).is_empty());
+    assert_eq!(rules(&json(td.path(), &["--strict"]).1), ["long-comment"]);
+    write(td.path(), ".sloplint.toml", "[rules]\n\"long-comment\" = { max = 1 }\n");
+    assert_eq!(rules(&json(td.path(), &[]).1), ["long-comment"]);
+    write(td.path(), ".sloplint.toml", "[rules]\n\"unused-file\" = { max = 1 }\n");
+    assert_eq!(code(&sloplint(td.path(), &[])), 2);
+}
+
+#[test]
 fn a_repo_without_typescript_passes() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/main.rs", "fn main() {}\n");
@@ -134,7 +147,7 @@ fn output_is_byte_identical_across_runs() {
 
 #[test]
 fn diff_reports_only_what_the_change_adds() {
-    let td = repo(&[("src/legacy.ts", SWALLOW), ("src/clean.ts", CLEAN)]);
+    let td = repo(&[("src/existing.ts", SWALLOW), ("src/clean.ts", CLEAN)]);
     let dir = td.path();
     write(dir, "src/clean.ts", &CLEAN.replace("a + b", "b + a"));
     let (status, report) = json(dir, &["--diff", "main"]);
@@ -171,10 +184,10 @@ fn keys_ignore_line_shifts_and_local_names() {
 
 #[test]
 fn moving_and_renaming_slop_adds_nothing() {
-    let td = repo(&[("src/legacy.ts", SWALLOW)]);
+    let td = repo(&[("src/existing.ts", SWALLOW)]);
     let dir = td.path();
     fs::create_dir_all(dir.join("src/moved")).unwrap();
-    git(dir, &["mv", "src/legacy.ts", "src/moved/old.ts"]);
+    git(dir, &["mv", "src/existing.ts", "src/moved/old.ts"]);
     write(dir, "src/moved/old.ts", &format!("\n{}", SWALLOW.replace("load", "loadText")));
     commit(dir, "move the file and rename the function");
     let (status, report) = json(dir, &["--diff", "main..feature"]);
