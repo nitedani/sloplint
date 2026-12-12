@@ -6,9 +6,9 @@ export function read(load: () => string, close: () => void, items: string[]) {
       if (item === 'stop') break
     }
     const done = () => {
+      close()
       return true
     }
     done()
-    close()
   }
 }

@@ -1,6 +1,10 @@
+//! A function named as a query that changes state it does not own: by itself or a callback that runs
+//! as part of it, or an object a caller handed it, through any function it calls. A callee's own
+//! writes to module state are its own: a cache or a log deep in a call chain is not the query's.
+
 use super::{Category, Lane, Priority, Rule, Run, at_function};
-use crate::finding::{Finding, Witness};
-use crate::model::{FileFacts, FileKind, Function, Program};
+use crate::finding::{Finding, Span, Witness};
+use crate::model::{FileFacts, FileKind, Function, FunctionId, Mutation, MutationKind, Program};
 use crate::program::calls::nonlocal_writes;
 
 pub static RULE: Rule = Rule {
@@ -35,12 +39,41 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         if facts.kind != FileKind::Source || overrides(facts, function) {
             continue;
         }
-        let Some(write) = nonlocal_writes(&program.files, &program.calls, id).into_iter().next() else { continue };
-        let message = format!("`{name}` reads as a query but changes `{}`", write.text);
+        let Some((span, text)) = write(program, id) else { continue };
+        let message = format!("`{name}` reads as a query but changes {text}");
         let mut finding = at_function(&RULE, program, id, message);
-        finding.witness.push(Witness { path: facts.path.clone(), span: write.span, note: "the write".to_string() });
+        finding.witness.push(Witness { path: facts.path.clone(), span, note: "the write".to_string() });
         out.push(finding);
     }
+}
+
+/// The first change the function makes to state it does not own, outside a lazy cache filling
+/// itself: its own writes, then what its summary proves it changes of its parameters and `this`
+/// through the functions it calls.
+fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
+    if let Some(own) = nonlocal_writes(&program.files, &program.calls, id).into_iter().next() {
+        return Some((own.span, format!("`{}`", own.text)));
+    }
+    let summary = &program.summaries[id];
+    let inner = program.calls.inner[id].iter().map(|f| program.function(*f));
+    let memo: Vec<Span> = inner
+        .flat_map(|f| {
+            f.writes.iter().filter(|w| w.memo_guarded).map(|w| w.span).chain(f.calls.iter().filter(|c| c.memo_guarded).map(|c| c.span))
+        })
+        .collect();
+    let changed = |m: &Mutation| m.span.filter(|s| m.kind != MutationKind::None && !memo.iter().any(|g| g.contains(*s)));
+    let function = program.function(id);
+    let mut found: Vec<(Span, String)> = Vec::new();
+    for (i, param) in summary.params.iter().enumerate() {
+        if let Some(span) = changed(&param.mutates) {
+            let name = function.params.get(i).and_then(|p| p.name.as_deref()).unwrap_or("a parameter");
+            found.push((span, format!("its parameter `{name}`")));
+        }
+    }
+    if let Some(span) = changed(&summary.this.mutates) {
+        found.push((span, "`this`".to_string()));
+    }
+    found.into_iter().min_by_key(|(span, _)| span.start)
 }
 
 /// A method of a class that extends another: its name is the base class's, such as React's

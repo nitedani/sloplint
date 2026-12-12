@@ -43,6 +43,11 @@ pub fn mutates(method: &str) -> bool {
         .any(|tag| platform::method(tag, method).is_some_and(|row| row.of == Of::Method(tag) && row.receiver != MutationKind::None))
 }
 
+/// A React hook's name: `use` and an upper-case letter. `use()` itself is not one: it may be called conditionally.
+pub fn is_hook(name: &str) -> bool {
+    name.strip_prefix("use").and_then(|rest| rest.chars().next()).is_some_and(|c| c.is_ascii_uppercase())
+}
+
 /// Calls that retry what they are given: `retry(fn)`, `pRetry(fn)`, `withRetry(fn)`, `backoff(fn)`.
 pub fn retries(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();

@@ -1,14 +1,17 @@
 //! The core domain: where each value comes from (allocated here, a parameter, outer state, a thrown
 //! value), and from that what the function mutates, lets escape, invokes, tests, reads and writes
-//! outside itself, returns and throws. Its result is the function's `Summary`.
+//! outside itself, returns and throws. Its result is the function's `Summary`, and every bit of its
+//! `Effects` but the two the call graph names (`ASSERTS`, `RETRIES`) is derived here.
 
-use super::interp::{Cx, Domain, Exit, State, Target};
-use super::platform::{Returns, Row};
+use super::interp::{self, Cx, Domain, Exit, State, Target};
+use super::platform::{self, Returns, Row};
 use crate::finding::Span;
 use crate::model::{
-    Access, CalleeRef, Const, Effects, FalsySet, Invoked, Key, Local, Mutation, MutationKind, Nullish, Op, Origin, OuterFact, ParamFact,
-    PromiseFact, Restore, ReturnFact, Slot, Summary, Test, Throws, Tick, Trust, TyTag,
+    Access, Atom, CalleeRef, Const, Effects, FalsySet, FunctionId, Invoked, Key, Local, Mutation, MutationKind, Nullish, Op, Origin,
+    OuterFact, ParamFact, PromiseFact, Restore, ReturnFact, Slot, Summary, Term, Test, Throws, Tick, Trust, TyTag,
 };
+use crate::program::calls;
+use crate::rules::lexicon;
 use std::collections::BTreeMap;
 
 /// Where a value may come from: a union over the paths into the op.
@@ -23,7 +26,7 @@ pub struct Value {
     pub this: bool,
     pub this_field: bool,
     /// Module-level, captured or global state, or an object reached from it.
-    pub outer: bool,
+    pub outer: Outer,
     pub caught: bool,
     /// Anything else: a primitive, a callee's result of unknown origin.
     pub other: bool,
@@ -31,6 +34,58 @@ pub struct Value {
     pub falsy: u8,
     /// An `Error` made by the platform's constructors.
     pub error: bool,
+}
+
+/// The outer state a value may come from: none, one slot, or more than one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Outer {
+    #[default]
+    None,
+    One(OuterSlot),
+    Many,
+}
+
+impl Outer {
+    fn join(self, other: Outer) -> Outer {
+        match (self, other) {
+            (Outer::None, o) | (o, Outer::None) => o,
+            (a, b) if a == b => a,
+            _ => Outer::Many,
+        }
+    }
+
+    fn any(self) -> bool {
+        self != Outer::None
+    }
+}
+
+/// A `Slot` the domain can copy with a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OuterSlot {
+    Module(Atom),
+    Captured { function: usize, local: Local },
+    Global(Atom),
+    Import { import: usize, name: Atom },
+}
+
+impl OuterSlot {
+    fn of(slot: &Slot) -> OuterSlot {
+        match *slot {
+            Slot::Module(atom) => OuterSlot::Module(atom),
+            Slot::Captured { function, local } => OuterSlot::Captured { function, local },
+            Slot::Global(atom) => OuterSlot::Global(atom),
+            Slot::Import { import, name } => OuterSlot::Import { import, name },
+        }
+    }
+
+    fn slot(self) -> Slot {
+        match self {
+            OuterSlot::Module(atom) => Slot::Module(atom),
+            OuterSlot::Captured { function, local } => Slot::Captured { function, local },
+            OuterSlot::Global(atom) => Slot::Global(atom),
+            OuterSlot::Import { import, name } => Slot::Import { import, name },
+        }
+    }
 }
 
 const NULL: u8 = 1;
@@ -47,7 +102,7 @@ impl Value {
         fields: 0,
         this: false,
         this_field: false,
-        outer: false,
+        outer: Outer::None,
         caught: false,
         other: true,
         falsy: 0,
@@ -62,7 +117,7 @@ impl Value {
             fields: self.fields | b.fields,
             this: self.this || b.this,
             this_field: self.this_field || b.this_field,
-            outer: self.outer || b.outer,
+            outer: self.outer.join(b.outer),
             caught: self.caught || b.caught,
             other: self.other || b.other,
             falsy: self.falsy | b.falsy,
@@ -72,7 +127,7 @@ impl Value {
 
     /// An object this function did not allocate: writing it is visible outside.
     fn foreign(self) -> bool {
-        self.params != 0 || self.fields != 0 || self.this || self.this_field || self.outer || self.caught || self.other
+        self.params != 0 || self.fields != 0 || self.this || self.this_field || self.outer.any() || self.caught || self.other
     }
 
     /// What a field read of it gives.
@@ -93,7 +148,7 @@ impl Value {
             v if v.fresh && only(Value { fresh: false, ..v }) => Origin::Fresh,
             v if single(v.params) && only(Value { params: 0, ..v }) => Origin::Param(v.params.trailing_zeros() as u8),
             v if single(v.fields) && only(Value { fields: 0, ..v }) => Origin::ParamField(v.fields.trailing_zeros() as u8),
-            v if v.outer && only(Value { outer: false, ..v }) => Origin::Outer,
+            v if v.outer.any() && only(Value { outer: Outer::None, ..v }) => Origin::Outer,
             v if v.caught && only(Value { caught: false, ..v }) => Origin::Caught,
             v if v == Value::default() => Origin::Unknown,
             v if v.other && only(Value { other: false, ..v }) => Origin::Unknown,
@@ -127,6 +182,8 @@ pub struct Collected {
 pub struct EffectsDomain {
     facts: Collected,
     count: usize,
+    /// Per local, whether an `await` reads it.
+    awaited: Vec<bool>,
 }
 
 impl EffectsDomain {
@@ -136,7 +193,13 @@ impl EffectsDomain {
         for (i, param) in facts.params.iter_mut().enumerate() {
             param.escapes.captured = cx.body.locals[i].captured;
         }
-        EffectsDomain { facts, count }
+        let mut awaited = vec![false; cx.body.locals.len()];
+        for op in &cx.body.ops {
+            if let Op::Await { of, .. } = op {
+                awaited[*of as usize] = true;
+            }
+        }
+        EffectsDomain { facts, count, awaited }
     }
 
     fn params(&self, value: Value) -> impl Iterator<Item = usize> + '_ {
@@ -144,7 +207,7 @@ impl EffectsDomain {
     }
 
     /// `value` is changed in place, by `kind`, through `key` when a field is written.
-    fn mutate(&mut self, value: Value, kind: MutationKind, key: Option<&str>, span: Span) {
+    fn mutate(&mut self, cx: &Cx, extra: Extra, value: Value, kind: MutationKind, key: Option<&str>, span: Span) {
         let mutation = |path: Vec<String>| Mutation { kind, path, span: Some(span) };
         let direct = key.map(|k| vec![k.to_string()]).unwrap_or_default();
         for i in self.params(value).collect::<Vec<_>>() {
@@ -155,6 +218,12 @@ impl EffectsDomain {
         }
         if value.this || value.this_field {
             raise(&mut self.facts.this.mutates, mutation(if value.this { direct } else { vec!["*".to_string()] }));
+        }
+        match value.outer {
+            Outer::One(slot) => self.outer(cx, &slot.slot(), true, None, extra),
+            // Some outer state, not one slot: the write is real, which slot is not known.
+            Outer::Many => self.facts.effects = self.facts.effects.with(Effects::WRITES_SLOT),
+            Outer::None => {}
         }
         if value.foreign() {
             self.facts.effects = self.facts.effects.with(Effects::WRITES_ELEM);
@@ -171,7 +240,12 @@ impl EffectsDomain {
         }
     }
 
+    /// An access to state outside the function; a write sets the bit callers clobber by.
     fn outer(&mut self, cx: &Cx, slot: &Slot, write: bool, from: Option<Value>, extra: Extra) {
+        if write {
+            let bit = if matches!(slot, Slot::Global(_)) { Effects::WRITES_GLOBAL } else { Effects::WRITES_SLOT };
+            self.facts.effects = self.facts.effects.with(bit);
+        }
         if self.facts.outer.len() >= Summary::MAX_OUTER && !self.facts.outer.contains_key(slot) {
             return;
         }
@@ -200,32 +274,46 @@ impl EffectsDomain {
         }
     }
 
-    /// The function's summary: the facts collected, plus `legacy`, the bits the call graph computed.
-    pub fn summary(self, cx: &Cx, legacy: Effects, truncated: bool) -> Summary {
+    /// The function's summary: the facts collected, plus `named`, the bits the call graph reads off
+    /// the names of what the function calls.
+    pub fn summary(self, cx: &Cx, named: Effects, truncated: bool) -> Summary {
         let facts = self.facts;
         let returned = facts.returned.unwrap_or_default();
         let origin = if facts.returned.is_some() { returned.origin() } else { Origin::Unknown };
-        let mut effects = facts.effects;
+        let mut effects = facts.effects.with(named);
         if origin == Origin::Fresh {
             effects = effects.with(Effects::OWNED_RETURN);
         }
         if matches!(origin, Origin::Param(_)) {
             effects = effects.with(Effects::RETURNS_ARG);
         }
+        let mutated = facts.params.iter().chain([&facts.this]).any(|p| p.mutates.kind != MutationKind::None);
+        if mutated || effects.any(Effects::WRITES_SLOT.with(Effects::WRITES_GLOBAL)) {
+            effects = effects.with(Effects::WRITES_OUTER);
+        }
         let throws = match facts.throws {
             None => Throws::Never,
             Some((sync, rejects)) => Throws::May { sync, rejects, errors_only: facts.errors_only },
         };
+        if throws.may() {
+            effects = effects.with(Effects::THROWS);
+        }
         if throws.may() && cx.function.is_async {
             effects = effects.with(Effects::REJECTS);
         }
+        // What the run did not finish seeing may be anything.
+        if truncated {
+            effects = effects.with(Effects::UNKNOWN);
+        }
+        // `Throws` holds only the throws something proves; that the promise never rejects needs every
+        // call known and nothing awaited, whose rejection would pass through.
         let promise = match (cx.function.is_async, throws) {
             (false, _) => PromiseFact::NotAPromise,
-            (true, Throws::Never) => PromiseFact::Settles,
+            (true, Throws::Never) if !effects.any(Effects::UNKNOWN.with(Effects::AWAITS)) => PromiseFact::Settles,
             (true, _) => PromiseFact::MayReject,
         };
         Summary {
-            effects: effects.without(Effects::LEGACY).with(legacy),
+            effects,
             forwards_to: None,
             params: facts.params,
             this: facts.this,
@@ -243,21 +331,69 @@ impl EffectsDomain {
         }
     }
 
+    /// What calling a function whose summary is `summary` at `span` does to the caller's own effects:
+    /// its transitive bits, and its writes to state outside the caller. A closure's write to a
+    /// variable of the caller itself is a change to what that variable holds now: the caller's own
+    /// object stays inside it, a parameter's is the caller's caller's.
+    fn absorb(&mut self, cx: &Cx, state: &State<Self>, span: Span, (id, summary): (FunctionId, &Summary), attribute: bool) {
+        let index = cx.program.calls.functions[cx.id].1;
+        let passed = summary.effects.only(Effects::TRANSITIVE).without(Effects::THROWS.with(Effects::WRITES_SLOT));
+        self.facts.effects = self.facts.effects.with(passed);
+        for fact in &summary.outer {
+            let write = fact.access != Access::Read;
+            match fact.slot {
+                Slot::Captured { function, local } if fact.file == cx.file && function == index => {
+                    let value = state.locals[local as usize];
+                    if attribute && write && !value.fresh && value.foreign() && !value.other && !rebinds(cx, id, local) {
+                        self.mutate(cx, state.extra, value, MutationKind::Writes, None, span);
+                    }
+                }
+                _ if fact.file == cx.file => self.outer(cx, &fact.slot, write, None, state.extra),
+                _ if write => self.facts.effects = self.facts.effects.with(Effects::WRITES_SLOT),
+                _ => {}
+            }
+        }
+        // A write the callee could not name a slot for, or past the slots a summary keeps.
+        let named_writes = summary.outer.iter().filter(|f| f.access != Access::Read).count();
+        if summary.effects.has(Effects::WRITES_SLOT) && (named_writes == 0 || summary.outer.len() >= Summary::MAX_OUTER) {
+            self.facts.effects = self.facts.effects.with(Effects::WRITES_SLOT);
+        }
+    }
+
+    /// The function `local` holds when a closure of this body made it.
+    fn closure(&self, cx: &Cx, local: Local) -> Option<FunctionId> {
+        match cx.defs[local as usize].map(|d| &cx.body.ops[d as usize]) {
+            Some(Op::Closure { function, .. }) => Some(cx.program.calls.functions.partition_point(|(f, _)| *f < cx.file) + function),
+            _ => None,
+        }
+    }
+
+    /// `local` is called before the call it is passed to returns, or `may` be: when it is a closure of
+    /// this body, what it does is done by this function. What a closure only may do adds to the
+    /// function's effects, never to what the function is proved to change.
+    fn runs(&mut self, cx: &Cx, state: &State<Self>, span: Span, local: Local, may: bool) {
+        let Some(id) = self.closure(cx, local) else { return };
+        match cx.summaries.get(id) {
+            Some(summary) if summary.trust == Trust::Exact => self.absorb(cx, state, span, (id, summary), !may),
+            _ => self.facts.effects = self.facts.effects.with(Effects::UNKNOWN),
+        }
+    }
+
     fn row_call(&mut self, cx: &Cx, at: u32, op: &Op, row: &Row, state: &mut State<Self>) {
         let Op::Call { to, this, args, .. } = op else { return };
         let span = cx.body.spans[at as usize];
-        self.facts.effects = self.facts.effects.with(row.effects.only(Effects::TRANSITIVE.without(Effects::LEGACY)));
+        self.facts.effects = self.facts.effects.with(row.effects.only(Effects::TRANSITIVE));
         if let Some(receiver) = this {
             let value = state.locals[*receiver as usize];
             if row.receiver != MutationKind::None {
-                self.mutate(value, row.receiver, None, span);
+                self.mutate(cx, state.extra, value, row.receiver, None, span);
             }
             if row.handles_promise {
                 self.handles(value);
             }
         }
         if let Some(arg) = row.writes_arg.and_then(|i| args.get(usize::from(i))) {
-            self.mutate(state.locals[arg.value as usize], MutationKind::Writes, None, span);
+            self.mutate(cx, state.extra, state.locals[arg.value as usize], MutationKind::Writes, None, span);
         }
         for (i, arg) in args.iter().enumerate().take(8) {
             let value = state.locals[arg.value as usize];
@@ -265,6 +401,9 @@ impl EffectsDomain {
             self.invoke(value, invoked);
             if invoked.later {
                 self.store(value);
+            }
+            if invoked.now {
+                self.runs(cx, state, span, arg.value, false);
             }
         }
         let result = match row.returns {
@@ -291,6 +430,57 @@ impl EffectsDomain {
     fn handles(&mut self, value: Value) {
         if value.params != 0 {
             self.facts.effects = self.facts.effects.with(Effects::HANDLES_PROMISE);
+        }
+    }
+
+    /// A call nothing resolves: it may do anything, so the function is not pure. What its name says
+    /// is kept where a rule read it before there were summaries: a mutating method changes its
+    /// receiver, a known I/O call does I/O, a `use*` call is a hook, `.catch(f)` handles a promise.
+    fn unknown(&mut self, cx: &Cx, at: u32, op: &Op, state: &State<Self>) {
+        let Op::Call { to, callee, this, args, .. } = op else { return };
+        self.facts.effects = self.facts.effects.with(Effects::UNKNOWN);
+        let span = cx.body.spans[at as usize];
+        let site = match callee {
+            CalleeRef::Site(site) => cx.function.calls.get(*site as usize),
+            _ => None,
+        };
+        let name = match callee {
+            CalleeRef::Site(_) => site.map_or("", |c| c.name.as_str()),
+            CalleeRef::Member { key } | CalleeRef::Global(key) => cx.atom(*key),
+            CalleeRef::Value(_) => "",
+        };
+        if site.is_some_and(|c| calls::does_io(cx.facts, c)) {
+            self.facts.effects = self.facts.effects.with(Effects::IO);
+        }
+        if lexicon::is_hook(name) {
+            self.facts.effects = self.facts.effects.with(Effects::HOOKS);
+        }
+        // A method named as an array's that calls its callback before returning (`forEach`, `map`) does
+        // so on whatever it is called on; any other callback only may run.
+        let now = this.and(platform::method(TyTag::Array, name)).map_or(0, |row| row.now);
+        for (i, arg) in args.iter().enumerate() {
+            self.runs(cx, state, span, arg.value, i >= 8 || now & (1 << i) == 0);
+        }
+        let Some(receiver) = this.map(|r| state.locals[r as usize]) else { return };
+        if name == "catch" && !args.is_empty() || name == "then" && args.len() >= 2 {
+            self.handles(receiver);
+        }
+        // `await store.set(k, v)` and `return store.set(k, v)` ask a service for an answer; an
+        // array's, a `Map`'s or a `Set`'s method is a statement. A collection's `clear()` takes no
+        // key and its `delete(key)` one: `starts.clear(id)` and `file.delete()` are some other object's.
+        let answer = self.awaited[*to as usize] || matches!(name, "set" | "add" | "delete" | "clear") && cx.reads[*to as usize] > 0;
+        let arity = match name {
+            "clear" => args.is_empty(),
+            "delete" => !args.is_empty(),
+            _ => true,
+        };
+        if lexicon::mutates(name) && arity && !answer {
+            let kind = match name {
+                "push" | "unshift" | "add" | "set" => MutationKind::Appends,
+                "delete" | "clear" => MutationKind::Writes,
+                _ => MutationKind::Reorders,
+            };
+            self.mutate(cx, state.extra, receiver, kind, None, span);
         }
     }
 }
@@ -357,40 +547,43 @@ impl Domain for EffectsDomain {
             Op::Iterate { of, .. } => value(*of).field(),
             Op::Store { base, key, from } => {
                 let (base, from) = (value(*base), value(*from));
-                self.mutate(base, MutationKind::Writes, self.key(cx, key), span);
+                self.mutate(cx, state.extra, base, MutationKind::Writes, self.key(cx, key), span);
                 if base.foreign() {
                     self.store(from);
                 }
                 return;
             }
             Op::Delete { base, key, .. } => {
-                self.mutate(value(*base), MutationKind::Writes, self.key(cx, key), span);
+                self.mutate(cx, state.extra, value(*base), MutationKind::Writes, self.key(cx, key), span);
                 Value::OTHER
             }
             Op::Spread { to, from: _, shallow: _ } => {
-                self.mutate(value(*to), MutationKind::Writes, None, span);
+                self.mutate(cx, state.extra, value(*to), MutationKind::Writes, None, span);
                 return;
             }
             Op::LoadOuter { slot, .. } => {
+                if let Slot::Global(name) = slot
+                    && calls::io_global(cx.atom(*name))
+                {
+                    self.facts.effects = self.facts.effects.with(Effects::IO);
+                }
                 self.outer(cx, slot, false, None, state.extra);
-                Value { outer: true, ..Value::default() }
+                Value { outer: Outer::One(OuterSlot::of(slot)), ..Value::default() }
             }
             Op::StoreOuter { slot, from } => {
                 let from = value(*from);
-                let bit = if matches!(slot, Slot::Global(_)) { Effects::WRITES_GLOBAL } else { Effects::WRITES_SLOT };
-                self.facts.effects = self.facts.effects.with(bit);
                 self.store(from);
                 self.outer(cx, slot, true, Some(from), state.extra);
                 return;
             }
             Op::Await { of, .. } => {
-                self.facts.effects = self.facts.effects.with(Effects::EPOCH_AWAIT);
+                self.facts.effects = self.facts.effects.with(Effects::EPOCH_AWAIT.with(Effects::AWAITS));
                 self.handles(value(*of));
                 state.extra.awaited = true;
                 Value::OTHER
             }
             Op::Yield { .. } => {
-                self.facts.effects = self.facts.effects.with(Effects::EPOCH_AWAIT);
+                self.facts.effects = self.facts.effects.with(Effects::EPOCH_AWAIT.with(Effects::AWAITS));
                 state.extra.awaited = true;
                 Value::OTHER
             }
@@ -405,46 +598,56 @@ impl Domain for EffectsDomain {
     fn call(&mut self, cx: &Cx, at: u32, op: &Op, target: &Target, state: &mut State<Self>) {
         let summary = match target {
             Target::Platform(row) => return self.row_call(cx, at, op, row, state),
-            Target::Function { summary, .. } => *summary,
+            Target::Function { id, summary } => (*id, *summary),
             Target::Unknown => return,
         };
+        let (id, summary) = summary;
         let Op::Call { to, this, args, callee, .. } = op else { return };
         let span = cx.body.spans[at as usize];
-        self.facts.effects = self.facts.effects.with(summary.effects.only(Effects::TRANSITIVE.without(Effects::LEGACY)));
+        self.absorb(cx, state, span, (id, summary), true);
         let dropped = cx.reads[*to as usize] == 0;
         // Arguments after a spread are at unknown positions.
         let positional = args.iter().take_while(|a| !a.spread);
         for (i, arg) in positional.enumerate() {
             let Some(fact) = summary.params.get(i) else { break };
             let value = state.locals[arg.value as usize];
-            if fact.mutates.kind != MutationKind::None {
-                self.mutate(value, fact.mutates.kind, fact.mutates.path.first().map(String::as_str), span);
+            // The callee changes objects it is given; a primitive passed in has no fields to change.
+            let primitive = matches!(
+                cx.body.locals[arg.value as usize].tag,
+                TyTag::Undefined | TyTag::Null | TyTag::Bool | TyTag::Number | TyTag::BigInt | TyTag::String | TyTag::Symbol
+            );
+            if fact.mutates.kind != MutationKind::None && !primitive {
+                self.mutate(cx, state.extra, value, fact.mutates.kind, fact.mutates.path.first().map(String::as_str), span);
             }
             if fact.escapes.stored || fact.escapes.captured {
                 self.store(value);
             }
             self.invoke(value, Invoked { result_dropped: dropped && fact.invoked.result_dropped, ..fact.invoked });
+            if fact.invoked.now {
+                self.runs(cx, state, span, arg.value, false);
+            }
         }
         if let Some(receiver) = this {
             let value = state.locals[*receiver as usize];
             if summary.this.mutates.kind != MutationKind::None {
-                self.mutate(value, summary.this.mutates.kind, None, span);
+                self.mutate(cx, state.extra, value, summary.this.mutates.kind, None, span);
+            }
+        }
+        // The callee awaits or catches a promise it is given: the caller's promises it passes are handled.
+        if summary.effects.has(Effects::HANDLES_PROMISE) {
+            for arg in args {
+                self.handles(state.locals[arg.value as usize]);
             }
         }
         if let CalleeRef::Value(callee) = callee {
             self.invoke(state.locals[*callee as usize], Invoked { now: true, later: false, result_dropped: dropped });
-        }
-        for fact in &summary.outer {
-            if fact.file == cx.file {
-                self.outer(cx, &fact.slot, fact.access != Access::Read, None, state.extra);
-            }
         }
         let arg = |i: u8| args.get(usize::from(i)).filter(|a| !a.spread).map_or(Value::OTHER, |a| state.locals[a.value as usize]);
         let result = match summary.ret.origin {
             Origin::Fresh => Value::FRESH,
             Origin::Param(i) => arg(i),
             Origin::ParamField(i) => arg(i).field(),
-            Origin::Outer => Value { outer: true, ..Value::default() },
+            Origin::Outer => Value { outer: Outer::Many, ..Value::default() },
             Origin::Caught => Value { caught: true, ..Value::default() },
             Origin::Unknown | Origin::Const | Origin::Mixed => Value::OTHER,
         };
@@ -453,7 +656,29 @@ impl Domain for EffectsDomain {
 
     fn escape(&self, _cx: &Cx, _state: &mut State<Self>, _value: Local) {}
 
-    fn narrow(&self, _cx: &Cx, _on: Local, _test: &Test, _holds: bool, _state: &mut State<Self>) {}
+    /// On the edge where `on` is falsy or nullish it is a primitive, so nothing reached through it
+    /// can change; nor through the result of `on && …`, which copies `on` just before branching on it.
+    fn narrow(&self, cx: &Cx, on: Local, test: &Test, holds: bool, state: &mut State<Self>) {
+        let primitive = match test {
+            Test::Truthy => !holds,
+            Test::Nullish | Test::Null | Test::Undefined => holds,
+            _ => false,
+        };
+        if !primitive {
+            return;
+        }
+        let copies = cx.body.blocks.iter().filter_map(|block| match (&block.term, block.ops.end.checked_sub(1)) {
+            (Term::Branch { on: tested, .. }, Some(last)) if *tested == on && block.ops.start <= last => match cx.body.ops[last as usize] {
+                Op::Copy { to, from } if from == on => Some(to),
+                _ => None,
+            },
+            _ => None,
+        });
+        for local in std::iter::once(on).chain(copies.collect::<Vec<_>>()) {
+            let value = &mut state.locals[local as usize];
+            *value = Value { other: true, falsy: value.falsy, ..Value::default() };
+        }
+    }
 
     fn exit(&mut self, cx: &Cx, exit: Exit, state: &State<Self>) {
         match exit {
@@ -469,6 +694,7 @@ impl Domain for EffectsDomain {
                 for i in self.params(returned).collect::<Vec<_>>() {
                     self.facts.params[i].escapes.returned = true;
                 }
+                self.facts.this.escapes.returned |= returned.this;
                 // An explicit `return null` or `return undefined` is on purpose; falling off the end is not.
                 if value.is_some() {
                     let mark = |bit: u8, slot: &mut Option<Span>| {
@@ -489,9 +715,7 @@ impl Domain for EffectsDomain {
                 // Only a throw something proves: a `throw`, or a callee whose summary or row throws.
                 let proved = match at {
                     None => true,
-                    Some(at) => {
-                        matches!(cx.body.ops[at as usize], Op::Call { .. }) && !matches!(super::interp::resolve(cx, at), Target::Unknown)
-                    }
+                    Some(at) => matches!(cx.body.ops[at as usize], Op::Call { .. }) && !matches!(interp::resolve(cx, at), Target::Unknown),
                 };
                 if !proved {
                     return;
@@ -504,6 +728,22 @@ impl Domain for EffectsDomain {
             }
         }
     }
+
+    /// Calls nothing resolves, once each, with the final state: the interpreter hands them to
+    /// `apply_unknown`, which tells the domain nothing it could record.
+    fn report(&mut self, cx: &Cx, at: u32, op: &Op, state: &State<Self>) {
+        if matches!(op, Op::Call { .. }) && matches!(interp::resolve(cx, at), Target::Unknown) {
+            self.unknown(cx, at, op, state);
+        }
+    }
+}
+
+/// Whether function `id` assigns the variable `local` of the function that encloses it: a closure
+/// that rebinds `let current` leaves the value `current` held as it was.
+fn rebinds(cx: &Cx, id: FunctionId, local: Local) -> bool {
+    let (file, index) = cx.program.calls.functions[id];
+    let Some(Some(body)) = cx.program.files[file].flows.get(index) else { return false };
+    body.ops.iter().any(|op| matches!(op, Op::StoreOuter { slot: Slot::Captured { local: stored, .. }, .. } if *stored == local))
 }
 
 #[cfg(test)]

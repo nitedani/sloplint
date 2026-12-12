@@ -3,4 +3,5 @@ async function save(n: number): Promise<void> {
 }
 export async function saveAll(numbers: number[]) {
   await Promise.all(numbers.map((n) => save(n)))
+  // ^ unbounded-concurrency
 }

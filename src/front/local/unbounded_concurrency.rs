@@ -1,12 +1,10 @@
 //! `Promise.all(items.map(async …))` doing I/O per item: as many requests, files or processes at
 //! once as there are items, which exhausts sockets, file handles or the server's rate limit.
 
-use super::Cx;
 use crate::finding::Finding;
+use crate::flow::interp;
+use crate::model::{AllocKind, Call, CalleeRef, Effects, FileKind, FunctionId, Op, Program};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
-use oxc_ast::ast::{Argument, Expression};
-use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
     id: "unbounded-concurrency",
@@ -19,7 +17,7 @@ pub static RULE: Rule = Rule {
     shadows: &[],
     suppressible: true,
     max: None,
-    run: Run::Local(check),
+    run: Run::Program(run),
     rewitness: None,
 };
 
@@ -33,48 +31,62 @@ const CLIENTS: &[&str] = &["axios", "got", "ky", "superagent"];
 /// Name parts of a receiver or call that bound how many run at once.
 const BOUNDED: &[&str] = &["chunk", "batch", "page", "slice", "limit", "throttle", "queue", "semaphore"];
 
-fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    if cx.is_test() {
-        return;
-    }
-    for node in cx.nodes() {
-        let AstKind::CallExpression(all) = node.kind() else { continue };
-        if !matches!(super::callee_chain(&all.callee).as_slice(), ["Promise", "all" | "allSettled"]) {
+fn run(program: &Program, out: &mut Vec<Finding>) {
+    for id in 0..program.calls.functions.len() {
+        let (file, _) = program.calls.functions[id];
+        let facts = &program.files[file];
+        if facts.kind != FileKind::Source {
             continue;
         }
-        let Some(Expression::CallExpression(map)) =
-            all.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression)
-        else {
-            continue;
+        let Some(cx) = interp::Cx::new(program, &program.summaries, id) else { continue };
+        let text = program.snapshot.text(&facts.path).map_or("", |t| &t[..]);
+        let name = |at: usize| match &cx.body.ops[at] {
+            Op::Call { callee: CalleeRef::Site(site), .. } => cx.function.calls.get(*site as usize),
+            _ => None,
         };
-        let Expression::StaticMemberExpression(member) = map.callee.get_inner_expression() else { continue };
-        if member.property.name != "map" || matches!(member.object.get_inner_expression(), Expression::ArrayExpression(_)) {
-            continue;
-        }
-        let Some(callback) = map.arguments.first().and_then(Argument::as_expression) else { continue };
-        if !matches!(callback.get_inner_expression(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
-            || bounded(member.object.span().source_text(cx.text()))
-        {
-            continue;
-        }
-        let span = callback.span();
-        let mut io = None;
-        for inner in cx.nodes().filter(|n| span.contains_inclusive(n.kind().span())) {
-            let AstKind::CallExpression(call) = inner.kind() else { continue };
-            let chain = super::callee_chain(&call.callee);
-            if chain.iter().any(|n| bounded(n)) {
-                io = None;
-                break;
+        let def = |local: u32| cx.defs[local as usize].map(|d| d as usize);
+        for (at, op) in cx.body.ops.iter().enumerate() {
+            let Op::Call { args, .. } = op else { continue };
+            if !name(at).is_some_and(|c| c.root.as_deref() == Some("Promise") && matches!(c.name.as_str(), "all" | "allSettled")) {
+                continue;
             }
-            let name = chain.last().copied();
-            if io.is_none() && (name.is_some_and(|n| IO.contains(&n)) || chain.first().is_some_and(|r| CLIENTS.contains(r))) {
-                io = name;
+            let Some(map) = args.first().and_then(|a| def(a.value)).filter(|m| name(*m).is_some_and(|c| c.name == "map")) else { continue };
+            let Op::Call { this: Some(items), args: mapped, .. } = &cx.body.ops[map] else { continue };
+            let literal = def(*items).is_some_and(|d| matches!(cx.body.ops[d], Op::Alloc { kind: AllocKind::Array, .. }));
+            let receiver = name(map).and_then(|c| text.get(c.span.start as usize..c.span.end as usize)).and_then(|t| t.rsplit_once(".map"));
+            if literal || receiver.is_some_and(|(items, _)| bounded(items)) {
+                continue;
             }
+            let Some(Op::Closure { function, .. }) = mapped.first().and_then(|a| def(a.value)).map(|d| &cx.body.ops[d]) else { continue };
+            let callback = program.calls.functions.partition_point(|(f, _)| *f < file) + function;
+            let Some(io) = io(program, callback) else { continue };
+            let message = format!("every item starts its own `{io}` at once; nothing limits how many run together");
+            out.push(Finding::new(&RULE, &facts.path, cx.body.spans[at], &cx.function.anchor, &io, message));
         }
-        let Some(io) = io else { continue };
-        let message = format!("every item starts its own `{io}` at once; nothing limits how many run together");
-        out.push(cx.finding(&RULE, node.id(), message));
     }
+}
+
+/// The I/O call `callback` makes, by its name or through an async function of the program that makes
+/// one and whose summary does I/O; `None` when it makes none, or when something in it bounds how many
+/// run at once. The summary's I/O also covers the clock, the environment and the console, which open
+/// nothing, so the helper must name its socket, file or process call itself.
+fn io(program: &Program, callback: FunctionId) -> Option<String> {
+    let calls = |id: FunctionId| {
+        let inner = program.calls.inner[id].iter();
+        inner.flat_map(|f| program.function(*f).calls.iter().zip(&program.calls.targets[*f]))
+    };
+    let opens = |c: &Call| IO.contains(&c.name.as_str()) || c.root.as_deref().is_some_and(|r| CLIENTS.contains(&r));
+    if calls(callback).any(|(c, _)| bounded(&c.name) || c.root.as_deref().is_some_and(bounded)) {
+        return None;
+    }
+    let helper = |t: FunctionId| {
+        let summary = &program.summaries[t];
+        let waits = program.function(t).is_async || summary.effects.has(Effects::AWAITS);
+        summary.effects.has(Effects::IO) && waits && calls(t).any(|(c, _)| opens(c))
+    };
+    let named = calls(callback).find(|(c, _)| opens(c));
+    let (call, _) = named.or_else(|| calls(callback).find(|(_, t)| t.is_some_and(helper)))?;
+    Some(call.name.clone())
 }
 
 fn bounded(text: &str) -> bool {

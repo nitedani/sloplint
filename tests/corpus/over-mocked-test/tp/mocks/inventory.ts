@@ -1,3 +1,3 @@
-export function reserve(cart: string): number {
-  return cart.length
+export function reserve(cart: string): void {
+  void fetch(`/reservations/${cart}`, { method: 'POST' })
 }

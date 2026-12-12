@@ -17,5 +17,6 @@ export async function load(url: string) {
 
 export async function loadAll(urls: string[]) {
   const pages = await Promise.all(urls.map((url) => fetchWithRetry(url)))
+  // ^ unbounded-concurrency
   return retry(() => fetch(pages.length > 0 ? urls[0] : '/'), { retries: 3 })
 }

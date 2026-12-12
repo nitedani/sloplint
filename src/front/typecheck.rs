@@ -12,7 +12,7 @@ use super::{fingerprint, narrowing};
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR, RuleId, Witness};
 use crate::markdown;
-use crate::model::{ExportSource, FileId, FileKind, Owner, Program, RepoPath, Resolution};
+use crate::model::{Effects, ExportSource, FileId, FileKind, Program, RepoPath, Resolution, Trust};
 use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
@@ -949,18 +949,17 @@ fn returns_argument(call: &CallExpression) -> bool {
         if m.object.is_specific_id("Object") && RETURNS_ARGUMENT.contains(&m.property.name.as_str()))
 }
 
-/// A call to a function of this program that attaches a rejection handler to a promise it is passed:
-/// `markHandled(promise)`.
+/// A call to a sync function of this program whose summary handles a promise it is passed, or hands
+/// back what it was given: `markHandled(promise)`. An async function's promise is its own.
 fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call: &CallExpression) -> bool {
     let span = lines.span(call.span.start, call.span.end);
     let Some(caller) = program.function_at(path, span) else { return false };
     let calls = &program.function(caller).calls;
     let Some(index) = calls.iter().position(|c| c.span.start == span.start && c.span.end == span.end) else { return false };
     let Some(callee) = program.calls.targets[caller][index] else { return false };
-    program.calls.inner[callee]
-        .iter()
-        .flat_map(|f| &program.function(*f).calls)
-        .any(|c| c.receiver == Owner::Param && (c.name == "catch" && !c.args.is_empty() || c.name == "then" && c.args.len() >= 2))
+    let summary = &program.summaries[callee];
+    let handled = summary.effects.any(Effects::HANDLES_PROMISE.with(Effects::RETURNS_ARG));
+    summary.trust == Trust::Exact && !program.function(callee).is_async && handled
 }
 
 /// A callback whose returned promise already handles its rejection: `(task) => remove(task).catch(report)`.

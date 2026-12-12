@@ -1,0 +1,70 @@
+repo	rule	location	change	label	note
+openagent	param-mutation	packages/git-branches/src/kept-read.ts:22	-	same	reported at the earliest of its mutations now; the same write of `reads`
+openagent	param-mutation	packages/git-branches/src/kept-read.ts:33	+	same	reported at the earliest of its mutations now; the same write of `reads`
+openagent	unbounded-concurrency	packages/agent-driver/core/src/engine/left-running.ts:232	+	better	the mapped helper itself makes named IO (fs, fetch, a process) and is awaited per item
+openagent	unbounded-concurrency	packages/agent-driver/core/src/leftovers.ts:202	+	better	the mapped helper itself makes named IO (fs, fetch, a process) and is awaited per item
+openagent	unbounded-concurrency	packages/designs/src/read.ts:42	+	better	the mapped helper itself makes named IO (fs, fetch, a process) and is awaited per item
+openagent	unbounded-concurrency	packages/git-branches/src/module.ts:329	+	better	the mapped helper itself makes named IO (fs, fetch, a process) and is awaited per item
+openagent	unbounded-concurrency	packages/github/src/hosted.ts:92	+	better	the mapped helper itself makes named IO (fs, fetch, a process) and is awaited per item
+openagent	unbounded-concurrency	packages/hooks/src/git-kept.ts:129	+	better	the mapped helper itself makes named IO (fs, fetch, a process) and is awaited per item
+openagent	unbounded-concurrency	scripts/release.mjs:196	+	better	the mapped helper itself makes named IO (fs, fetch, a process) and is awaited per item
+vike	mutating-query	packages/vike/src/client/runtime-client-routing/getPageContextFromHooks.ts:64	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/client/runtime-client-routing/getPageContextFromHooks.ts:110	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/client/runtime-client-routing/getPageContextPublicClient.ts:16	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/client/runtime-client-routing/renderPageClient.ts:1060	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/client/runtime-server-routing/getPageContextPublicClient.ts:12	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/client/shared/getPageContextPublicClientShared.ts:16	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/client/shared/getPageContextPublicClientShared.ts:33	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/node/prerender/runPrerender.ts:1063	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/node/vite/plugins/pluginVirtualFiles/generateVirtualFileGlobalEntry.ts:58	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/node/vite/plugins/pluginVirtualFiles/generateVirtualFileGlobalEntry.ts:69	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/node/vite/plugins/pluginVirtualFiles/generateVirtualFileGlobalEntry.ts:99	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/node/vite/shared/resolveVikeConfigInternal/getPlusFiles.ts:64	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/server/runtime/renderPageServer.ts:131	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/server/runtime/renderPageServer.ts:369	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/server/runtime/renderPageServer.ts:475	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/server/runtime/renderPageServer.ts:580	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/server/runtime/renderPageServer/getPageContextPublicServer.ts:12	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/shared-server-client/getPageContextPublicShared.ts:14	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/shared-server-client/page-configs/serialize/serializeConfigValues.ts:96	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/shared-server-client/page-configs/serialize/serializeConfigValues.ts:176	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	mutating-query	packages/vike/src/utils/getBetterError.ts:16	+	better	the `get*` function changes the object it is given (`objectAssign(pageContext, ...)`, `importStatements.push`, `err` rewrites), through callee summaries
+vike	param-mutation	examples/vue-full/renderer/utils.ts:6	-	better	`objectAssign` is named after the `Object.assign` it wraps: changing `obj` is what it is for
+vike	param-mutation	packages/create-vike-core/boilerplate-vue-ts/renderer/utils.ts:6	-	better	`objectAssign` is named after the `Object.assign` it wraps: changing `obj` is what it is for
+vike	param-mutation	packages/vike/src/node/vite/plugins/pluginDev/determineFsAllowList.ts:22	+	better	pushes into `config.server.fs.allow`; the name reads as a query
+vike	param-mutation	packages/vike/src/node/vite/shared/loggerDev.ts:91	+	better	`getBetterError(err)` rewrites `err.message`/`err.stack` in place, through the callee summary
+vike	param-mutation	packages/vike/src/node/vite/shared/loggerVite.ts:29	+	better	`intercept(...)` replaces `config.logger` methods
+vike	param-mutation	packages/vike/src/server/runtime/logErrorServer.ts:36	+	better	`addErrorHint(err)` changes the caller's error in place
+vike	param-mutation	packages/vike/src/server/runtime/renderPageServer/assertArguments.ts:38	+	better	an assertion that writes `pageContextInit.urlOriginal` into the caller's object
+vike	param-mutation	packages/vike/src/server/runtime/renderPageServer/html/stream.ts:804	+	better	overwrites `_read` of the stream the caller passed
+vike	param-mutation	packages/vike/src/server/runtime/renderPageServer/loggerProd.ts:12	+	better	through `logErrorServer`, which changes `err` in place
+vike	param-mutation	packages/vike/src/shared-server-client/page-configs/loadAndParseVirtualFilePageEntry.ts:47	+	better	`Object.assign(pageConfig.configValues, ...)` on the caller's page config
+vike	param-mutation	packages/vike/src/shared-server-client/page-configs/serialize/serializeConfigValues.ts:61	+	better	pushes into the caller's `importStatements`/`filesEnv` through `getValueSerialized*`
+vike	param-mutation	packages/vike/src/shared-server-client/page-configs/serialize/serializeConfigValues.ts:61	+	better	pushes into the caller's `importStatements`/`filesEnv` through `getValueSerialized*`
+vike	param-mutation	packages/vike/src/utils/getBetterError.ts:34	+	better	its own comment says it changes `err`; a query name
+vike	param-mutation	packages/vike/src/utils/objectReplace.ts:4	-	better	`objectReplace` is named after what it does to `objOld`
+vike	param-mutation	packages/vike/src/utils/preservePropertyGetters.ts:13	+	better	`Object.defineProperty(objOriginal, ...)` on the caller's object
+telefunc	param-mutation	packages/rxjs/src/shared.ts:151	+	better	replaces `subject._subscribe` of the caller's subject
+telefunc	param-mutation	packages/telefunc/client/remoteTelefunctionCall.ts:59	+	better	through `getSession`, which adds to `client.sessions`
+telefunc	param-mutation	packages/telefunc/client/remoteTelefunctionCall/resolveEndpoint.ts:36	+	better	through `getSession`, which adds to `client.sessions`
+telefunc	param-mutation	packages/telefunc/node/server/runTelefunc/serializeTelefunctionResult.ts:160	+	better	sets `channel._validators` on the staged channel the caller holds
+telefunc	param-mutation	packages/telefunc/node/server/shield.ts:133	+	better	`installShield` attaches the shield to the telefunction the caller passed
+telefunc	param-mutation	packages/telefunc/node/server/shield.ts:133	+	better	`installShield` attaches the shield to the telefunction the caller passed
+telefunc	param-mutation	packages/telefunc/utils/objectAssign.ts:8	-	better	`objectAssign` is named after the `Object.assign` it wraps: changing `obj` is what it is for
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/channel.ts:302	+	better	`Object.defineProperty(remove, 'opened', ...)` on the caller's function
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/client/ClientConnection.ts:174	+	better	`const { connections } = options.session` then `connections.set`
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/client/Session.ts:69	+	better	`const { sessions } = client ?? globalObject` then `sessions.set`
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/client/WireLifecycle.ts:770	+	better	`dispatchFrame` -> `handleFrame` sets `frame.seq` on each held frame
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/client/WsTransport.ts:278	+	better	sets the handlers of the `ws` it destructures from the caller's socket
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/server/AwaitedChannels.ts:87	+	same	`expire` was found before at :88; reported at its earliest mutation, `drainHeld(awaited)`
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/server/AwaitedChannels.ts:88	-	same	`expire` now reported at :87
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/server/AwaitedChannels.ts:94	+	better	`hold` pushes into `awaited.status.frames`
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/server/AwaitedChannels.ts:104	+	same	`refuse` was found before at :106; reported at its earliest mutation, `drainHeld(awaited)`
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/server/AwaitedChannels.ts:106	-	same	`refuse` now reported at :104
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/server/AwaitedChannels.ts:116	+	better	`take` drains `awaited` through `drainHeld`
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/server/AwaitedChannels.ts:188	+	better	`wait` sets `awaited.status.timer`
+telefunc	param-mutation	packages/telefunc/wire-protocol/channel/server/AwaitedChannels.ts:220	+	better	`stop` clears `awaited.status.timer`
+telefunc	param-mutation	packages/telefunc/wire-protocol/values/client/response/PendingValue.ts:19	+	better	swaps pending values for resolved ones inside the caller's `parsed`, as its doc says
+telefunc	param-mutation	packages/telefunc/wire-protocol/values/server/request/registry.ts:70	+	better	`set(args, subPath, ...)` writes into the caller's `args`
+telefunc	rules-of-hooks	examples/authentication/components/forms/TextInputForm.tsx:17	+	same	same finding, new message (`conditionally` rather than `short-circuit`)
+telefunc	rules-of-hooks	examples/authentication/components/forms/TextInputForm.tsx:17	-	same	same finding, new message (`conditionally` rather than `short-circuit`)

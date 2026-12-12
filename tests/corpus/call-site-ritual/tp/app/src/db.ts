@@ -3,5 +3,5 @@ export function open(name: string) {
 }
 
 export function lock(name: string) {
-  return `${name}.lock`
+  void fetch(`/locks/${name}`, { method: 'POST' })
 }

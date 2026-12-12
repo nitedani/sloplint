@@ -9,6 +9,7 @@ function track(rows: string[]): string[] {
 
 export function run(rows: string[]) {
   void save(rows)
+  // ^ param-mutation
   void save(rows)
   void save(rows)
   track(rows)

@@ -1,10 +1,11 @@
-//! A call that only returns a new value, made as a statement: `name.trim();` changes nothing.
+//! A call that only computes a value, made as a statement: `name.trim();` changes nothing. A call to
+//! a function of the program counts when its summary proves it changes nothing, cannot throw and
+//! returns a value; a call nothing resolves is judged by the string and array methods it names.
 
-use super::Cx;
-use crate::finding::Finding;
+use crate::finding::{Finding, Span};
+use crate::flow::interp::{self, Target};
+use crate::model::{CalleeRef, Const, FunctionId, Op, Program, Term, Test, Trust};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
-use oxc_ast::ast::{Argument, ChainElement, Expression};
 
 pub static RULE: Rule = Rule {
     id: "ignored-pure-return",
@@ -17,7 +18,7 @@ pub static RULE: Rule = Rule {
     shadows: &[],
     suppressible: true,
     max: None,
-    run: Run::Local(check),
+    run: Run::Program(run),
     rewitness: None,
 };
 
@@ -41,42 +42,99 @@ const ALWAYS_PURE: &[&str] = &[
     "concat",
 ];
 
-fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
-        let AstKind::ExpressionStatement(statement) = node.kind() else { continue };
-        let call = match statement.expression.get_inner_expression() {
-            Expression::CallExpression(call) => call,
-            Expression::ChainExpression(chain) => match &chain.expression {
-                ChainElement::CallExpression(call) => call,
-                _ => continue,
-            },
-            _ => continue,
-        };
-        let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else { continue };
-        let method = member.property.name.as_str();
-        if !returns_new_value(method, &call.arguments) {
-            continue;
+fn run(program: &Program, out: &mut Vec<Finding>) {
+    for id in 0..program.calls.functions.len() {
+        let Some(cx) = interp::Cx::new(program, &program.summaries, id) else { continue };
+        let path = program.function_path(id);
+        let text = program.snapshot.text(path).map_or("", |t| &t[..]);
+        // A call a branch tests (`if (!isValid(x))`) is read by the branch, not by an op.
+        let tested: Vec<u32> = cx
+            .body
+            .blocks
+            .iter()
+            .filter_map(|b| match b.term {
+                Term::Branch { test: Test::Call(at), .. } => Some(at),
+                _ => None,
+            })
+            .collect();
+        // A `finally` is lowered once per way into it: one call, several copies.
+        let mut seen: Vec<Span> = Vec::new();
+        for (at, op) in cx.body.ops.iter().enumerate() {
+            let Op::Call { to, callee, this, args, new: false, .. } = op else { continue };
+            let span = cx.body.spans[at];
+            if cx.reads[*to as usize] > 0 || tested.contains(&(at as u32)) || seen.contains(&span) {
+                continue;
+            }
+            seen.push(span);
+            let message = match interp::resolve(&cx, at as u32) {
+                Target::Function { id: target, summary } => {
+                    let changes = summary.trust != Trust::Exact || !summary.effects.is_pure() || summary.throws.may();
+                    if changes || program.function(target).is_async || !returns_value(program, target) {
+                        continue;
+                    }
+                    format!(
+                        "`{}(…)` only computes a value and changes nothing; this statement throws the result away",
+                        program.function(target).label()
+                    )
+                }
+                _ => {
+                    let method = match callee {
+                        CalleeRef::Site(site) => cx.function.calls.get(*site as usize).map(|c| c.name.as_str()),
+                        CalleeRef::Member { key } => Some(cx.atom(*key)),
+                        CalleeRef::Global(_) | CalleeRef::Value(_) => None,
+                    };
+                    let first = args.first().and_then(|a| cx.defs[a.value as usize]).map(|d| &cx.body.ops[d as usize]);
+                    let shape = Shape {
+                        count: args.len(),
+                        callback: matches!(first, Some(Op::Closure { .. })),
+                        pattern: matches!(
+                            first,
+                            Some(Op::Alloc { kind: crate::model::AllocKind::Regex(_), .. } | Op::Const { value: Const::String(_), .. })
+                        ),
+                    };
+                    let Some(method) = method.filter(|m| this.is_some() && returns_new_value(m, shape)) else { continue };
+                    format!("`.{method}(…)` returns a new value and changes nothing; this statement throws the result away")
+                }
+            };
+            let subject = text.get(span.start as usize..span.end as usize).unwrap_or_default();
+            out.push(Finding::new(&RULE, path, span, &cx.function.anchor, subject, message));
         }
-        let message = format!("`.{method}(…)` returns a new value and changes nothing; this statement throws the result away");
-        out.push(cx.finding(&RULE, node.id(), message));
     }
+}
+
+/// Whether some `return` of function `id` gives a value other than `undefined`.
+fn returns_value(program: &Program, id: FunctionId) -> bool {
+    let (file, index) = program.calls.functions[id];
+    let Some(Some(body)) = program.files[file].flows.get(index) else { return false };
+    let undefined = |local: u32| {
+        let defs = body.ops.iter().filter(|op| op.defines() == Some(local));
+        defs.clone().count() == 1 && defs.into_iter().all(|op| matches!(op, Op::Const { value: Const::Undefined, .. }))
+    };
+    body.order.iter().any(|(b, _)| matches!(body.blocks[*b as usize].term, Term::Return(Some(v)) if !undefined(v)))
+}
+
+/// What a call's arguments look like.
+#[derive(Clone, Copy)]
+struct Shape {
+    count: usize,
+    /// The first is a function literal.
+    callback: bool,
+    /// The first is a regex or string literal.
+    pattern: bool,
 }
 
 /// Whether `receiver.method(arguments)` is a string or array method that leaves its receiver as it was.
 /// Names that routers, sockets and query builders share (`replace`, `join`, `filter`) count only
 /// with the arguments the string or array form takes.
-fn returns_new_value(method: &str, arguments: &[Argument]) -> bool {
-    let first = arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression);
-    let callback = matches!(first, Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)));
-    let pattern = matches!(first, Some(Expression::RegExpLiteral(_) | Expression::StringLiteral(_)));
+fn returns_new_value(method: &str, shape: Shape) -> bool {
     match method {
         m if ALWAYS_PURE.contains(&m) => true,
-        "replace" | "replaceAll" => arguments.len() == 2 && pattern,
-        "split" => arguments.len() <= 2 && pattern,
-        "filter" | "flatMap" => callback,
-        "repeat" => arguments.len() == 1,
-        "with" => arguments.len() == 2,
-        "flat" => arguments.len() <= 1 && !callback,
+        "replace" | "replaceAll" => shape.count == 2 && shape.pattern,
+        "split" => shape.count <= 2 && shape.pattern,
+        "filter" | "flatMap" => shape.callback,
+        "repeat" => shape.count == 1,
+        "with" => shape.count == 2,
+        "flat" => shape.count <= 1 && !shape.callback,
         _ => false,
     }
 }

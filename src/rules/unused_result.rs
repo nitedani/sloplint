@@ -65,12 +65,6 @@ fn gives_value(returns: &str) -> bool {
 
 /// A fluent function hands back what it was given (`return rows`), so dropping it is the idiom.
 fn returns_argument(program: &Program, id: FunctionId) -> bool {
-    let function = program.function(id);
-    let Some(text) = program.snapshot.text(program.function_path(id)) else { return false };
-    let Some(source) = text.get(function.span.start as usize..function.span.end as usize) else { return false };
-    function.params.iter().filter_map(|p| p.name.as_deref()).any(|name| {
-        let statement = format!("return {name}");
-        let ends = |rest: &str| rest.trim_start_matches([' ', '\t']).chars().next().is_none_or(|c| matches!(c, ';' | '\n' | '\r' | '}'));
-        source.match_indices(&statement).any(|(at, _)| ends(&source[at + statement.len()..]))
-    })
+    let summary = &program.summaries[id];
+    summary.params.iter().chain([&summary.this]).any(|p| p.escapes.returned)
 }
