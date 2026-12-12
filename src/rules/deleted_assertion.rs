@@ -50,10 +50,8 @@ fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
         let message = format!("the test {title} lost {count} of its {} assertions", before.len());
         let mut finding = Finding::new(&RULE, path, function.span, &function.anchor, title, message);
         finding.measure = count as u32;
-        finding.witness = removed
-            .iter()
-            .map(|a| Witness { path: path.clone(), span: a.span, note: format!("`{}` at base", a.callee) })
-            .collect();
+        finding.witness =
+            removed.iter().map(|a| Witness { path: path.clone(), span: a.span, note: format!("`{}` at base", a.callee) }).collect();
         out.push(finding);
     }
 }

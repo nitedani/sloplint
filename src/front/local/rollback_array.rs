@@ -41,7 +41,8 @@ fn receives_closures(cx: &Cx, symbol: SymbolId) -> bool {
     member_use(cx, symbol).any(|(id, parent)| {
         let AstKind::StaticMemberExpression(m) = parent else { return false };
         let (_, AstKind::CallExpression(call)) = cx.parent(cx.parent(id).0) else { return false };
-        m.property.name == "push" && call.arguments.iter().any(|a| matches!(a, Argument::ArrowFunctionExpression(_) | Argument::FunctionExpression(_)))
+        m.property.name == "push"
+            && call.arguments.iter().any(|a| matches!(a, Argument::ArrowFunctionExpression(_) | Argument::FunctionExpression(_)))
     })
 }
 

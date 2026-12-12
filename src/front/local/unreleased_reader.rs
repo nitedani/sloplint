@@ -25,7 +25,8 @@ pub static RULE: Rule = Rule {
 };
 
 /// Calls that hand the stream back or drain it.
-const RELEASES: &[&str] = &["releaseLock", "cancel", "json", "text", "arrayBuffer", "blob", "formData", "bytes", "pipeTo", "pipeThrough", "getReader"];
+const RELEASES: &[&str] =
+    &["releaseLock", "cancel", "json", "text", "arrayBuffer", "blob", "formData", "bytes", "pipeTo", "pipeThrough", "getReader"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
@@ -37,7 +38,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         let symbols: Vec<SymbolId> = match &d.id {
             BindingPattern::BindingIdentifier(id) => id.symbol_id.get().into_iter().collect(),
-            BindingPattern::ArrayPattern(p) => p.elements.iter().filter_map(|e| e.as_binding_pattern()?.get_binding_identifier()?.symbol_id.get()).collect(),
+            BindingPattern::ArrayPattern(p) => {
+                p.elements.iter().filter_map(|e| e.as_binding_pattern()?.get_binding_identifier()?.symbol_id.get()).collect()
+            }
             _ => continue,
         };
         let leaked = symbols.iter().find(|s| !escapes(cx, **s) && leaks(cx, node.id(), **s));
@@ -51,7 +54,10 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 /// Returned, passed on or stored: the binding's owner is elsewhere.
 fn escapes(cx: &Cx, symbol: SymbolId) -> bool {
     cx.semantic.scoping().get_resolved_references(symbol).any(|r| {
-        !matches!(cx.parent(r.node_id()).1, AstKind::StaticMemberExpression(_) | AstKind::ExpressionStatement(_) | AstKind::AwaitExpression(_))
+        !matches!(
+            cx.parent(r.node_id()).1,
+            AstKind::StaticMemberExpression(_) | AstKind::ExpressionStatement(_) | AstKind::AwaitExpression(_)
+        )
     })
 }
 
@@ -68,12 +74,8 @@ fn release_sites(cx: &Cx, symbol: SymbolId) -> BTreeSet<BlockNodeId> {
 /// Bodies of `try` statements whose `finally` releases the binding: a `return` inside one
 /// runs the release on its way out.
 fn finally_guarded(cx: &Cx, symbol: SymbolId) -> Vec<Span> {
-    let releases: Vec<Span> = cx
-        .semantic
-        .scoping()
-        .get_resolved_references(symbol)
-        .map(|r| cx.semantic.nodes().kind(r.node_id()).span())
-        .collect();
+    let releases: Vec<Span> =
+        cx.semantic.scoping().get_resolved_references(symbol).map(|r| cx.semantic.nodes().kind(r.node_id()).span()).collect();
     cx.nodes()
         .filter_map(|n| match n.kind() {
             AstKind::TryStatement(t) => {

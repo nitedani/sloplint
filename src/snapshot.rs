@@ -225,9 +225,7 @@ pub fn locate(scan: &Path) -> Result<Location, String> {
     let Ok(toplevel) = git(&scan, &["rev-parse", "--show-toplevel"]) else {
         return Ok(Location { root: scan, prefix: String::new(), in_git: false });
     };
-    let root = PathBuf::from(toplevel.trim_end_matches('\n'))
-        .canonicalize()
-        .map_err(|e| format!("cannot open the git toplevel: {e}"))?;
+    let root = PathBuf::from(toplevel.trim_end_matches('\n')).canonicalize().map_err(|e| format!("cannot open the git toplevel: {e}"))?;
     let prefix = repo_path(&root, &scan).ok_or_else(|| format!("{} is outside its git toplevel", scan.display()))?;
     Ok(Location { root, prefix: prefix.as_str().to_string(), in_git: true })
 }
@@ -258,12 +256,8 @@ fn merge_base(root: &Path, a: &str, b: &str) -> Result<String, String> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
+    let out =
+        Command::new("git").args(args).current_dir(dir).stderr(Stdio::piped()).output().map_err(|e| format!("failed to run git: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }

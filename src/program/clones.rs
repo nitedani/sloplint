@@ -248,7 +248,15 @@ mod tests {
         naive.sort_by_key(|i| text[*i..].to_vec());
         assert_eq!(sa, naive);
         let lcp = lcp_array(&text, &sa);
-        let mut found: Vec<(usize, Vec<usize>)> = intervals(&sa, &lcp, 3).into_iter().map(|(l, mut p)| (l, { p.sort(); p })).collect();
+        let mut found: Vec<(usize, Vec<usize>)> = intervals(&sa, &lcp, 3)
+            .into_iter()
+            .map(|(l, mut p)| {
+                (l, {
+                    p.sort();
+                    p
+                })
+            })
+            .collect();
         found.sort();
         assert_eq!(found, [(3, vec![0, 3, 7])]);
     }

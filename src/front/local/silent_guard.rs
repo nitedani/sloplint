@@ -97,7 +97,9 @@ fn commented(cx: &Cx, statement: &IfStatement) -> bool {
     let above = text[..line_start.saturating_sub(1)].rfind('\n').map_or(0, |i| i + 1) as u32;
     cx.semantic.comments().iter().any(|c| {
         let inside = statement.span.start <= c.span.start && c.span.end <= statement.span.end;
-        let before = c.span.end <= statement.span.start && c.span.end >= above && text[c.span.end as usize..statement.span.start as usize].trim().is_empty();
+        let before = c.span.end <= statement.span.start
+            && c.span.end >= above
+            && text[c.span.end as usize..statement.span.start as usize].trim().is_empty();
         inside || before
     })
 }
@@ -107,6 +109,8 @@ fn in_boundary(cx: &Cx, node: NodeId) -> bool {
     let Some(function) = cx.enclosing_function(node) else { return false };
     let named = std::iter::once(function).chain(cx.ancestors(function).filter(|(_, k)| super::is_function(k)).map(|(id, _)| id));
     named.filter_map(|f| cx.function_name(f)).take(1).any(|name| {
-        BOUNDARY_PREFIXES.iter().any(|p| name.strip_prefix(p).is_some_and(|rest| rest.chars().next().is_none_or(|c| c.is_uppercase() || c == '_')))
+        BOUNDARY_PREFIXES
+            .iter()
+            .any(|p| name.strip_prefix(p).is_some_and(|rest| rest.chars().next().is_none_or(|c| c.is_uppercase() || c == '_')))
     })
 }

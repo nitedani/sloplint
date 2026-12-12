@@ -6,16 +6,16 @@ use super::elements;
 use super::extract::ImportBindings;
 use super::fingerprint;
 use super::local::{self, Cx, cognitive_complexity};
-use crate::rules::lexicon;
 use crate::model::{
-    AssertCall, BodyShape, Call, Callee, FileKind, Function, Member, MemberRead, Owner, Param, TypeDecl, TypeKind, TypeRef,
-    TypeShape, Write,
+    AssertCall, BodyShape, Call, Callee, FileKind, Function, Member, MemberRead, Owner, Param, TypeDecl, TypeKind, TypeRef, TypeShape,
+    Write,
 };
+use crate::rules::lexicon;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentTarget, BindingPattern, ClassElement, Declaration, ExportDefaultDeclarationKind,
-    Expression, FormalParameters, IdentifierReference, MethodDefinitionKind, ModuleExportName,
-    SimpleAssignmentTarget, Statement, TSAccessibility, TSSignature, TSType, TSTypeAnnotation, TSTypeName,
+    Argument, AssignmentExpression, AssignmentTarget, BindingPattern, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression,
+    FormalParameters, IdentifierReference, MethodDefinitionKind, ModuleExportName, SimpleAssignmentTarget, Statement, TSAccessibility,
+    TSSignature, TSType, TSTypeAnnotation, TSTypeName,
 };
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -65,8 +65,7 @@ fn has_body(kind: &AstKind) -> bool {
 pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
     let owners = Owners::new(cx);
     let exported = exported_symbols(cx);
-    let by_symbol: BTreeMap<SymbolId, usize> =
-        owners.nodes.iter().enumerate().filter_map(|(i, n)| Some((binding(cx, *n)?, i))).collect();
+    let by_symbol: BTreeMap<SymbolId, usize> = owners.nodes.iter().enumerate().filter_map(|(i, n)| Some((binding(cx, *n)?, i))).collect();
     let resolve = Resolve { cx, owners: &owners, by_symbol: &by_symbol, bindings };
     let mut functions: Vec<Function> = owners.nodes.iter().map(|n| function(cx, *n, &owners, &exported)).collect();
     // Per function, what a lazy cache checks before filling itself: the tests of `if (…) return`,
@@ -130,7 +129,11 @@ pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
                 let in_loop = enclosing.any(|(_, k)| {
                     matches!(
                         k,
-                        AstKind::ForStatement(_) | AstKind::ForInStatement(_) | AstKind::ForOfStatement(_) | AstKind::WhileStatement(_) | AstKind::DoWhileStatement(_)
+                        AstKind::ForStatement(_)
+                            | AstKind::ForInStatement(_)
+                            | AstKind::ForOfStatement(_)
+                            | AstKind::WhileStatement(_)
+                            | AstKind::DoWhileStatement(_)
                     )
                 });
                 function.retry_loop |= in_loop && !clause.body.body.is_empty();
@@ -373,7 +376,10 @@ impl Resolve<'_, '_, '_> {
                 Expression::ThisExpression(_) => Callee::This(m.property.name.to_string()),
                 Expression::Identifier(id) => match self.symbol(id).and_then(|s| self.bindings.get(&s)) {
                     Some((import, name)) if name == "*" => Callee::Import { import: *import, name: m.property.name.to_string() },
-                    _ => self.symbol(id).and_then(|s| constructed(self.cx, self.bindings, s)).map_or(Callee::Unknown, |class| Callee::Method { class, name: m.property.name.to_string() }),
+                    _ => self
+                        .symbol(id)
+                        .and_then(|s| constructed(self.cx, self.bindings, s))
+                        .map_or(Callee::Unknown, |class| Callee::Method { class, name: m.property.name.to_string() }),
                 },
                 Expression::NewExpression(new) => match new.callee.get_inner_expression() {
                     Expression::Identifier(class) => Callee::Method { class: self.type_ref(class), name: m.property.name.to_string() },
@@ -416,7 +422,11 @@ impl Resolve<'_, '_, '_> {
         let declaration = scoping.symbol_declaration(symbol);
         match self.owners.of(declaration) {
             Some(f) if f == owner => {
-                let is_param = self.cx.ancestors(declaration).take_while(|(id, _)| *id != self.owners.nodes[owner]).any(|(_, k)| matches!(k, AstKind::FormalParameters(_)))
+                let is_param = self
+                    .cx
+                    .ancestors(declaration)
+                    .take_while(|(id, _)| *id != self.owners.nodes[owner])
+                    .any(|(_, k)| matches!(k, AstKind::FormalParameters(_)))
                     || matches!(self.cx.semantic.nodes().kind(declaration), AstKind::FormalParameter(_) | AstKind::FormalParameters(_));
                 if is_param { Owner::Param } else { Owner::Local }
             }
@@ -449,18 +459,17 @@ fn body_shape(cx: &Cx, node: NodeId, params: &[Param], resolve: &Resolve) -> Bod
         expression = Some(a.argument.get_inner_expression());
     }
     let Some(Expression::CallExpression(call)) = expression else { return BodyShape::Other };
-    let args_verbatim = call.arguments.len() == params.len()
-        && call.arguments.iter().zip(params).all(|(argument, param)| {
-            let (expression, spread) = match argument {
-                Argument::SpreadElement(s) => (&s.argument, true),
-                argument => match argument.as_expression() {
-                    Some(e) => (e, false),
-                    None => return false,
-                },
-            };
-            spread == param.rest
-                && matches!(expression.get_inner_expression(), Expression::Identifier(id) if Some(id.name.as_str()) == param.name.as_deref())
-        });
+    let args_verbatim = call.arguments.len() == params.len() && call.arguments.iter().zip(params).all(|(argument, param)| {
+        let (expression, spread) = match argument {
+            Argument::SpreadElement(s) => (&s.argument, true),
+            argument => match argument.as_expression() {
+                Some(e) => (e, false),
+                None => return false,
+            },
+        };
+        spread == param.rest
+            && matches!(expression.get_inner_expression(), Expression::Identifier(id) if Some(id.name.as_str()) == param.name.as_deref())
+    });
     BodyShape::Forward { callee: resolve.callee(&call.callee), args_verbatim }
 }
 
@@ -486,7 +495,9 @@ pub fn shapes(cx: &Cx) -> Vec<TypeShape> {
         }
         let mut texts: Vec<String> = members
             .iter()
-            .map(|m| source(cx, m.span()).chars().filter(|c| !c.is_whitespace()).collect::<String>().trim_end_matches([';', ',']).to_string())
+            .map(|m| {
+                source(cx, m.span()).chars().filter(|c| !c.is_whitespace()).collect::<String>().trim_end_matches([';', ',']).to_string()
+            })
             .collect();
         texts.sort();
         out.push(TypeShape {

@@ -22,7 +22,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if super::callee_name(&call.callee) != Some("useEffect") {
             continue;
         }
-        let Some(effect) = call.arguments.first().filter(|a| matches!(a, Argument::ArrowFunctionExpression(_) | Argument::FunctionExpression(_))) else {
+        let Some(effect) =
+            call.arguments.first().filter(|a| matches!(a, Argument::ArrowFunctionExpression(_) | Argument::FunctionExpression(_)))
+        else {
             continue;
         };
         let span = effect.span();

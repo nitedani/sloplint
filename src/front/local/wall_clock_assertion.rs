@@ -30,9 +30,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if !clock {
             continue;
         }
-        let expect = cx.ancestors(node.id()).find(|(_, kind)| {
-            matches!(kind, AstKind::CallExpression(c) if super::callee_chain(&c.callee).first() == Some(&"expect"))
-        });
+        let expect = cx
+            .ancestors(node.id())
+            .find(|(_, kind)| matches!(kind, AstKind::CallExpression(c) if super::callee_chain(&c.callee).first() == Some(&"expect")));
         if let Some((id, _)) = expect
             && flagged.insert(id.index())
         {
@@ -52,7 +52,9 @@ fn from_clock(cx: &Cx, operand: &Expression) -> bool {
     let scoping = cx.semantic.scoping();
     let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
     match cx.semantic.nodes().kind(scoping.symbol_declaration(symbol)) {
-        AstKind::VariableDeclarator(d) => matches!(d.init.as_ref().map(|e| e.get_inner_expression()), Some(Expression::CallExpression(c)) if is_clock(c)),
+        AstKind::VariableDeclarator(d) => {
+            matches!(d.init.as_ref().map(|e| e.get_inner_expression()), Some(Expression::CallExpression(c)) if is_clock(c))
+        }
         _ => false,
     }
 }

@@ -122,11 +122,8 @@ fn json_report(report: &Report) -> Value {
         .iter()
         .map(|r| {
             let f = &r.finding;
-            let witness: Vec<Value> = f
-                .witness
-                .iter()
-                .map(|w| json!({ "path": w.path.as_str(), "span": position(w.span), "note": w.note }))
-                .collect();
+            let witness: Vec<Value> =
+                f.witness.iter().map(|w| json!({ "path": w.path.as_str(), "span": position(w.span), "note": w.note })).collect();
             json!({
                 "rule": f.rule.name(),
                 "level": r.level.as_str(),

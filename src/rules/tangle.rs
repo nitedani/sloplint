@@ -57,7 +57,11 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         finding.measure = (down.len() + up.len()) as u32;
         finding.witness = [down[0], up[0]]
             .into_iter()
-            .map(|(importer, span, target)| Witness { path: crate::model::RepoPath::new(importer), span, note: format!("imports {target}") })
+            .map(|(importer, span, target)| Witness {
+                path: crate::model::RepoPath::new(importer),
+                span,
+                note: format!("imports {target}"),
+            })
             .collect();
         out.push(finding);
     }

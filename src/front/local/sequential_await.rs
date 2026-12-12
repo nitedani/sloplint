@@ -30,9 +30,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         for pair in statements.windows(2) {
             let (Some((first, first_call)), Some((second, second_call))) = (awaited(&pair[0]), awaited(&pair[1])) else { continue };
             let written: BTreeSet<SymbolId> = first.id.get_binding_identifiers().iter().filter_map(|b| b.symbol_id.get()).collect();
-            let reads_first = written.iter().any(|s| {
-                cx.semantic.scoping().get_resolved_references(*s).any(|r| cx.within(r.node_id(), second.span))
-            });
+            let reads_first =
+                written.iter().any(|s| cx.semantic.scoping().get_resolved_references(*s).any(|r| cx.within(r.node_id(), second.span)));
             let shared = arguments(first_call).intersection(&arguments(second_call)).next().is_some();
             let same_receiver = receiver(first_call).is_some() && receiver(first_call) == receiver(second_call);
             if !reads_first && !shared && !same_receiver {
@@ -53,11 +52,7 @@ fn awaited<'b, 'a>(statement: &'b Statement<'a>) -> Option<(&'b VariableDeclarat
 }
 
 fn arguments<'a>(call: &CallExpression<'a>) -> BTreeSet<&'a str> {
-    call.arguments
-        .iter()
-        .filter_map(Argument::as_expression)
-        .filter_map(|e| super::root_name(e))
-        .collect()
+    call.arguments.iter().filter_map(Argument::as_expression).filter_map(|e| super::root_name(e)).collect()
 }
 
 /// The object a method is called on: `db` in `db.users.find()`.

@@ -21,7 +21,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
         let Some(params) = own_params(&node.kind()) else { continue };
         // Constructor parameter properties are injected fields, not call-site arguments.
-        let positional = params.items.iter().filter(|p| p.accessibility.is_none() && !p.readonly).count() + usize::from(params.rest.is_some());
+        let positional =
+            params.items.iter().filter(|p| p.accessibility.is_none() && !p.readonly).count() + usize::from(params.rest.is_some());
         if positional > MAX && !cx.signature_is_imposed(node.id(), &overloaded) {
             out.push(cx.finding(&RULE, node.id(), format!("this function takes {positional} positional parameters")));
         }

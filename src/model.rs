@@ -93,7 +93,9 @@ pub enum Uses {
     Nothing,
     Names(Vec<NameUse>),
     /// Every export: a namespace that escapes, `require()`, an undestructured `import()`.
-    All { type_only: bool },
+    All {
+        type_only: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -298,11 +300,17 @@ pub enum Callee {
     /// A function of the same file, by index into `functions`.
     Local(usize),
     /// A name imported by `imports[import]`, or a member `ns.name` of a namespace import.
-    Import { import: usize, name: String },
+    Import {
+        import: usize,
+        name: String,
+    },
     /// `this.name()` inside a class.
     This(String),
     /// `x.name()` on `x = new Class(…)`, or `new Class(…).name()`.
-    Method { class: TypeRef, name: String },
+    Method {
+        class: TypeRef,
+        name: String,
+    },
     Unknown,
 }
 

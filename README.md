@@ -1,41 +1,42 @@
-# sloplint
+# zeroslop
 
 A TypeScript and JavaScript anti-slop linter in one static binary. It parses with [oxc](https://oxc.rs), so rules see scopes, bindings and control flow, not text. As a PR gate it analyzes both the base and the head and reports only the findings the head adds: existing slop never blocks a PR, and slop that only moved is not new.
 
-## Install
+## Quick start
+
+```bash
+npx zeroslop                 # or: pnpm dlx zeroslop
+npx zeroslop --diff main     # what this branch adds over main
+```
+
+The npm package runs a prebuilt binary for Linux (x64, arm64), macOS (arm64, x64) and Windows (x64). Elsewhere, or to build from source:
 
 ```bash
 cargo install --git https://github.com/nitedani/sloplint
 ```
 
-Or build from source:
-
-```bash
-cargo build --release
-install -m 755 target/release/sloplint ~/.local/bin/sloplint
-```
-
 ## Usage
 
 ```bash
-# Lint the repository
-sloplint
+# Lint the whole repository
+zeroslop .
 
 # PR gate: what this branch adds over its merge-base with main (worktree included)
-sloplint --diff main
+zeroslop --diff main
 
 # Two commits, or the merge-base of two commits against the second
-sloplint --diff origin/main..HEAD
-sloplint --diff main...feature
+zeroslop --diff origin/main..HEAD
+zeroslop --diff main...feature
 
 # One package of a monorepo: the whole repository is analyzed, findings under the path are shown
-sloplint packages/app --diff main
+zeroslop packages/app --diff main
 
-sloplint --format json        # or sarif
-sloplint --strict             # fail on warnings too, and allow one-line comments only (long-comment)
-sloplint --only swallowed-error
-sloplint --list-rules
+zeroslop --strict             # fail on warnings too, and allow one-line comments only (long-comment)
+zeroslop --only swallowed-error
+zeroslop --list-rules
 ```
+
+`--format text` (the default) prints each finding with its line and help; `--format json` gives every finding with its key, status (`new`, `worsened`) and witnesses; `--format sarif` gives SARIF 2.1.0 for code scanning, with each finding's key as its fingerprint.
 
 Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also in a repository with no TypeScript or JavaScript; `1` when something is; `2` for a wrong flag, rule id, config, allowlist or git revision.
 
@@ -43,7 +44,7 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 
 | Rule | Default | What it catches |
 |---|---|---|
-| `swallowed-error` | error | An empty `catch`, a `catch` path that ends without using the error (`void e` and `_ = e` do not count), `.catch(() => {})`, `.catch(noop)`, `.then(ok, () => null)` |
+| `swallowed-error` | error | An empty `catch`, a `catch` path that ends without using the error (`void e` and `_ = e` do not count), `.catch(() => {})`, `.catch(noop)`, `.then(ok, () => null)`; tests aside |
 | `side-effect-ternary` | error | `ok ? resolve() : reject()` as a statement |
 | `then-truthiness` | error | `if (x.then)`, `x && x.then`, `!!x?.then` on a value typed `any`, `unknown` or generic, instead of `typeof x.then === 'function'` |
 | `unused-export` | error | An export no other module imports, types and re-exports included, in a module that is not an entry point |
@@ -54,16 +55,16 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `dropped-error-cause` | error | `throw new X(..)` in a `catch` without `{ cause }` or a mention of the caught error |
 | `callback-pyramid` | error | Function literals passed as arguments, nested three deep (`describe`/`it` blocks aside) |
 | `flatmap-filter` | error | `flatMap(x => c ? [] : [x])` to filter; `Object.fromEntries(x.flatMap(..))` |
-| `nested-ternary` | error | A conditional inside another conditional's branch, or inside `??` |
+| `nested-ternary` | error | A conditional inside another conditional's consequent or inside `??`, or a third case chained in the alternates; `a ? x : b ? y : z` is fine |
 | `long-condition` | error | An `if` test with more than three `&&`/`\|\|` |
-| `history-comment` | error | `previously`, `no longer`, `this PR`, a version number… in a comment with no URL |
+| `history-comment` | error | `previously`, `no longer`, `this PR`, a version number… in a comment with no URL; a section such as `RFC 9110 §15.4.5` and an IPv4 address are not versions |
 | `tautological-jsdoc` | error | `@param reader the reader`, `@returns` repeating the function's name |
 | `workaround-without-link` | error | `workaround`, `hack`, `FIXME`, `XXX`… with no link on the same or next comment line |
 | `compat-shim` | error | `legacy`/`compat`/`shim` names, files and comments; `export const old = current`; `@deprecated` before 1.0; one function taking two argument orders |
 | `mixed-positional-options` | error | `(a, { b }, c)`; callbacks, overload implementations and subclass methods aside |
-| `import-alias` | error | `import { a as b }` when nothing in the file is named `a` |
-| `any-type` | error | `any`, except a `catch` parameter, `T extends (...args: any[]) => any` or `Record<string, any>`, and overload implementations |
-| `double-cast` | error | `as any`, `<any>x`, `as unknown as T` |
+| `import-alias` | error | `import { a as b }` when nothing in the file is named `a`; `import { strict as assert } from 'node:assert'` aside |
+| `any-type` | error | `any` outside tests, except a `catch` parameter, `T extends (...args: any[]) => any` or `Record<string, any>`, and overload implementations |
+| `double-cast` | error | `as any`, `<any>x`, `as unknown as T`, outside tests |
 | `ts-ignore` | error | `@ts-ignore`, `@ts-nocheck`, a bare `@ts-expect-error`, at the start of a comment only |
 | `unreasoned-disable` | error | `eslint-disable*`, `oxlint-disable*` without `-- reason`; `biome-ignore` without `: reason` |
 | `time-in-test` | error | `setTimeout`, `sleep`, `delay`, `waitForTimeout` with a delay, in a test without fake timers |
@@ -112,32 +113,51 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `test-without-assertion` | warn | A test of three or more statements that asserts nothing, through its helpers, callbacks and page objects included |
 | `single-implementation-interface` | warn | An interface or abstract class that one class implements and no entry point exports |
 | `stacked-retry` | warn | A retry loop or `retry(…)` callback around a function that already retries |
+| `field-leak` | warn | Another module reads a `private`, `protected` or `_`-prefixed member of a class or interface of this repository, on a receiver typed by annotation, `new Class()` or the class itself; subclasses and tests aside |
+| `patch-pileup` | warn | A source file that keeps being patched (five fixes, reverts or workarounds in the last 200 commits; seven commits, half of them patches; or four commits on the branch) and carries the marks: a function of cognitive complexity 15 or more, or two findings such as `silent-guard`, `swallowed-error`, `compat-shim` or `double-cast` |
 | `complexity-regression` | warn | A function whose cognitive complexity rose by 5 or more, to 10 or more (diff mode) |
 | `deleted-assertion` | warn | A test that lost assertions (diff mode) |
 | `pr-oversized` | warn | A change over 100 source files or 2,500 lines of production code (diff mode) |
+| `suppression-added` | warn | A `zeroslop-ignore` directive the change adds (diff mode) |
 | `parse-error` | error | A file or workspace manifest the parser rejects; it cannot be turned off |
-| `invalid-suppression` | error | A `sloplint-ignore` with an unknown rule or no reason |
-| `unused-suppression` | error | A `sloplint-ignore` that hides nothing |
+| `invalid-suppression` | error | A `zeroslop-ignore` with an unknown rule or no reason |
+| `unused-suppression` | error | A `zeroslop-ignore` that hides nothing |
 | `generated-marker-added` | error | A hand-written file that gains a generated-code marker (diff mode) |
 
 `off / error` gives the default in an app and in a library. A package is a library when its manifest has `exports`, `main`, `module` or `bin` and is not `private`.
 
 Imports resolve the way TypeScript does (tsconfig `paths` and `extends`, package `imports`, `.js` naming a `.ts` file) and workspace packages (`pnpm-workspace.yaml`, `workspaces`) resolve to their source through `exports`, `main` or `types`, all without `node_modules`. A relative import of a build output, such as a root shim's `require('./dist/x.js')`, resolves to its source too.
 
-`unused-export` and `unused-file` start from the entry points: a manifest's `exports`, `main`, `module`, `types` and `bin`; files `package.json` scripts run; `index.html` module scripts; file paths written in tool configs such as `vite.config.ts`; Vike `+` files, Next `app/` and `pages/` files, Rakkas routes, Nest's `src/main` and decorated classes, Telefunc `.telefunc.` files and test setup files; anything under `scripts/` or `bin/`; files holding only `declare global` or `declare module` augmentations; and the globs under `[roots] entries`. An entry point's exports are its interface and are never reported. Where something sloplint cannot read may import a file (a computed `import()` or `require()`, a `.vue`, `.svelte`, `.astro` or `.mdx` file, a framework sloplint does not model, a package with no entry point), `unused-file` stays silent.
+`unused-export` and `unused-file` start from the entry points: a manifest's `exports`, `main`, `module`, `types` and `bin`; files `package.json` scripts run; `index.html` module scripts; file paths written in tool configs such as `vite.config.ts`; Vike `+` files, Next `app/` and `pages/` files, Rakkas routes, Nest's `src/main` and decorated classes, Telefunc `.telefunc.` files and test setup files; anything under `scripts/` or `bin/`; files holding only `declare global` or `declare module` augmentations; and the globs under `[roots] entries`. An entry point's exports are its interface and are never reported. Where something zeroslop cannot read may import a file (a computed `import()` or `require()`, a `.vue`, `.svelte`, `.astro` or `.mdx` file, a framework zeroslop does not model, a package with no entry point), `unused-file` stays silent.
 
 Generated files are parsed but not linted: `@generated`, `auto-generated`, `do not edit` and similar in the leading comment, `*.gen.ts` and `*.generated.ts(x)`, files `.gitattributes` marks `linguist-generated`, files an `.openapi-generator/FILES` manifest lists, and the build output under a tsconfig `outDir`.
+
+### Policy rules
+
+Off until `[policy]` in `.zeroslop.toml` turns them on, as errors unless `[rules]` sets another level.
+
+| Rule | Default | What it catches | Turned on by |
+|---|---|---|---|
+| `unit-spec-policy` | off | A test file or `it`/`test` block the change adds, unless a commit of the change has a `Unit-spec: <path> — <why>` trailer naming it (diff mode) | `unit_specs = "restricted"` |
+| `raw-sql` | off | `$queryRaw`, `$executeRaw`, their `Unsafe` forms or a `sql` template with no `// raw: <why>` on its line or the line above | `no_raw_sql = true` |
+| `private-hash` | off | A `#private` class member | `no_private_hash = true` |
+| `plain-error-throw` | off | `throw new Error(…)` or `throw new TypeError(…)` outside tests | `require_assert_usage = true` |
+| `module-state` | off | A module-level `let` that is reassigned, or a module-level `Map`, `Set`, array or object the file changes, outside tests and `module_state_allowed` | `global_state = "getGlobalObject"` |
+| `then-chain` | off | A `.then(…)` or `.catch(…)` chain outside tests, once per chain | `async_style = "await-only"` |
+| `reexport-only-module` | off | A file the globs match whose every statement is `export … from` | `no_reexport_only = ["src/**/index.ts"]` |
+| `console-log` | off | `console.log(…)` outside tests | `no_console_log = true` |
+| `tailwind-arbitrary-px` | off | An arbitrary pixel value such as `w-[13px]` in a JSX `className` or `class` | `no_arbitrary_px = true` |
 
 ## Suppressions
 
 ```ts
-// sloplint-ignore swallowed-error: a missing file means "absent" here
+// zeroslop-ignore swallowed-error: a missing file means "absent" here
 try { statSync(path); return true } catch { return false }
 ```
 
 A directive covers the statement or declaration after it, or the one it ends, and names its rules and a reason of two or more words. Block, JSDoc and JSX (`{/* … */}`) comments work too.
 
-## Config (`.sloplint.toml`)
+## Config (`.zeroslop.toml`)
 
 ```toml
 strict = false               # true: fail on warnings
@@ -149,8 +169,18 @@ exclude = ["scripts/**"]     # added to node_modules, dist, build and the other 
 
 [roots]
 entries = ["src/plugins/*.ts"]   # files something outside the repository loads
+
+[policy]                     # repository conventions, each turning on a policy rule
+no_console_log = true
+async_style = "await-only"
+
+[[package]]                  # applies to the files `path` matches, later tables over earlier ones
+path = "packages/ui"
+profile = "library"          # app | library: which defaults apply
+rules = { "console-log" = "off" }
+policy = { no_arbitrary_px = true }
 ```
 
-Unknown keys and rule ids are errors, and so is `max` on a rule without a limit. In diff mode `.sloplint.toml` and `.sloplint.allow` are read from the base, so a PR cannot lower its own bar; its edits apply once it merges.
+Unknown keys, values and rule ids are errors, and so is `max` on a rule without a limit. In diff mode `.zeroslop.toml` and `.zeroslop.allow` are read from the base, so a PR cannot lower its own bar; its edits apply once it merges.
 
-`sloplint --update-allow .sloplint.allow` writes the key of every current finding; listed findings are not reported. Keys hold no line numbers, so unrelated edits do not invalidate them.
+`zeroslop --update-allow .zeroslop.allow` writes the key of every current finding; listed findings are not reported. Keys hold no line numbers, so unrelated edits do not invalidate them.

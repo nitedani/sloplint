@@ -20,9 +20,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
         let Some(params) = own_params(&node.kind()) else { continue };
         let last = params.items.len().saturating_sub(1);
-        let options_then_more = params.items.iter().enumerate().any(|(i, p)| {
-            matches!(p.pattern, BindingPattern::ObjectPattern(_)) && (i < last || params.rest.is_some())
-        });
+        let options_then_more = params
+            .items
+            .iter()
+            .enumerate()
+            .any(|(i, p)| matches!(p.pattern, BindingPattern::ObjectPattern(_)) && (i < last || params.rest.is_some()));
         if options_then_more && !cx.signature_is_imposed(node.id(), &overloaded) {
             let message = "an options object comes before another parameter".to_string();
             out.push(cx.finding(&RULE, node.id(), message));

@@ -4,23 +4,38 @@
 /// Prefixes of calls that fail a test when something is wrong: `expect` matchers, Playwright's
 /// waiters and locator checks, Testing Library's throwing queries, `assert*` and checkers.
 const ASSERTING_PREFIXES: &[&str] = &[
-    "assert", "expect", "toBe", "toHave", "toEqual", "toStrictEqual", "toMatch", "toContain", "toThrow", "toSatisfy",
-    "waitFor", "getBy", "getAllBy", "findBy", "findAllBy", "verify", "check", "ensure", "should", "must",
+    "assert",
+    "expect",
+    "toBe",
+    "toHave",
+    "toEqual",
+    "toStrictEqual",
+    "toMatch",
+    "toContain",
+    "toThrow",
+    "toSatisfy",
+    "waitFor",
+    "getBy",
+    "getAllBy",
+    "findBy",
+    "findAllBy",
+    "verify",
+    "check",
+    "ensure",
+    "should",
+    "must",
 ];
 /// Objects whose methods all assert: `assert.equal`, `expect.soft`, `should.exist`.
 const ASSERTING_ROOTS: &[&str] = &["expect", "assert", "should", "invariant"];
 
 /// Whether a call named `name`, on a chain starting at `root`, asserts.
 pub fn asserts(name: &str, root: Option<&str>) -> bool {
-    name == "invariant"
-        || root.is_some_and(|r| ASSERTING_ROOTS.contains(&r))
-        || ASSERTING_PREFIXES.iter().any(|p| name.starts_with(p))
+    name == "invariant" || root.is_some_and(|r| ASSERTING_ROOTS.contains(&r)) || ASSERTING_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// Methods that change the object they are called on.
-const MUTATORS: &[&str] = &[
-    "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin", "set", "delete", "clear", "add",
-];
+const MUTATORS: &[&str] =
+    &["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin", "set", "delete", "clear", "add"];
 
 pub fn mutates(method: &str) -> bool {
     MUTATORS.contains(&method)

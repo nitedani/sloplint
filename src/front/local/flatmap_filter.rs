@@ -23,7 +23,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 call.arguments.first().is_some_and(filters).then(|| "this `flatMap` returns `[]` to drop items".to_string())
             }
             Expression::StaticMemberExpression(m)
-                if m.property.name == "fromEntries" && m.object.is_specific_id("Object") && call.arguments.first().is_some_and(is_flat_map) =>
+                if m.property.name == "fromEntries"
+                    && m.object.is_specific_id("Object")
+                    && call.arguments.first().is_some_and(is_flat_map) =>
             {
                 Some("`Object.fromEntries` over a `flatMap` builds an object in one cryptic expression".to_string())
             }

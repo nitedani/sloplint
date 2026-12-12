@@ -120,12 +120,7 @@ impl Resolver {
             symlinks: false,
             ..ResolveOptions::default()
         };
-        let members = workspace
-            .packages
-            .iter()
-            .filter(|p| p.member)
-            .filter_map(|p| Some((p.name.clone()?, p.clone())))
-            .collect();
+        let members = workspace.packages.iter().filter(|p| p.member).filter_map(|p| Some((p.name.clone()?, p.clone()))).collect();
         Resolver {
             oxc: ResolverGeneric::new_with_file_system(SnapshotFs(files.clone()), options),
             files,
@@ -198,7 +193,11 @@ impl Resolver {
                 Some((prefix, _)) => {
                     let Some(path) = workspace::join(&package.dir, prefix) else { continue };
                     let stems = match prefix.ends_with('/') {
-                        true => self.source_stems(package, &format!("{path}/")).into_iter().map(|s| format!("{}/", s.trim_end_matches('/'))).collect(),
+                        true => self
+                            .source_stems(package, &format!("{path}/"))
+                            .into_iter()
+                            .map(|s| format!("{}/", s.trim_end_matches('/')))
+                            .collect(),
                         false => self.source_stems(package, &path),
                     };
                     entries.extend(stems.into_iter().map(Entry::Prefix));
@@ -315,9 +314,7 @@ fn export_targets(exports: &Value, subpath: &str) -> Vec<String> {
             Some((prefix.len(), star, value))
         })
         .max_by_key(|(len, ..)| *len);
-    best.map_or_else(Vec::new, |(_, star, value)| {
-        condition_targets(value).into_iter().map(|t| t.replace('*', star)).collect()
-    })
+    best.map_or_else(Vec::new, |(_, star, value)| condition_targets(value).into_iter().map(|t| t.replace('*', star)).collect())
 }
 
 /// Every string in a manifest field, in document order.
@@ -423,9 +420,15 @@ mod tests {
     fn a_registry_dependency_wins_over_a_workspace_package_of_the_same_name() {
         let r = resolver(&[
             ("pnpm-workspace.yaml", "packages:\n  - examples/*\n  - packages/*\n"),
-            ("examples/react/package.json", r#"{ "name": "react", "version": "0.0.0", "dependencies": { "react": "^19.0.0", "lib": "workspace:*" } }"#),
+            (
+                "examples/react/package.json",
+                r#"{ "name": "react", "version": "0.0.0", "dependencies": { "react": "^19.0.0", "lib": "workspace:*" } }"#,
+            ),
             ("examples/react/src/main.tsx", ""),
-            ("packages/lib/package.json", r#"{ "name": "lib", "version": "1.2.0", "main": "src/index.ts", "devDependencies": { "react": "^19.0.0" } }"#),
+            (
+                "packages/lib/package.json",
+                r#"{ "name": "lib", "version": "1.2.0", "main": "src/index.ts", "devDependencies": { "react": "^19.0.0" } }"#,
+            ),
             ("packages/lib/src/index.ts", ""),
             ("packages/other/package.json", r#"{ "name": "other", "dependencies": { "lib": "^1.2.0" } }"#),
             ("packages/other/index.ts", ""),
@@ -452,10 +455,16 @@ mod tests {
     fn maps_real_manifest_shapes_to_sources() {
         let r = resolver(&[
             ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
-            ("packages/vike-react/package.json", r#"{ "name": "vike-react", "exports": { "./config": "./dist/config.js", "./__internal/integration/onRenderHtml": "./dist/integration/onRenderHtml.js" } }"#),
+            (
+                "packages/vike-react/package.json",
+                r#"{ "name": "vike-react", "exports": { "./config": "./dist/config.js", "./__internal/integration/onRenderHtml": "./dist/integration/onRenderHtml.js" } }"#,
+            ),
             ("packages/vike-react/src/config.ts", ""),
             ("packages/vike-react/src/integration/onRenderHtml.tsx", ""),
-            ("packages/zqs/package.json", r#"{ "name": "zustand-querystring", "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.mjs", "require": "./dist/index.js" } } }"#),
+            (
+                "packages/zqs/package.json",
+                r#"{ "name": "zustand-querystring", "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.mjs", "require": "./dist/index.js" } } }"#,
+            ),
             ("packages/zqs/src/index.ts", ""),
             ("packages/auth/package.json", r#"{ "name": "@app/auth", "private": true, "exports": { ".": "./index.ts" } }"#),
             ("packages/auth/index.ts", ""),

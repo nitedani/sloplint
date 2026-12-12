@@ -108,10 +108,8 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     };
     let filters = Filters { strict: cli.strict, only: &cli.only, ignore: &cli.ignore, allow: cli.allow.as_deref() };
     let policy = Policy::load(base_snapshot.as_ref().unwrap_or(&head_snapshot), &filters)?;
-    let (head, base) = rayon::join(
-        || program::analyze(&head_snapshot, &policy),
-        || base_snapshot.as_ref().map(|s| program::analyze(s, &policy)),
-    );
+    let (head, base) =
+        rayon::join(|| program::analyze(&head_snapshot, &policy), || base_snapshot.as_ref().map(|s| program::analyze(s, &policy)));
 
     let shown = |path: &RepoPath| path.is_under(&location.prefix);
     let files = file_counts(&head.program, &head_snapshot, &shown);
@@ -125,9 +123,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     });
 
     let all = match (&base, &base_snapshot) {
-        (Some(base), Some(base_snapshot)) => {
-            diff::report(head, base, &policy, |path| head_snapshot.text(path) != base_snapshot.text(path))
-        }
+        (Some(base), Some(base_snapshot)) => diff::report(head, base, &policy, |path| head_snapshot.text(path) != base_snapshot.text(path)),
         _ => diff::full_scan(head, &policy),
     };
     let inherited = all.iter().filter(|r| r.status == Status::Inherited && shown(&r.finding.path)).count();

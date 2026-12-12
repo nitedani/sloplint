@@ -5,9 +5,7 @@ use super::Cx;
 use crate::finding::{Finding, Level};
 use crate::rules::{Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CatchClause, Expression, Statement,
-};
+use oxc_ast::ast::{Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, CatchClause, Expression, Statement};
 use oxc_cfg::graph::Direction;
 use oxc_cfg::graph::visit::EdgeRef;
 use oxc_cfg::{BlockNodeId, EdgeType, InstructionKind};
@@ -104,10 +102,9 @@ fn leaves_without_using(cx: &Cx, clause: &CatchClause, error: Option<oxc_semanti
                     throws = true;
                     break;
                 }
-                InstructionKind::Return(_)
-                | InstructionKind::ImplicitReturn
-                | InstructionKind::Break(_)
-                | InstructionKind::Continue(_) => return true,
+                InstructionKind::Return(_) | InstructionKind::ImplicitReturn | InstructionKind::Break(_) | InstructionKind::Continue(_) => {
+                    return true;
+                }
                 _ => {}
             }
         }
@@ -137,9 +134,7 @@ fn is_real_use(cx: &Cx, reference: NodeId) -> bool {
     match cx.parent(reference).1 {
         AstKind::UnaryExpression(e) => e.operator != UnaryOperator::Void,
         AstKind::ExpressionStatement(_) => false,
-        AstKind::AssignmentExpression(e) => {
-            !matches!(&e.left, AssignmentTarget::AssignmentTargetIdentifier(id) if id.name == "_")
-        }
+        AstKind::AssignmentExpression(e) => !matches!(&e.left, AssignmentTarget::AssignmentTargetIdentifier(id) if id.name == "_"),
         AstKind::VariableDeclarator(d) => !matches!(&d.id, BindingPattern::BindingIdentifier(id) if id.name == "_"),
         _ => true,
     }

@@ -23,7 +23,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(callee) = call.callee.get_inner_expression() else { continue };
-        if callee.property.name == "log" && matches!(callee.object.get_inner_expression(), Expression::Identifier(id) if id.name == "console") {
+        if callee.property.name == "log"
+            && matches!(callee.object.get_inner_expression(), Expression::Identifier(id) if id.name == "console")
+        {
             out.push(cx.finding(&RULE, node.id(), "`console.log` in source code".to_string()));
         }
     }

@@ -25,7 +25,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if !is_factory {
             continue;
         }
-        let memo = cx.ancestors(node.id()).find(|(_, k)| matches!(k, AstKind::CallExpression(c) if super::callee_name(&c.callee) == Some("useMemo")));
+        let memo = cx
+            .ancestors(node.id())
+            .find(|(_, k)| matches!(k, AstKind::CallExpression(c) if super::callee_name(&c.callee) == Some("useMemo")));
         let Some((memo, _)) = memo else { continue };
         let Some(component) = cx.enclosing_function(memo) else { continue };
         match seen.get(factory.name.as_str()) {

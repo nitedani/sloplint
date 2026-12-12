@@ -36,7 +36,8 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         let message = format!("{forwarders} functions in a row only pass their parameters on before `{end}` runs");
         let mut finding = at_function(&RULE, program, head, message);
         finding.measure = forwarders as u32;
-        finding.witness = chain[1..].iter().map(|hop| function_witness(program, *hop, format!("then `{}`", program.function(*hop).label()))).collect();
+        finding.witness =
+            chain[1..].iter().map(|hop| function_witness(program, *hop, format!("then `{}`", program.function(*hop).label()))).collect();
         out.push(finding);
     }
 }

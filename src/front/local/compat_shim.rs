@@ -139,15 +139,20 @@ fn accepts_two_orders(cx: &Cx, function: oxc_semantic::NodeId) -> bool {
         if !e.operator.is_equality() || !span.contains_inclusive(e.span) {
             return false;
         }
-        let tested = [(&e.left, &e.right), (&e.right, &e.left)].into_iter().find_map(|(t, other)| match (t.get_inner_expression(), other) {
-            (Expression::UnaryExpression(u), Expression::StringLiteral(s)) if u.operator == UnaryOperator::Typeof && s.value == "function" => {
-                match u.argument.get_inner_expression() {
-                    Expression::Identifier(id) => id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id()),
-                    _ => None,
+        let tested =
+            [(&e.left, &e.right), (&e.right, &e.left)].into_iter().find_map(|(t, other)| match (t.get_inner_expression(), other) {
+                (Expression::UnaryExpression(u), Expression::StringLiteral(s))
+                    if u.operator == UnaryOperator::Typeof && s.value == "function" =>
+                {
+                    match u.argument.get_inner_expression() {
+                        Expression::Identifier(id) => {
+                            id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id())
+                        }
+                        _ => None,
+                    }
                 }
-            }
-            _ => None,
-        });
+                _ => None,
+            });
         tested.is_some_and(|s| unions.contains(&s))
     })
 }

@@ -184,4 +184,21 @@ mod tests {
             assert!(!rule.summary.is_empty() && !rule.help.is_empty(), "{} needs a summary and help", rule.id);
         }
     }
+
+    #[test]
+    fn readme_rule_table_matches_registry() {
+        let mut listed = std::collections::BTreeMap::new();
+        for line in include_str!("../../README.md").lines() {
+            let mut cells = line.split('|').map(str::trim).skip(1);
+            let (Some(id), Some(level)) = (cells.next(), cells.next()) else { continue };
+            let Some(id) = id.strip_prefix('`').and_then(|id| id.strip_suffix('`')) else { continue };
+            assert!(listed.insert(id, level).is_none(), "README.md lists `{id}` twice");
+        }
+        for rule in RULES {
+            let [app, library] = rule.default;
+            let level = if app == library { app.as_str().to_string() } else { format!("{} / {}", app.as_str(), library.as_str()) };
+            assert_eq!(listed.remove(rule.id), Some(level.as_str()), "README.md must list `{}` as {level}", rule.id);
+        }
+        assert!(listed.is_empty(), "README.md lists rules that do not exist: {listed:?}");
+    }
 }

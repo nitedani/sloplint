@@ -18,7 +18,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let directive = body.trim_start_matches(|c: char| c == '*' || c.is_whitespace());
         let message = if let Some(word) = ["@ts-ignore", "@ts-nocheck"].into_iter().find(|d| starts_word(directive, d)) {
             format!("`{word}` hides type errors")
-        } else if let Some(rest) = directive.strip_prefix("@ts-expect-error").filter(|r| r.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '-')) {
+        } else if let Some(rest) =
+            directive.strip_prefix("@ts-expect-error").filter(|r| r.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '-'))
+        {
             let reason = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == ':' || c == '*').trim();
             if !reason.is_empty() {
                 continue;

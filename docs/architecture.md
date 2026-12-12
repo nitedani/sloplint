@@ -1,0 +1,50 @@
+# Architecture
+
+zeroslop builds a complete model of the repository at one moment, a *program*, and runs every rule on it. In diff mode it builds two programs, the base and the head, and subtracts the base's findings from the head's. Rules never see a diff: a rule that is right on one snapshot is right on a change.
+
+## Concepts
+
+- **Snapshot** (`src/snapshot.rs`): the repository's files at one moment, read from the worktree or a git tree, with its latest 200 commits.
+- **File facts** (`src/model.rs`): what the parser learned about one file, as plain data: imports, exports, functions with their calls, writes and assertions, types with their private members, suppression directives.
+- **Program** (`src/model.rs`): every file's facts, resolved and linked: where each import leads, who reads each export, which files any entry point reaches, the call graph, clone classes.
+- **Rule** (`src/rules/mod.rs`): an id, a default level per profile (app, library) and how it runs. `RULES` is the one list; `--list-rules`, rule-id validation, SARIF and the README test read it.
+- **Finding** (`src/finding.rs`): a rule, a path, a span and a key, `rule:path#anchor:content`. The anchor is the chain of enclosing named declarations and the content a normalized hash of the subject, so a key holds no line number.
+- **Policy** (`src/config.rs`): `.zeroslop.toml`, the allowlist and the command-line filters, validated.
+
+## The parser stays in `src/front/`
+
+Only `src/front/` names `oxc_*` crates; a test fails if any other file does. It exposes two things: `analyze_file`, which turns one file's text into `FileFacts` and the findings of the local rules, and `Resolver`, which resolves a specifier over a snapshot. Everything after it reads plain data, so a parser upgrade touches one directory, and the fingerprint hashes zeroslop's own numbering of node kinds so allowlist keys survive it.
+
+## The pipeline
+
+1. **Locate and read.** `snapshot::locate` finds the git toplevel. A full scan reads the worktree; `--diff A` reads `merge-base(A, HEAD)` and the worktree, `A..B` reads two trees, `A...B` reads `merge-base(A, B)` and `B`. Trees come from `git ls-tree` and one `git cat-file --batch`. One `git log` per snapshot gives its history; in diff mode the commits of the change are marked.
+2. **Load the policy**, from the base in diff mode.
+3. **Discover the workspace** (`src/workspace.rs`): packages from `pnpm-workspace.yaml` and `workspaces`, each with its tsconfig, JSX runtime and profile, and the kind of every file: source, test, story, config, declaration or generated.
+4. **Analyze each file** in parallel (`src/front/`): parse, build scopes and the control-flow graph, extract the facts, run the `Local` rules.
+5. **Resolve every import** the way TypeScript does, with `oxc_resolver` over an in-memory view of the snapshot. Workspace packages resolve to their source through `exports`, `main` or `types`, and an import of a build output resolves to the file it is built from, so nothing needs `node_modules`.
+6. **Link** (`src/program/`): find the entry points, trace each imported name through re-exports and `export *` to its declaration, record who reads each export as a value or a type, mark which files a production entry point, only tests, or nothing reaches, and keep the runtime import edges. Then resolve calls, summarize each function's effects through what it calls, find clone classes, and resolve the type of each typed member read.
+7. **Run the program rules**: `Program` rules read the linked program, then `Findings` rules read it together with the other rules' findings. Suppressions apply, and rules the policy turns off drop out.
+8. **Subtract.** In diff mode each head finding is matched to the base by key: more instances or a larger measure under a key is new or worsened, the rest inherited. A finding whose key vanished but whose content reappears elsewhere only moved. `Delta` rules compare the two programs directly. Then the report renders as text, JSON or SARIF.
+
+## Linking at symbol level
+
+An import names symbols, not files. `Linker::trace` follows a name through `export { a as b } from`, `export * from` (a local export shadows a star export) and imported bindings exported again, so `unused-export` knows which declaration each import reads and whether it reads it as a value or only as a type. Runtime edges leave out `import type` and type-only uses, so `module-cycle` sees only cycles that run. Where something zeroslop cannot read may import a file, `unused-file` stays silent instead of guessing.
+
+## The clone engine
+
+Every function body of a source file becomes a sequence of elements: one per statement and one per place inside a compound statement, with the body's own names blinded and literals reduced to their kind. A suffix array and its LCP array over all bodies give every repeated run at every offset. Repeats that agree under a one-to-one renaming of locals form a clone class: two whole bodies, or a run of six or more three times. A run of statements of one shape counts as one element, so tables of data are not copies.
+
+## The base sets the bar
+
+In diff mode `.zeroslop.toml` and `.zeroslop.allow` come from the base: a change cannot turn a rule off, widen an exclude or allowlist its own findings, and its edits apply once it merges. `suppression-added` reports each directive the change adds, `generated-marker-added` a hand-written file that gains a generated-code banner, and `deleted-assertion` a test that loses assertions.
+
+## History and scars
+
+`patch-pileup` correlates two signals. The history says a file keeps being patched: five fixes, reverts or workarounds among its recent commits, seven commits half of which are patches, or four commits on the branch under review. The code says the patches left marks: a function of cognitive complexity 15 or more, or two findings of rules that mark patched code (`silent-guard`, `swallowed-error`, `compat-shim`, `double-cast` and the like). Either alone is common; both together point at a module to consolidate. The finding's measure is its number of patches, so a branch that patches it once more worsens it.
+
+## Adding a rule
+
+1. Pick how it runs. A rule that reads one file's syntax is `Run::Local` and lives in `src/front/local/`; one that needs other files is `Run::Program` in `src/rules/`, reading only `Program`; one that compares base and head is `Run::Delta`.
+2. Declare a `pub static RULE: Rule` with a kebab-case id that names the defect, a summary, a help line and a default per profile. A rule a repository opts into defaults to `[Level::Off; 2]` and gets a key in the `[policy]` table and in `POLICY_RULES`.
+3. Add it to `RULES` in id order, and to the README table with its default.
+4. Add corpus cases in `tests/corpus/<id>/tp/` and `fp/`: a file or a directory, where `// ^ <id>` expects a finding starting on the line above and a directory's own `.zeroslop.toml` applies. Diff-mode behavior gets a test in `tests/cli.rs`.

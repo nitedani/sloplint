@@ -1,6 +1,6 @@
+use super::lexicon;
 use super::{Rule, Run, at_function, function_witness};
 use crate::finding::{Finding, Level};
-use super::lexicon;
 use crate::model::{Effects, FunctionId, Program};
 
 pub static RULE: Rule = Rule {
@@ -31,7 +31,9 @@ fn retried(program: &Program, id: FunctionId) -> Option<FunctionId> {
     let retries = |f: FunctionId| calls.summaries[f].effects.has(Effects::RETRIES);
     let function = program.function(id);
     let resolved = || function.calls.iter().zip(&calls.targets[id]).filter_map(|(c, t)| t.map(|t| (c, t)));
-    if function.retry_loop && let Some((_, target)) = resolved().find(|(_, t)| retries(*t)) {
+    if function.retry_loop
+        && let Some((_, target)) = resolved().find(|(_, t)| retries(*t))
+    {
         return Some(target);
     }
     let wrappers = function.calls.iter().zip(&calls.targets[id]).filter(|(c, t)| t.is_none() && lexicon::retries(&c.name));

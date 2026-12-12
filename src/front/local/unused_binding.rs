@@ -93,5 +93,3 @@ fn exempt(cx: &Cx, symbol: SymbolId, declaration: NodeId) -> bool {
     }
     false
 }
-
-

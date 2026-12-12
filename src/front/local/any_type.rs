@@ -50,7 +50,8 @@ fn exempt(cx: &Cx, any: NodeId, overloaded: &std::collections::BTreeSet<&str>) -
             idiom && c.span().contains_inclusive(span)
         }),
         AstKind::Function(f) if f.body.is_some() => {
-            let in_signature = f.params.span.contains_inclusive(span) || f.return_type.as_ref().is_some_and(|r| r.span.contains_inclusive(span));
+            let in_signature =
+                f.params.span.contains_inclusive(span) || f.return_type.as_ref().is_some_and(|r| r.span.contains_inclusive(span));
             in_signature && is_overload_implementation(cx, id, overloaded)
         }
         _ => false,

@@ -3,8 +3,8 @@
 
 use crate::finding::{Level, RuleId};
 use crate::front::PARSE_ERROR;
-use crate::rules::Rule;
 use crate::model::{Profile, RepoPath};
+use crate::rules::Rule;
 use crate::snapshot::Snapshot;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
@@ -262,30 +262,14 @@ impl Policy {
             Some(path) => std::fs::read_to_string(path).map_err(|e| format!("cannot read allowlist {}: {e}", path.display()))?,
             None => snapshot.text(&RepoPath::new(ALLOW_FILE)).map_or_else(String::new, |t| t.to_string()),
         };
-        let allow = allow_text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(String::from)
-            .collect();
+        let allow = allow_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
         let mut digest = xxhash_rust::xxh3::Xxh3::new();
         let strict = filters.strict || config.strict;
         for part in [config_text, &allow_text, &filters.only.join(","), &filters.ignore.join(","), &strict.to_string()] {
             digest.update(part.as_bytes());
             digest.update(&[0]);
         }
-        Ok(Policy {
-            exclude,
-            rules,
-            conventions,
-            packages,
-            only,
-            ignore,
-            strict,
-            entries,
-            allow,
-            digest: digest.digest(),
-        })
+        Ok(Policy { exclude, rules, conventions, packages, only, ignore, strict, entries, allow, digest: digest.digest() })
     }
 
     /// The level of `rule` at `path`, in a package of `profile` unless a `[[package]]` says otherwise.
@@ -446,7 +430,9 @@ policy = { no_console_log = false }
 "#,
         )
         .unwrap();
-        for (rule, expected) in [("console-log", Level::Error), ("then-chain", Level::Warn), ("reexport-only-module", Level::Error), ("raw-sql", Level::Off)] {
+        for (rule, expected) in
+            [("console-log", Level::Error), ("then-chain", Level::Warn), ("reexport-only-module", Level::Error), ("raw-sql", Level::Off)]
+        {
             assert_eq!(level(&config, rule, "src/a.ts"), expected, "{rule}");
         }
         assert_eq!(level(&config, "console-log", "scripts/release.ts"), Level::Off);

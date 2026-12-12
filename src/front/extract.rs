@@ -6,9 +6,8 @@ use crate::model::{Export, ExportSource, Glob, Import, ImportKind, NameUse, Repo
 use crate::workspace;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, BindingIdentifier, BindingPattern, CallExpression, Class, Declaration, ExportDefaultDeclarationKind,
-    Expression, ImportDeclarationSpecifier, ImportOrExportKind, ModuleDeclaration, Statement, StringLiteral,
-    TSModuleReference,
+    Argument, BindingIdentifier, BindingPattern, CallExpression, Class, Declaration, ExportDefaultDeclarationKind, Expression,
+    ImportDeclarationSpecifier, ImportOrExportKind, ModuleDeclaration, Statement, StringLiteral, TSModuleReference,
 };
 use oxc_semantic::{NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
@@ -403,10 +402,7 @@ fn is_read(cx: &Cx, id: Option<&BindingIdentifier>) -> bool {
 
 /// Whether a symbol is referenced anywhere other than in `export { … }`.
 fn symbol_is_read(cx: &Cx, symbol: SymbolId) -> bool {
-    cx.semantic
-        .scoping()
-        .get_resolved_references(symbol)
-        .any(|r| !matches!(cx.parent(r.node_id()).1, AstKind::ExportSpecifier(_)))
+    cx.semantic.scoping().get_resolved_references(symbol).any(|r| !matches!(cx.parent(r.node_id()).1, AstKind::ExportSpecifier(_)))
 }
 
 /// A `describe`, `it` or `test` call at the top level, as test files have.
@@ -451,6 +447,5 @@ fn callee_root<'a>(callee: &'a Expression<'a>) -> Option<&'a str> {
 /// A call of `name` that no declaration in the file shadows.
 fn is_global_call(cx: &Cx, call: &CallExpression, name: &str) -> bool {
     let Expression::Identifier(id) = &call.callee else { return false };
-    id.name == name
-        && id.reference_id.get().is_none_or(|r| cx.semantic.scoping().get_reference(r).symbol_id().is_none())
+    id.name == name && id.reference_id.get().is_none_or(|r| cx.semantic.scoping().get_reference(r).symbol_id().is_none())
 }

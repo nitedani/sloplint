@@ -32,9 +32,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             Some(_) => continue,
             None => None,
         };
-        let mentioned = caught.is_some_and(|symbol| {
-            cx.semantic.scoping().get_resolved_references(symbol).any(|r| cx.within(r.node_id(), new.span))
-        });
+        let mentioned =
+            caught.is_some_and(|symbol| cx.semantic.scoping().get_resolved_references(symbol).any(|r| cx.within(r.node_id(), new.span)));
         if !mentioned {
             let message = "this error replaces the caught one without `{ cause }`".to_string();
             out.push(cx.finding(&RULE, node.id(), message));

@@ -58,8 +58,9 @@ pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
         graph.inner.push(inner);
     }
     let own: Vec<Effects> = (0..graph.functions.len()).map(|id| own_effects(files, &graph, id)).collect();
-    let callees: Vec<Vec<FunctionId>> =
-        (0..graph.functions.len()).map(|id| graph.inner[id].iter().flat_map(|g| graph.targets[*g].iter().flatten().copied()).collect()).collect();
+    let callees: Vec<Vec<FunctionId>> = (0..graph.functions.len())
+        .map(|id| graph.inner[id].iter().flat_map(|g| graph.targets[*g].iter().flatten().copied()).collect())
+        .collect();
     let mut callers: Vec<Vec<FunctionId>> = vec![Vec::new(); graph.functions.len()];
     for (caller, targets) in callees.iter().enumerate() {
         for callee in targets {
@@ -78,9 +79,8 @@ pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
             }
         }
     }
-    graph.summaries = (0..graph.functions.len())
-        .map(|id| Summary { effects: effects[id], forwards_to: forwards_to(files, &graph, id) })
-        .collect();
+    graph.summaries =
+        (0..graph.functions.len()).map(|id| Summary { effects: effects[id], forwards_to: forwards_to(files, &graph, id) }).collect();
     graph
 }
 
@@ -162,7 +162,9 @@ fn forwards_to(files: &[FileFacts], graph: &CallGraph, id: FunctionId) -> Option
     };
     let mut seen = vec![id];
     let mut current = graph.forwards[id].filter(|_| verbatim(id))?;
-    while verbatim(current) && let Some(next) = graph.forwards[current] {
+    while verbatim(current)
+        && let Some(next) = graph.forwards[current]
+    {
         if seen.contains(&next) {
             break;
         }

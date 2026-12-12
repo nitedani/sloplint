@@ -12,10 +12,8 @@ use xxhash_rust::xxh3::Xxh3;
 /// The chain of named declarations around `node`, itself included: `Store.load`, `<module>`.
 pub fn anchor(semantic: &Semantic, node: NodeId) -> String {
     let nodes = semantic.nodes();
-    let mut names: Vec<String> = std::iter::once(node)
-        .chain(nodes.ancestor_ids(node))
-        .filter_map(|id| declared_name(nodes.kind(id)))
-        .collect();
+    let mut names: Vec<String> =
+        std::iter::once(node).chain(nodes.ancestor_ids(node)).filter_map(|id| declared_name(nodes.kind(id))).collect();
     if names.is_empty() {
         return MODULE_ANCHOR.to_string();
     }

@@ -56,20 +56,12 @@ fn expected(root: &Path) -> FindingSet {
 }
 
 fn actual(root: &Path) -> FindingSet {
-    let out = Command::new(env!("CARGO_BIN_EXE_zeroslop"))
-        .arg(root)
-        .args(["--format", "json", "--fail-on", "none"])
-        .output()
-        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zeroslop")).arg(root).args(["--format", "json", "--fail-on", "none"]).output().unwrap();
     assert!(out.status.success(), "zeroslop failed: {}", String::from_utf8_lossy(&out.stderr));
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let mut set = FindingSet::new();
     for f in report["findings"].as_array().unwrap() {
-        let key = (
-            f["path"].as_str().unwrap().to_string(),
-            f["span"]["line"].as_u64().unwrap(),
-            f["rule"].as_str().unwrap().to_string(),
-        );
+        let key = (f["path"].as_str().unwrap().to_string(), f["span"]["line"].as_u64().unwrap(), f["rule"].as_str().unwrap().to_string());
         *set.entry(key).or_default() += 1;
     }
     set

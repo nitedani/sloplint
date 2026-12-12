@@ -38,7 +38,10 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 VariableDeclarationKind::Const => container,
                 _ => false,
             };
-            if watched && let Some(symbol) = id.symbol_id.get() && mutated(cx, symbol) {
+            if watched
+                && let Some(symbol) = id.symbol_id.get()
+                && mutated(cx, symbol)
+            {
                 let message = format!("`{}` is state the module changes", id.name);
                 out.push(cx.finding(&RULE, declarator.node_id.get(), message));
             }
@@ -49,7 +52,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 /// `new Map()`, `new Set()`, `[]` or `{}`.
 fn is_container(init: &Expression) -> bool {
     match init.get_inner_expression() {
-        Expression::NewExpression(new) => matches!(new.callee.get_inner_expression(), Expression::Identifier(c) if matches!(c.name.as_str(), "Map" | "Set")),
+        Expression::NewExpression(new) => {
+            matches!(new.callee.get_inner_expression(), Expression::Identifier(c) if matches!(c.name.as_str(), "Map" | "Set"))
+        }
         Expression::ArrayExpression(_) | Expression::ObjectExpression(_) => true,
         _ => false,
     }

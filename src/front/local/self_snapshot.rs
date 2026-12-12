@@ -21,7 +21,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Some(a) = assertion(call) else { continue };
-        if matches!(a.matcher, "toMatchSnapshot" | "toMatchInlineSnapshot") && a.subject.is_some_and(|s| !s.get_inner_expression().is_literal()) {
+        if matches!(a.matcher, "toMatchSnapshot" | "toMatchInlineSnapshot")
+            && a.subject.is_some_and(|s| !s.get_inner_expression().is_literal())
+        {
             out.push(cx.finding(&RULE, node.id(), "this snapshot records the code's own output".to_string()));
         }
     }

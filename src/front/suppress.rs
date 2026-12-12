@@ -64,10 +64,7 @@ fn target(cx: &Cx, comment: &Comment) -> Option<NodeId> {
     let candidates = nodes.iter().filter(|n| !matches!(n.kind(), AstKind::Program(_)));
     if !before.is_empty() && before != "{" {
         let end = comment.attached_to;
-        return candidates
-            .filter(|n| n.kind().span().end == end)
-            .min_by_key(|n| (n.kind().span().start, n.id()))
-            .map(|n| n.id());
+        return candidates.filter(|n| n.kind().span().end == end).min_by_key(|n| (n.kind().span().start, n.id())).map(|n| n.id());
     }
     let mut next = comment.attached_to as usize;
     if before == "{" && text[next..].starts_with('}') {

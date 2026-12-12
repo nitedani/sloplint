@@ -27,9 +27,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 }
             }
             AstKind::AssignmentExpression(e) => match &e.left {
-                AssignmentTarget::StaticMemberExpression(m) => {
-                    m.property.name.as_str().strip_prefix("on").filter(|e| EVENTS.contains(e))
-                }
+                AssignmentTarget::StaticMemberExpression(m) => m.property.name.as_str().strip_prefix("on").filter(|e| EVENTS.contains(e)),
                 _ => None,
             },
             _ => None,

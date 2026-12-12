@@ -2,10 +2,7 @@
 //! each export, which imports run their target, and which files any root reaches.
 
 use crate::finding::Span;
-use crate::model::{
-    Edge, ExportSource, FileFacts, FileId, FileKind, ImportKind, Liveness, Referrer, Resolution, TypeKind, TypeRef,
-    Uses,
-};
+use crate::model::{Edge, ExportSource, FileFacts, FileId, FileKind, ImportKind, Liveness, Referrer, Resolution, TypeKind, TypeRef, Uses};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub struct Links {
@@ -51,10 +48,8 @@ pub fn link(
 impl<'p> Linker<'p> {
     pub fn new(files: &'p [FileFacts], resolutions: &[Vec<Resolution>]) -> Self {
         let id_of = |path| files.binary_search_by(|f: &FileFacts| f.path.cmp(path)).ok();
-        let targets = resolutions
-            .iter()
-            .map(|rs| rs.iter().map(|r| if let Resolution::File(p) = r { id_of(p) } else { None }).collect())
-            .collect();
+        let targets =
+            resolutions.iter().map(|rs| rs.iter().map(|r| if let Resolution::File(p) = r { id_of(p) } else { None }).collect()).collect();
         Linker { files, targets }
     }
 
@@ -118,9 +113,7 @@ impl<'p> Linker<'p> {
                     Some(target) => origins.extend(self.trace(target, name, visiting, hops)),
                     None => origins.push(Origin::Outside),
                 },
-                ExportSource::Namespace { import } => {
-                    origins.push(self.target(file, *import).map_or(Origin::Outside, Origin::Namespace))
-                }
+                ExportSource::Namespace { import } => origins.push(self.target(file, *import).map_or(Origin::Outside, Origin::Namespace)),
             }
         }
         if origins.is_empty() && name != "default" {
@@ -183,9 +176,7 @@ impl<'p> Linker<'p> {
                 let names: Vec<(String, _)> = match &import.uses {
                     Uses::Nothing => Vec::new(),
                     Uses::Names(uses) => uses.iter().map(|u| (u.name.clone(), u.span)).collect(),
-                    Uses::All { .. } => {
-                        self.names(target, &mut BTreeSet::new()).into_iter().map(|n| (n, import.span)).collect()
-                    }
+                    Uses::All { .. } => self.names(target, &mut BTreeSet::new()).into_iter().map(|n| (n, import.span)).collect(),
                 };
                 for (name, span) in names {
                     self.refer(target, &name, &Referrer { file, span, interface: false }, &mut out);

@@ -463,7 +463,14 @@ fn patched(text: &str, commits: &[&str]) -> TempDir {
 
 #[test]
 fn a_scarred_file_patched_again_and_again_is_reported() {
-    let fixes = ["fix: empty input", "Fix the race condition on reload", "hotfix", "Add a fallback for old files", "fix(load): retry", "Handle the edge case of a BOM"];
+    let fixes = [
+        "fix: empty input",
+        "Fix the race condition on reload",
+        "hotfix",
+        "Add a fallback for old files",
+        "fix(load): retry",
+        "Handle the edge case of a BOM",
+    ];
     let td = patched(SCARRED, &fixes);
     let (_, report) = json(td.path(), &["--only", "patch-pileup", "--fail-on", "none"]);
     assert_eq!(rules(&report), ["patch-pileup"], "{report}");
@@ -485,8 +492,14 @@ fn a_scarred_file_patched_again_and_again_is_reported() {
     assert_eq!(rules(&report), Vec::<String>::new(), "feature commits are not patches");
     git(td.path(), &["checkout", "-q", "-b", "rework"]);
     for i in 0..4 {
-        write(td.path(), "src/load.ts", &format!("{SCARRED}// rework {i}
-"));
+        write(
+            td.path(),
+            "src/load.ts",
+            &format!(
+                "{SCARRED}// rework {i}
+"
+            ),
+        );
         commit(td.path(), &format!("Rework step {i}"));
     }
     let (_, report) = json(td.path(), &["--diff", "main", "--only", "patch-pileup", "--fail-on", "none"]);
@@ -525,7 +538,8 @@ fn restricted_unit_specs_need_a_trailer() {
     write(dir, "src/add.test.ts", &format!("{ADD_SPEC}\ntest('adds zero', () => {{\n  expect(add(0, 1)).toBe(1)\n}})\n"));
     write(dir, "src/sum.test.ts", &ADD_SPEC.replace("adds", "sums"));
     let (_, report) = json(dir, &only);
-    let found: Vec<(&str, &str)> = report["findings"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap(), f["message"].as_str().unwrap())).collect();
+    let found: Vec<(&str, &str)> =
+        report["findings"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap(), f["message"].as_str().unwrap())).collect();
     assert_eq!(found, [("src/add.test.ts", "this change adds the test 'adds zero'"), ("src/sum.test.ts", "this change adds a test file")]);
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", "Cover sums\n\nUnit-spec: src/sum.test.ts — the parser has no e2e entry"]);
@@ -561,7 +575,9 @@ fn the_npm_launcher_runs_the_binary_and_passes_its_exit_code() {
     write(td.path(), "binaries/x86_64-pc-windows-msvc/zeroslop.exe", "binary");
     let out = node(&["scripts/prepare-npm.mjs", "--binaries", "binaries", "--out", "dist"], td.path());
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
-    let manifest = |name: &str| -> serde_json::Value { serde_json::from_str(&fs::read_to_string(td.path().join(format!("dist/{name}/package.json"))).unwrap()).unwrap() };
+    let manifest = |name: &str| -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(td.path().join(format!("dist/{name}/package.json"))).unwrap()).unwrap()
+    };
     let windows = manifest("zeroslop-win32-x64");
     assert_eq!((windows["os"][0].as_str(), windows["cpu"][0].as_str()), (Some("win32"), Some("x64")));
     assert!(td.path().join("dist/zeroslop-win32-x64/bin/zeroslop.exe").is_file());

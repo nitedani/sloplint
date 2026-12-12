@@ -62,7 +62,8 @@ pub fn score(cx: &Cx, function: NodeId) -> u32 {
         let nested = || 1 + base + nesting(cx, id, function);
         score += match kind {
             AstKind::IfStatement(s) => {
-                let else_if = matches!(cx.parent(id).1, AstKind::IfStatement(p) if p.alternate.as_ref().is_some_and(|a| a.span() == s.span));
+                let else_if =
+                    matches!(cx.parent(id).1, AstKind::IfStatement(p) if p.alternate.as_ref().is_some_and(|a| a.span() == s.span));
                 let plain_else = matches!(&s.alternate, Some(a) if !matches!(a, Statement::IfStatement(_)));
                 (if else_if { 1 } else { nested() }) + u32::from(plain_else)
             }

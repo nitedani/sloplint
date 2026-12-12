@@ -38,7 +38,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
 /// Points the finding at a copy the change added: one whose function at base, found by file and
 /// name, did not hold the same elements.
 fn rewitness(head: &Program, base: &Program, finding: &mut Finding) {
-    let Some(class) = head.clones.iter().find(|c| c.content == finding.content && path(head, &c.members[0]) == &finding.path) else { return };
+    let Some(class) = head.clones.iter().find(|c| c.content == finding.content && path(head, &c.members[0]) == &finding.path) else {
+        return;
+    };
     let existed = |member: &CloneMember| {
         let function = head.function(member.function);
         let copy: Vec<u64> = function.elements[member.start..member.start + class.length].iter().map(|e| e.hash).collect();

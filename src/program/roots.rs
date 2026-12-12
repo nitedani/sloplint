@@ -35,10 +35,7 @@ const CONVENTIONS: &[Convention] = &[
         files: &["src/routes/**", "src/entry-*", "src/common-hooks.*", "src/client.*", "src/server.*"],
     },
     Convention { dependencies: &["@nestjs/core"], files: &["src/main.*"] },
-    Convention {
-        dependencies: &["vitest", "jest", "@playwright/test"],
-        files: &["**/*{setup,Setup,teardown,Teardown}*"],
-    },
+    Convention { dependencies: &["vitest", "jest", "@playwright/test"], files: &["**/*{setup,Setup,teardown,Teardown}*"] },
 ];
 
 /// Frameworks whose file conventions zeroslop does not model: a package that uses one has
@@ -190,7 +187,6 @@ pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, fil
     let open = files.iter().map(|f| open.contains(&workspace.package_of(&f.path).map(|p| p.dir.as_str()))).collect();
     Roots { files: roots.roots, open }
 }
-
 
 fn package_globs(package: &Package, patterns: &[&str]) -> GlobSet {
     let mut set = GlobSetBuilder::new();

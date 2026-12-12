@@ -48,9 +48,9 @@ pub fn apply(files: &[FileFacts], findings: Vec<Finding>, active: impl Fn(RuleId
     }
     let mut kept = Vec::with_capacity(findings.len());
     for finding in findings {
-        let covering = directives.get_mut(&finding.path).and_then(|ds| {
-            ds.iter_mut().find(|d| d.rules.contains(&finding.rule) && d.suppression.covers.contains(finding.span))
-        });
+        let covering = directives
+            .get_mut(&finding.path)
+            .and_then(|ds| ds.iter_mut().find(|d| d.rules.contains(&finding.rule) && d.suppression.covers.contains(finding.span)));
         match covering {
             Some(directive) => directive.used = true,
             None => kept.push(finding),

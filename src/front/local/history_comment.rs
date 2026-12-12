@@ -43,11 +43,13 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 }
 
 fn used_to(lower: &str) -> Option<&'static str> {
-    lower.match_indices("used to").any(|(i, _)| {
-        let previous = lower[..i].split_whitespace().next_back();
-        has_phrase(&lower[i..], "used to") && !previous.is_some_and(|w| PURPOSE.contains(&w))
-    })
-    .then_some("used to")
+    lower
+        .match_indices("used to")
+        .any(|(i, _)| {
+            let previous = lower[..i].split_whitespace().next_back();
+            has_phrase(&lower[i..], "used to") && !previous.is_some_and(|w| PURPOSE.contains(&w))
+        })
+        .then_some("used to")
 }
 
 /// A version number such as `0.3.1` or `v2.0.0`; not an IPv4 address or a section of a
@@ -56,7 +58,8 @@ fn version(lower: &str) -> Option<&'static str> {
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let starts = bytes[i].is_ascii_digit() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'v') && bytes[i - 1] != b'.');
+        let starts = bytes[i].is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'v') && bytes[i - 1] != b'.');
         if starts {
             let mut parts = Vec::new();
             let mut j = i;

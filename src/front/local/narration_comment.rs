@@ -15,8 +15,8 @@ pub static RULE: Rule = Rule {
 
 const OPENERS: &[&str] = &["this function", "this method", "this helper", "here we", "now we"];
 const STOPWORDS: &[&str] = &[
-    "the", "a", "an", "of", "to", "and", "or", "in", "on", "for", "with", "is", "it", "we", "then", "this", "that",
-    "be", "by", "from", "as", "at", "into",
+    "the", "a", "an", "of", "to", "and", "or", "in", "on", "for", "with", "is", "it", "we", "then", "this", "that", "be", "by", "from",
+    "as", "at", "into",
 ];
 const OVERLAP: f64 = 0.7;
 /// Two words overlap a line by chance too often to mean anything.
@@ -52,11 +52,8 @@ fn restates(comment: &str, line: &str) -> bool {
     if line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') {
         return false;
     }
-    let said: Vec<String> = comment
-        .split(|c: char| !c.is_alphanumeric())
-        .flat_map(words)
-        .filter(|w| w.len() > 1 && !STOPWORDS.contains(&w.as_str()))
-        .collect();
+    let said: Vec<String> =
+        comment.split(|c: char| !c.is_alphanumeric()).flat_map(words).filter(|w| w.len() > 1 && !STOPWORDS.contains(&w.as_str())).collect();
     let code: Vec<String> = line.split(|c: char| !c.is_alphanumeric() && c != '_').flat_map(words).collect();
     let shared = said.iter().filter(|w| code.contains(w)).count();
     said.len() >= MIN_WORDS && shared as f64 >= OVERLAP * said.len() as f64

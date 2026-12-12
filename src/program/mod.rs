@@ -24,10 +24,7 @@ pub struct Analysis {
 
 pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
     let workspace = Workspace::discover(snapshot);
-    let inputs: Vec<_> = snapshot
-        .texts()
-        .filter(|(path, _)| workspace::is_source(path) && !policy.is_excluded(path))
-        .collect();
+    let inputs: Vec<_> = snapshot.texts().filter(|(path, _)| workspace::is_source(path) && !policy.is_excluded(path)).collect();
     let analyses: Vec<FileAnalysis> = inputs
         .par_iter()
         .map(|(path, text)| {
@@ -48,10 +45,8 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
         findings.extend(analysis.findings);
     }
     let resolver = Resolver::new(snapshot, &workspace);
-    let resolutions: Vec<Vec<Resolution>> = files
-        .par_iter()
-        .map(|f| f.imports.iter().map(|i| resolver.resolve(&f.path, &i.specifier)).collect())
-        .collect();
+    let resolutions: Vec<Vec<Resolution>> =
+        files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve(&f.path, &i.specifier)).collect()).collect();
     let globs = glob_targets(&files, &workspace);
     let roots = roots::find(snapshot, &workspace, &resolver, &files, policy);
     let verbatim = |f: FileId| workspace.package_of(&files[f].path).is_some_and(|p| p.verbatim);
