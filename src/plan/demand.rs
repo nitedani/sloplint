@@ -1,11 +1,797 @@
 //! `delete`, `inline` and `extract`: moves that follow from the Demand pass and the clone classes.
+//! A move's edits are what it does to the Board's import graph; steps say the rest.
 
-use super::{Board, Generator, Move, PlanCx};
+use super::board::ModuleId;
+use super::{Board, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step};
+use crate::finding::{Finding, Span};
+use crate::front::local::LineIndex;
+use crate::model::{ArgShape, DeclId, ExportSource, FileId, Function, FunctionId, ImportKind, Program, Resolution};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 pub struct Demand;
 
 impl Generator for Demand {
-    fn generate(&self, _board: &Board, _cx: &PlanCx) -> Vec<Move> {
-        Vec::new()
+    fn generate(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+        let mut moves = Vec::new();
+        let mut dead = BTreeMap::new();
+        for (aim, reported) in cx.reported.iter().enumerate() {
+            let finding = &reported.finding;
+            let Some(file) = board.program().file(&finding.path) else { continue };
+            let at = At { board, aim, file, finding };
+            moves.extend(match finding.rule.name() {
+                "unused-file" => {
+                    dead.insert(file, aim);
+                    None
+                }
+                "unused-export" => at.unused_export(),
+                "speculative-option" | "dead-default" | "constant-parameter" => at.unpassed_parameter(),
+                "unpassed-prop" => at.unpassed_prop(),
+                "phantom-option-member" | "write-only-field" => Some(at.unused_member()),
+                "unnecessary-export-hop" => at.export_hop(),
+                "pure-forwarder" | "forwarding-chain" => at.forwarder(),
+                "duplicate-code" => at.duplicate_code(),
+                "duplicate-union" | "duplicate-type-shape" => at.duplicate_type(),
+                _ => None,
+            });
+        }
+        moves.extend(dead_files(board, &dead));
+        moves
+    }
+}
+
+/// One reported finding, in the file it names.
+struct At<'a, 'p> {
+    board: &'a Board<'p>,
+    aim: usize,
+    file: FileId,
+    finding: &'a Finding,
+}
+
+impl<'p> At<'_, 'p> {
+    fn program(&self) -> &'p Program {
+        self.board.program()
+    }
+
+    fn place(&self, span: Span) -> String {
+        place(self.program(), self.file, span)
+    }
+
+    fn step(&self, text: String, span: Span) -> Step {
+        Step { text, at: Some((self.file, span)) }
+    }
+
+    fn delete(&self, edits: Vec<Edit>, sites: u32, steps: Vec<Step>) -> Move {
+        Move { kind: MoveKind::Delete, edits, aims: vec![self.aim], proof: Proof::Demand { sites }, steps, text: None }
+    }
+
+    /// `delete` for a local export nothing reads, `export` dropped for one only its module reads,
+    /// and the re-export statement cut for a re-export nothing imports.
+    fn unused_export(&self) -> Option<Move> {
+        let program = self.program();
+        let facts = &program.files[self.file];
+        let (index, export) = facts.exports.iter().enumerate().find(|(_, e)| e.span == self.finding.span)?;
+        if program.roots.contains(&self.file) || program.referrers.contains_key(&(self.file, index)) {
+            return None;
+        }
+        let name = &export.name;
+        match &export.source {
+            ExportSource::Local { used_locally } => {
+                let decl = decls_in(program, self.file).find(|d| top(program, *d).exports.contains(&index))?;
+                let top = top(program, decl);
+                if top.names.len() != 1 || top.exports.len() != 1 {
+                    return None;
+                }
+                // `export { name }` apart from the declaration: the list loses the name too.
+                let listed = !top.span.contains(export.span);
+                let unlist = || self.step(format!("remove `{name}` from the export list at {}", self.place(export.span)), export.span);
+                if !used_locally {
+                    let decls = BTreeSet::from([decl]);
+                    let mut steps =
+                        vec![self.step(format!("delete `{name}` ({}): nothing imports or uses it", self.place(top.span)), top.span)];
+                    steps.extend(listed.then(unlist));
+                    return deletable(program, &decls, &BTreeSet::new())
+                        .then(|| self.delete(vec![Edit::Delete { decls: vec![decl] }], 0, steps));
+                }
+                if listed {
+                    return Some(self.delete(Vec::new(), 0, vec![unlist()]));
+                }
+                let keyword = export_keyword(program.snapshot.text(&facts.path)?, top.span)?;
+                let edit = Edit::Rewrite { file: self.file, span: keyword, text: String::new() };
+                let step = self.step(format!("drop `export` from `{name}` ({}): only this module reads it", self.place(top.span)), keyword);
+                Some(self.delete(vec![edit], 0, vec![step]))
+            }
+            ExportSource::Reexport { import, .. } | ExportSource::Namespace { import } => {
+                let alone = alone_in_statement(program, self.file, index, *import)?;
+                let step = self.step(
+                    format!("remove the re-export of `{name}` ({}): no module imports it through here", self.place(export.span)),
+                    export.span,
+                );
+                Some(self.delete(vec![Edit::CutImport { file: self.file, import: alone }], 0, vec![step]))
+            }
+        }
+    }
+
+    /// `speculative-option`, `dead-default`, `constant-parameter`: a parameter every call of a closed
+    /// function treats alike, with the calls the Demand pass counted.
+    fn unpassed_parameter(&self) -> Option<Move> {
+        let program = self.program();
+        let id = function_with_span(program, self.file, self.finding.span)?;
+        let function = program.function(id);
+        let sites = &program.demand.callers[id];
+        let (position, name) = parameter(function, self.finding.content)?;
+        if sites.len() as u32 != self.finding.measure {
+            return None;
+        }
+        let (label, count, at) = (function.label(), sites.len(), self.place(function.span));
+        let mut steps = Vec::new();
+        let mut edits = Vec::new();
+        match self.finding.rule.name() {
+            "speculative-option" => steps.push(self.step(
+                format!("remove `{name}` from `{label}` ({at}): none of its {count} calls passes it; where the body reads it, keep what leaving it out gives"),
+                function.span,
+            )),
+            "dead-default" => {
+                steps.push(self.step(format!("drop the default of `{name}` in `{label}` ({at}): all {count} calls pass it"), function.span));
+                edits.extend(dead_default(program, self.file, function, position));
+            }
+            _ => {
+                let shape = |&(caller, call): &(FunctionId, usize)| program.function(caller).calls[call].shapes.get(position);
+                let Some(ArgShape::Literal(literal)) = sites.first().and_then(shape) else { return None };
+                steps.push(self.step(format!("in `{label}` ({at}), use `{literal}` where it reads `{name}` and remove the parameter"), function.span));
+                let mut calls: Vec<(FileId, Span)> =
+                    sites.iter().map(|&(caller, call)| (program.calls.functions[caller].0, program.function(caller).calls[call].span)).collect();
+                calls.sort();
+                let drop = |(file, span): (FileId, Span)| Step { text: format!("drop the argument `{literal}` at {}", place(program, file, span)), at: Some((file, span)) };
+                steps.extend(calls.into_iter().map(drop));
+            }
+        }
+        Some(self.delete(edits, count as u32, steps))
+    }
+
+    /// A prop no JSX site of a closed component passes.
+    fn unpassed_prop(&self) -> Option<Move> {
+        let program = self.program();
+        let id = program.function_at(&self.finding.path, self.finding.span)?;
+        let function = program.function(id);
+        let prop = function.params.first()?.members.iter().find(|m| m.span == self.finding.span)?;
+        let sites = program.demand.renders[id].len();
+        if sites as u32 != self.finding.measure || content(function, &prop.name) != self.finding.content {
+            return None;
+        }
+        let text = format!(
+            "remove the prop `{}` from `<{}>` ({}): none of its {sites} render sites passes it",
+            prop.name,
+            function.label(),
+            self.place(prop.span)
+        );
+        Some(self.delete(Vec::new(), sites as u32, vec![self.step(text, prop.span)]))
+    }
+
+    /// `phantom-option-member`, `write-only-field`: a member of a closed type one side never uses.
+    fn unused_member(&self) -> Move {
+        let span = self.finding.span;
+        let text = format!("remove the member at {} and the code that uses it: {}", self.place(span), self.finding.message);
+        self.delete(Vec::new(), self.finding.measure, vec![self.step(text, span)])
+    }
+
+    /// `unnecessary-export-hop`: the importers take the name from the module that declares it.
+    fn export_hop(&self) -> Option<Move> {
+        let program = self.program();
+        let facts = &program.files[self.file];
+        let (index, export) = facts.exports.iter().enumerate().find(|(_, e)| e.span == self.finding.span)?;
+        let ExportSource::Reexport { import, name } = &export.source else { return None };
+        let decl = declared(program, self.file, *import, name)?;
+        let referrers = program.referrers.get(&(self.file, index))?;
+        let home = program.symbols.decls[decl].0;
+        if program.roots.contains(&self.file) || referrers.iter().any(|r| r.interface) || home == self.file {
+            return None;
+        }
+        let importers: BTreeSet<FileId> = referrers.iter().map(|r| r.file).collect();
+        let mut edits: Vec<Edit> =
+            importers.iter().map(|&importer| Edit::Retarget { importer, via: self.file, decls: vec![decl] }).collect();
+        let home_path = &program.files[home].path;
+        let mut referrers = referrers.clone();
+        referrers.sort_by_key(|r| (r.file, r.span));
+        let mut steps: Vec<Step> = referrers
+            .iter()
+            .map(|r| Step {
+                text: format!("import `{}` from {home_path} at {}", export.name, place(program, r.file, r.span)),
+                at: Some((r.file, r.span)),
+            })
+            .collect();
+        let at = self.place(export.span);
+        match alone_in_statement(program, self.file, index, *import) {
+            Some(alone) => {
+                edits.push(Edit::CutImport { file: self.file, import: alone });
+                steps.push(self.step(format!("remove the re-export at {at}"), export.span));
+            }
+            None => steps.push(self.step(format!("remove `{}` from the re-export at {at}", export.name), export.span)),
+        }
+        Some(Move {
+            kind: MoveKind::Inline,
+            edits,
+            aims: vec![self.aim],
+            proof: Proof::Demand { sites: referrers.len() as u32 },
+            steps,
+            text: None,
+        })
+    }
+
+    /// `pure-forwarder`, `forwarding-chain`: the callers call the end of the chain, and the forwarders
+    /// go. On the Board that is the head moved into the end's module, the hops after it deleted:
+    /// every caller then loads that module, as a caller of the end does.
+    fn forwarder(&self) -> Option<Move> {
+        let program = self.program();
+        let head = function_with_span(program, self.file, self.finding.span)?;
+        let sites = program.demand.callers[head].len();
+        let end = match self.finding.rule.name() {
+            "pure-forwarder" => program.calls.forwards[head]?,
+            _ => program.calls.summaries[head].forwards_to?,
+        };
+        let mut hops = vec![head];
+        while let Some(next) = program.calls.forwards[*hops.last()?].filter(|n| *n != end && !hops.contains(n)) {
+            hops.push(next);
+        }
+        let decls: Vec<DeclId> = hops.iter().map(|hop| declaring(program, *hop)).collect::<Option<_>>()?;
+        let (end_file, end_index) = program.calls.functions[end];
+        let end_decl = decl_at(program, end_file, program.files[end_file].functions[end_index].span)?;
+        let gone: BTreeSet<DeclId> = decls[1..].iter().copied().collect();
+        let only_inside = gone.iter().all(|d| program.symbols.users[*d].iter().all(|u| decls.contains(u)));
+        // A closed function is no root's export and its calls are all known, so its sites count them all.
+        let as_is = hops.iter().all(|h| program.frontier.closed[*h] && forwards_as_is(program, *h));
+        if sites == 0 || !as_is || !only_inside || decls.contains(&end_decl) {
+            return None;
+        }
+        let (from, to) = (self.board.home(decls[0]), self.board.home(end_decl));
+        let mut edits = Vec::new();
+        if from != to {
+            edits.push(Edit::Move { decls: vec![decls[0]], from, to });
+        }
+        if !gone.is_empty() {
+            edits.push(Edit::Delete { decls: gone.into_iter().collect() });
+        }
+        let (name, end_name) = (program.function(head).label(), program.function(end).label());
+        let mut steps = vec![self.step(
+            format!("call `{end_name}` directly in the {sites} call(s) of `{name}`; the arguments stay as they are"),
+            self.finding.span,
+        )];
+        for hop in &hops {
+            let (file, index) = program.calls.functions[*hop];
+            let span = program.files[file].functions[index].span;
+            steps.push(Step {
+                text: format!("delete `{}` ({})", program.function(*hop).label(), place(program, file, span)),
+                at: Some((file, span)),
+            });
+        }
+        Some(Move { kind: MoveKind::Inline, edits, aims: vec![self.aim], proof: Proof::Demand { sites: sites as u32 }, steps, text: None })
+    }
+
+    /// `duplicate-code`: one function in the first member's module that every other member's module
+    /// can import without closing a runtime cycle, and is no root's.
+    fn duplicate_code(&self) -> Option<Move> {
+        let program = self.program();
+        let members = self.members()?;
+        let mut modules: Vec<ModuleId> = Vec::new();
+        for (file, _, _) in &members {
+            if !modules.contains(file) {
+                modules.push(*file);
+            }
+        }
+        let edges = self.board.runtime_edges();
+        let home =
+            *modules.iter().find(|m| !program.roots.contains(m) && reach(&edges, **m).iter().all(|r| !modules.contains(r) || r == *m))?;
+        let home_path = &program.files[home].path;
+        let mut steps = vec![Step {
+            text: format!("keep one copy of the {} as a function in {home_path}", members.len()),
+            at: members.iter().find(|(f, _, _)| *f == home).map(|(f, s, _)| (*f, *s)),
+        }];
+        steps.extend(
+            members
+                .iter()
+                .map(|(file, span, _)| Step { text: format!("call it at {}", place(program, *file, *span)), at: Some((*file, *span)) }),
+        );
+        Some(self.extract(members.len(), steps))
+    }
+
+    /// `duplicate-union`, `duplicate-type-shape`: one type, kept where the first member not in a root
+    /// declares it. A type import loads nothing, so no cycle can close.
+    fn duplicate_type(&self) -> Option<Move> {
+        let program = self.program();
+        let members = self.members()?;
+        let (home, home_span, _) = members.iter().find(|(file, _, _)| !program.roots.contains(file))?;
+        let mut steps = vec![Step {
+            text: format!("keep the type at {} and export it", place(program, *home, *home_span)),
+            at: Some((*home, *home_span)),
+        }];
+        for (file, span, note) in members.iter().filter(|(f, s, _)| (f, s) != (home, home_span)) {
+            let instead = note.as_deref().map_or_else(String::new, |n| format!(" ({n})"));
+            steps.push(Step {
+                text: format!("import it in place of the copy at {}{instead}", place(program, *file, *span)),
+                at: Some((*file, *span)),
+            });
+        }
+        Some(self.extract(members.len(), steps))
+    }
+
+    fn extract(&self, sites: usize, steps: Vec<Step>) -> Move {
+        Move {
+            kind: MoveKind::Extract,
+            edits: Vec::new(),
+            aims: vec![self.aim],
+            proof: Proof::Demand { sites: sites as u32 },
+            steps,
+            text: None,
+        }
+    }
+
+    /// The finding's own location, then its witnesses', each with its note, when all are in one
+    /// package: one package importing another's module is no extraction the Board can check.
+    fn members(&self) -> Option<Vec<(FileId, Span, Option<String>)>> {
+        let program = self.program();
+        let mut members = vec![(self.file, self.finding.span, None)];
+        for w in &self.finding.witness {
+            members.push((program.file(&w.path)?, w.span, Some(w.note.clone())));
+        }
+        let package = |file: FileId| program.workspace.package_of(&program.files[file].path).map(|p| &p.dir);
+        (members.len() > 1 && members.iter().all(|(file, _, _)| package(*file) == package(self.file))).then_some(members)
+    }
+}
+
+/// `unused-file`: the dead files, deleted together with the dead files they reference or that
+/// reference them, so no import of a deleted name is left.
+fn dead_files(board: &Board, dead: &BTreeMap<FileId, usize>) -> Vec<Move> {
+    let program = board.program();
+    let symbols = &program.symbols;
+    let mut near: BTreeMap<FileId, BTreeSet<FileId>> = BTreeMap::new();
+    for &file in dead.keys() {
+        let mut touched = BTreeSet::new();
+        for decl in decls_in(program, file) {
+            touched.extend(symbols.users[decl].iter().map(|u| symbols.decls[*u].0));
+            touched.extend(symbols.uses[decl].iter().map(|u| u.via));
+        }
+        touched.extend(symbols.file_uses[file].iter().map(|u| u.via));
+        for other in touched.into_iter().filter(|f| *f != file && dead.contains_key(f)) {
+            near.entry(file).or_default().insert(other);
+            near.entry(other).or_default().insert(file);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut moves = Vec::new();
+    for &start in dead.keys() {
+        if !seen.insert(start) {
+            continue;
+        }
+        let mut group = BTreeSet::from([start]);
+        let mut queue = vec![start];
+        while let Some(file) = queue.pop() {
+            for &next in near.get(&file).into_iter().flatten() {
+                if group.insert(next) {
+                    seen.insert(next);
+                    queue.push(next);
+                }
+            }
+        }
+        let decls: BTreeSet<DeclId> = group.iter().flat_map(|f| decls_in(program, *f)).collect();
+        if group.iter().any(|f| program.roots.contains(f)) || !deletable(program, &decls, &group) {
+            continue;
+        }
+        let mut edits = vec![Edit::Delete { decls: decls.into_iter().collect() }];
+        let cuts = group.iter().flat_map(|f| (0..program.files[*f].imports.len()).map(|import| Edit::CutImport { file: *f, import }));
+        edits.extend(cuts);
+        let top_of_file = Span { start: 0, end: 0, line: 1, column: 1 };
+        let steps = group
+            .iter()
+            .map(|f| Step {
+                text: format!("delete {}: no entry point, script or test reaches it", program.files[*f].path),
+                at: Some((*f, top_of_file)),
+            })
+            .collect();
+        let aims = group.iter().map(|f| dead[f]).collect();
+        moves.push(Move { kind: MoveKind::Delete, edits, aims, proof: Proof::Demand { sites: 0 }, steps, text: None });
+    }
+    moves
+}
+
+/// Whether deleting `decls` leaves no reference to them behind: every user is deleted too, no import
+/// outside `files` names them, and no root exports them.
+fn deletable(program: &Program, decls: &BTreeSet<DeclId>, files: &BTreeSet<FileId>) -> bool {
+    let symbols = &program.symbols;
+    let used_outside = decls.iter().any(|d| symbols.users[*d].iter().any(|u| !decls.contains(u)));
+    let reexported = symbols
+        .file_uses
+        .iter()
+        .enumerate()
+        .any(|(file, uses)| !files.contains(&file) && uses.iter().any(|u| u.target.is_some_and(|t| decls.contains(&t))));
+    let imported = decls.iter().any(|d| {
+        let file = symbols.decls[*d].0;
+        let referrers = top(program, *d).exports.iter().flat_map(|e| program.referrers.get(&(file, *e))).flatten();
+        program.roots.contains(&file) && !top(program, *d).exports.is_empty()
+            || referrers.into_iter().any(|r| r.interface || !files.contains(&r.file))
+    });
+    !used_outside && !reexported && !imported
+}
+
+/// The import statement of re-export `index` when the statement re-exports nothing else.
+fn alone_in_statement(program: &Program, file: FileId, index: usize, import: usize) -> Option<usize> {
+    let facts = &program.files[file];
+    let shares = |(i, e): (usize, &crate::model::Export)| {
+        i != index && matches!(&e.source, ExportSource::Reexport { import: j, .. } | ExportSource::Namespace { import: j } if *j == import)
+    };
+    let alone = facts.imports[import].kind == ImportKind::ReExport
+        && !facts.exports.iter().enumerate().any(shares)
+        && !facts.stars.contains(&import);
+    alone.then_some(import)
+}
+
+/// The declaration `name` of what `imports[import]` of `file` names reaches, through re-exports.
+fn declared(program: &Program, file: FileId, import: usize, name: &str) -> Option<DeclId> {
+    let (mut file, mut import, mut name) = (file, import, name.to_string());
+    for _ in 0..program.files.len() {
+        let Resolution::File(path) = program.resolutions[file].get(import)? else { return None };
+        let target = program.file(path)?;
+        let index = program.files[target].exports.iter().position(|e| e.name == name)?;
+        match &program.files[target].exports[index].source {
+            ExportSource::Local { .. } => return decls_in(program, target).find(|d| top(program, *d).exports.contains(&index)),
+            ExportSource::Reexport { import: next, name: next_name } => (file, import, name) = (target, *next, next_name.clone()),
+            ExportSource::Namespace { .. } => return None,
+        }
+    }
+    None
+}
+
+/// The span of `export ` before or at the start of the declaration at `span`, when it is a named export.
+fn export_keyword(text: &str, span: Span) -> Option<Span> {
+    let lines = LineIndex::new(text);
+    let at = span.start as usize;
+    if text.get(at..)?.starts_with("export ") && !text[at..].starts_with("export default") {
+        return Some(lines.span(span.start, span.start + "export ".len() as u32));
+    }
+    let before = text.get(..at)?.trim_end();
+    let start = before.strip_suffix("export")?.len();
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    (!before[..start].ends_with(word)).then(|| lines.span(start as u32, span.start))
+}
+
+/// The edit that removes the literal default of the parameter at `position`, when the text of its
+/// list holds it exactly once and no optional parameter comes before it.
+fn dead_default(program: &Program, file: FileId, function: &Function, position: usize) -> Option<Edit> {
+    let param = &function.params[position];
+    let (Some(name), Some(default), Some(written)) = (&param.name, &param.default, &param.type_text) else { return None };
+    if function.params[..position].iter().any(|p| p.optional) {
+        return None;
+    }
+    let text = program.snapshot.text(&program.files[file].path)?;
+    let start = function.span.start as usize;
+    let body = text.get(start..function.span.end as usize)?;
+    let mut found = Vec::new();
+    for (at, _) in body.match_indices(name.as_str()) {
+        let before = body[..at].trim_end();
+        let rest = &body[at + name.len()..];
+        if !(before.ends_with('(') || before.ends_with(',')) {
+            continue;
+        }
+        let Some(typed) = past_type(rest, written) else { continue };
+        let Some(value) = rest[typed..].trim_start().strip_prefix('=').filter(|v| !v.starts_with(['=', '>'])) else { continue };
+        let Some(after) = value.trim_start().strip_prefix(default.as_str()) else { continue };
+        if after.trim_start().starts_with([',', ')']) {
+            found.push((start + at + name.len() + typed, start + body.len() - after.len()));
+        }
+    }
+    let [(from, to)] = found[..] else { return None };
+    Some(Edit::Rewrite { file, span: LineIndex::new(text).span(from as u32, to as u32), text: String::new() })
+}
+
+/// The length of `: <type>` at the start of `rest`, whose type reads `written` without whitespace.
+fn past_type(rest: &str, written: &str) -> Option<usize> {
+    let colon = rest.len() - rest.trim_start().len();
+    let after = rest[colon..].strip_prefix(':')?;
+    let mut seen = String::new();
+    for (i, c) in after.char_indices() {
+        if seen == written {
+            return Some(colon + 1 + i);
+        }
+        if !c.is_whitespace() {
+            seen.push(c);
+            if !written.starts_with(&seen) {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Whether a call of forwarder `id` means the same call of its target: no parameter a caller may
+/// leave out, whose default the target may not share, no type argument the call adds, and nothing
+/// done to the result, such as `!` or `as`.
+fn forwards_as_is(program: &Program, id: FunctionId) -> bool {
+    let function = program.function(id);
+    let (file, _) = program.calls.functions[id];
+    let (Some(text), Some(call)) = (program.snapshot.text(&program.files[file].path), function.calls.first()) else { return false };
+    let callee = text.get(call.span.start as usize..call.span.end as usize).and_then(|c| c.split_once('(')).map(|(callee, _)| callee);
+    let after = text.get(call.span.end as usize..function.span.end as usize).unwrap_or("!");
+    !function.params.iter().any(|p| p.optional && !p.rest)
+        && callee.is_some_and(|c| !c.contains('<'))
+        && after.chars().all(|c| c.is_whitespace() || matches!(c, ';' | '}' | ')'))
+}
+
+/// The parameter a function finding is about: its position and its name, by the finding's content.
+fn parameter(function: &Function, finding_content: u64) -> Option<(usize, String)> {
+    function.params.iter().enumerate().find_map(|(i, p)| {
+        let name = p.name.clone().unwrap_or_else(|| format!("parameter {}", i + 1));
+        (content(function, &name) == finding_content).then_some((i, name))
+    })
+}
+
+fn content(function: &Function, name: &str) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(format!("{}\n{name}", function.content).as_bytes())
+}
+
+/// The modules `from` loads, directly or not.
+fn reach(edges: &[Vec<ModuleId>], from: ModuleId) -> BTreeSet<ModuleId> {
+    let mut seen = BTreeSet::new();
+    let mut queue = vec![from];
+    while let Some(module) = queue.pop() {
+        for next in &edges[module] {
+            if seen.insert(*next) {
+                queue.push(*next);
+            }
+        }
+    }
+    seen
+}
+
+fn decls_in(program: &Program, file: FileId) -> Range<DeclId> {
+    let decls = &program.symbols.decls;
+    decls.partition_point(|(f, _)| *f < file)..decls.partition_point(|(f, _)| *f <= file)
+}
+
+fn top(program: &Program, decl: DeclId) -> &crate::model::TopDecl {
+    let (file, index) = program.symbols.decls[decl];
+    &program.files[file].decls[index]
+}
+
+fn decl_at(program: &Program, file: FileId, span: Span) -> Option<DeclId> {
+    decls_in(program, file).find(|d| top(program, *d).span.contains(span))
+}
+
+/// The declaration that is exactly the function `id`, binding one name.
+fn declaring(program: &Program, id: FunctionId) -> Option<DeclId> {
+    let (file, index) = program.calls.functions[id];
+    decls_in(program, file).find(|d| top(program, *d).function == Some(index) && top(program, *d).names.len() == 1)
+}
+
+fn function_with_span(program: &Program, file: FileId, span: Span) -> Option<FunctionId> {
+    let first = program.calls.functions.partition_point(|(f, _)| *f < file);
+    program.files[file].functions.iter().position(|f| f.span == span).map(|index| first + index)
+}
+
+fn place(program: &Program, file: FileId, span: Span) -> String {
+    format!("{}:{}", program.files[file].path, span.line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Board, Edit, Generator, Move, MoveKind, PlanCx, Proof};
+    use super::Demand;
+    use crate::config::{Filters, Policy};
+    use crate::model::Program;
+    use crate::snapshot::Snapshot;
+    use crate::targets::Targets;
+
+    const APP: (&str, &str) = ("package.json", r#"{ "name": "app", "private": true, "main": "src/main.ts" }"#);
+
+    /// The program, the rule of each reported finding, and the moves the Demand pass makes from them.
+    fn moves(files: &[(&str, &str)]) -> (Program, Vec<String>, Vec<Move>) {
+        let snapshot = Snapshot::from_texts(files);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = crate::program::analyze(&snapshot, &policy).unwrap();
+        let reported = crate::diff::full_scan(&analysis.program, analysis.findings, &policy);
+        let targets = Targets { list: Vec::new(), of: vec![None; reported.len()], health: None };
+        let cx = PlanCx { program: &analysis.program, reported: &reported, targets: &targets };
+        let moves = Demand.generate(&Board::new(&analysis.program), &cx);
+        let rules = reported.iter().map(|r| r.finding.rule.name().to_string()).collect();
+        (analysis.program, rules, moves)
+    }
+
+    fn steps(m: &Move) -> Vec<&str> {
+        m.steps.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn of(moves: &[Move], kind: MoveKind) -> Vec<&Move> {
+        moves.iter().filter(|m| m.kind == kind).collect()
+    }
+
+    /// The paths each module loads once `edits` apply.
+    fn loads(program: &Program, edits: &[Edit]) -> Vec<(String, Vec<String>)> {
+        let mut board = Board::new(program);
+        for edit in edits {
+            board.apply(edit.clone());
+        }
+        let path = |m: usize| program.files[m].path.to_string();
+        (0..program.files.len()).map(|m| (path(m), board.heads(m).into_iter().map(path).collect())).collect()
+    }
+
+    #[test]
+    fn an_export_nothing_reads_is_deleted_and_dead_files_go_together() {
+        let main = ("src/main.ts", "import { used } from './a'\nconsole.log(used())\n");
+        let a = ("src/a.ts", "export function used() {\n  return 1\n}\nexport function unused() {\n  return 2\n}\n");
+        let dead = ("src/old.ts", "import { helper } from './old-helper'\nexport const old = () => helper()\n");
+        let helper = ("src/old-helper.ts", "export const helper = () => 3\n");
+        let (program, rules, moves) = moves(&[APP, main, a, dead, helper]);
+        assert_eq!(rules.iter().filter(|r| *r == "unused-file").count(), 2, "{rules:?}");
+        let deletes = of(&moves, MoveKind::Delete);
+        let summary: Vec<Vec<&str>> = deletes.iter().map(|m| steps(m)).collect();
+        assert_eq!(
+            summary,
+            [
+                vec!["delete `unused` (src/a.ts:4): nothing imports or uses it"],
+                vec![
+                    "delete src/old-helper.ts: no entry point, script or test reaches it",
+                    "delete src/old.ts: no entry point, script or test reaches it"
+                ],
+            ]
+        );
+        assert!(deletes.iter().all(|m| matches!(m.proof, Proof::Demand { sites: 0 })));
+        let after = loads(&program, &deletes[1].edits);
+        assert!(after.iter().all(|(path, heads)| !path.starts_with("src/old") || heads.is_empty()), "{after:?}");
+    }
+
+    #[test]
+    fn an_export_only_its_module_reads_loses_the_keyword() {
+        let main = ("src/main.ts", "import type { Helper } from './a'\nconst h: Helper = () => 1\nconsole.log(h())\n");
+        let a = ("src/a.ts", "export function helper() {\n  return 1\n}\nexport type Helper = typeof helper\n");
+        let (_, rules, moves) = moves(&[APP, main, a]);
+        let deletes = of(&moves, MoveKind::Delete);
+        let [drop] = deletes[..] else { panic!("{rules:?}: {moves:?}") };
+        assert_eq!(steps(drop), ["drop `export` from `helper` (src/a.ts:1): only this module reads it"]);
+        let [Edit::Rewrite { span, text, .. }] = &drop.edits[..] else { panic!("{drop:?}") };
+        assert_eq!((span.start, span.end, text.as_str()), (0, "export ".len() as u32, ""));
+    }
+
+    const BAR: (&str, &str) = (
+        "src/bar.ts",
+        "export function quotaBar(used: number, total: number, band?: number, label: string = 'quota') {\n  return `${label}${used}/${total}${band ?? ''}`\n}\n",
+    );
+
+    #[test]
+    fn options_every_call_treats_alike_cite_their_calls() {
+        let calls = "import { quotaBar } from './bar'\nexport function show() {\n  return [quotaBar(1, 2, undefined, 'a'), quotaBar(3, 4, undefined, 'a'), quotaBar(5, 6, undefined, 'a')]\n}\n";
+        let main = ("src/main.ts", "import { show } from './a'\nconsole.log(show())\n");
+        let (program, rules, moves) = moves(&[APP, BAR, ("src/a.ts", calls), main]);
+        let mut found: Vec<(Vec<&str>, Option<String>)> = of(&moves, MoveKind::Delete)
+            .into_iter()
+            .map(|m| {
+                assert!(matches!(m.proof, Proof::Demand { sites: 3 }), "{rules:?}");
+                let rewritten = m.edits.iter().find_map(|e| match e {
+                    Edit::Rewrite { span, text, .. } => {
+                        let source = program.snapshot.text(&program.files[1].path).unwrap();
+                        Some(
+                            format!("{}{text}{}", &source[..span.start as usize], &source[span.end as usize..])
+                                .lines()
+                                .next()
+                                .unwrap()
+                                .to_string(),
+                        )
+                    }
+                    _ => None,
+                });
+                (steps(m), rewritten)
+            })
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                (vec!["drop the default of `label` in `quotaBar` (src/bar.ts:1): all 3 calls pass it"], None),
+                (
+                    vec![
+                        "in `quotaBar` (src/bar.ts:1), use `'a'` where it reads `label` and remove the parameter",
+                        "drop the argument `'a'` at src/a.ts:3",
+                        "drop the argument `'a'` at src/a.ts:3",
+                        "drop the argument `'a'` at src/a.ts:3",
+                    ],
+                    None
+                ),
+                (
+                    vec![
+                        "remove `band` from `quotaBar` (src/bar.ts:1): none of its 3 calls passes it; where the body reads it, keep what leaving it out gives"
+                    ],
+                    None
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_default_every_call_overrides_is_cut_from_the_signature() {
+        let pad = ("src/pad.ts", "export function pad(text: string, width: number = 8) {\n  return text.padStart(width)\n}\n");
+        let calls = "import { pad } from './pad'\nexport function show() {\n  return [pad('a', 2), pad('b', 3), pad('c', 4)]\n}\n";
+        let main = ("src/main.ts", "import { show } from './a'\nconsole.log(show())\n");
+        let (program, rules, moves) = moves(&[APP, ("src/a.ts", calls), main, pad]);
+        let edits: Vec<&Edit> = moves.iter().flat_map(|m| &m.edits).collect();
+        let [Edit::Rewrite { span, text, .. }] = edits[..] else { panic!("{rules:?}: {moves:?}") };
+        let source = program.snapshot.text(&crate::model::RepoPath::new("src/pad.ts")).unwrap();
+        let after = format!("{}{text}{}", &source[..span.start as usize], &source[span.end as usize..]);
+        assert_eq!(after.lines().next(), Some("export function pad(text: string, width: number) {"));
+    }
+
+    #[test]
+    fn a_hop_is_skipped_by_its_importers() {
+        let main = ("src/main.ts", "import { run } from './use'\nconsole.log(run())\n");
+        let user = ("src/use.ts", "import { core } from './hop'\nexport const run = () => core()\n");
+        let hop = ("src/hop.ts", "export { core } from './core'\nexport const other = 1\n");
+        let core = ("src/core.ts", "export const core = () => 1\n");
+        let (program, rules, moves) = moves(&[APP, core, hop, main, user]);
+        let inlines = of(&moves, MoveKind::Inline);
+        let [hop_move] = inlines[..] else { panic!("{rules:?}: {moves:?}") };
+        assert_eq!(steps(hop_move), ["import `core` from src/core.ts at src/use.ts:1", "remove the re-export at src/hop.ts:1"]);
+        let user_loads = |edits: &[Edit]| loads(&program, edits).into_iter().find(|(p, _)| p == "src/use.ts").unwrap().1;
+        assert_eq!((user_loads(&[]), user_loads(&hop_move.edits)), (vec!["src/hop.ts".to_string()], vec!["src/core.ts".to_string()]));
+    }
+
+    #[test]
+    fn a_forwarder_is_inlined_unless_a_root_exports_it() {
+        let forward = ("src/forward.ts", "import { save } from './store'\nexport function persist(key: string) {\n  return save(key)\n}\n");
+        let store = ("src/store.ts", "export function save(key: string) {\n  return key.length\n}\n");
+        let main =
+            ("src/main.ts", "import { persist } from './forward'\nfunction start() {\n  return persist('a')\n}\nconsole.log(start())\n");
+        let (program, rules, moves) = moves(&[APP, forward, main, store]);
+        let inlines = of(&moves, MoveKind::Inline);
+        let [inline] = inlines[..] else { panic!("{rules:?}: {moves:?}") };
+        assert_eq!(
+            steps(inline),
+            ["call `save` directly in the 1 call(s) of `persist`; the arguments stay as they are", "delete `persist` (src/forward.ts:2)"]
+        );
+        let main_loads = loads(&program, &inline.edits).into_iter().find(|(p, _)| p == "src/main.ts").unwrap().1;
+        assert_eq!(main_loads, ["src/store.ts"]);
+
+        let typed = ("src/forward.ts", "import { save } from './store'\nexport const persist = (key: string) => save<number>(key)\n");
+        let defaulted = (
+            "src/forward.ts",
+            "import { save } from './store'\nconst KEY = 'k'\nexport function persist(key: string = KEY) {\n  return save(key)\n}\n",
+        );
+        let generic = ("src/store.ts", "export function save<T>(key: string): T | string {\n  return key\n}\n");
+        let asserted = ("src/forward.ts", "import { save } from './store'\nexport const persist = (key: string) => save(key)!\n");
+        for case in [[APP, typed, main, generic], [APP, defaulted, main, store], [APP, asserted, main, store]] {
+            let (_, rules, moves) = self::moves(&case);
+            assert!(rules.contains(&"pure-forwarder".to_string()) && of(&moves, MoveKind::Inline).is_empty(), "{rules:?}: {moves:?}");
+        }
+
+        let library = ("package.json", r#"{ "name": "lib", "version": "1.0.0", "exports": "./src/main.ts" }"#);
+        let public = (
+            "src/main.ts",
+            "export { persist } from './forward'\nimport { persist } from './forward'\nexport function start() {\n  return persist('a')\n}\n",
+        );
+        let (_, rules, moves) = self::moves(&[library, forward, public, store]);
+        assert!(rules.contains(&"pure-forwarder".to_string()) && of(&moves, MoveKind::Inline).is_empty(), "{rules:?}: {moves:?}");
+    }
+
+    #[test]
+    fn a_copy_goes_where_importing_it_closes_no_cycle() {
+        let body = "  const parts = key.split(':')\n  const head = parts[0] ?? ''\n  const tail = parts.slice(1).join(':')\n  const left = head.trim().toLowerCase()\n  const right = tail.trim().toUpperCase()\n  return `${left}/${right}`\n";
+        let a = format!(
+            "import {{ fromB }} from './b'\nexport function fromA(key: string) {{\n{body}}}\nexport const both = () => fromB('x')\n"
+        );
+        let b = format!("export function fromB(key: string) {{\n{body}}}\n");
+        let main = ("src/main.ts", "import { both, fromA } from './a'\nconsole.log(both(), fromA('y'))\n");
+        let (_, rules, moves) = moves(&[APP, ("src/a.ts", &a), ("src/b.ts", &b), main]);
+        let extracts = of(&moves, MoveKind::Extract);
+        let [extract] = extracts[..] else { panic!("{rules:?}: {moves:?}") };
+        assert_eq!(steps(extract), ["keep one copy of the 2 as a function in src/b.ts", "call it at src/a.ts:3", "call it at src/b.ts:2"]);
+    }
+
+    #[test]
+    fn a_repeated_union_is_kept_once() {
+        let a = ("src/a.ts", "export type Status = 'open' | 'done' | 'gone'\nexport const a: Status = 'open'\n");
+        let b = ("src/b.ts", "export type State = 'open' | 'done' | 'gone'\nexport const b: State = 'done'\n");
+        let main = ("src/main.ts", "import { a } from './a'\nimport { b } from './b'\nconsole.log(a, b)\n");
+        let (_, rules, moves) = moves(&[APP, a, b, main]);
+        let extracts = of(&moves, MoveKind::Extract);
+        let [extract] = extracts[..] else { panic!("{rules:?}: {moves:?}") };
+        assert_eq!(
+            steps(extract),
+            ["keep the type at src/a.ts:1 and export it", "import it in place of the copy at src/b.ts:1 (as `State`)"]
+        );
     }
 }
