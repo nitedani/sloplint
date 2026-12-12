@@ -1,7 +1,7 @@
 //! Markdown files as lines the prose rules can trust: which lines are code, tables, headings, list
 //! items, quotes or prose, with code spans, quotes and URLs blanked out of the prose.
 
-use crate::finding::{Finding, MODULE_ANCHOR, Span};
+use crate::finding::{Finding, MODULE_ANCHOR, Span, Witness};
 use crate::front::parse_directive;
 use crate::model::{RepoPath, Suppression};
 use crate::rules::Rule;
@@ -71,6 +71,11 @@ impl<'t> Markdown<'t> {
         Finding::new(rule, self.path, self.span(index, from, from), MODULE_ANCHOR, self.path.as_str(), message)
     }
 
+    /// Another place on bytes `from..to` of line `index` that a finding rests on.
+    pub fn witness(&self, index: usize, from: usize, to: usize, note: String) -> Witness {
+        Witness { path: self.path.clone(), span: self.span(index, from, to), note }
+    }
+
     fn span(&self, index: usize, from: usize, to: usize) -> Span {
         let line = &self.lines[index];
         let column = line.text.get(..from).map_or(0, |s| s.chars().count()) as u32 + 1;
@@ -80,6 +85,30 @@ impl<'t> Markdown<'t> {
     /// The nearest heading at or above line `index`, so a key survives edits in other sections.
     fn anchor(&self, index: usize) -> &str {
         self.lines[..=index].iter().rev().find(|l| l.kind == Kind::Heading).map_or(MODULE_ANCHOR, |l| l.text.trim())
+    }
+
+    /// The document's paragraphs in its own words: runs of prose lines, each list item with its
+    /// continuation lines, and each heading or table row alone. Quotes hold other people's words.
+    pub fn paragraphs(&self) -> Vec<Paragraph> {
+        let mut out: Vec<Paragraph> = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            let continues = line.kind == Kind::Prose
+                && out.last().is_some_and(|p| p.lines.end == i && matches!(self.lines[p.lines.start].kind, Kind::Prose | Kind::Item));
+            match line.kind {
+                Kind::Prose if continues => {
+                    let last = out.last_mut().expect("a paragraph continues");
+                    last.text.push(' ');
+                    last.starts.push(last.text.len());
+                    last.text.push_str(&prose(line.text));
+                    last.lines.end = i + 1;
+                }
+                Kind::Prose | Kind::Item | Kind::Heading | Kind::Table => {
+                    out.push(Paragraph { lines: i..i + 1, text: prose(line.text), starts: vec![0] });
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// The `<!-- slopzero-ignore <rule>: <reason> -->` directives, each covering the block after it.
@@ -109,6 +138,30 @@ impl<'t> Markdown<'t> {
         }
         out
     }
+}
+
+/// A paragraph's lines joined with spaces, each line's prose as [`prose`] masks it.
+pub struct Paragraph {
+    /// Indices into [`Markdown::lines`].
+    pub lines: std::ops::Range<usize>,
+    pub text: String,
+    /// Where each line starts in `text`.
+    starts: Vec<usize>,
+}
+
+impl Paragraph {
+    /// The line index and the byte in that line of byte `at` of `text`.
+    pub fn locate(&self, at: usize) -> (usize, usize) {
+        let row = self.starts.partition_point(|s| *s <= at) - 1;
+        (self.lines.start + row, at - self.starts[row])
+    }
+}
+
+/// How many words `text` holds: runs of letters, digits, `'` and `-` with at least one letter.
+pub fn words(text: &str) -> usize {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}' || c == '-'))
+        .filter(|w| w.chars().any(char::is_alphabetic))
+        .count()
 }
 
 fn classify(lines: &mut [Line]) {
@@ -357,7 +410,7 @@ fn blank(out: &mut [u8], from: usize, to: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, Markdown, cells, has_unclosed_code_span, prose};
+    use super::{Kind, Markdown, cells, has_unclosed_code_span, prose, words};
     use crate::model::RepoPath;
 
     fn kinds(text: &str) -> Vec<Kind> {
@@ -393,5 +446,22 @@ mod tests {
         assert_eq!(masked.len(), line.len());
         assert!(!masked.contains("leverage") && !masked.contains("robust") && !masked.contains("delve") && !masked.contains('<'));
         assert!(masked.contains("[docs") && masked.contains("ok"));
+    }
+
+    #[test]
+    fn groups_paragraphs() {
+        let path = RepoPath::new("a.md");
+        let doc = Markdown::parse(&path, "# Title\n\nOne `x`\ntwo.\n- item\n  more\n> quote\n\n```\ncode\n```\nlast\n");
+        let paragraphs = doc.paragraphs();
+        let lines: Vec<_> = paragraphs.iter().map(|p| p.lines.clone()).collect();
+        assert_eq!(lines, [0..1, 2..4, 4..6, 11..12]);
+        assert_eq!(paragraphs[1].text, "One     two.");
+        assert_eq!(paragraphs[1].locate(8), (3, 0));
+        assert_eq!(paragraphs[2].locate(3), (4, 3));
+    }
+
+    #[test]
+    fn counts_words() {
+        assert_eq!(words("It's a cutting-edge v2 \u{2014} 42 times."), 5);
     }
 }

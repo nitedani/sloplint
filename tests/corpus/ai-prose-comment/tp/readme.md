@@ -1,6 +1,6 @@
 # Cache
 
-The cache is a robust store for sessions.
+The cache is a robust store that leverages the disk for sessions.
 <!-- ^ ai-prose-comment -->
 
 It's not a cache, it's the source of truth.
@@ -8,3 +8,6 @@ It's not a cache, it's the source of truth.
 
 - Let's dive in and delve into the code.
 <!-- ^ ai-prose-comment -->
+
+The cache is robust and keeps
+reads seamless across restarts. <!-- ^ ai-prose-comment -->
