@@ -1,9 +1,32 @@
 //! Engine 3's React part: render purity, state identity, and what deferred callbacks and effect
-//! dependencies read. W25 fills the domain; each rule reports its `FlowKind`.
+//! dependencies read. `flow::react` proves each fault; each rule reports its `FlowKind`.
 
-use super::flow_rule;
+/// A rule that reports one `FlowKind` of the React domain.
+macro_rules! react_rule {
+    ($name:ident, $id:literal, $kind:ident, $priority:ident, $category:ident, $lane:ident, $summary:literal, $help:literal) => {
+        pub static $name: crate::rules::Rule = crate::rules::Rule {
+            id: $id,
+            summary: $summary,
+            help: $help,
+            profile: None,
+            priority: crate::rules::Priority::$priority,
+            category: crate::rules::Category::$category,
+            lane: crate::rules::Lane::$lane,
+            shadows: &[],
+            suppressible: true,
+            max: None,
+            run: crate::rules::Run::Program({
+                fn run(program: &crate::model::Program, out: &mut Vec<crate::finding::Finding>) {
+                    crate::flow::react::emit(program, crate::model::FlowKind::$kind, &$name, out);
+                }
+                run
+            }),
+            rewitness: None,
+        };
+    };
+}
 
-flow_rule!(
+react_rule!(
     DIRECT_STATE_OR_PROP_MUTATION,
     "direct-state-or-prop-mutation",
     DirectStateOrPropMutation,
@@ -14,7 +37,7 @@ flow_rule!(
     "build a new value: `setState({ ...state, items: [...state.items, x] })`"
 );
 
-flow_rule!(
+react_rule!(
     RENDER_PHASE_IMPURITY_OR_REF_ACCESS,
     "render-phase-impurity-or-ref-access",
     RenderPhaseImpurityOrRefAccess,
@@ -25,7 +48,7 @@ flow_rule!(
     "move the side effect into an effect or an event handler"
 );
 
-flow_rule!(
+react_rule!(
     INVALID_DOM_EVENT_USAGE,
     "invalid-dom-event-usage",
     InvalidDomEventUsage,
@@ -36,7 +59,7 @@ flow_rule!(
     "keep the handler in a variable and pass the same one, and read `currentTarget` before awaiting"
 );
 
-flow_rule!(
+react_rule!(
     STALE_STATE_IN_DEFERRED_CALLBACK,
     "stale-state-in-deferred-callback",
     StaleStateInDeferredCallback,
@@ -47,7 +70,7 @@ flow_rule!(
     "use the setter's function form (`setCount((c) => c + 1)`), or list the cell"
 );
 
-flow_rule!(
+react_rule!(
     UNSTABLE_DEP_EFFECT_LOOP,
     "unstable-dep-effect-loop",
     UnstableDepEffectLoop,
