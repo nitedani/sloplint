@@ -60,10 +60,17 @@ fn swapped<'c>(args: &'c [Option<String>], params: &[Option<&str>]) -> Option<(&
     for i in 0..n {
         for j in i + 1..n {
             let (Some(a), Some(b)) = (args[i].as_deref(), args[j].as_deref()) else { continue };
-            if a != b && a.len() >= MIN_NAME && b.len() >= MIN_NAME && params[j] == Some(a) && params[i] == Some(b) {
+            if a != b && a.len() >= MIN_NAME && b.len() >= MIN_NAME && !numbered(a, b) && params[j] == Some(a) && params[i] == Some(b) {
                 return Some((a, b));
             }
         }
     }
     None
+}
+
+/// `root1` and `root2` number the caller's own values and the callee's slots separately, so crossing
+/// them, as in `startsWith(root2, root1)`, names no role.
+fn numbered(a: &str, b: &str) -> bool {
+    let digit = |c: char| c.is_ascii_digit();
+    a.trim_end_matches(digit) == b.trim_end_matches(digit)
 }
