@@ -1,0 +1,1 @@
+{ "name": "@acme/ui", "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.mjs" }, "./*": "./dist/*.mjs" } }

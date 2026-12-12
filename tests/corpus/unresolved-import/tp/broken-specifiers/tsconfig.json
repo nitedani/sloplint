@@ -1,0 +1,4 @@
+{
+  // the app's aliases
+  "compilerOptions": { "paths": { "@/*": ["./src/*"] } },
+}

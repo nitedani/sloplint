@@ -1,0 +1,413 @@
+//! Module resolution over a snapshot. It never reads the disk, so base and head resolve by the
+//! same code, and it needs no `node_modules`.
+
+use crate::model::{RepoPath, Resolution};
+use crate::snapshot::Snapshot;
+use crate::workspace::{self, Package, Workspace};
+use oxc_resolver::{FileMetadata, FileSystem, ResolveError, ResolveOptions, ResolverGeneric, TsconfigDiscovery};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const BUILT_DIRS: &[&str] = &["dist", "build", "lib", "out"];
+const BUILT_FLAVORS: &[&str] = &["esm", "cjs", "es", "types"];
+const BUILT_EXTENSIONS: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".jsx"];
+const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"];
+const CONDITIONS: &[&str] = &["types", "import", "default", "require"];
+const LOCAL_PROTOCOLS: &[&str] = &["workspace:", "link:", "file:", "portal:"];
+
+/// The snapshot as a file system rooted at `/`: every path exists, manifests can be read.
+#[derive(Default)]
+struct Files {
+    files: BTreeMap<String, Option<Arc<str>>>,
+    dirs: BTreeSet<String>,
+}
+
+impl Files {
+    fn new(snapshot: &Snapshot) -> Self {
+        let mut files = Files::default();
+        files.dirs.insert("/".to_string());
+        for path in snapshot.paths() {
+            let mut dir = workspace::parent(path.as_str());
+            while !dir.is_empty() && files.dirs.insert(format!("/{dir}")) {
+                dir = workspace::parent(dir);
+            }
+            files.files.insert(format!("/{path}"), snapshot.text(path).cloned());
+        }
+        files
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        let path = path.to_str().ok_or(io::ErrorKind::NotFound)?;
+        if self.files.contains_key(path) {
+            Ok(FileMetadata::new(true, false, false))
+        } else if self.dirs.contains(path) {
+            Ok(FileMetadata::new(false, true, false))
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+}
+
+struct SnapshotFs(Arc<Files>);
+
+impl FileSystem for SnapshotFs {
+    fn new() -> Self {
+        SnapshotFs(Arc::default())
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.read_to_string(path).map(String::into_bytes)
+    }
+
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        match path.to_str().and_then(|p| self.0.files.get(p)) {
+            Some(Some(text)) => Ok(text.to_string()),
+            Some(None) => Err(io::Error::new(io::ErrorKind::Unsupported, "sloplint does not read this file")),
+            None => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        self.0.metadata(path)
+    }
+
+    fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        self.0.metadata(path)
+    }
+
+    fn read_link(&self, _: &Path) -> Result<PathBuf, ResolveError> {
+        Err(io::Error::from(io::ErrorKind::InvalidInput).into())
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        self.0.metadata(path).map(|_| path.to_path_buf())
+    }
+}
+
+pub struct Resolver {
+    oxc: ResolverGeneric<SnapshotFs>,
+    files: Arc<Files>,
+    /// Every package, sorted by directory.
+    packages: Vec<Package>,
+    members: BTreeMap<String, Package>,
+}
+
+impl Resolver {
+    pub fn new(snapshot: &Snapshot, workspace: &Workspace) -> Self {
+        let files = Arc::new(Files::new(snapshot));
+        let alias = |from: &str, to: &[&str]| (from.to_string(), to.iter().map(|s| s.to_string()).collect());
+        let options = ResolveOptions {
+            tsconfig: Some(TsconfigDiscovery::Auto),
+            extension_alias: vec![
+                alias(".js", &[".ts", ".tsx", ".js"]),
+                alias(".jsx", &[".tsx", ".jsx"]),
+                alias(".mjs", &[".mts", ".mjs"]),
+                alias(".cjs", &[".cts", ".cjs"]),
+            ],
+            extensions: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"].map(String::from).to_vec(),
+            condition_names: ["types", "import", "require", "node", "default"].map(String::from).to_vec(),
+            main_fields: ["types", "module", "main"].map(String::from).to_vec(),
+            builtin_modules: true,
+            symlinks: false,
+            ..ResolveOptions::default()
+        };
+        let members = workspace
+            .packages
+            .iter()
+            .filter(|p| p.member)
+            .filter_map(|p| Some((p.name.clone()?, p.clone())))
+            .collect();
+        Resolver {
+            oxc: ResolverGeneric::new_with_file_system(SnapshotFs(files.clone()), options),
+            files,
+            packages: workspace.packages.clone(),
+            members,
+        }
+    }
+
+    /// Node built-ins, then TypeScript's own resolution (relative, tsconfig `paths`, package
+    /// `imports`), then workspace packages by name through their manifest, then other packages.
+    pub fn resolve(&self, from: &RepoPath, specifier: &str) -> Resolution {
+        match self.oxc.resolve_file(format!("/{from}"), specifier) {
+            Ok(found) => return self.classify(found.path()),
+            Err(ResolveError::Builtin { .. }) => return Resolution::Builtin,
+            Err(_) => {}
+        }
+        if specifier.contains(':') {
+            return Resolution::External(specifier.to_string());
+        }
+        let Some((name, subpath)) = package_name(specifier) else { return Resolution::Unresolved };
+        match self.members.get(name) {
+            Some(package) if self.links(from, name, package) => {
+                self.entry(package, &subpath).map_or(Resolution::Unresolved, Resolution::File)
+            }
+            _ => Resolution::External(name.to_string()),
+        }
+    }
+
+    /// Whether the importer gets the workspace package `name`: it asks for a local copy, for any
+    /// version, for that package's version, or does not list the name and gets the hoisted link.
+    fn links(&self, from: &RepoPath, name: &str, package: &Package) -> bool {
+        let importer = self.packages.iter().filter(|p| from.is_under(&p.dir)).max_by_key(|p| p.dir.len());
+        let Some(range) = importer.and_then(|p| p.dependency(name)) else { return true };
+        LOCAL_PROTOCOLS.iter().any(|p| range.starts_with(p))
+            || range == "*"
+            || package.manifest["version"].as_str().is_some_and(|v| range.contains(v))
+    }
+
+    fn classify(&self, path: &Path) -> Resolution {
+        let path = RepoPath::new(path.to_string_lossy().trim_start_matches('/'));
+        if workspace::is_source(&path) { Resolution::File(path) } else { Resolution::Asset }
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.files.files.contains_key(&format!("/{path}"))
+    }
+
+    /// The source file behind a workspace package's entry for `subpath` (`.` or `./button`).
+    fn entry(&self, package: &Package, subpath: &str) -> Option<RepoPath> {
+        let exports = &package.manifest["exports"];
+        let targets = if !exports.is_null() {
+            export_targets(exports, subpath)
+        } else if subpath == "." {
+            let fields = ["types", "typings", "module", "main"].iter().filter_map(|f| package.manifest[*f].as_str());
+            fields.map(String::from).chain(["index".to_string()]).collect()
+        } else {
+            vec![subpath.to_string()]
+        };
+        targets.iter().find_map(|t| self.built_to_source(package, t))
+    }
+
+    /// The target itself when it is a source file; otherwise the build directory swapped for the
+    /// source directory and the built extension for a source one.
+    fn built_to_source(&self, package: &Package, target: &str) -> Option<RepoPath> {
+        let path = workspace::join(&package.dir, target)?;
+        if self.exists(&path) && workspace::is_source(&RepoPath::new(path.as_str())) {
+            return Some(RepoPath::new(path));
+        }
+        let stem = BUILT_EXTENSIONS.iter().find_map(|e| path.strip_suffix(e)).unwrap_or(&path);
+        let mut stems = vec![stem.to_string()];
+        let in_package = if package.dir.is_empty() { stem } else { stem.strip_prefix(&format!("{}/", package.dir))? };
+        let source_dir = package.root_dir.clone().unwrap_or_else(|| {
+            let src = workspace::join(&package.dir, "src").unwrap_or_default();
+            if self.files.dirs.contains(&format!("/{src}")) { src } else { package.dir.clone() }
+        });
+        let out_dir = package.out_dir.as_deref().and_then(|out| {
+            let relative = if package.dir.is_empty() { out } else { out.strip_prefix(&format!("{}/", package.dir))? };
+            in_package.strip_prefix(&format!("{relative}/"))
+        });
+        let built = out_dir.or_else(|| {
+            let (first, rest) = in_package.split_once('/')?;
+            BUILT_DIRS.contains(&first).then(|| match rest.split_once('/') {
+                Some((flavor, inner)) if BUILT_FLAVORS.contains(&flavor) => inner,
+                _ => rest,
+            })
+        });
+        if let Some(inner) = built {
+            stems.extend(workspace::join(&source_dir, inner));
+        }
+        let candidates = stems.iter().flat_map(|stem| {
+            SOURCE_EXTENSIONS
+                .iter()
+                .map(move |e| format!("{stem}{e}"))
+                .chain(SOURCE_EXTENSIONS.iter().map(move |e| format!("{stem}/index{e}")))
+        });
+        candidates.into_iter().find(|c| self.exists(c)).map(RepoPath::new)
+    }
+}
+
+/// `@scope/name/sub` → (`@scope/name`, `./sub`); `None` for anything that is not a package name.
+fn package_name(specifier: &str) -> Option<(&str, String)> {
+    let end = if specifier.starts_with('@') {
+        let slash = specifier.find('/').filter(|i| *i > 1)?;
+        specifier[slash + 1..].find('/').map_or(specifier.len(), |i| slash + 1 + i)
+    } else {
+        specifier.find('/').unwrap_or(specifier.len())
+    };
+    let name = &specifier[..end];
+    let first = name.trim_start_matches('@').chars().next()?;
+    if !(first.is_ascii_alphanumeric()) || name.ends_with('/') {
+        return None;
+    }
+    let subpath = match &specifier[end..] {
+        "" => ".".to_string(),
+        rest => format!(".{rest}"),
+    };
+    Some((name, subpath))
+}
+
+/// Every target `exports` gives for `subpath`, in condition order; a `*` pattern is expanded.
+fn export_targets(exports: &Value, subpath: &str) -> Vec<String> {
+    let map = match exports {
+        Value::Object(map) if map.keys().any(|k| k.starts_with('.')) => map,
+        _ if subpath == "." => return condition_targets(exports),
+        _ => return Vec::new(),
+    };
+    if let Some(value) = map.get(subpath) {
+        return condition_targets(value);
+    }
+    let best = map
+        .iter()
+        .filter_map(|(key, value)| {
+            let (prefix, suffix) = key.split_once('*')?;
+            let star = subpath.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            Some((prefix.len(), star, value))
+        })
+        .max_by_key(|(len, ..)| *len);
+    best.map_or_else(Vec::new, |(_, star, value)| {
+        condition_targets(value).into_iter().map(|t| t.replace('*', star)).collect()
+    })
+}
+
+fn condition_targets(value: &Value) -> Vec<String> {
+    match value {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(items) => items.iter().flat_map(condition_targets).collect(),
+        Value::Object(map) => {
+            let preferred = CONDITIONS.iter().filter_map(|c| map.get(*c));
+            let rest = map.iter().filter(|(k, _)| !CONDITIONS.contains(&k.as_str())).map(|(_, v)| v);
+            preferred.chain(rest).flat_map(condition_targets).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolver(files: &[(&str, &str)]) -> Resolver {
+        let snapshot = Snapshot::from_texts(files);
+        Resolver::new(&snapshot, &Workspace::discover(&snapshot))
+    }
+
+    fn file(path: &str) -> Resolution {
+        Resolution::File(RepoPath::new(path))
+    }
+
+    fn resolve(r: &Resolver, from: &str, specifier: &str) -> Resolution {
+        r.resolve(&RepoPath::new(from), specifier)
+    }
+
+    #[test]
+    fn resolves_relative_aliases_and_extension_swaps() {
+        let r = resolver(&[
+            ("tsconfig.base.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"], "~lib/*": ["src/lib/*"] } } }"#),
+            ("tsconfig.json", "{ // app\n \"extends\": \"./tsconfig.base.json\" }"),
+            ("package.json", r##"{ "name": "app", "imports": { "#lib/*": "./src/lib/*.ts" } }"##),
+            ("src/lib/a.ts", ""),
+            ("src/b.tsx", ""),
+            ("src/c.ts", ""),
+            ("src/c/index.ts", ""),
+            ("src/d/index.ts", ""),
+            ("src/data.json", "{}"),
+            ("src/main.ts", ""),
+        ]);
+        for (specifier, expected) in [
+            ("@/lib/a", file("src/lib/a.ts")),
+            ("~lib/a", file("src/lib/a.ts")),
+            ("#lib/a", file("src/lib/a.ts")),
+            ("./b.js", file("src/b.tsx")),
+            ("./c", file("src/c.ts")),
+            ("./d", file("src/d/index.ts")),
+            ("./data.json", Resolution::Asset),
+            ("node:fs", Resolution::Builtin),
+            ("path", Resolution::Builtin),
+            ("react", Resolution::External("react".into())),
+            ("@tanstack/react-query/devtools", Resolution::External("@tanstack/react-query".into())),
+            ("virtual:routes", Resolution::External("virtual:routes".into())),
+            ("./missing", Resolution::Unresolved),
+            ("@/missing", Resolution::Unresolved),
+        ] {
+            assert_eq!(resolve(&r, "src/main.ts", specifier), expected, "{specifier}");
+        }
+    }
+
+    #[test]
+    fn a_file_wins_over_a_directory_index_on_every_run() {
+        for _ in 0..20 {
+            let r = resolver(&[("src/c/index.ts", ""), ("src/c.ts", ""), ("src/main.ts", "")]);
+            assert_eq!(resolve(&r, "src/main.ts", "./c"), file("src/c.ts"));
+        }
+    }
+
+    #[test]
+    fn resolves_workspace_packages_without_node_modules() {
+        let r = resolver(&[
+            ("pnpm-workspace.yaml", "packages:\n  - packages/*\n"),
+            ("packages/ui/package.json", r#"{ "name": "@acme/ui", "exports": { ".": "./dist/index.js", "./*": "./dist/*.js" } }"#),
+            ("packages/ui/src/index.ts", ""),
+            ("packages/ui/src/button.tsx", ""),
+            ("packages/app/package.json", r#"{ "name": "@acme/app", "private": true }"#),
+            ("packages/app/src/main.ts", ""),
+        ]);
+        assert_eq!(resolve(&r, "packages/app/src/main.ts", "@acme/ui"), file("packages/ui/src/index.ts"));
+        assert_eq!(resolve(&r, "packages/app/src/main.ts", "@acme/ui/button"), file("packages/ui/src/button.tsx"));
+        assert_eq!(resolve(&r, "packages/ui/src/index.ts", "@acme/ui/button"), file("packages/ui/src/button.tsx"));
+        assert_eq!(resolve(&r, "packages/app/src/main.ts", "@acme/ui/missing"), Resolution::Unresolved);
+    }
+
+    /// Example packages named after their framework must not capture imports of the framework.
+    #[test]
+    fn a_registry_dependency_wins_over_a_workspace_package_of_the_same_name() {
+        let r = resolver(&[
+            ("pnpm-workspace.yaml", "packages:\n  - examples/*\n  - packages/*\n"),
+            ("examples/react/package.json", r#"{ "name": "react", "version": "0.0.0", "dependencies": { "react": "^19.0.0", "lib": "workspace:*" } }"#),
+            ("examples/react/src/main.tsx", ""),
+            ("packages/lib/package.json", r#"{ "name": "lib", "version": "1.2.0", "main": "src/index.ts", "devDependencies": { "react": "^19.0.0" } }"#),
+            ("packages/lib/src/index.ts", ""),
+            ("packages/other/package.json", r#"{ "name": "other", "dependencies": { "lib": "^1.2.0" } }"#),
+            ("packages/other/index.ts", ""),
+        ]);
+        assert_eq!(resolve(&r, "examples/react/src/main.tsx", "react"), Resolution::External("react".into()));
+        assert_eq!(resolve(&r, "packages/lib/src/index.ts", "react"), Resolution::External("react".into()));
+        assert_eq!(resolve(&r, "examples/react/src/main.tsx", "lib"), file("packages/lib/src/index.ts"));
+        assert_eq!(resolve(&r, "packages/other/index.ts", "lib"), file("packages/lib/src/index.ts"));
+    }
+
+    #[test]
+    fn an_uninstalled_tsconfig_base_keeps_relative_imports() {
+        let r = resolver(&[
+            ("tsconfig.json", r#"{ "extends": "@tsconfig/node20/tsconfig.json", "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#),
+            ("src/a.ts", ""),
+            ("src/main.ts", ""),
+        ]);
+        assert_eq!(resolve(&r, "src/main.ts", "./a"), file("src/a.ts"));
+        assert_eq!(resolve(&r, "src/main.ts", "@/a"), file("src/a.ts"));
+    }
+
+    /// The manifest shapes of the owner's packages.
+    #[test]
+    fn maps_real_manifest_shapes_to_sources() {
+        let r = resolver(&[
+            ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
+            ("packages/vike-react/package.json", r#"{ "name": "vike-react", "exports": { "./config": "./dist/config.js", "./__internal/integration/onRenderHtml": "./dist/integration/onRenderHtml.js" } }"#),
+            ("packages/vike-react/src/config.ts", ""),
+            ("packages/vike-react/src/integration/onRenderHtml.tsx", ""),
+            ("packages/zqs/package.json", r#"{ "name": "zustand-querystring", "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.mjs", "require": "./dist/index.js" } } }"#),
+            ("packages/zqs/src/index.ts", ""),
+            ("packages/auth/package.json", r#"{ "name": "@app/auth", "private": true, "exports": { ".": "./index.ts" } }"#),
+            ("packages/auth/index.ts", ""),
+            ("packages/logging/package.json", r#"{ "name": "@nitedani/logging-core", "main": "lib/esm/index.js" }"#),
+            ("packages/logging/src/index.ts", ""),
+            ("packages/built/package.json", r#"{ "name": "built", "main": "out/index.js" }"#),
+            ("packages/built/tsconfig.json", r#"{ "compilerOptions": { "outDir": "out", "rootDir": "lib" } }"#),
+            ("packages/built/lib/index.ts", ""),
+            ("main.ts", ""),
+        ]);
+        for (specifier, expected) in [
+            ("vike-react/config", "packages/vike-react/src/config.ts"),
+            ("vike-react/__internal/integration/onRenderHtml", "packages/vike-react/src/integration/onRenderHtml.tsx"),
+            ("zustand-querystring", "packages/zqs/src/index.ts"),
+            ("@app/auth", "packages/auth/index.ts"),
+            ("@nitedani/logging-core", "packages/logging/src/index.ts"),
+            ("built", "packages/built/lib/index.ts"),
+        ] {
+            assert_eq!(resolve(&r, "main.ts", specifier), file(expected), "{specifier}");
+        }
+        assert_eq!(resolve(&r, "main.ts", "vike-react"), Resolution::Unresolved, "no `.` export");
+    }
+}

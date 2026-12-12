@@ -2,7 +2,7 @@
 
 use crate::model::RepoPath;
 use crate::workspace;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,10 +10,14 @@ use std::sync::Arc;
 
 const MAX_FILE_BYTES: u64 = 1 << 20;
 const CONTROL_FILES: &[&str] = &[".sloplint.toml", ".sloplint.allow"];
+const MANIFEST_NAMES: &[&str] = &["package.json", "pnpm-workspace.yaml", ".gitattributes"];
 
 pub struct Snapshot {
     /// The commit, or `None` for the worktree.
     pub rev: Option<String>,
+    /// Every file, read or not, outside `node_modules`.
+    paths: BTreeSet<RepoPath>,
+    /// Sources, manifests and sloplint's own files.
     texts: BTreeMap<RepoPath, Arc<str>>,
     /// Files sloplint would read but did not: over 1 MB, or not UTF-8.
     pub skipped: Vec<RepoPath>,
@@ -21,7 +25,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn from_worktree(root: &Path) -> Result<Self, String> {
-        let mut snapshot = Snapshot { rev: None, texts: BTreeMap::new(), skipped: Vec::new() };
+        let mut snapshot = Snapshot::empty(None);
         let walk = ignore::WalkBuilder::new(root)
             .hidden(false)
             .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "node_modules")))
@@ -32,6 +36,7 @@ impl Snapshot {
                 continue;
             }
             let Some(path) = repo_path(root, entry.path()) else { continue };
+            snapshot.paths.insert(path.clone());
             if !wanted(&path) {
                 continue;
             }
@@ -48,7 +53,7 @@ impl Snapshot {
     }
 
     pub fn from_tree(root: &Path, rev: &str) -> Result<Self, String> {
-        let mut snapshot = Snapshot { rev: Some(rev.to_string()), texts: BTreeMap::new(), skipped: Vec::new() };
+        let mut snapshot = Snapshot::empty(Some(rev.to_string()));
         let listing = git(root, &["ls-tree", "-r", "-z", "-l", "--full-tree", rev])?;
         let mut blobs = Vec::new();
         for entry in listing.split('\0').filter(|e| !e.is_empty()) {
@@ -58,7 +63,11 @@ impl Snapshot {
                 return Err(format!("unexpected `git ls-tree` line: {entry}"));
             };
             let path = RepoPath::new(path);
-            if kind != "blob" || mode == "120000" || !wanted(&path) || path.as_str().split('/').any(|s| s == "node_modules") {
+            if kind != "blob" || mode == "120000" || path.as_str().split('/').any(|s| s == "node_modules") {
+                continue;
+            }
+            snapshot.paths.insert(path.clone());
+            if !wanted(&path) {
                 continue;
             }
             if size.parse::<u64>().map_or(true, |n| n > MAX_FILE_BYTES) {
@@ -72,6 +81,20 @@ impl Snapshot {
         }
         snapshot.skipped.sort();
         Ok(snapshot)
+    }
+
+    fn empty(rev: Option<String>) -> Self {
+        Snapshot { rev, paths: BTreeSet::new(), texts: BTreeMap::new(), skipped: Vec::new() }
+    }
+
+    #[cfg(test)]
+    pub fn from_texts(files: &[(&str, &str)]) -> Self {
+        let mut snapshot = Snapshot::empty(None);
+        for (path, text) in files {
+            snapshot.paths.insert(RepoPath::new(*path));
+            snapshot.insert(RepoPath::new(*path), text.as_bytes().to_vec());
+        }
+        snapshot
     }
 
     fn insert(&mut self, path: RepoPath, bytes: Vec<u8>) {
@@ -90,10 +113,19 @@ impl Snapshot {
     pub fn texts(&self) -> impl Iterator<Item = (&RepoPath, &Arc<str>)> {
         self.texts.iter()
     }
+
+    pub fn paths(&self) -> &BTreeSet<RepoPath> {
+        &self.paths
+    }
 }
 
 fn wanted(path: &RepoPath) -> bool {
-    workspace::is_source(path) || CONTROL_FILES.contains(&path.as_str())
+    let name = path.file_name();
+    workspace::is_source(path)
+        || CONTROL_FILES.contains(&path.as_str())
+        || MANIFEST_NAMES.contains(&name)
+        || (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json")
+        || path.as_str().ends_with(".openapi-generator/FILES")
 }
 
 fn repo_path(root: &Path, path: &Path) -> Option<RepoPath> {

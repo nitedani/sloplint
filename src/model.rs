@@ -35,7 +35,37 @@ impl fmt::Display for RepoPath {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileKind {
     Source,
+    Test,
+    Story,
+    Config,
+    /// `.d.ts`, `.d.mts`, `.d.cts`.
+    Declaration,
+    /// Parsed and linked, but no rule reports inside it.
     Generated,
+}
+
+/// A module specifier written as a string literal: `import`, `export … from`, `import()`, `require()`.
+#[derive(Clone, Debug)]
+pub struct Import {
+    pub specifier: String,
+    /// The specifier's string literal.
+    pub span: Span,
+    pub anchor: String,
+}
+
+/// Where an import leads.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Resolution {
+    /// A TypeScript or JavaScript file in the snapshot.
+    File(RepoPath),
+    /// Any other file in the snapshot: JSON, CSS, an image.
+    Asset,
+    /// A package from outside the repository, by name.
+    External(String),
+    /// `node:fs`, `path`.
+    Builtin,
+    /// A relative, absolute or alias specifier that reaches nothing.
+    Unresolved,
 }
 
 /// A `sloplint-ignore` directive as written; the core decides whether it is valid.
@@ -56,10 +86,13 @@ pub struct FileFacts {
     pub path: RepoPath,
     pub kind: FileKind,
     pub parsed: bool,
+    pub imports: Vec<Import>,
     pub suppressions: Vec<Suppression>,
 }
 
-/// One snapshot after extraction: every analyzed file, sorted by path.
+/// One snapshot after extraction and resolution: every analyzed file, sorted by path.
 pub struct Program {
     pub files: Vec<FileFacts>,
+    /// Per file, per import, in the same order.
+    pub resolutions: Vec<Vec<Resolution>>,
 }

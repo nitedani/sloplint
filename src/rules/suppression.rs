@@ -85,14 +85,5 @@ fn names(rules: &[RuleId]) -> String {
 }
 
 fn directive_finding(rule: &'static Rule, path: &RepoPath, suppression: &Suppression, message: String) -> Finding {
-    Finding {
-        rule: RuleId::of(rule),
-        path: path.clone(),
-        span: suppression.span,
-        anchor: suppression.anchor.clone(),
-        content: xxhash_rust::xxh3::xxh3_64(suppression.text.as_bytes()),
-        measure: 1,
-        message,
-        witness: Vec::new(),
-    }
+    Finding::new(rule, path, suppression.span, &suppression.anchor, &suppression.text, message)
 }

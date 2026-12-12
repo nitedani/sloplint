@@ -1,10 +1,12 @@
 //! The edge: the only module that names the parser. Everything it returns is plain data.
 
+mod extract;
 mod fingerprint;
 pub mod local;
+mod resolve;
 mod suppress;
 
-use crate::finding::{Finding, Level, RuleId};
+use crate::finding::{Finding, Level, MODULE_ANCHOR};
 use crate::model::{FileFacts, FileKind, RepoPath};
 use crate::rules::{RULES, Rule, Run};
 use oxc_allocator::Allocator;
@@ -13,6 +15,7 @@ use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
 pub use local::LocalCheck;
+pub use resolve::Resolver;
 
 pub static PARSE_ERROR: Rule = Rule {
     id: "parse-error",
@@ -42,29 +45,31 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
         let start = error.labels.first().map_or(0, |l| l.offset());
         let span = lines.span(start, start);
         let message = format!("the parser rejects this file: {}", error.message);
-        let finding = Finding {
-            rule: RuleId::of(&PARSE_ERROR),
+        let finding = Finding::new(&PARSE_ERROR, path, span, MODULE_ANCHOR, &error.message, message);
+        let facts = FileFacts {
             path: path.clone(),
-            span,
-            anchor: crate::finding::MODULE_ANCHOR.to_string(),
-            content: xxhash_rust::xxh3::xxh3_64(error.message.as_bytes()),
-            measure: 1,
-            message,
-            witness: Vec::new(),
+            kind: policy.kind,
+            parsed: false,
+            imports: Vec::new(),
+            suppressions: Vec::new(),
         };
-        let facts = FileFacts { path: path.clone(), kind: policy.kind, parsed: false, suppressions: Vec::new() };
         return FileAnalysis { facts, findings: vec![finding] };
     }
     let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
     let cx = local::Cx::new(&semantic, path, &lines);
+    let kind = match policy.kind {
+        FileKind::Source if extract::has_module_level_tests(&cx) => FileKind::Test,
+        kind => kind,
+    };
     let facts = FileFacts {
         path: path.clone(),
-        kind: policy.kind,
+        kind,
         parsed: true,
+        imports: extract::imports(&cx),
         suppressions: suppress::directives(&cx),
     };
     let mut findings = Vec::new();
-    if policy.kind != FileKind::Generated {
+    if kind != FileKind::Generated {
         for rule in RULES {
             if let Run::Local(check) = rule.run {
                 check(&cx, &mut findings);

@@ -2,6 +2,7 @@
 
 mod generated_marker_added;
 pub mod suppression;
+mod unresolved_import;
 
 use crate::finding::{Finding, Level};
 use crate::front;
@@ -21,6 +22,8 @@ pub struct Rule {
 pub enum Run {
     /// Pattern-matches one file's syntax inside `front`.
     Local(front::LocalCheck),
+    /// Reads the linked program of one snapshot.
+    Program(fn(&Program, &mut Vec<Finding>)),
     /// Compares the head program with the base; runs in diff mode only.
     Delta(fn(&Program, &Program, &mut Vec<Finding>)),
     /// Emitted by the pipeline itself.
@@ -35,6 +38,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::side_effect_ternary::RULE,
     &front::local::swallowed_error::RULE,
     &front::local::then_truthiness::RULE,
+    &unresolved_import::RULE,
     &suppression::UNUSED,
 ];
 

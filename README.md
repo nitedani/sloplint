@@ -46,12 +46,15 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `swallowed-error` | error | An empty `catch`, a `catch` path that ends without using the error (`void e` and `_ = e` do not count), `.catch(() => {})`, `.catch(noop)`, `.then(ok, () => null)` |
 | `side-effect-ternary` | error | `ok ? resolve() : reject()` as a statement |
 | `then-truthiness` | error | `if (x.then)`, `x && x.then`, `!!x?.then` on a value typed `any`, `unknown` or generic, instead of `typeof x.then === 'function'` |
-| `parse-error` | error | A file the parser rejects; it cannot be turned off |
+| `unresolved-import` | warn | A relative, absolute or alias import that reaches no file |
+| `parse-error` | error | A file or workspace manifest the parser rejects; it cannot be turned off |
 | `invalid-suppression` | error | A `sloplint-ignore` with an unknown rule or no reason |
 | `unused-suppression` | error | A `sloplint-ignore` that hides nothing |
 | `generated-marker-added` | error | A hand-written file that gains a generated-code marker (diff mode) |
 
-Generated files (`@generated`, `auto-generated`, `do not edit` and similar in the leading comment, or `*.gen.ts`, `*.generated.ts(x)`) are parsed but not linted.
+Imports resolve the way TypeScript does (tsconfig `paths` and `extends`, package `imports`, `.js` naming a `.ts` file) and workspace packages (`pnpm-workspace.yaml`, `workspaces`) resolve to their source through `exports`, `main` or `types`, all without `node_modules`.
+
+Generated files are parsed but not linted: `@generated`, `auto-generated`, `do not edit` and similar in the leading comment, `*.gen.ts` and `*.generated.ts(x)`, files `.gitattributes` marks `linguist-generated`, and files an `.openapi-generator/FILES` manifest lists.
 
 ## Suppressions
 

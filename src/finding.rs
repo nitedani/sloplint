@@ -135,18 +135,24 @@ pub struct Finding {
 }
 
 impl Finding {
-    /// A finding about a whole file, anchored at its first byte.
-    pub fn at_file(rule: &'static Rule, path: &RepoPath, message: String) -> Self {
+    /// A finding whose subject is a piece of text, such as a specifier or a directive.
+    pub fn new(rule: &'static Rule, path: &RepoPath, span: Span, anchor: &str, subject: &str, message: String) -> Self {
         Finding {
             rule: RuleId::of(rule),
             path: path.clone(),
-            span: Span { start: 0, end: 0, line: 1, column: 1 },
-            anchor: MODULE_ANCHOR.to_string(),
-            content: xxhash_rust::xxh3::xxh3_64(path.as_str().as_bytes()),
+            span,
+            anchor: anchor.to_string(),
+            content: xxhash_rust::xxh3::xxh3_64(subject.as_bytes()),
             measure: 1,
             message,
             witness: Vec::new(),
         }
+    }
+
+    /// A finding about a whole file, anchored at its first byte.
+    pub fn at_file(rule: &'static Rule, path: &RepoPath, message: String) -> Self {
+        let span = Span { start: 0, end: 0, line: 1, column: 1 };
+        Finding::new(rule, path, span, MODULE_ANCHOR, path.as_str(), message)
     }
 
     pub fn key(&self) -> Key {
