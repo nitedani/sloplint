@@ -1,8 +1,10 @@
 import { forwardRef, useEffect, useState } from 'react'
 
 export function useName(id: string) {
-  const [name, setName] = useState(id)
-  useEffect(() => setName(id), [id])
+  const [name] = useState(id)
+  useEffect(() => {
+    document.title = id
+  }, [id])
   return name
 }
 

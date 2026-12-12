@@ -99,7 +99,7 @@ type_rule!(
     ["no-deprecated"],
     P3,
     Contracts,
-    Shape,
+    Local,
     "A use of something marked `@deprecated`",
     "use what the deprecation notice names instead"
 );

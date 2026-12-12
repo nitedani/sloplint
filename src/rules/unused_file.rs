@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     profile: None,
     priority: Priority::P2,
     category: Category::Architecture,
-    lane: Lane::Shape,
+    lane: Lane::Local,
     shadows: &[],
     suppressible: true,
     max: None,

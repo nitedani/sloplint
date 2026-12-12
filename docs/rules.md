@@ -102,7 +102,7 @@ What one file's syntax, scopes and control flow show.
 | `mirrored-expectation` | P3 | local | tests | `expect(f(x)).toEqual(f(x))`: a test whose expected value is computed the way the actual one is; determinism tests aside |
 | `mixed-positional-options` | P3 | shape | contracts | `(a, { b }, c)`; callbacks, overload implementations and subclass methods aside |
 | `mixed-responsibility-name` | P3 | local | readability | `loadAndValidateAndSave` |
-| `module-state` | P3 | shape | architecture | A module-level `let` that is reassigned, or a module-level `Map`, `Set`, array or object the file changes, outside tests |
+| `module-state` | P3 | local | architecture | A module-level `let` that is reassigned, or a module-level `Map`, `Set`, array or object the file changes, outside tests |
 | `nested-ternary` | P3 | local | readability | A conditional inside another conditional's consequent or inside `??`, or a third case chained in the alternates; `a ? x : b ? y : z` is fine |
 | `over-mocked-test` | P3 | local | tests | A test with three or more modules of this repository mocked that asserts only what the mocks were called with |
 | `rollback-array` | P3 | local | errors | An `undo`/`rollback`/`cleanups` array of closures replayed in a `catch` |
@@ -116,7 +116,7 @@ What one file's syntax, scopes and control flow show.
 | `too-many-positional` | P3 | shape | contracts | More than three positional parameters |
 | `trivial-test` | P3 | local | tests | A test that asserts but calls nothing imported, defined outside it or handed to it: `expect(typeof parse).toBe('function')` |
 | `unreleased-reader` | P3 | local | lifecycle | `getReader()`, `tee()` or a `Request`/`Response` `clone()` with a path to a normal return that never releases or reads it |
-| `unused-binding` | P3 | shape | architecture | A local, import or type nothing reads; `_`-prefixed names, parameters and exported names do not count |
+| `unused-binding` | P3 | local | architecture | A local, import or type nothing reads; `_`-prefixed names, parameters and exported names do not count |
 | `unused-parameter` | P3 | local | readability | A trailing parameter a non-exported function never reads; `_`-prefixed names and imposed signatures aside |
 | `unused-suppression` | P3 | local | integrity | A `slopzero-ignore` that hides nothing |
 | `variable-shadowing` | P3 | local | readability | A block declares a variable of the same name as one of its function's, which is read before and after the block |
@@ -236,14 +236,14 @@ How modules, packages and layers depend on each other.
 | `package-cycle` | P2 | shape | architecture | Workspace packages that import each other at runtime, directly or through other packages; type-only and test imports aside |
 | `tangle` | P2 | shape | architecture | A directory and its subdirectory that import each other at runtime, barrel re-exports aside |
 | `unresolved-import` | P2 | shape | architecture | A relative, absolute or alias import that reaches no file |
-| `unused-export` | P2 | shape | architecture | An export no other module imports, types and re-exports included, in a module that is not an entry point |
-| `unused-file` | P2 | shape | architecture | A file no entry point, framework convention, script or test reaches |
+| `unused-export` | P2 | local | architecture | An export no other module imports, types and re-exports included, in a module that is not an entry point |
+| `unused-file` | P2 | local | architecture | A file no entry point, framework convention, script or test reaches |
 | `barrel-bloat` | P3 | shape | architecture | An internal `index` file that re-exports ten or more modules, whose importers each use one or two of them |
 | `prop-drilling` | P3 | shape | architecture | A value passed unchanged through four or more functions, over two or more files, before one reads it |
 | `pure-forwarder` | P3 | shape | architecture | A module-level function that only returns a call of another with its own parameters, unchanged; entry-point exports, values and `obj.method(x)` aside |
 | `scattered-env-read` | P3 | shape | architecture | The same `process.env.KEY` or `import.meta.env.KEY` read in three or more files of one package; examples aside |
 | `single-implementation-interface` | P3 | shape | architecture | An interface or abstract class that one class implements and no entry point exports |
-| `unnecessary-export-hop` | P3 | shape | architecture | A non-index module re-exporting a value only its own package imports |
+| `unnecessary-export-hop` | P3 | local | architecture | A non-index module re-exporting a value only its own package imports |
 
 Imports resolve the way TypeScript does (tsconfig `paths` and `extends`, package `imports`, `.js` naming a `.ts` file) and workspace packages (`pnpm-workspace.yaml`, `workspaces`) resolve to their source through `exports`, `main` or `types`, all without `node_modules`. A relative import of a build output, such as a root shim's `require('./dist/x.js')`, resolves to its source too.
 
@@ -257,8 +257,8 @@ What the latest 200 commits without merges show about the files and declarations
 
 | Rule | Priority | Lane | Category | What it catches |
 |---|---|---|---|---|
-| `patch-pileup` | P2 | shape | architecture | A source file that keeps being patched (five fixes, reverts or workarounds in the last 200 commits; seven commits, half of them patches; or four commits on the branch) and carries the marks: a function of cognitive complexity 15 or more, or two findings such as `silent-guard`, `swallowed-error`, `compat-shim` or `double-cast` |
-| `state-accretion` | P2 | shape | architecture | A component, class or module whose state grew in three or more commits, lost at most one cell in the window, and now holds six or more |
+| `patch-pileup` | P2 | shape | architecture | A function where three or more commits each added a defensive guard that still survives (regardless of commit message) and cognitive complexity is 15 or more, or a scarred file repeatedly patched across commits |
+| `state-accretion` | P2 | shape | architecture | A component, class or module whose state grew in three or more commits, lost at most one slot in the window, and now holds six or more (four or more for module state) |
 | `branch-accretion` | P3 | shape | architecture | A function to which four or more commits each added a branch that is still there, now of cognitive complexity 15 or more; the guards `patch-pileup` counts and a function that is one `switch` aside |
 | `function-churn-thrash` | P3 | shape | architecture | A function of eight or more statements changed in six or more commits within 30 days, a third or more of its body replaced in three of them, while its statement count stayed within 25% |
 | `interface-churn` | P3 | shape | contracts | An exported interface or object type whose members changed in four or more commits and that now has five or more optional members, or half of them optional |
@@ -324,7 +324,7 @@ A type the checker cannot find (a package that is not installed, a missing `@typ
 | `useless-default-assignment` | P2 | local | types | A default for a value the types say is never `undefined` |
 | `async-without-await` | P3 | local | async | An `async` function with no `await` |
 | `await-non-promise` | P3 | local | async | `await` on a value whose type is not Promise-like |
-| `deprecated-use` | P3 | shape | contracts | A use of something marked `@deprecated` |
+| `deprecated-use` | P3 | local | contracts | A use of something marked `@deprecated` |
 | `generated-empty-object-type` | P3 | local | types | A type that resolves to `{}`, such as `Omit<{ a: number }, 'a'>` |
 | `incompatible-accessors` | P3 | local | types | A getter whose type its setter does not accept |
 | `mixed-enum` | P3 | local | types | An enum with both number and string members |
