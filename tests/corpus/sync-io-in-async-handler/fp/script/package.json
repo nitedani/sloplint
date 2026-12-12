@@ -1,0 +1,1 @@
+{ "name": "server", "private": true, "main": "src/server.ts" }
