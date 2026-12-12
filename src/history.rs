@@ -6,6 +6,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 const DEPTH: &str = "200";
+/// Commits changing more files than this are sweeps.
+const BULK: usize = 12;
+/// Subject leads of commits that touch files for reasons of their own.
+const SWEEPS: &[&str] = &["release", "chore(release)", "bump", "format", "fmt", "prettier", "lint", "v0.", "v1.", "v2."];
 
 /// The latest commits up to a snapshot.
 #[derive(Clone, Default)]
@@ -47,6 +51,13 @@ impl Commit {
     /// The files it changed.
     pub fn paths(&self) -> impl Iterator<Item = &RepoPath> {
         self.changes.iter().map(|c| &c.path)
+    }
+
+    /// A release, version bump, formatting or lint commit, or one changing more than `BULK` files:
+    /// the files it changes together share no concern.
+    pub fn is_sweep(&self) -> bool {
+        let subject = self.subject.to_ascii_lowercase();
+        self.changes.len() > BULK || SWEEPS.iter().any(|s| subject.starts_with(s))
     }
 }
 
