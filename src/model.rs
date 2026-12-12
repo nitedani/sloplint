@@ -285,7 +285,7 @@ pub struct Param {
 
 #[derive(Clone, Debug)]
 pub enum BodyShape {
-    /// The whole body is one call: `return f(a, b)`, `f(a, b)` or `(a, b) => f(a, b)`.
+    /// The whole body returns one call: `return f(a, b)` or `(a, b) => f(a, b)`.
     Forward {
         callee: Callee,
         /// The arguments are the parameters themselves, unchanged and in order.
@@ -508,6 +508,8 @@ pub struct Program {
     /// Per declaring file and export index; re-export hops included.
     pub referrers: BTreeMap<(FileId, usize), Vec<Referrer>>,
     pub liveness: Vec<Liveness>,
+    /// Per file: templates zeroslop cannot read may import its exports.
+    pub templated: Vec<bool>,
     /// Per file, sorted by target.
     pub runtime_edges: Vec<Vec<Edge>>,
     pub calls: CallGraph,

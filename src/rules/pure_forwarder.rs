@@ -4,7 +4,7 @@ use crate::model::{BodyShape, FileKind, FunctionId, Program};
 
 pub static RULE: Rule = Rule {
     id: "pure-forwarder",
-    summary: "A function whose body only calls another function with its own parameters, unchanged",
+    summary: "A function whose body only returns a call of another function with its own parameters, unchanged",
     help: "call the target directly, or export it under this name with `export { target as name }`",
     default: [Level::Error; 2],
     suppressible: true,

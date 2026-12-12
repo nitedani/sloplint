@@ -16,7 +16,7 @@ pub static RULE: Rule = Rule {
 fn run(program: &Program, out: &mut Vec<Finding>) {
     for (file, facts) in program.files.iter().enumerate() {
         let live = matches!(program.liveness[file], Liveness::Production | Liveness::TestOnly);
-        if facts.kind != FileKind::Source || !live || program.roots.contains(&file) {
+        if facts.kind != FileKind::Source || !live || program.roots.contains(&file) || program.templated[file] {
             continue;
         }
         for (index, export) in facts.exports.iter().enumerate() {

@@ -4,7 +4,7 @@ use crate::rules::{Rule, Run};
 
 pub static RULE: Rule = Rule {
     id: "workaround-without-link",
-    summary: "A workaround, hack or `FIXME` comment with no link to the upstream issue on its line or the next",
+    summary: "A workaround, hack or `FIXME` comment with no link to the upstream issue anywhere in its comment block",
     help: "fix the root cause, or link the upstream issue: `TODO: remove once <link> is released`",
     default: [Level::Error; 2],
     suppressible: true,

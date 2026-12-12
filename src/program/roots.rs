@@ -78,6 +78,8 @@ pub struct Roots {
     pub files: BTreeSet<FileId>,
     /// Per file: something zeroslop cannot read may import it, so being unreachable proves nothing.
     pub open: Vec<bool>,
+    /// Per file: its package holds templates (`OPAQUE_EXTENSIONS`) that may import its exports.
+    pub templated: Vec<bool>,
 }
 
 struct Builder<'a> {
@@ -112,6 +114,12 @@ pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, fil
             match entry {
                 Entry::File(path) => roots.add_path(&path),
                 Entry::Prefix(prefix) => roots.add_where(|f| f.path.as_str().starts_with(&prefix)),
+            }
+        }
+        // npm publishes each file `files` names, so a consumer can import it.
+        for listed in package.manifest["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
+            if let Some(path) = workspace::join(&package.dir, listed).map(RepoPath::new).filter(workspace::is_source) {
+                roots.add_path(&path);
             }
         }
         for script in package.manifest["scripts"].as_object().into_iter().flat_map(|s| s.values()) {
@@ -169,9 +177,13 @@ pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, fil
             }
         }
     }
-    for path in snapshot.paths().iter().filter(|p| OPAQUE_EXTENSIONS.iter().any(|e| p.as_str().ends_with(e))) {
-        open.insert(workspace.package_of(path).map(|p| p.dir.as_str()));
-    }
+    let templated: BTreeSet<Option<&str>> = snapshot
+        .paths()
+        .iter()
+        .filter(|p| OPAQUE_EXTENSIONS.iter().any(|e| p.as_str().ends_with(e)))
+        .map(|p| workspace.package_of(p).map(|p| p.dir.as_str()))
+        .collect();
+    open.extend(&templated);
     // A package with no known entry runs in ways nothing declares.
     for package in &workspace.packages {
         let owned = |f: &FileFacts| workspace.package_of(&f.path).is_some_and(|p| p.dir == package.dir);
@@ -184,8 +196,10 @@ pub fn find(snapshot: &Snapshot, workspace: &Workspace, resolver: &Resolver, fil
             open.insert(Some(package.dir.as_str()));
         }
     }
-    let open = files.iter().map(|f| open.contains(&workspace.package_of(&f.path).map(|p| p.dir.as_str()))).collect();
-    Roots { files: roots.roots, open }
+    let package = |f: &FileFacts| workspace.package_of(&f.path).map(|p| p.dir.as_str());
+    let open = files.iter().map(|f| open.contains(&package(f))).collect();
+    let templated = files.iter().map(|f| templated.contains(&package(f))).collect();
+    Roots { files: roots.roots, open, templated }
 }
 
 fn package_globs(package: &Package, patterns: &[&str]) -> GlobSet {

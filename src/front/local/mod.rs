@@ -269,18 +269,24 @@ impl<'s, 'a> Cx<'s, 'a> {
 }
 
 impl<'s, 'a> Cx<'s, 'a> {
-    /// Whether the comment at `index` or the comment on the line just after it holds a URL.
+    /// Whether the comment at `index`, or another in the run of comments on consecutive lines
+    /// around it, holds a URL.
     pub fn links_nearby(&self, index: usize) -> bool {
         let comments = self.semantic.comments();
         let text = self.text();
-        let body = |c: &Comment| c.content_span().source_text(text);
-        if has_url(body(&comments[index])) {
-            return true;
+        let adjacent = |i: usize| {
+            let between = &text[comments[i].span.end as usize..comments[i + 1].span.start as usize];
+            between.trim().is_empty() && between.matches('\n').count() <= 1
+        };
+        let mut first = index;
+        while first > 0 && adjacent(first - 1) {
+            first -= 1;
         }
-        comments.get(index + 1).is_some_and(|next| {
-            let between = &text[comments[index].span.end as usize..next.span.start as usize];
-            between.trim().is_empty() && between.matches('\n').count() == 1 && has_url(body(next))
-        })
+        let mut last = index;
+        while last + 1 < comments.len() && adjacent(last) {
+            last += 1;
+        }
+        comments[first..=last].iter().any(|c| has_url(c.content_span().source_text(text)))
     }
 
     /// The node a comment documents: the outermost node starting at the first token after it.

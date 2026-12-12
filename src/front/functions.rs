@@ -436,18 +436,17 @@ impl Resolve<'_, '_, '_> {
     }
 }
 
-/// `return f(a, b)`, `f(a, b)`, `return await f(a, b)` or `(a, b) => f(a, b)` as the whole body.
+/// `return f(a, b)`, `return await f(a, b)` or `(a, b) => f(a, b)` as the whole body; `{ f(a, b) }`
+/// drops the result, so it does not forward.
 fn body_shape(cx: &Cx, node: NodeId, params: &[Param], resolve: &Resolve) -> BodyShape {
     let expression = match cx.semantic.nodes().kind(node) {
         AstKind::Function(f) => match f.body.as_ref().map(|b| b.statements.as_slice()) {
             Some([Statement::ReturnStatement(r)]) => r.argument.as_ref(),
-            Some([Statement::ExpressionStatement(s)]) => Some(&s.expression),
             _ => None,
         },
         AstKind::ArrowFunctionExpression(f) => match &f.body {
             oxc_ast::ast::ArrowFunctionBody::FunctionBody(b) => match b.statements.as_slice() {
                 [Statement::ReturnStatement(r)] => r.argument.as_ref(),
-                [Statement::ExpressionStatement(s)] => Some(&s.expression),
                 _ => None,
             },
             body => body.as_expression(),

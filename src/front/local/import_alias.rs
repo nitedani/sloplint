@@ -4,10 +4,11 @@ use crate::rules::{Rule, Run};
 use oxc_ast::AstKind;
 use oxc_ast::ast::ModuleExportName;
 use oxc_semantic::NodeId;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub static RULE: Rule = Rule {
     id: "import-alias",
-    summary: "`import { a as b }` when nothing in the file would collide with `a`",
+    summary: "`import { a as b }` when nothing would collide with `a`: no binding of the file, no other import of `a`, no global",
     help: "import it under its own name, so every file calls it the same",
     default: [Level::Error; 2],
     suppressible: true,
@@ -16,8 +17,81 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
+/// Globals of JavaScript, the DOM and Node that an import under its own name would shadow.
+const GLOBALS: &[&str] = &[
+    "setTimeout",
+    "setInterval",
+    "clearTimeout",
+    "clearInterval",
+    "fetch",
+    "Request",
+    "Response",
+    "Headers",
+    "URL",
+    "URLSearchParams",
+    "Error",
+    "Event",
+    "CustomEvent",
+    "PointerEvent",
+    "MouseEvent",
+    "KeyboardEvent",
+    "FocusEvent",
+    "DragEvent",
+    "ClipboardEvent",
+    "FormEvent",
+    "ChangeEvent",
+    "WheelEvent",
+    "TouchEvent",
+    "UIEvent",
+    "Element",
+    "HTMLElement",
+    "Node",
+    "Document",
+    "Window",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Symbol",
+    "Promise",
+    "Object",
+    "Array",
+    "Number",
+    "String",
+    "Boolean",
+    "Function",
+    "Date",
+    "RegExp",
+    "Buffer",
+    "console",
+    "process",
+    "globalThis",
+    "TextEncoder",
+    "TextDecoder",
+    "AbortController",
+    "AbortSignal",
+    "ReadableStream",
+    "WritableStream",
+    "TransformStream",
+    "WebSocket",
+    "Blob",
+    "File",
+    "FormData",
+    "crypto",
+    "performance",
+    "queueMicrotask",
+    "structuredClone",
+];
+
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
+    // Per imported name, the modules it is imported from.
+    let mut sources: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
+    for node in cx.nodes() {
+        let AstKind::ImportSpecifier(s) = node.kind() else { continue };
+        let AstKind::ImportDeclaration(declaration) = cx.parent(node.id()).1 else { continue };
+        sources.entry(s.imported.name().as_str()).or_default().insert(declaration.source.value.as_str());
+    }
     for node in cx.nodes() {
         let AstKind::ImportSpecifier(s) = node.kind() else { continue };
         let ModuleExportName::IdentifierName(imported) = &s.imported else { continue };
@@ -25,7 +99,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if imported == local || imported == "default" || is_strict_assert(cx, node.id(), imported, local) {
             continue;
         }
-        let collides = scoping.symbol_ids().any(|symbol| scoping.symbol_name(symbol) == imported);
+        let collides = scoping.symbol_ids().any(|symbol| scoping.symbol_name(symbol) == imported)
+            || sources[imported].len() > 1
+            || GLOBALS.contains(&imported);
         if !collides {
             out.push(cx.finding(&RULE, node.id(), format!("`{imported}` is renamed to `{local}` with nothing to collide with")));
         }

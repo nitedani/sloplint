@@ -67,6 +67,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Analysis {
         roots: roots.files,
         referrers: links.referrers,
         liveness: links.liveness,
+        templated: roots.templated,
         runtime_edges: links.runtime_edges,
         calls,
         implementers,

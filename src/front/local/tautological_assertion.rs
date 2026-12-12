@@ -50,7 +50,22 @@ fn is_literal(e: &Expression) -> bool {
     }
 }
 
+/// Two copies of the same code that reads a value: a call in it may return a fresh result each
+/// time, so `expect(hash(x)).toBe(hash(x))` tests determinism.
 fn same_expression(cx: &Cx, a: &Expression, b: &Expression) -> bool {
     let (a, b) = (a.get_inner_expression(), b.get_inner_expression());
-    a.span() != b.span() && fingerprint::content(cx.semantic, a.node_id()) == fingerprint::content(cx.semantic, b.node_id())
+    let invokes = || {
+        cx.nodes().any(|n| {
+            let invocation = matches!(
+                n.kind(),
+                AstKind::CallExpression(_)
+                    | AstKind::NewExpression(_)
+                    | AstKind::AwaitExpression(_)
+                    | AstKind::YieldExpression(_)
+                    | AstKind::TaggedTemplateExpression(_)
+            );
+            invocation && a.span().contains_inclusive(n.kind().span())
+        })
+    };
+    a.span() != b.span() && fingerprint::content(cx.semantic, a.node_id()) == fingerprint::content(cx.semantic, b.node_id()) && !invokes()
 }

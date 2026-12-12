@@ -57,12 +57,12 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `flatmap-filter` | error | `flatMap(x => c ? [] : [x])` to filter; `Object.fromEntries(x.flatMap(..))` |
 | `nested-ternary` | error | A conditional inside another conditional's consequent or inside `??`, or a third case chained in the alternates; `a ? x : b ? y : z` is fine |
 | `long-condition` | error | An `if` test with more than three `&&`/`\|\|` |
-| `history-comment` | error | `previously`, `no longer`, `this PR`, a version number… in a comment with no URL; a section such as `RFC 9110 §15.4.5` and an IPv4 address are not versions |
+| `history-comment` | error | `previously`, `no longer`, `used to`, `this PR`… in a comment with no URL; a dependency or browser version such as `react@19.2.0` is not history |
 | `tautological-jsdoc` | error | `@param reader the reader`, `@returns` repeating the function's name |
-| `workaround-without-link` | error | `workaround`, `hack`, `FIXME`, `XXX`… with no link on the same or next comment line |
+| `workaround-without-link` | error | `workaround`, `hack`, `FIXME`, `XXX`… with no link anywhere in the comment block around it |
 | `compat-shim` | error | `legacy`/`compat`/`shim` names, files and comments; `export const old = current`; `@deprecated` before 1.0; one function taking two argument orders |
 | `mixed-positional-options` | error | `(a, { b }, c)`; callbacks, overload implementations and subclass methods aside |
-| `import-alias` | error | `import { a as b }` when nothing in the file is named `a`; `import { strict as assert } from 'node:assert'` aside |
+| `import-alias` | error | `import { a as b }` when nothing in the file is named `a`, no other module's `a` is imported and `a` is no global such as `setTimeout`; `import { strict as assert } from 'node:assert'` aside |
 | `any-type` | error | `any` outside tests, except a `catch` parameter, `T extends (...args: any[]) => any` or `Record<string, any>`, and overload implementations |
 | `double-cast` | error | `as any`, `<any>x`, `as unknown as T`, outside tests |
 | `ts-ignore` | error | `@ts-ignore`, `@ts-nocheck`, a bare `@ts-expect-error`, at the start of a comment only |
@@ -71,7 +71,7 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `wall-clock-assertion` | error | `Date.now()` or `performance.now()` inside `expect(..)` |
 | `tautological-assertion` | error | `expect(x).toBe(x)`, a literal against a literal, `assert.equal(a, a)` |
 | `focused-test` | error | `.only` on `it`, `test`, `describe` |
-| `pure-forwarder` | error | A module-level function that only calls another with its own parameters, unchanged; entry-point exports, values and `obj.method(x)` aside |
+| `pure-forwarder` | error | A module-level function that only returns a call of another with its own parameters, unchanged; entry-point exports, values and `obj.method(x)` aside |
 | `mutating-query` | error | A `get*`/`is*`/`has*`/`can*`/`should*`/`find*`/`compute*` function that writes state it does not own; `OrCreate`/`OrInit`/`ensure` names and lazy caches (`??=`, `if (!x) x = …`, `if (x) return x`) aside |
 | `duplicate-code` | error | The same statements, up to renamed locals and literal values: two whole function bodies, or a run of six or more three times; one finding per set of copies |
 | `test-app-source-import` | error | An example, e2e or test app importing another package's `src/` by a relative path |
@@ -128,7 +128,7 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 
 Imports resolve the way TypeScript does (tsconfig `paths` and `extends`, package `imports`, `.js` naming a `.ts` file) and workspace packages (`pnpm-workspace.yaml`, `workspaces`) resolve to their source through `exports`, `main` or `types`, all without `node_modules`. A relative import of a build output, such as a root shim's `require('./dist/x.js')`, resolves to its source too.
 
-`unused-export` and `unused-file` start from the entry points: a manifest's `exports`, `main`, `module`, `types` and `bin`; files `package.json` scripts run; `index.html` module scripts; file paths written in tool configs such as `vite.config.ts`; Vike `+` files, Next `app/` and `pages/` files, Rakkas routes, Nest's `src/main` and decorated classes, Telefunc `.telefunc.` files and test setup files; anything under `scripts/` or `bin/`; files holding only `declare global` or `declare module` augmentations; and the globs under `[roots] entries`. An entry point's exports are its interface and are never reported. Where something zeroslop cannot read may import a file (a computed `import()` or `require()`, a `.vue`, `.svelte`, `.astro` or `.mdx` file, a framework zeroslop does not model, a package with no entry point), `unused-file` stays silent.
+`unused-export` and `unused-file` start from the entry points: a manifest's `exports`, `main`, `module`, `types` and `bin`, and the source files its `files` lists; files `package.json` scripts run; `index.html` module scripts; file paths written in tool configs such as `vite.config.ts`; Vike `+` files, Next `app/` and `pages/` files, Rakkas routes, Nest's `src/main` and decorated classes, Telefunc `.telefunc.` files and test setup files; anything under `scripts/` or `bin/`; files holding only `declare global` or `declare module` augmentations; and the globs under `[roots] entries`. An entry point's exports are its interface and are never reported. Where something zeroslop cannot read may import a file (a computed `import()` or `require()`, a `.vue`, `.svelte`, `.astro` or `.mdx` file, a framework zeroslop does not model, a package with no entry point), `unused-file` stays silent; in a package with a `.vue`, `.svelte`, `.astro` or `.mdx` file, `unused-export` does too.
 
 Generated files are parsed but not linted: `@generated`, `auto-generated`, `do not edit` and similar in the leading comment, `*.gen.ts` and `*.generated.ts(x)`, files `.gitattributes` marks `linguist-generated`, files an `.openapi-generator/FILES` manifest lists, and the build output under a tsconfig `outDir`.
 

@@ -67,7 +67,8 @@ fn compat_word(words: &[String]) -> Option<String> {
     })
 }
 
-/// `export const old = current` and `export { current as old }` beside `current`'s own export.
+/// `export const old = current` and `export { current as old }` beside `current`'s own export; one
+/// constant defined as another aside.
 fn aliases(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
     let mut exported: BTreeMap<SymbolId, usize> = BTreeMap::new();
@@ -80,6 +81,7 @@ fn aliases(cx: &Cx, out: &mut Vec<Finding>) {
                         let BindingPattern::BindingIdentifier(id) = &declarator.id else { continue };
                         exported.extend(id.symbol_id.get().map(|s| (s, 1)));
                         if let Some(Expression::Identifier(target)) = declarator.init.as_ref().map(|e| e.get_inner_expression())
+                            && !constant_alias(&id.name, &target.name)
                             && let Some(symbol) = target.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id())
                         {
                             aliased.push((symbol, declarator.node_id.get()));
@@ -115,6 +117,17 @@ fn aliases(cx: &Cx, out: &mut Vec<Finding>) {
             out.push(cx.finding(&RULE, node, format!("this exports `{name}` a second time under another name")));
         }
     }
+}
+
+/// `export const WINDOW = MAX_FRAMES`: one constant defined as another, not an old name kept.
+fn constant_alias(alias: &str, target: &str) -> bool {
+    let constant = |name: &str| {
+        let words = words(name);
+        name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && name.bytes().any(|b| b.is_ascii_uppercase())
+            && !words.iter().any(|w| matches!(w.as_str(), "legacy" | "compat" | "shim" | "deprecated" | "old"))
+    };
+    constant(alias) && constant(target)
 }
 
 /// Two parameters typed as unions, one of them tested with `typeof … === 'function'`.
