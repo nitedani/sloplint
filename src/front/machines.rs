@@ -926,6 +926,7 @@ fn build<'a>(
     let mut visited = BTreeSet::new();
     let mut coarse = false;
     let mut start = initial.clone();
+    let ctor_exposes = constructor.is_some_and(|c| constructor_exposes_this(cx, c));
     for source in sources.values().copied().collect::<BTreeSet<_>>() {
         let initializing = Some(source) == constructor;
         let mut walk = Walk {
@@ -934,7 +935,7 @@ fn build<'a>(
             spans: &spans,
             sources: &sources,
             source,
-            breaks: kind != MachineKind::Component && !initializing,
+            breaks: kind != MachineKind::Component && (!initializing || ctor_exposes),
             batches: BTreeSet::new(),
             visited: BTreeSet::new(),
             overflow: false,
@@ -946,7 +947,7 @@ fn build<'a>(
             for (&node, _) in sources.iter().filter(|(_, s)| **s == source) {
                 visited.insert(node);
                 for &(slot, value) in &ops[&node] {
-                    if initializing {
+                    if initializing && !ctor_exposes {
                         start[slot as usize].push(value);
                     } else {
                         batches.entry(vec![(slot, value)]).or_insert(at);
@@ -956,8 +957,8 @@ fn build<'a>(
             continue;
         }
         visited.extend(walk.visited);
-        if initializing {
-            // A constructor's states are not observed until it returns: its paths' ends are the start.
+        if initializing && !ctor_exposes {
+            // Proved by AST scan: the constructor never reads or exposes `this` before returning.
             for (slot, values) in start.iter_mut().enumerate() {
                 values.clear();
                 for end in &ends {
@@ -998,6 +999,28 @@ fn build<'a>(
         .collect();
     let batches = batches.into_iter().map(|(writes, at)| Batch { writes, span: cx.span(at.start, at.end) }).collect();
     Some(StateMachine { kind, name, anchor, span: cx.span(span.start, span.end), slots, batches, constructed: Vec::new(), coarse })
+}
+
+/// Whether a constructor reads or passes `this` anywhere other than a plain `this.field = value` write.
+fn constructor_exposes_this(cx: &Cx, constructor: NodeId) -> bool {
+    let nodes = cx.semantic.nodes();
+    let span = nodes.kind(constructor).span();
+    for node in cx.nodes().skip(constructor.index() + 1).take_while(|n| span.contains_inclusive(n.kind().span())) {
+        if !matches!(node.kind(), AstKind::ThisExpression(_)) || cx.enclosing_function(node.id()) != Some(constructor) {
+            continue;
+        }
+        let (parent, kind) = cx.parent(node.id());
+        let plain_field = matches!(kind, AstKind::StaticMemberExpression(_) | AstKind::PrivateFieldExpression(_));
+        if plain_field
+            && let (_, AstKind::AssignmentExpression(a)) = cx.parent(parent)
+            && a.operator == AssignmentOperator::Assign
+            && a.left.span() == nodes.kind(parent).span()
+        {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// Where control goes after a statement: on, or out through a `return`, a throw, a `break` or a

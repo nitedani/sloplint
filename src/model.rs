@@ -405,12 +405,14 @@ pub struct Render {
     pub span: Span,
 }
 
-/// Member names a file reads, writes and writes as string literals, each sorted and unique.
+/// Member names a file reads, writes, mutates after construction, and writes as string literals, each sorted and unique.
 #[allow(dead_code, reason = "the v3 streams read it")]
 #[derive(Clone, Debug, Default)]
 pub struct NameUses {
     pub read: Vec<String>,
     pub written: Vec<String>,
+    /// Property names mutated on an existing object (`x.m = v`, `x.m++`, `delete x.m`, `Object.assign(x, { m })`).
+    pub mutated: Vec<String>,
     pub quoted: Vec<String>,
 }
 

@@ -61,9 +61,9 @@ The first command below scans the mail queue. The second runs after the two edit
 
 **Move search** works like a chess engine. The `Board` models declarations and imports. Solvers try edits on that model, including cutting a cycle, splitting a module and replacing flags with a discriminated union. A target shows its best `move:` and the evidence for it, or why the filter rejected the candidates.
 
-The blunder filter rejects moves that grow a runtime cycle, worsen a rechecked finding, widen a public entry point, risk changing load order or require an unavailable API. It also checks for edits that just move the problem around. The search ranks up to three lines of up to three moves each. A line can break a cycle before splitting one of its modules. The report tells you where one line beats the next.
+The blunder filter rejects moves that grow a runtime cycle, worsen a rechecked finding, widen a public entry point, risk changing load order or require an unavailable API. It also checks for edits that just move the problem around. The search ranks moves by architectural impact (P1 bugs, cycles broken, refactor targets cleared and states cut) across multi-step lines up to four moves deep. A line can break a cycle before splitting one of its modules, and the report explains why each line beats the next.
 
-**Closed-world proofs** depend on which uses the analyzer can see. Here the proof for `Reply` assumes nobody assigns its fields after construction. The `coverage` line counts functions and types with every use visible and reports how many calls resolved. Review each assumption and run your tests before accepting a move.
+**Closed-world proofs** verify every visible use across the repository. For `Reply`, the analyzer checks every file for post-construction field writes, `delete` and `Object.assign` before synthesizing the union; if any file mutates a field, that slot stays open instead of claiming an unsound type. The `coverage` line counts closed functions and types and how many calls resolved.
 
 **Cross-file clusters** trace related findings to one declaration. In the queue, three double casts in `cache.ts`, `parse.ts` and `retry.ts` all point to `Message`. The `casts-to` relation gives you one place to start investigating.
 
@@ -117,7 +117,7 @@ slopzero compares syntax trees across revisions. It can spot a function that kee
 
 ## slopzero vs ESLint
 
-Keep the tools that enforce your project's conventions. slopzero has no formatting rules and can run alongside ESLint, Biome or Prettier.
+slopzero has no formatting rules, so pair it with a formatter such as Prettier or Biome format. It is built to replace ESLint, typescript-eslint, Oxlint, Knip and CodeScene with one whole-program binary.
 
 | Tool | What to use it for |
 |---|---|

@@ -50,7 +50,7 @@ impl Generator for SynthesizeUnion {
             let machine = &program.files[file].machines[m];
             for group in machine.groups(program, file) {
                 if let Some(union) = group.union(machine) {
-                    moves.push(union_move(file, m, machine, &group, union, aims.clone()));
+                    moves.push(union_move(program, file, m, machine, &group, union, aims.clone()));
                 }
             }
         }
@@ -58,7 +58,15 @@ impl Generator for SynthesizeUnion {
     }
 }
 
-fn union_move(file: FileId, m: usize, machine: &StateMachine, group: &Group, union: Vec<Cube>, aims: Vec<usize>) -> Move {
+fn union_move(
+    program: &Program,
+    file: FileId,
+    m: usize,
+    machine: &StateMachine,
+    group: &Group,
+    union: Vec<Cube>,
+    aims: Vec<usize>,
+) -> Move {
     let names = group.names(machine);
     let type_name = union_name(machine);
     let first = &machine.slots[usize::from(group.slots[0])];
@@ -69,7 +77,7 @@ fn union_move(file: FileId, m: usize, machine: &StateMachine, group: &Group, uni
     if let Some(never) = group.never(machine) {
         steps.push(Step { text: format!("never: {never}"), at: None });
     }
-    steps.push(Step { text: format!("holds if: {}", assumption(machine.kind)), at: None });
+    steps.push(Step { text: proof_basis(program, file, machine), at: None });
     let mut text = format!("type {type_name} =");
     for cube in &union {
         text.push_str(&format!("\n  | {}", group.variant(machine, cube)));
@@ -84,14 +92,45 @@ fn union_move(file: FileId, m: usize, machine: &StateMachine, group: &Group, uni
     }
 }
 
-/// What the union's equivalence assumes, besides the listed writes being the only ones.
-fn assumption(kind: MachineKind) -> &'static str {
-    match kind {
-        MachineKind::Component => "React applies each handler's updates as one render (React 18 and later)",
-        MachineKind::Class => "nothing reads the fields while the constructor runs, and no code outside the class assigns them",
-        MachineKind::Module | MachineKind::Closure => "the writes listed are the only ones",
-        MachineKind::ObjectType => "no code assigns these fields after construction",
+/// What the analyzer proved from the codebase for this union's soundness.
+fn proof_basis(program: &Program, file: FileId, machine: &StateMachine) -> String {
+    let files = program.files.len();
+    match machine.kind {
+        MachineKind::Component => match react_major(program, file) {
+            Some(major) => format!("proved: React {major} in package.json batches handler updates; all setter calls in scope"),
+            None => "proved: all setter calls in scope (no react version in package.json; requires React 18+ batching)".to_string(),
+        },
+        MachineKind::Class => {
+            format!("proved: 0 external field writes across {files} files; constructor intermediate states analyzed")
+        }
+        MachineKind::Module | MachineKind::Closure => "proved: lexically scoped; all writes in file analyzed".to_string(),
+        MachineKind::ObjectType => {
+            format!("proved: closed type, 0 post-construction field writes across {files} files")
+        }
     }
+}
+
+/// The major version of `react` declared in the nearest enclosing `package.json`, if any.
+fn react_major(program: &Program, file: FileId) -> Option<u32> {
+    let path = &program.files[file].path;
+    let mut pkgs: Vec<_> = program.workspace.packages.iter().filter(|p| path.is_under(&p.dir)).collect();
+    pkgs.sort_by_key(|a| std::cmp::Reverse(a.dir.len()));
+    for pkg in pkgs {
+        for field in ["dependencies", "peerDependencies", "devDependencies", "optionalDependencies"] {
+            if let Some(spec) = pkg.manifest[field]["react"].as_str()
+                && let Some(major) = parse_major(spec)
+            {
+                return Some(major);
+            }
+        }
+    }
+    None
+}
+
+fn parse_major(spec: &str) -> Option<u32> {
+    let start = spec.find(|c: char| c.is_ascii_digit())?;
+    let digits: String = spec[start..].chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 fn union_name(machine: &StateMachine) -> String {
@@ -114,6 +153,7 @@ fn list(items: impl Iterator<Item = String>) -> String {
 }
 
 /// Slots of one machine that vary together, and the combinations of their values the code reaches.
+#[derive(Debug)]
 pub struct Group {
     /// Indexes into the machine's slots, ascending.
     pub slots: Vec<u16>,
@@ -268,7 +308,7 @@ impl StateMachine {
                             .files
                             .iter()
                             .enumerate()
-                            .any(|(f, other)| f != file && other.names.written.binary_search(&slot.name).is_ok())
+                            .any(|(f, other)| f != file && other.names.mutated.binary_search(&slot.name).is_ok())
                     };
                     *open |= !private && (public || elsewhere());
                 }
@@ -282,8 +322,16 @@ impl StateMachine {
                 if !program.frontier.closed_types.contains(&(file, index)) || named_elsewhere || self.constructed.len() < SITES {
                     return None;
                 }
+                for (slot, open) in self.slots.iter().zip(open.iter_mut()) {
+                    *open |= program.files.iter().any(|other| other.names.mutated.binary_search(&slot.name).is_ok());
+                }
             }
-            MachineKind::Component | MachineKind::Module | MachineKind::Closure => {}
+            MachineKind::Component => {
+                if react_major(program, file).is_some_and(|major| major < 18) {
+                    return None;
+                }
+            }
+            MachineKind::Module | MachineKind::Closure => {}
         }
         Some(open)
     }
@@ -669,6 +717,31 @@ mod tests {
         let program = program(&[PACKAGE, ("src/main.ts", main), ("src/sending.ts", &sending)]);
         let file = program.file(&crate::model::RepoPath::new("src/sending.ts")).unwrap();
         let machine = program.files[file].machines.iter().find(|m| m.kind == MachineKind::ObjectType).unwrap();
+        assert!(machine.groups(&program, file).is_empty());
+    }
+
+    #[test]
+    fn post_construction_mutation_in_another_file_opens_the_slot() {
+        let mutating_main = "import { send } from './sending'\n\nconst sending = await send(['a'], 'hi')\nsending.sent = 'forced'\nexport const said = sending.sent ?? sending.unsent ?? sending.start?.title\n";
+        let program = program(&[PACKAGE, ("src/main.ts", mutating_main), SENDING]);
+        let file = program.file(&crate::model::RepoPath::new("src/sending.ts")).unwrap();
+        let machine = program.files[file].machines.iter().find(|m| m.kind == MachineKind::ObjectType).unwrap();
+        let groups = machine.groups(&program, file);
+        // `sent` is mutated in `src/main.ts`, so it must stay open and never join a union group.
+        let sent = machine.slots.iter().position(|s| s.name == "sent").unwrap() as u16;
+        assert!(groups.iter().all(|g| !g.slots.contains(&sent)), "{groups:?}");
+    }
+
+    #[test]
+    fn react_17_is_not_assumed_to_auto_batch_handlers() {
+        let pkg17 = ("package.json", "{ \"name\": \"app\", \"private\": true, \"dependencies\": { \"react\": \"^17.0.2\" } }\n");
+        let comp = (
+            "src/panel.tsx",
+            "import { useState } from 'react'\nexport function Panel() {\n  const [loading, setLoading] = useState(false)\n  const [error, setError] = useState<string | null>(null)\n  async function run() { setLoading(true); setError(null); setLoading(false); setError('x') }\n  return <button onClick={run}>{loading ? '...' : error}</button>\n}\n",
+        );
+        let program = program(&[pkg17, comp]);
+        let file = program.file(&crate::model::RepoPath::new("src/panel.tsx")).unwrap();
+        let machine = program.files[file].machines.iter().find(|m| m.kind == MachineKind::Component).unwrap();
         assert!(machine.groups(&program, file).is_empty());
     }
 }

@@ -11,7 +11,8 @@ use super::local::{self, Cx};
 use crate::model::NameUses;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    AssignmentOperator, BindingPattern, CallExpression, Expression, JSXAttributeName, MethodDefinitionKind, SimpleAssignmentTarget,
+    Argument, AssignmentOperator, BindingPattern, CallExpression, Expression, JSXAttributeName, MethodDefinitionKind, ObjectPropertyKind,
+    SimpleAssignmentTarget, UnaryOperator,
 };
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
@@ -19,6 +20,7 @@ use std::collections::BTreeSet;
 
 pub fn names(cx: &Cx) -> NameUses {
     let mut read = BTreeSet::new();
+    let mut mutated = BTreeSet::new();
     let mut quoted = BTreeSet::new();
     let mut writes: Vec<(Option<NodeId>, &str)> = Vec::new();
     let mut serializing = BTreeSet::new();
@@ -31,12 +33,27 @@ pub fn names(cx: &Cx) -> NameUses {
                 if operator != Some(AssignmentOperator::Assign) {
                     read.insert(name);
                 }
+                if operator.is_some() {
+                    mutated.insert(name);
+                }
                 operator.map(|_| name)
             }
             AstKind::UpdateExpression(e) => match &e.argument {
-                SimpleAssignmentTarget::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+                SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                    let name = m.property.name.as_str();
+                    mutated.insert(name);
+                    Some(name)
+                }
                 _ => None,
             },
+            AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete => {
+                if let Some(m) = u.argument.get_inner_expression().as_member_expression()
+                    && let Some(name) = m.static_property_name().and_then(|n| n.as_str())
+                {
+                    mutated.insert(name);
+                }
+                None
+            }
             AstKind::ObjectProperty(p) => local::key_name(&p.key),
             AstKind::ObjectMethodProperty(p) => local::key_name(&p.key),
             AstKind::PropertyDefinition(p) if p.value.is_some() => local::key_name(&p.key),
@@ -74,6 +91,26 @@ pub fn names(cx: &Cx) -> NameUses {
                 if serializes(call) {
                     serializing.insert(unit(cx, id));
                 }
+                // `Object.assign(target, { m: ... })` mutates `target`'s fields when `target` is not a fresh literal.
+                if local::callee_chain(&call.callee) == ["Object", "assign"]
+                    && call
+                        .arguments
+                        .first()
+                        .and_then(Argument::as_expression)
+                        .is_some_and(|t| !matches!(t.get_inner_expression(), Expression::ObjectExpression(_)))
+                {
+                    for arg in call.arguments.iter().skip(1) {
+                        if let Some(Expression::ObjectExpression(obj)) = arg.as_expression().map(Expression::get_inner_expression) {
+                            for prop in &obj.properties {
+                                if let ObjectPropertyKind::ObjectProperty(p) = prop
+                                    && let Some(name) = local::key_name(&p.key)
+                                {
+                                    mutated.insert(name);
+                                }
+                            }
+                        }
+                    }
+                }
                 None
             }
             _ => None,
@@ -90,7 +127,7 @@ pub fn names(cx: &Cx) -> NameUses {
         }
     }
     let owned = |set: BTreeSet<&str>| set.into_iter().map(String::from).collect();
-    NameUses { read: owned(read), written: owned(written), quoted: owned(quoted) }
+    NameUses { read: owned(read), written: owned(written), mutated: owned(mutated), quoted: owned(quoted) }
 }
 
 /// The operator of the assignment `node` is the target of: `x.m = v`, `x.m ??= v`, `[x.m] = v`.
