@@ -53,7 +53,7 @@ use model::{Coverage, DeclId, FileId, Program, RepoPath};
 use output::{FileCounts, Format, Report, Sort};
 use plan::blunder::{self, Blunder};
 use plan::search::{self, Outcome, Position};
-use plan::{Board, Edit, Generator, Move, MoveKind, Payoff, PlanCx, Proof, Step};
+use plan::{Board, Edit, Generator, Move, MoveKind, Payoff, PlanCx, Proof, Step, Unproven};
 use snapshot::Snapshot;
 use targets::{Extents, Targets};
 
@@ -159,7 +159,7 @@ fn step(text: &str) -> Vec<Step> {
 struct Cut;
 
 impl Generator for Cut {
-    fn generate(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+    fn on(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
         let program = cx.program;
         let (stream, react) =
             (program.file(&RepoPath::new("src/stream.ts")).unwrap(), program.file(&RepoPath::new("src/react.ts")).unwrap());
@@ -183,7 +183,7 @@ impl Generator for Cut {
 struct Split;
 
 impl Generator for Split {
-    fn generate(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+    fn on(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
         let program = cx.program;
         let stream = program.file(&RepoPath::new("src/stream.ts")).unwrap();
         let (render, equal) = (decl_of(program, stream, "render"), decl_of(program, stream, "equal"));
@@ -212,11 +212,11 @@ fn decl_of(program: &Program, file: FileId, name: &str) -> DeclId {
         .unwrap()
 }
 
-/// Offers the same moves on every position.
+/// Offers the same moves, whatever the position.
 struct Fixed(Vec<Move>);
 
 impl Generator for Fixed {
-    fn generate(&self, _board: &Board, _cx: &PlanCx) -> Vec<Move> {
+    fn seeds(&self, _cx: &PlanCx) -> Vec<Move> {
         self.0.clone()
     }
 }
@@ -558,4 +558,191 @@ fn a_trace_prints_in_every_format_and_only_when_present() {
 
     let html = output::render(Format::Html, &report);
     assert!(html.contains("<ol class=\"notes trace\"><li><code>src/main.ts:1:3</code>"), "{html}");
+}
+
+/// Moves aimed at the finding of `rule`.
+fn aimed(fx: &Fixture, rule: &str, mv: Move) -> Move {
+    Move { aims: vec![fx.finding(rule)], ..mv }
+}
+
+#[test]
+fn a_candidate_without_edits_or_gain_is_advice_never_a_move() {
+    let fx = checks();
+    let (main, checks) = (fx.file("src/main.ts"), fx.file("src/checks.ts"));
+    let edit_less = Move { edits: Vec::new(), steps: step("remove the parameter `b`"), ..delete(&fx, &["p2"]) };
+    let rewrite = |file, start, end| Edit::Rewrite { file, span: Span { start, end, line: 1, column: 1 }, text: String::new() };
+    // Rewriting the first `import` keyword clears no finding.
+    let no_gain = Move { kind: MoveKind::ReplaceChunk, edits: vec![rewrite(main, 0, 6)], ..delete(&fx, &[]) };
+    let gains = delete(&fx, &["p2"]);
+    let moves = vec![edit_less.clone(), no_gain, gains, Move { edits: vec![rewrite(checks, 0, 0)], ..edit_less }];
+    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Fixed(moves)], Vec::new(), Vec::new());
+    let advice: Vec<(MoveKind, Unproven)> = plan.advice.iter().map(|a| (a.kind, a.unproven)).collect();
+    assert_eq!(
+        advice,
+        [(MoveKind::Delete, Unproven::NoEdits), (MoveKind::ReplaceChunk, Unproven::NoGain), (MoveKind::Delete, Unproven::NoGain)]
+    );
+    assert_eq!(plan.advice[0].steps[0].text, "remove the parameter `b`");
+    let moved: Vec<&[Edit]> = plan.moves.iter().map(|m| &m.mv.edits[..]).collect();
+    assert_eq!(moved, [&delete(&fx, &["p2"]).edits[..]], "only the delete gains, alone and as the end of every line");
+    assert!(plan.lines.iter().all(|l| l.moves == [0]), "{:?}", plan.lines);
+    assert_eq!(plan.stats.positions, 4, "the three with edits on the start, and the rewrite of `checks.ts` after the delete there");
+}
+
+/// `other.ts` holds `same`, an export nothing imports with a loose equality: deleting it is
+/// independent of anything done to the cycle between `stream.ts` and `react.ts`.
+fn streams_and_other() -> Fixture {
+    let mut files: Vec<(&str, &str)> = vec![
+        PACKAGE,
+        (
+            "src/main.ts",
+            "import { page, render, version } from './stream'\nimport { used } from './other'\n\n\
+             export function main() {\n  return [page(), render(), version, used()]\n}\n",
+        ),
+        ("src/other.ts", "export function used() {\n  return 1\n}\n\nexport function same(a: unknown, b: unknown) {\n  return a == b\n}\n"),
+    ];
+    let fx = streams();
+    let stream: Vec<(String, String)> = ["src/stream.ts", "src/react.ts"]
+        .iter()
+        .map(|p| (p.to_string(), fx.program.snapshot.text(&RepoPath::new(*p)).unwrap().to_string()))
+        .collect();
+    files.extend(stream.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+    fixture(&files)
+}
+
+/// The DAG's edges as `(kind, from, to)` by move kind, each pair once.
+fn edges(plan: &plan::Plan) -> Vec<(&'static str, MoveKind, MoveKind)> {
+    let kind = |n: usize| plan.moves[plan.dag.nodes[n].move_index].mv.kind;
+    let mut out = Vec::new();
+    for node in &plan.dag.nodes {
+        out.extend(node.requires.iter().map(|&r| ("requires", kind(r), kind(node.id))));
+        out.extend(node.conflicts.iter().filter(|&&c| c > node.id).map(|&c| ("conflicts", kind(node.id), kind(c))));
+    }
+    out
+}
+
+#[test]
+fn a_chain_and_an_independent_move_make_one_edge_and_compose_without_regressions() {
+    let fx = streams_and_other();
+    let cx = fx.cx();
+    let same = Fixed(vec![aimed(&fx, "unused-export", delete(&fx, &["same"]))]);
+    let plan = search::search(Board::new(&fx.program), &cx, &[&Cut, &Split, &same], Vec::new(), Vec::new());
+    assert_eq!(edges(&plan), [("requires", MoveKind::BreakCycle, MoveKind::SplitModule)]);
+    let node_of = |kind: MoveKind| plan.dag.nodes.iter().position(|n| plan.moves[n.move_index].mv.kind == kind).unwrap();
+    let (cut, split, delete) = (node_of(MoveKind::BreakCycle), node_of(MoveKind::SplitModule), node_of(MoveKind::Delete));
+    assert_eq!(plan.dag.nodes[cut].unlocks, [split]);
+    assert!(plan.dag.nodes[delete].footprint.files.is_disjoint(&plan.dag.nodes[cut].footprint.files));
+    let mut roots = plan.dag.roots.clone();
+    roots.sort();
+    let mut expected = vec![cut, delete];
+    expected.sort();
+    assert_eq!(roots, expected);
+
+    let end = &plan.endstate;
+    assert!(end.excluded_for_regression.is_empty(), "{:?}", end.excluded_for_regression);
+    assert_eq!(end.included.len(), 3);
+    assert!(end.verified_zero_regressions && !end.greedy_fallback);
+    assert_eq!((end.cyclic_files_before, end.cyclic_files_after), (2, 0));
+    let mut first_wave = plan.dag.waves[0].clone();
+    first_wave.sort();
+    assert_eq!((first_wave, &plan.dag.waves[1..]), (expected, &[vec![split]][..]));
+}
+
+/// Inverts `fromReact`'s use of `isReact`: another way to cut the cycle, which moves nothing and
+/// costs an inversion.
+struct Invert;
+
+impl Generator for Invert {
+    fn on(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+        let program = cx.program;
+        let (stream, react) =
+            (program.file(&RepoPath::new("src/stream.ts")).unwrap(), program.file(&RepoPath::new("src/react.ts")).unwrap());
+        let (user, target) = (decl_of(program, react, "fromReact"), decl_of(program, stream, "isReact"));
+        if board.edits().iter().any(|e| matches!(e, Edit::Invert { .. })) {
+            return Vec::new();
+        }
+        let aims = cx.reported.iter().position(|r| r.finding.rule.name() == "module-cycle").into_iter().collect();
+        vec![Move {
+            kind: MoveKind::BreakCycle,
+            edits: vec![Edit::Invert { user, target }],
+            aims,
+            proof: Proof::Acyclic { before: 2, after: 0, searched: 1, exhaustive: true },
+            steps: step("pass `isReact` to `fromReact` instead of importing it"),
+            text: None,
+        }]
+    }
+}
+
+#[test]
+fn two_cuts_of_one_cycle_conflict_and_print_as_one_line() {
+    let fx = streams();
+    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Cut, &Split, &Invert], Vec::new(), Vec::new());
+    let node = |edit: fn(&Edit) -> bool| plan.dag.nodes.iter().position(|n| plan.moves[n.move_index].mv.edits.iter().any(edit)).unwrap();
+    let cut = node(|e| matches!(e, Edit::Move { .. }) && !matches!(e, Edit::Move { to, .. } if *to >= 3));
+    let invert = node(|e| matches!(e, Edit::Invert { .. }));
+    let split = node(|e| matches!(e, Edit::Delete { .. }));
+    assert_eq!(plan.lines.len(), 1, "the inversion solves the same problem: an alternative, not a second line");
+    assert_eq!(
+        plan.lines[0].moves.iter().map(|&m| plan.moves[m].mv.kind).collect::<Vec<_>>(),
+        [MoveKind::BreakCycle, MoveKind::SplitModule]
+    );
+    assert_eq!(plan.moves[plan.lines[0].moves[0]].mv.edits, plan.moves[plan.dag.nodes[cut].move_index].mv.edits);
+    assert_eq!(plan.dag.nodes[cut].conflicts, [invert]);
+    let mut requires = plan.dag.nodes[split].requires.clone();
+    requires.sort();
+    let mut either = vec![cut, invert];
+    either.sort();
+    assert_eq!(requires, either, "either cut makes the split legal");
+    assert_eq!(plan.endstate.included, [cut, split], "the cut costs no inversion");
+}
+
+/// `q.ts` and `s.ts` each take a function the other uses: each move alone is legal, together
+/// they close a cycle the pairwise check cannot see, since their footprints share nothing.
+fn crossing() -> Fixture {
+    fixture(&[
+        PACKAGE,
+        (
+            "src/main.ts",
+            "import { p } from './p'\nimport { q } from './q'\nimport { r } from './r'\nimport { s } from './s'\n\n\
+             export function main() {\n  return [p(), q(), r(), s()]\n}\n",
+        ),
+        (
+            "src/p.ts",
+            "export function p() {\n  return 1\n}\n\nexport function x() {\n  return 2\n}\n\nexport function deadP() {\n  return 3\n}\n",
+        ),
+        (
+            "src/r.ts",
+            "export function r() {\n  return 1\n}\n\nexport function y() {\n  return 2\n}\n\nexport function deadR() {\n  return 3\n}\n",
+        ),
+        ("src/q.ts", "import { y } from './r'\n\nexport function q() {\n  return y()\n}\n"),
+        ("src/s.ts", "import { x } from './p'\n\nexport function s() {\n  return x()\n}\n"),
+    ])
+}
+
+#[test]
+fn a_combination_that_closes_a_cycle_is_cut_from_the_end_state() {
+    let fx = crossing();
+    let (p, q, r, s) = (fx.file("src/p.ts"), fx.file("src/q.ts"), fx.file("src/r.ts"), fx.file("src/s.ts"));
+    let unused =
+        |path: &str| fx.reported.iter().position(|f| f.finding.rule.name() == "unused-export" && f.finding.path.as_str() == path).unwrap();
+    let tidy = |decl: &str, from, to, dead: &str| Move {
+        kind: MoveKind::Extract,
+        edits: vec![
+            Edit::Move { decls: vec![fx.decl(if from == p { "src/p.ts" } else { "src/r.ts" }, decl)], from, to },
+            Edit::Delete { decls: vec![fx.decl(if from == p { "src/p.ts" } else { "src/r.ts" }, dead)] },
+        ],
+        aims: vec![unused(if from == p { "src/p.ts" } else { "src/r.ts" })],
+        proof: Proof::OrderKept,
+        steps: step(&format!("move `{decl}` and delete `{dead}`")),
+        text: None,
+    };
+    let moves = vec![tidy("x", p, q, "deadP"), tidy("y", r, s, "deadR")];
+    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Fixed(moves)], Vec::new(), Vec::new());
+    assert_eq!(plan.moves.len(), 2, "each is legal and gains alone");
+    assert!(edges(&plan).is_empty(), "disjoint footprints: independent");
+    let end = &plan.endstate;
+    assert_eq!(end.included.len(), 1);
+    assert_eq!(end.excluded_for_regression.len(), 1);
+    assert!(end.excluded_for_regression[0].1.contains("grow a runtime cycle"), "{:?}", end.excluded_for_regression);
+    assert!(end.verified_zero_regressions);
+    assert_eq!((end.cyclic_files_before, end.cyclic_files_after, end.findings_cured), (0, 0, 1));
 }

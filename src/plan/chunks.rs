@@ -1,6 +1,6 @@
 //! `replace-chunk`: rewrites that keep evaluation order by construction, with their exact text.
 
-use super::{Board, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step};
+use super::{Edit, Generator, Move, MoveKind, PlanCx, Proof, Step};
 use crate::finding::Span;
 use crate::front::local::redundant_array_pass;
 use crate::model::FileId;
@@ -15,8 +15,8 @@ const ARRAY_PASSES: &[&str] = &["filter-first", "redundant-array-pass"];
 const SHOWN: usize = 60;
 
 impl Generator for ReplaceChunk {
-    fn generate(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
-        let program = board.program();
+    fn seeds(&self, cx: &PlanCx) -> Vec<Move> {
+        let program = cx.program;
         let mut by_file: BTreeMap<FileId, Vec<usize>> = BTreeMap::new();
         for (aim, reported) in cx.reported.iter().enumerate() {
             if let Some(file) = program.file(&reported.finding.path).filter(|_| ARRAY_PASSES.contains(&reported.finding.rule.name())) {
@@ -64,7 +64,7 @@ impl Generator for ReplaceChunk {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Board, Edit, Generator, PlanCx};
+    use super::super::{Edit, Generator, PlanCx};
     use super::ReplaceChunk;
     use crate::config::{Filters, Policy};
     use crate::snapshot::Snapshot;
@@ -78,7 +78,7 @@ mod tests {
         let reported = crate::diff::full_scan(&analysis.program, analysis.findings, &policy);
         let targets = Targets { list: Vec::new(), of: vec![None; reported.len()], health: None };
         let cx = PlanCx { program: &analysis.program, reported: &reported, targets: &targets };
-        let moves = ReplaceChunk.generate(&Board::new(&analysis.program), &cx);
+        let moves = ReplaceChunk.seeds(&cx);
         let applied = moves
             .iter()
             .map(|m| match &m.edits[..] {

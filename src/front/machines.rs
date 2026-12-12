@@ -6,12 +6,14 @@
 //! `yield` and, outside React, at a call that may run code reading the slots. Whatever the walk
 //! does not follow becomes one batch per write, which is still sound: more batches only add states.
 
-use super::extract::ImportBindings;
+use super::extract::{ImportBindings, is_value_read};
 use super::fingerprint;
 use super::local::{Cx, callee_chain, key_name};
 use super::react::Hooks;
 use crate::finding::MODULE_ANCHOR;
-use crate::model::{Batch, FileKind, Function, MachineKind, SlotDomain, SlotValue, StateMachine, StateSlot};
+use crate::model::{
+    Batch, Built, FileKind, Function, ImportedSites, LiteralField, MachineKind, SlotDomain, SlotValue, StateMachine, StateSlot, site_state,
+};
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 use oxc_semantic::{NodeId, SymbolId};
@@ -400,9 +402,9 @@ fn object_types(cx: &Cx) -> Vec<StateMachine> {
         if domains.len() < 2 {
             continue;
         }
-        let Some(constructed) = Sites::new(cx, symbol, &domains).find() else { continue };
+        let Some(sites) = Sites::new(cx, symbol).find() else { continue };
         let assigned = assigned.get_or_insert_with(|| member_writes(cx).into_iter().map(|w| w.name).collect());
-        let slots = domains
+        let slots: Vec<StateSlot> = domains
             .iter()
             .map(|(d, domain)| StateSlot {
                 name: d.name.clone(),
@@ -413,6 +415,7 @@ fn object_types(cx: &Cx) -> Vec<StateMachine> {
                 open: assigned.contains(&d.name),
             })
             .collect();
+        let constructed = sites.iter().filter_map(|fields| site_state(fields, &slots)).collect();
         out.push(StateMachine {
             kind: MachineKind::ObjectType,
             name: id.name.to_string(),
@@ -427,26 +430,44 @@ fn object_types(cx: &Cx) -> Vec<StateMachine> {
     out
 }
 
+/// Types this file imports and names only as types, with the literals it builds as each; a type
+/// some value of which the file cannot follow has no entry.
+pub fn imported_sites(cx: &Cx, bindings: &ImportBindings) -> Vec<ImportedSites> {
+    if !matches!(cx.kind, FileKind::Source | FileKind::Test) {
+        return Vec::new();
+    }
+    let scoping = cx.semantic.scoping();
+    let mut out = Vec::new();
+    for (&symbol, (import, name)) in bindings.iter().filter(|(_, (_, name))| name != "*") {
+        if scoping.get_resolved_references(symbol).any(is_value_read) {
+            continue;
+        }
+        if let Some(sites) = Sites::new(cx, symbol).find() {
+            out.push(ImportedSites { import: *import, name: name.clone(), sites });
+        }
+    }
+    out
+}
+
 /// Where a type's values come from, and whether each place can be followed.
-struct Sites<'d, 'c, 's, 'a> {
+struct Sites<'c, 's, 'a> {
     cx: &'c Cx<'s, 'a>,
-    domains: &'d [(Draft<'a>, SlotDomain)],
     references: Vec<NodeId>,
     /// The spans where the type is named.
     mentions: Vec<SourceSpan>,
 }
 
-impl<'d, 'c, 's, 'a> Sites<'d, 'c, 's, 'a> {
-    fn new(cx: &'c Cx<'s, 'a>, symbol: SymbolId, domains: &'d [(Draft<'a>, SlotDomain)]) -> Self {
+impl<'c, 's, 'a> Sites<'c, 's, 'a> {
+    fn new(cx: &'c Cx<'s, 'a>, symbol: SymbolId) -> Self {
         let nodes = cx.semantic.nodes();
         let references: Vec<NodeId> = cx.semantic.scoping().get_resolved_references(symbol).map(|r| r.node_id()).collect();
         let mentions = references.iter().map(|&r| nodes.kind(r).span()).collect();
-        Sites { cx, domains, references, mentions }
+        Sites { cx, references, mentions }
     }
 
-    /// Each construction site's state, or `None` when some value of the type may come from where
+    /// Each construction site's fields, or `None` when some value of the type may come from where
     /// the file cannot be followed.
-    fn find(&self) -> Option<Vec<Vec<SlotValue>>> {
+    fn find(&self) -> Option<Vec<Vec<LiteralField>>> {
         let mut out = Vec::new();
         for &reference in &self.references {
             let (position, whole) = self.position(reference)?;
@@ -537,8 +558,8 @@ impl<'d, 'c, 's, 'a> Sites<'d, 'c, 's, 'a> {
         }
     }
 
-    /// Adds the states `e` builds; false when `e` may be a value of the type built elsewhere.
-    fn site(&self, e: &'a Expression<'a>, whole: bool, out: &mut Vec<Vec<SlotValue>>) -> bool {
+    /// Adds the literals `e` builds; false when `e` may be a value of the type built elsewhere.
+    fn site(&self, e: &'a Expression<'a>, whole: bool, out: &mut Vec<Vec<LiteralField>>) -> bool {
         match e {
             Expression::ParenthesizedExpression(p) => self.site(&p.expression, whole, out),
             Expression::AwaitExpression(a) => self.site(&a.argument, whole, out),
@@ -547,7 +568,7 @@ impl<'d, 'c, 's, 'a> Sites<'d, 'c, 's, 'a> {
             Expression::ConditionalExpression(c) => self.site(&c.consequent, whole, out) && self.site(&c.alternate, whole, out),
             Expression::LogicalExpression(l) => self.site(&l.left, whole, out) && self.site(&l.right, whole, out),
             Expression::ObjectExpression(o) => {
-                out.extend(self.state(o));
+                out.push(self.fields(o));
                 true
             }
             Expression::TSAsExpression(_) | Expression::TSTypeAssertion(_) => false,
@@ -557,40 +578,19 @@ impl<'d, 'c, 's, 'a> Sites<'d, 'c, 's, 'a> {
         }
     }
 
-    /// The state an object literal builds; `None` when it only copies a value of the type.
-    fn state(&self, o: &'a ObjectExpression<'a>) -> Option<Vec<SlotValue>> {
-        let mut values: Vec<Option<SlotValue>> = vec![None; self.domains.len()];
-        let mut copied: Option<Vec<bool>> = None;
-        for property in &o.properties {
-            match property {
-                ObjectPropertyKind::ObjectProperty(p) => {
-                    let Some(name) = key_name(&p.key) else {
-                        values.iter_mut().for_each(|v| *v = Some(SlotValue::Any));
-                        continue;
-                    };
-                    if let Some(i) = self.domains.iter().position(|(d, _)| d.name == name) {
-                        values[i] = Some(value(self.cx, Written::Value(&p.value), &self.domains[i].1));
-                        if let Some(copied) = &mut copied {
-                            copied[i] = false;
-                        }
-                    }
-                }
-                ObjectPropertyKind::SpreadProperty(s) => {
-                    values.iter_mut().for_each(|v| *v = Some(SlotValue::Any));
-                    copied = self.carries(&s.argument).then(|| vec![true; self.domains.len()]);
-                }
-                ObjectPropertyKind::MethodProperty(m) => {
-                    if let Some(i) = key_name(&m.key).and_then(|name| self.domains.iter().position(|(d, _)| d.name == name)) {
-                        values[i] = Some(SlotValue::Any);
-                    }
-                }
+    /// An object literal's fields, in order.
+    fn fields(&self, o: &'a ObjectExpression<'a>) -> Vec<LiteralField> {
+        let field = |property: &'a ObjectPropertyKind<'a>| match property {
+            ObjectPropertyKind::ObjectProperty(p) => match key_name(&p.key) {
+                Some(name) => LiteralField::Named(name.to_string(), built(self.cx, &p.value)),
+                None => LiteralField::Computed,
+            },
+            ObjectPropertyKind::SpreadProperty(s) => LiteralField::Spread { copies: self.carries(&s.argument) },
+            ObjectPropertyKind::MethodProperty(m) => {
+                key_name(&m.key).map_or(LiteralField::Computed, |name| LiteralField::Named(name.to_string(), Built::Any))
             }
-        }
-        if copied.is_some_and(|c| c.iter().all(|&c| c)) {
-            return None;
-        }
-        let absent = |domain: &SlotDomain| if *domain == SlotDomain::Nullable { SlotValue::Null } else { SlotValue::Any };
-        Some(values.into_iter().zip(self.domains).map(|(v, (_, domain))| v.unwrap_or_else(|| absent(domain))).collect())
+        };
+        o.properties.iter().map(field).collect()
     }
 
     /// `e` is a value the type's own mentions already account for: a binding or parameter declared
@@ -783,6 +783,23 @@ fn value(cx: &Cx, written: Written, domain: &SlotDomain) -> SlotValue {
             literal.and_then(|l| literals.iter().position(|x| *x == l)).map_or(SlotValue::Any, |i| SlotValue::Literal(i as u16))
         }
         SlotDomain::Nullable => presence(cx, e, 0),
+    }
+}
+
+/// A field's value as every domain reads it: `value` of each domain agrees with it.
+fn built(cx: &Cx, e: &Expression) -> Built {
+    if nullish(cx, e) {
+        return Built::Nothing;
+    }
+    let inner = e.get_inner_expression();
+    if let Expression::BooleanLiteral(b) = inner {
+        return if b.value { Built::True } else { Built::False };
+    }
+    match (string_value(inner), presence(cx, e, 0)) {
+        (Some(text), _) => Built::Text(text),
+        (None, SlotValue::Null) => Built::Nothing,
+        (None, SlotValue::Set) => Built::Set,
+        (None, _) => Built::Any,
     }
 }
 

@@ -134,3 +134,142 @@ fn an_object_type_code_elsewhere_builds_is_open() {
     assert!(messages(&[("package.json", &library), ("src/main.ts", &entry), ("src/sending.ts", SENDING)]).is_empty());
     assert_eq!(messages(&[("package.json", &library), ("src/main.ts", MAIN), ("src/sending.ts", SENDING)]).len(), 1);
 }
+
+/// The JSON report of `files` under `impossible-states` alone.
+fn report(files: &[(&str, &str)]) -> Value {
+    let dir = tempdir().unwrap();
+    for (path, text) in files {
+        write(dir.path(), path, text);
+    }
+    let (code, report) = json(dir.path(), &["--only", "impossible-states", "--fail-on", "none"]);
+    assert_eq!(code, 0);
+    report
+}
+
+const REPLY: &str = "export interface Reply {\n  ok: boolean\n  data?: string\n  error?: string\n}\n";
+const USES_REPLIES: &str = "import { load } from './a'\nimport { fail } from './b'\nimport { empty } from './c'\nimport { retry } from './d'\n\n\
+    const replies = [load(), fail(), empty, retry()]\nexport const said = replies.map((r) => (r.ok ? r.data : r.error))\n";
+
+/// `Reply` declared in `types.ts` and built in four other files.
+fn replies() -> Vec<(&'static str, String)> {
+    vec![
+        ("package.json", APP.to_string()),
+        ("src/main.ts", USES_REPLIES.to_string()),
+        ("src/types.ts", REPLY.to_string()),
+        (
+            "src/a.ts",
+            "import type { Reply } from './types'\n\nexport function load(): Reply {\n  return { ok: true, data: 'x' }\n}\n".to_string(),
+        ),
+        (
+            "src/b.ts",
+            "import type { Reply } from './types'\n\nexport function fail(): Reply {\n  return { ok: false, error: 'boom' }\n}\n"
+                .to_string(),
+        ),
+        ("src/c.ts", "import type { Reply } from './types'\n\nexport const empty: Reply = { ok: true }\n".to_string()),
+        ("src/d.ts", "import type { Reply } from './types'\n\nexport function retry(): Reply {\n  return { ok: false }\n}\n".to_string()),
+    ]
+}
+
+fn borrowed<'a>(files: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    files.iter().map(|(p, t)| (*p, t.as_str())).collect()
+}
+
+#[test]
+fn an_object_type_built_across_files_gets_the_union_of_every_file() {
+    let report = report(&borrowed(&replies()));
+    let messages: Vec<&str> = report["findings"].as_array().unwrap().iter().map(|f| f["message"].as_str().unwrap()).collect();
+    assert_eq!(
+        messages,
+        [
+            "type `Reply`: `ok`, `data` and `error` reach 4 of their 8 combinations; never not `ok` while `data` is set; `ok` while `error` is set"
+        ]
+    );
+    let unions: Vec<&Value> = report["moves"].as_array().unwrap().iter().filter(|m| m["kind"] == "synthesize-union").collect();
+    assert_eq!(unions.len(), 1);
+    assert_eq!(unions[0]["text"], "type Reply =\n  | { ok: false; error?: string }\n  | { ok: true; data?: string }");
+    let steps: Vec<&str> = unions[0]["steps"].as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap()).collect();
+    assert!(steps.iter().any(|s| s.starts_with("proved: closed type, built in 4 file(s),")), "{steps:?}");
+}
+
+#[test]
+fn a_fifth_file_that_writes_a_field_after_construction_opens_it() {
+    let tweak = "import { load } from './a'\n\nexport function tweak() {\n  const reply = load()\n  reply.error = 'x'\n  return reply\n}\n";
+    let with = |tweak: &str| {
+        let mut files = replies();
+        files.push(("src/e.ts", tweak.to_string()));
+        files[1].1 =
+            USES_REPLIES.replace("const replies", "import { tweak } from './e'\n\nconst replies").replace("retry()]", "retry(), tweak()]");
+        messages(&borrowed(&files))
+    };
+    // With `error` open, `ok` and `data` reach 3 of their 4 combinations: one short of a finding.
+    assert!(with(tweak).is_empty());
+    assert_eq!(with(&tweak.replace("  reply.error = 'x'\n", "")).len(), 1);
+}
+
+#[test]
+fn a_fifth_file_that_casts_to_the_type_leaves_it_open() {
+    let mut files = replies();
+    files.push((
+        "src/e.ts",
+        "import type { Reply } from './types'\n\nexport const both = { ok: true, error: 'both' } as Reply\n".to_string(),
+    ));
+    files[1].1 = USES_REPLIES.replace("const replies", "import { both } from './e'\n\nconst replies").replace("retry()]", "retry(), both]");
+    assert!(messages(&borrowed(&files)).is_empty());
+}
+
+const STORE: &str = "let loading = false
+let error: string | null = null
+let data: string | null = null
+
+export function start() {
+  loading = true
+  error = null
+  data = null
+}
+
+export function fail(reason: string) {
+  loading = false
+  error = reason
+  data = null
+}
+
+export function done(value: string) {
+  loading = false
+  error = null
+  data = value
+}
+
+export const view = () => ({ loading, error, data })
+";
+
+#[test]
+fn module_state_set_from_many_files_is_still_one_machine() {
+    let caller = |name: &'static str, body: &str| {
+        (name, format!("import {{ start, fail, done }} from './store'\n\nexport function {}() {{\n{body}\n}}\n", &name[4..5]))
+    };
+    let mut files = vec![
+        ("package.json", APP.to_string()),
+        ("src/main.ts", "import { a } from './a'\nimport { b } from './b'\nimport { c } from './c'\nimport { d } from './d'\nimport { view } from './store'\n\nexport const ran = [a(), b(), c(), d(), view()]\n".to_string()),
+        ("src/store.ts", STORE.to_string()),
+    ];
+    let callers = [
+        caller("src/a.ts", "  start()\n  done('a')"),
+        caller("src/b.ts", "  start()\n  fail('b')"),
+        caller("src/c.ts", "  start()\n  return fetch('c').then(() => done('c')).catch(fail)"),
+        caller("src/d.ts", "  fail('d')\n  done('d')\n  start()"),
+    ];
+    files.extend(callers);
+    let report = report(&borrowed(&files));
+    let messages: Vec<&str> = report["findings"].as_array().unwrap().iter().map(|f| f["message"].as_str().unwrap()).collect();
+    assert_eq!(
+        messages,
+        [
+            "module `store`: `loading`, `error` and `data` reach 4 of their 8 combinations; never `error` is set while `data` is set; `loading` while `data` is set; `loading` while `error` is set"
+        ]
+    );
+    let unions: Vec<&Value> = report["moves"].as_array().unwrap().iter().filter(|m| m["kind"] == "synthesize-union").collect();
+    assert_eq!(
+        unions[0]["text"],
+        "type StoreState =\n  | { loading: boolean }\n  | { loading: false; data: string }\n  | { loading: false; error: string }"
+    );
+}

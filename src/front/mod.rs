@@ -117,6 +117,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             regexes: Vec::new(),
             pending: Vec::new(),
             oracle_types: Default::default(),
+            imported_sites: Vec::new(),
         };
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -201,6 +202,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         regexes: lowered.regexes,
         pending: Vec::new(),
         oracle_types: Default::default(),
+        imported_sites: machines::imported_sites(cx, &module.bindings),
         decls,
         functions,
         imports: module.imports,

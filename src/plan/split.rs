@@ -25,7 +25,7 @@ const REFINE_PASSES: usize = 8;
 const NONE: usize = usize::MAX;
 
 impl Generator for SplitModule {
-    fn generate(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+    fn on(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
         let program = board.program();
         let mut aims: BTreeMap<ModuleId, Vec<usize>> = BTreeMap::new();
         let mut cycle_aims: BTreeMap<ModuleId, Vec<usize>> = BTreeMap::new();

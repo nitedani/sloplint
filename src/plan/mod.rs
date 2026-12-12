@@ -6,7 +6,9 @@ mod board;
 mod causal;
 mod chunks;
 mod cycle;
+pub mod dag;
 mod demand;
+pub mod endstate;
 pub mod legality;
 mod recheck;
 pub mod search;
@@ -19,10 +21,20 @@ use crate::model::{DeclId, FileId, Program};
 use crate::targets::Targets;
 pub use blunder::Blunder;
 pub use board::{Board, Edit, ModuleId};
+use dag::RefactorDag;
+use endstate::EndState;
 
-/// A solver: candidate moves on a position, aimed at reported findings. It prints nothing.
+/// A solver: candidate moves aimed at reported findings. It prints nothing.
 pub trait Generator: Sync {
-    fn generate(&self, board: &Board, cx: &PlanCx) -> Vec<Move>;
+    /// Candidates that read only the program: offered once, and played on every position.
+    fn seeds(&self, _cx: &PlanCx) -> Vec<Move> {
+        Vec::new()
+    }
+
+    /// Candidates that read the position: offered again on every position the search extends.
+    fn on(&self, _board: &Board, _cx: &PlanCx) -> Vec<Move> {
+        Vec::new()
+    }
 }
 
 /// What every solver reads besides the Board.
@@ -33,7 +45,7 @@ pub struct PlanCx<'a> {
     pub targets: &'a Targets,
 }
 
-/// Every solver; the search runs them again on each position it extends.
+/// Every solver.
 pub static GENERATORS: &[&dyn Generator] =
     &[&cycle::BreakCycle, &split::SplitModule, &states::SynthesizeUnion, &demand::Demand, &chunks::ReplaceChunk];
 
@@ -226,16 +238,47 @@ pub struct Scored {
     pub touches: Vec<usize>,
 }
 
+/// A candidate the Board cannot prove: what a person may do about its findings, never ranked
+/// among the moves.
+#[allow(dead_code, reason = "the report reads it")]
+#[derive(Clone, Debug)]
+pub struct Advice {
+    pub kind: MoveKind,
+    /// What the Board would apply; empty for `NoEdits`.
+    pub edits: Vec<Edit>,
+    /// The findings it is for, by index into the reported findings.
+    pub aims: Vec<usize>,
+    pub steps: Vec<Step>,
+    pub text: Option<String>,
+    pub unproven: Unproven,
+}
+
+/// Why a candidate is advice and not a move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unproven {
+    /// It has no edit the Board can apply.
+    NoEdits,
+    /// On the start and on every line the search reached, no finding clears, no file leaves a
+    /// cycle and no state is cut.
+    NoGain,
+}
+
 #[derive(Debug, Default)]
 pub struct Plan {
-    /// The moves that passed the blunder filter, best first, then the later moves of the lines.
+    /// The moves that passed the blunder filter and gain, best first, then the later moves of the lines.
     pub moves: Vec<Scored>,
     /// Per refactor target, its best move, by index into `moves`.
     pub best: Vec<Option<usize>>,
     /// Per refactor target without a move, why its best candidate was rejected.
     pub blocked: Vec<Option<Blunder>>,
-    /// The best lines of the repository.
+    /// The best line per root problem of the repository.
     pub lines: Vec<Line>,
+    /// Candidates without edits or without a judged gain, in the order they were offered.
+    pub advice: Vec<Advice>,
+    /// The moves as nodes, with what each conflicts with, requires and unlocks.
+    pub dag: RefactorDag,
+    /// The largest conflict-free set of moves, played together and proven.
+    pub endstate: EndState,
     pub clusters: Vec<Cluster>,
     pub links: Vec<Link>,
     pub stats: Stats,

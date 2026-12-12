@@ -18,7 +18,7 @@ const KEPT: usize = 3;
 pub struct BreakCycle;
 
 impl Generator for BreakCycle {
-    fn generate(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+    fn on(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
         let program = cx.program;
         let components = board.components();
         let mut cycles = Vec::new();
@@ -945,7 +945,7 @@ mod tests {
     fn moves(files: &[(&str, &str)]) -> Vec<Move> {
         let (program, reported) = analyzed(files);
         let targets = targets::synthesize(&reported, &Extents::default(), &program.snapshot);
-        BreakCycle.generate(&Board::new(&program), &PlanCx { program: &program, reported: &reported, targets: &targets })
+        BreakCycle.on(&Board::new(&program), &PlanCx { program: &program, reported: &reported, targets: &targets })
     }
 
     fn steps(m: &Move) -> Vec<&str> {

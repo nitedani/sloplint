@@ -8,6 +8,7 @@ mod externals;
 mod frontier;
 mod geometry;
 mod link;
+pub mod machines;
 mod roots;
 mod summaries;
 mod symbols;

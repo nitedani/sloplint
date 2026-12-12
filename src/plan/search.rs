@@ -1,8 +1,12 @@
 //! The search: candidates filtered for blunders, scored by a payoff of proven effects only, ordered
-//! without weights, and the best lines of up to three interacting moves.
+//! without weights, and the best line of up to four interacting moves per root problem. A candidate
+//! the Board cannot prove is advice.
 
 use super::recheck::{self, Verdict};
-use super::{Blunder, Board, Cluster, Cost, Edit, Generator, Line, Link, ModuleId, Move, Payoff, Plan, PlanCx, Proof, Scored, blunder};
+use super::{
+    Advice, Blunder, Board, Cluster, Cost, Edit, Generator, Line, Link, ModuleId, Move, Payoff, Plan, PlanCx, Proof, Scored, Unproven,
+    blunder, dag, endstate,
+};
 use crate::model::{DeclId, FileId};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -291,23 +295,33 @@ struct Node<'p> {
     total: Outcome,
     /// Every edit of the line, sorted: positions reached in another order are the same.
     key: Vec<Edit>,
+    /// The seeds the line plays, by index.
+    seeds: BTreeSet<usize>,
 }
 
 /// Every candidate the generators offer, checked and scored; the best move per target; the best
-/// lines of up to `PLIES` moves, regenerating the candidates on each position a line reaches.
+/// line of up to `PLIES` moves per root problem, offering every seed and the candidates of each
+/// position a line reaches; then the moves as a DAG and their composed end state.
 pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: Vec<Link>, clusters: Vec<Cluster>) -> Plan {
     let start = Position::new(board);
     let targets = cx.targets.list.len();
     let mut plan = Plan { best: vec![None; targets], blocked: vec![None; targets], ..Plan::default() };
     let cluster_of = cluster_index(&clusters);
+    let seeds: Vec<Move> = generators.iter().flat_map(|g| g.seeds(cx)).collect();
+    let fresh: Vec<Move> = generators.iter().flat_map(|g| g.on(&start.board, cx)).collect();
     let mut seen: BTreeSet<Vec<Edit>> = BTreeSet::new();
-    let mut rejected: Vec<(usize, Blunder, Move)> = Vec::new();
+    let mut rejected: Vec<(usize, Blunder, &Move)> = Vec::new();
     let mut first: Vec<Node> = Vec::new();
-    let candidates: Vec<Move> = generators.iter().flat_map(|g| g.generate(&start.board, cx)).collect();
-    for (i, candidate) in candidates.into_iter().enumerate() {
+    let offered = seeds.iter().enumerate().map(|(i, m)| (Some(i), m)).chain(fresh.iter().map(|m| (None, m)));
+    for (i, (seed, candidate)) in offered.enumerate() {
+        if candidate.edits.is_empty() {
+            plan.advice.push(advice(candidate, Unproven::NoEdits));
+            continue;
+        }
         plan.stats.positions += 1;
-        match play(&start, &start, &[], &candidate, cx, &links) {
-            Ok(node) if seen.insert(node.key.clone()) => first.push(node),
+        match play(&start, &start, &[], candidate, cx, &links) {
+            Ok(node) if !node.steps[0].gains() => plan.advice.push(advice(candidate, Unproven::NoGain)),
+            Ok(node) if seen.insert(node.key.clone()) => first.push(Node { seeds: seed.into_iter().collect(), ..node }),
             Ok(_) => {}
             Err(blunder) => rejected.push((i, blunder, candidate)),
         }
@@ -332,9 +346,10 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
     while plies.len() < PLIES {
         let mut next: Vec<Node> = Vec::new();
         'extend: for node in plies.last().into_iter().flatten().take(WIDTH) {
-            for candidate in generators.iter().flat_map(|g| g.generate(&node.position.board, cx)) {
-                let repeated = node.moves.iter().any(|m| m.kind == candidate.kind && m.edits == candidate.edits);
-                if repeated || !interacts(&node.position.board, &node.moves, &candidate, &cluster_of) {
+            let fresh: Vec<Move> = generators.iter().flat_map(|g| g.on(&node.position.board, cx)).collect();
+            let unplayed = seeds.iter().enumerate().filter(|(i, _)| !node.seeds.contains(i)).map(|(i, m)| (Some(i), m));
+            for (seed, candidate) in unplayed.chain(fresh.iter().map(|m| (None, m))) {
+                if candidate.edits.is_empty() || !interacts(&node.position.board, &node.moves, candidate, &cluster_of) {
                     continue;
                 }
                 let mut key = node.key.clone();
@@ -350,10 +365,11 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
                 seen.insert(key);
                 plan.stats.positions += 1;
                 // A move that gains nothing on this position only adds cost to the line.
-                if let Ok(child) = play(&start, &node.position, &node.moves, &candidate, cx, &links)
+                if let Ok(child) = play(&start, &node.position, &node.moves, candidate, cx, &links)
                     && child.steps[0].gains()
                 {
-                    next.push(Node { steps: [node.steps.clone(), child.steps].concat(), ..child });
+                    let seeds = node.seeds.iter().copied().chain(seed).collect();
+                    next.push(Node { steps: [node.steps.clone(), child.steps].concat(), seeds, ..child });
                 }
             }
         }
@@ -363,12 +379,16 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
     let mut lines: Vec<Node> = plies.into_iter().flatten().collect();
     lines.sort_by(|a, b| order(a, b, cx));
 
+    // One line per root problem, a move's first aim: a line on a solved problem is an alternative.
     let mut chosen: Vec<&Node> = Vec::new();
+    let mut problems: BTreeSet<usize> = BTreeSet::new();
     for node in &lines {
         let within = |c: &&Node| node.key.iter().all(|e| c.key.contains(e));
         let p = &node.total.payoff;
         let structural = p.cleared[0] > 0 || p.cyclic_files < 0 || p.targets_cleared > 0 || p.states_cut > 0 || node.moves.len() > 1;
-        if !chosen.iter().any(within) && (structural || chosen.len() < MAX_LINES) {
+        let solves: BTreeSet<usize> = node.moves.iter().filter_map(|m| m.aims.iter().min().copied()).collect();
+        if solves.is_disjoint(&problems) && !chosen.iter().any(within) && (structural || chosen.len() < MAX_LINES) {
+            problems.extend(solves);
             chosen.push(node);
         }
     }
@@ -377,9 +397,50 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
         let beats_next_on = chosen.get(n + 1).and_then(|next| beats_on(&node.total.payoff, &next.total.payoff));
         plan.lines.push(Line { moves, payoff: node.total.payoff.clone(), beats_next_on });
     }
+    // A candidate that gains nothing on the start but does on a line is a move of that line.
+    plan.advice.retain(|a| !plan.moves.iter().any(|m| m.mv.kind == a.kind && m.mv.edits == a.edits));
+    plan.dag = dag::build(&start, &plan.moves, cx, &links, &cluster_of);
+    plan.endstate = endstate::compose(&start, &mut plan.dag, &plan.moves, cx, &links);
     plan.links = links;
     plan.clusters = clusters;
     plan
+}
+
+/// `mv` played on `at`: the position it leaves and its outcome there, or the blunder it is there.
+pub fn step<'p>(at: &Position<'p>, mv: &Move, cx: &PlanCx, links: &[Link]) -> Result<(Position<'p>, Outcome), Blunder> {
+    let position = at.after(mv);
+    let outcome = outcome(at, &position, &[mv], cx, links);
+    match blunder::check(at, &position, mv, &outcome, cx) {
+        Some(blunder) => Err(blunder),
+        None => Ok((position, outcome)),
+    }
+}
+
+/// `mv`, generated on another position, as made on `board`: each module it creates that `board`
+/// already has gets a fresh id. `None` when a declaration it moves no longer lives where it takes it from.
+pub fn rebased(board: &Board, mv: &Move) -> Option<Move> {
+    let files = board.program().files.len();
+    let mut taken: BTreeSet<ModuleId> = BTreeSet::new();
+    let mut created: BTreeSet<ModuleId> = BTreeSet::new();
+    for edit in &mv.edits {
+        if let Edit::Move { decls, from, to } = edit {
+            if decls.iter().any(|d| board.home(*d) != *from) {
+                return None;
+            }
+            taken.insert(*from);
+            created.extend((*to >= files).then_some(*to));
+        }
+    }
+    let clashing: Vec<ModuleId> = created.difference(&taken).copied().filter(|&m| m < board.modules()).collect();
+    let next = created.iter().map(|m| m + 1).max().map_or(0, |m| m.max(board.modules()));
+    let fresh: BTreeMap<ModuleId, ModuleId> = clashing.iter().enumerate().map(|(n, &m)| (m, next + n)).collect();
+    let mut mv = mv.clone();
+    for edit in &mut mv.edits {
+        if let Edit::Move { to, .. } = edit {
+            *to = fresh.get(to).copied().unwrap_or(*to);
+        }
+    }
+    Some(mv)
 }
 
 /// The line `prior` then `candidate`, or the blunder `candidate` is on `at`.
@@ -391,11 +452,7 @@ fn play<'p>(
     cx: &PlanCx,
     links: &[Link],
 ) -> Result<Node<'p>, Blunder> {
-    let position = at.after(candidate);
-    let step = outcome(at, &position, &[candidate], cx, links);
-    if let Some(blunder) = blunder::check(at, &position, candidate, &step, cx) {
-        return Err(blunder);
-    }
+    let (position, step) = step(at, candidate, cx, links)?;
     let mut moves = prior.to_vec();
     moves.push(candidate.clone());
     let total = match prior.is_empty() {
@@ -404,7 +461,18 @@ fn play<'p>(
     };
     let mut key: Vec<Edit> = moves.iter().flat_map(|m| m.edits.iter().cloned()).collect();
     key.sort();
-    Ok(Node { moves, steps: vec![step], position, total, key })
+    Ok(Node { moves, steps: vec![step], position, total, key, seeds: BTreeSet::new() })
+}
+
+fn advice(candidate: &Move, unproven: Unproven) -> Advice {
+    Advice {
+        kind: candidate.kind,
+        edits: candidate.edits.clone(),
+        aims: candidate.aims.clone(),
+        steps: candidate.steps.clone(),
+        text: candidate.text.clone(),
+        unproven,
+    }
 }
 
 /// Lines by payoff, then by where their first move starts, then by their edits.

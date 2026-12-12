@@ -260,6 +260,9 @@ pub struct FileFacts {
     /// By byte offset of an expression or binding: what the TypeScript checker infers for it.
     #[allow(dead_code, reason = "read by the Wave-5 streams")]
     pub oracle_types: BTreeMap<u32, OracleType>,
+    /// Types imported from another file whose every value here the file follows to the object
+    /// literals that build it. A type named here in a way the walk cannot follow has no entry.
+    pub imported_sites: Vec<ImportedSites>,
 }
 
 /// A top-level declaration of a module, or a bare top-level statement.
@@ -395,6 +398,86 @@ pub enum MachineKind {
     Module,
     Closure,
     ObjectType,
+}
+
+/// The object literals a file builds as a type it imports.
+#[derive(Clone, Debug)]
+pub struct ImportedSites {
+    /// Index into the file's `imports`, and the name it imports.
+    pub import: usize,
+    pub name: String,
+    /// Each literal's fields, in source order.
+    pub sites: Vec<Vec<LiteralField>>,
+}
+
+/// A field of an object literal, abstracted before the type's domains are known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiteralField {
+    Named(String, Built),
+    /// A computed key: it may set any field.
+    Computed,
+    /// `...value`; `copies` when the value is one of the type's own.
+    Spread {
+        copies: bool,
+    },
+}
+
+/// What a field's value is, as far as any slot domain cares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Built {
+    Nothing,
+    True,
+    False,
+    Text(String),
+    /// A value that is never `null` or `undefined`.
+    Set,
+    Any,
+}
+
+impl Built {
+    /// The value it stores in a slot of `domain`.
+    pub fn value(&self, domain: &SlotDomain) -> SlotValue {
+        match (domain, self) {
+            (SlotDomain::Nullable, Built::Nothing) => SlotValue::Null,
+            (SlotDomain::Nullable, Built::Any) => SlotValue::Any,
+            (SlotDomain::Nullable, _) => SlotValue::Set,
+            (SlotDomain::Bool, Built::True) => SlotValue::True,
+            (SlotDomain::Bool, Built::False) => SlotValue::False,
+            (SlotDomain::Literals(literals), Built::Text(text)) => {
+                literals.iter().position(|l| l == text).map_or(SlotValue::Any, |i| SlotValue::Literal(i as u16))
+            }
+            _ => SlotValue::Any,
+        }
+    }
+}
+
+/// The state a literal with `fields` builds in an object type's `slots`; `None` when it only
+/// copies a value of the type, which the copied value's own site accounts for.
+pub fn site_state(fields: &[LiteralField], slots: &[StateSlot]) -> Option<Vec<SlotValue>> {
+    let mut values: Vec<Option<SlotValue>> = vec![None; slots.len()];
+    let mut copied: Option<Vec<bool>> = None;
+    for field in fields {
+        match field {
+            LiteralField::Named(name, built) => {
+                if let Some(i) = slots.iter().position(|s| s.name == *name) {
+                    values[i] = Some(built.value(&slots[i].domain));
+                    if let Some(copied) = &mut copied {
+                        copied[i] = false;
+                    }
+                }
+            }
+            LiteralField::Computed => values.iter_mut().for_each(|v| *v = Some(SlotValue::Any)),
+            LiteralField::Spread { copies } => {
+                values.iter_mut().for_each(|v| *v = Some(SlotValue::Any));
+                copied = copies.then(|| vec![true; slots.len()]);
+            }
+        }
+    }
+    if copied.is_some_and(|c| c.iter().all(|&c| c)) {
+        return None;
+    }
+    let absent = |domain: &SlotDomain| if *domain == SlotDomain::Nullable { SlotValue::Null } else { SlotValue::Any };
+    Some(values.into_iter().zip(slots).map(|(v, slot)| v.unwrap_or_else(|| absent(&slot.domain))).collect())
 }
 
 /// A cast and the type it names.

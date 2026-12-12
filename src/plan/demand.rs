@@ -12,13 +12,14 @@ use std::ops::Range;
 pub struct Demand;
 
 impl Generator for Demand {
-    fn generate(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+    fn seeds(&self, cx: &PlanCx) -> Vec<Move> {
+        let program = cx.program;
         let mut moves = Vec::new();
         let mut dead = BTreeMap::new();
         for (aim, reported) in cx.reported.iter().enumerate() {
             let finding = &reported.finding;
-            let Some(file) = board.program().file(&finding.path) else { continue };
-            let at = At { board, aim, file, finding };
+            let Some(file) = program.file(&finding.path) else { continue };
+            let at = At { program, aim, file, finding };
             moves.extend(match finding.rule.name() {
                 "unused-file" => {
                     dead.insert(file, aim);
@@ -29,20 +30,36 @@ impl Generator for Demand {
                 "unpassed-prop" => at.unpassed_prop(),
                 "phantom-option-member" | "write-only-field" => Some(at.unused_member()),
                 "unnecessary-export-hop" => at.export_hop(),
-                "pure-forwarder" | "forwarding-chain" => at.forwarder(),
-                "duplicate-code" => at.duplicate_code(),
                 "duplicate-union" | "duplicate-type-shape" => at.duplicate_type(),
                 _ => None,
             });
         }
-        moves.extend(dead_files(board, &dead));
+        moves.extend(dead_files(program, &dead));
+        moves
+    }
+
+    /// A forwarder's head moves to where its end lives now, and a shared copy goes where no runtime
+    /// cycle closes now: both read the position.
+    fn on(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+        let program = cx.program;
+        let mut moves = Vec::new();
+        for (aim, reported) in cx.reported.iter().enumerate() {
+            let finding = &reported.finding;
+            let Some(file) = program.file(&finding.path) else { continue };
+            let at = At { program, aim, file, finding };
+            moves.extend(match finding.rule.name() {
+                "pure-forwarder" | "forwarding-chain" => at.forwarder(board),
+                "duplicate-code" => at.duplicate_code(board),
+                _ => None,
+            });
+        }
         moves
     }
 }
 
 /// One reported finding, in the file it names.
 struct At<'a, 'p> {
-    board: &'a Board<'p>,
+    program: &'p Program,
     aim: usize,
     file: FileId,
     finding: &'a Finding,
@@ -50,7 +67,7 @@ struct At<'a, 'p> {
 
 impl<'p> At<'_, 'p> {
     fn program(&self) -> &'p Program {
-        self.board.program()
+        self.program
     }
 
     fn place(&self, span: Span) -> String {
@@ -85,18 +102,21 @@ impl<'p> At<'_, 'p> {
                 // `export { name }` apart from the declaration: the list loses the name too.
                 let listed = !top.span.contains(export.span);
                 let unlist = || self.step(format!("remove `{name}` from the export list at {}", self.place(export.span)), export.span);
+                let text = program.snapshot.text(&facts.path)?;
+                let entry = listed.then(|| list_entry(text, export.span)).flatten();
+                let cut = entry.map(|span| Edit::Rewrite { file: self.file, span, text: String::new() });
                 if !used_locally {
                     let decls = BTreeSet::from([decl]);
                     let mut steps =
                         vec![self.step(format!("delete `{name}` ({}): nothing imports or uses it", self.place(top.span)), top.span)];
                     steps.extend(listed.then(unlist));
-                    return deletable(program, &decls, &BTreeSet::new())
-                        .then(|| self.delete(vec![Edit::Delete { decls: vec![decl] }], 0, steps));
+                    let edits = std::iter::once(Edit::Delete { decls: vec![decl] }).chain(cut).collect();
+                    return deletable(program, &decls, &BTreeSet::new()).then(|| self.delete(edits, 0, steps));
                 }
                 if listed {
-                    return Some(self.delete(Vec::new(), 0, vec![unlist()]));
+                    return Some(self.delete(cut.into_iter().collect(), 0, vec![unlist()]));
                 }
-                let keyword = export_keyword(program.snapshot.text(&facts.path)?, top.span)?;
+                let keyword = export_keyword(text, top.span)?;
                 let edit = Edit::Rewrite { file: self.file, span: keyword, text: String::new() };
                 let step = self.step(format!("drop `export` from `{name}` ({}): only this module reads it", self.place(top.span)), keyword);
                 Some(self.delete(vec![edit], 0, vec![step]))
@@ -221,7 +241,7 @@ impl<'p> At<'_, 'p> {
     /// `pure-forwarder`, `forwarding-chain`: the callers call the end of the chain, and the forwarders
     /// go. On the Board that is the head moved into the end's module, the hops after it deleted:
     /// every caller then loads that module, as a caller of the end does.
-    fn forwarder(&self) -> Option<Move> {
+    fn forwarder(&self, board: &Board) -> Option<Move> {
         let program = self.program();
         let head = function_with_span(program, self.file, self.finding.span)?;
         let sites = program.demand.callers[head].len();
@@ -243,7 +263,7 @@ impl<'p> At<'_, 'p> {
         if sites == 0 || !as_is || !only_inside || decls.contains(&end_decl) {
             return None;
         }
-        let (from, to) = (self.board.home(decls[0]), self.board.home(end_decl));
+        let (from, to) = (board.home(decls[0]), board.home(end_decl));
         let mut edits = Vec::new();
         if from != to {
             edits.push(Edit::Move { decls: vec![decls[0]], from, to });
@@ -269,7 +289,7 @@ impl<'p> At<'_, 'p> {
 
     /// `duplicate-code`: one function in the first member's module that every other member's module
     /// can import without closing a runtime cycle, and is no root's.
-    fn duplicate_code(&self) -> Option<Move> {
+    fn duplicate_code(&self, board: &Board) -> Option<Move> {
         let program = self.program();
         let members = self.members()?;
         let mut modules: Vec<ModuleId> = Vec::new();
@@ -278,7 +298,7 @@ impl<'p> At<'_, 'p> {
                 modules.push(*file);
             }
         }
-        let edges = self.board.runtime_edges();
+        let edges = board.runtime_edges();
         let home =
             *modules.iter().find(|m| !program.roots.contains(m) && reach(&edges, **m).iter().all(|r| !modules.contains(r) || r == *m))?;
         let home_path = &program.files[home].path;
@@ -340,8 +360,7 @@ impl<'p> At<'_, 'p> {
 
 /// `unused-file`: the dead files, deleted together with the dead files they reference or that
 /// reference them, so no import of a deleted name is left.
-fn dead_files(board: &Board, dead: &BTreeMap<FileId, usize>) -> Vec<Move> {
-    let program = board.program();
+fn dead_files(program: &Program, dead: &BTreeMap<FileId, usize>) -> Vec<Move> {
     let symbols = &program.symbols;
     let mut near: BTreeMap<FileId, BTreeSet<FileId>> = BTreeMap::new();
     for &file in dead.keys() {
@@ -438,6 +457,28 @@ fn declared(program: &Program, file: FileId, import: usize, name: &str) -> Optio
         }
     }
     None
+}
+
+/// The name at `span` in an `export { … }` list, with the comma that parts it from a neighbour;
+/// `None` when it is alone in the list or the list holds more than names.
+fn list_entry(text: &str, span: Span) -> Option<Span> {
+    let (start, end) = (span.start as usize, span.end as usize);
+    let open = text.get(..start)?.rfind([',', '{'])?;
+    let close = end + text.get(end..)?.find([',', '}'])?;
+    let plain = |s: &str| s.chars().all(|c| c.is_alphanumeric() || c.is_whitespace() || c == '_' || c == '$');
+    if !plain(&text[open + 1..close]) {
+        return None;
+    }
+    let (from, to) = match (&text[open..=open], &text[close..=close]) {
+        (",", _) => (open, end),
+        ("{", ",") => {
+            let next = close + 1 + text[close + 1..].len() - text[close + 1..].trim_start().len();
+            (open + 1 + text[open + 1..].len() - text[open + 1..].trim_start().len(), next)
+        }
+        _ => return None,
+    };
+    let lines = LineIndex::new(text);
+    Some(lines.span(from as u32, to as u32))
 }
 
 /// The span of `export ` before or at the start of the declaration at `span`, when it is a named export.
@@ -589,7 +630,7 @@ mod tests {
         let reported = crate::diff::full_scan(&analysis.program, analysis.findings, &policy);
         let targets = Targets { list: Vec::new(), of: vec![None; reported.len()], health: None };
         let cx = PlanCx { program: &analysis.program, reported: &reported, targets: &targets };
-        let moves = Demand.generate(&Board::new(&analysis.program), &cx);
+        let moves = [Demand.seeds(&cx), Demand.on(&Board::new(&analysis.program), &cx)].concat();
         let rules = reported.iter().map(|r| r.finding.rule.name().to_string()).collect();
         (analysis.program, rules, moves)
     }
@@ -647,6 +688,26 @@ mod tests {
         assert_eq!(steps(drop), ["drop `export` from `helper` (src/a.ts:1): only this module reads it"]);
         let [Edit::Rewrite { span, text, .. }] = &drop.edits[..] else { panic!("{drop:?}") };
         assert_eq!((span.start, span.end, text.as_str()), (0, "export ".len() as u32, ""));
+    }
+
+    #[test]
+    fn a_listed_export_loses_its_entry_and_comma() {
+        let main = ("src/main.ts", "import { keep } from './a'\nconsole.log(keep())\n");
+        let edited = |list: &str| {
+            let a = format!("function keep() {{\n  return spare()\n}}\nfunction spare() {{\n  return 1\n}}\nexport {list}\n");
+            let (_, _, moves) = moves(&[APP, main, ("src/a.ts", &a)]);
+            let unlist: Vec<&Move> = of(&moves, MoveKind::Delete);
+            let [one] = unlist[..] else { panic!("{moves:?}") };
+            assert_eq!(steps(one), ["remove `spare` from the export list at src/a.ts:7"]);
+            one.edits.iter().find_map(|e| match e {
+                Edit::Rewrite { span, text, .. } => Some(format!("{}{text}{}", &a[..span.start as usize], &a[span.end as usize..])),
+                _ => None,
+            })
+        };
+        let last = |edited: Option<String>| edited.map(|t| t.lines().last().unwrap().to_string());
+        assert_eq!(last(edited("{ keep, spare }")).as_deref(), Some("export { keep }"));
+        assert_eq!(last(edited("{ spare, keep }")).as_deref(), Some("export { keep }"));
+        assert_eq!(last(edited("{ spare }")), None, "alone in its list");
     }
 
     const BAR: (&str, &str) = (
