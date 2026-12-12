@@ -16,7 +16,7 @@ use crate::model::{ExportSource, FileId, FileKind, Program, RepoPath, Resolution
 use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
-use oxc_ast::ast::{ArrowFunctionBody, Expression, Statement};
+use oxc_ast::ast::{ArrowFunctionBody, BinaryOperator, Expression, Statement};
 use oxc_parser::Parser;
 use oxc_semantic::{AstNode, NodeId, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
@@ -852,6 +852,9 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
             if std::ptr::eq(rule, &DEPRECATED_USE) && node.is_some_and(|n| own_reexport(program, &path, &semantic, n)) {
                 continue;
             }
+            if std::ptr::eq(rule, &MIXED_PLUS_OPERANDS) && node.is_some_and(|n| never_runs(&semantic, n)) {
+                continue;
+            }
             let (anchor, content) = match node {
                 Some(node) => (fingerprint::anchor(&semantic, node), fingerprint::content(&semantic, node)),
                 None => (MODULE_ANCHOR.to_string(), 0),
@@ -873,6 +876,42 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
         }
     }
     Ok(findings)
+}
+
+/// Code in the branch of an `if` that a constant condition never takes, such as
+/// `if (1 + 1 === 3) console.log(value)`, written only to be type-checked.
+fn never_runs(semantic: &Semantic, node: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let span = nodes.kind(node).span();
+    nodes.ancestor_ids(node).any(|id| match nodes.kind(id) {
+        AstKind::IfStatement(s) => match constant(&s.test) {
+            Some(Constant::Bool(true)) => s.alternate.as_ref().is_some_and(|a| a.span().contains_inclusive(span)),
+            Some(Constant::Bool(false)) => s.consequent.span().contains_inclusive(span),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+#[derive(PartialEq)]
+enum Constant {
+    Bool(bool),
+    Number(f64),
+}
+
+/// The value of a condition built from boolean and number literals: `false`, `1 + 1 === 3`.
+fn constant(e: &Expression) -> Option<Constant> {
+    Some(match e.get_inner_expression() {
+        Expression::BooleanLiteral(b) => Constant::Bool(b.value),
+        Expression::NumericLiteral(n) => Constant::Number(n.value),
+        Expression::BinaryExpression(b) => match (b.operator, constant(&b.left)?, constant(&b.right)?) {
+            (BinaryOperator::StrictEquality, l, r) => Constant::Bool(l == r),
+            (BinaryOperator::StrictInequality, l, r) => Constant::Bool(l != r),
+            (BinaryOperator::Addition, Constant::Number(l), Constant::Number(r)) => Constant::Number(l + r),
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 fn async_in_context(semantic: &Semantic, node: NodeId) -> bool {
