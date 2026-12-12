@@ -6,15 +6,22 @@ pub mod any_type;
 pub mod await_in_loop;
 pub mod boolean_naming;
 pub mod boolean_positional_args;
+pub mod boolean_state_soup;
 pub mod callback_pyramid;
 pub mod cognitive_complexity;
 pub mod compat_shim;
 pub mod console_log;
+pub mod deep_nesting;
+pub mod defensive_fallback_chain;
 pub mod double_cast;
 pub mod dropped_error_cause;
 pub mod duplicate_store_factory;
+pub mod early_let_mutation;
 pub mod effect_fetch_setstate;
+pub mod else_after_exit;
 pub mod empty_string_sentinel;
+pub mod feature_envy;
+pub mod flag_parameter;
 pub mod flatmap_filter;
 pub mod focused_test;
 pub mod history_comment;
@@ -23,8 +30,11 @@ pub mod hot_path_allocation;
 pub mod import_alias;
 pub mod in_narrowing;
 pub mod leaked_listener;
+pub mod log_and_rethrow;
 pub mod long_comment;
 pub mod long_condition;
+pub mod low_cohesion_module;
+pub mod micro_helper_fragmentation;
 pub mod mixed_positional_options;
 pub mod mixed_responsibility_name;
 pub mod module_state;
@@ -33,10 +43,12 @@ pub mod narration_comment;
 pub mod nested_call_chain;
 pub mod nested_ternary;
 pub mod non_null_assertion;
+pub mod over_mocked_test;
 pub mod overlapping_cleanup;
 pub mod param_mutation;
 pub mod plain_error_throw;
 pub mod private_hash;
+pub mod promise_constructor_antipattern;
 pub mod raw_sql;
 pub mod reexport_only_module;
 pub mod repeated_literal;
@@ -45,6 +57,9 @@ pub mod self_snapshot;
 pub mod sequential_await;
 pub mod side_effect_ternary;
 pub mod silent_guard;
+pub mod speculative_option;
+pub mod stateless_class;
+pub mod stringly_typed_params;
 pub mod swallowed_error;
 pub mod tailwind_arbitrary_px;
 pub mod tautological_assertion;
@@ -63,10 +78,13 @@ pub mod unreasoned_disable;
 pub mod unreleased_reader;
 pub mod unstable_store_args;
 pub mod unused_binding;
+pub mod variable_shadowing;
 pub mod wall_clock_assertion;
 pub mod weak_assertions;
+pub mod weak_boundary_type;
 pub mod workaround_without_link;
 pub mod wrapper_registry;
+pub mod zombie_branch;
 
 use super::FilePolicy;
 use super::fingerprint;
@@ -75,8 +93,8 @@ use crate::finding::{Finding, RuleId, Span};
 use crate::model::{FileKind, JsxRuntime, RepoPath};
 use crate::rules::Rule;
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Argument, CallExpression, Comment, Expression, PropertyKey};
-use oxc_semantic::{AstNode, NodeId, Semantic};
+use oxc_ast::ast::{Argument, ArrowFunctionBody, CallExpression, Comment, Expression, PropertyKey, Statement, TSAccessibility};
+use oxc_semantic::{AstNode, NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
 
 pub type LocalCheck = fn(&Cx<'_, '_>, &mut Vec<Finding>);
@@ -197,6 +215,18 @@ impl<'s, 'a> Cx<'s, 'a> {
     }
 }
 
+/// The statements of a function's block body; none for an arrow with an expression body.
+pub fn function_statements<'a>(kind: &AstKind<'a>) -> Option<&'a [Statement<'a>]> {
+    match kind {
+        AstKind::Function(f) => f.body.as_ref().map(|b| b.statements.as_slice()),
+        AstKind::ArrowFunctionExpression(f) => match &f.body {
+            ArrowFunctionBody::FunctionBody(b) => Some(&b.statements),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub fn is_function(kind: &AstKind) -> bool {
     matches!(kind, AstKind::Function(_) | AstKind::ArrowFunctionExpression(_))
 }
@@ -276,6 +306,74 @@ impl<'s, 'a> Cx<'s, 'a> {
 }
 
 impl<'s, 'a> Cx<'s, 'a> {
+    /// The symbol a function is bound to: `function f`, `const f = () => …`.
+    pub fn function_symbol(&self, function: NodeId) -> Option<SymbolId> {
+        if let AstKind::Function(f) = self.semantic.nodes().kind(function)
+            && let Some(id) = &f.id
+        {
+            return id.symbol_id.get();
+        }
+        match self.parent(function).1 {
+            AstKind::VariableDeclarator(d) => d.id.get_binding_identifier().and_then(|id| id.symbol_id.get()),
+            _ => None,
+        }
+    }
+
+    /// Whether a symbol leaves its file: declared under `export`, or named by `export { … }` or `export default`.
+    pub fn is_exported(&self, symbol: SymbolId) -> bool {
+        let scoping = self.semantic.scoping();
+        let declared = self.ancestors(scoping.symbol_declaration(symbol)).any(|(_, kind)| {
+            matches!(kind, AstKind::ExportDeclaration(_) | AstKind::ExportNamedDeclaration(_) | AstKind::ExportDefaultDeclaration(_))
+        });
+        declared
+            || scoping
+                .get_resolved_references(symbol)
+                .any(|r| matches!(self.parent(r.node_id()).1, AstKind::ExportSpecifier(_) | AstKind::ExportDefaultDeclaration(_)))
+    }
+
+    /// Every call of a symbol that the file only calls: never exported, passed, stored or read
+    /// otherwise. Uses in types do not count.
+    pub fn only_calls(&self, symbol: SymbolId) -> Option<Vec<&'a CallExpression<'a>>> {
+        if self.is_exported(symbol) {
+            return None;
+        }
+        let nodes = self.semantic.nodes();
+        let mut calls = Vec::new();
+        for reference in self.semantic.scoping().get_resolved_references(symbol).filter(|r| !r.is_type()) {
+            let span = nodes.kind(reference.node_id()).span();
+            match self.parent(reference.node_id()).1 {
+                AstKind::CallExpression(call) if call.callee.get_inner_expression().span() == span => calls.push(call),
+                _ => return None,
+            }
+        }
+        Some(calls)
+    }
+
+    /// Whether other modules can call a function: an exported function, or a public method of an
+    /// exported class.
+    pub fn is_exported_function(&self, function: NodeId) -> bool {
+        if let Some(symbol) = self.function_symbol(function) {
+            return self.is_exported(symbol);
+        }
+        let (method, AstKind::MethodDefinition(m)) = self.parent(function) else { return false };
+        let private = m.accessibility == Some(TSAccessibility::Private) || matches!(m.key, PropertyKey::PrivateIdentifier(_));
+        let class = self.ancestors(method).find_map(|(_, kind)| match kind {
+            AstKind::Class(c) => Some(c.id.as_ref().and_then(|id| id.symbol_id.get())),
+            _ => None,
+        });
+        !private && class.flatten().is_some_and(|symbol| self.is_exported(symbol))
+    }
+
+    /// The statements of the block, function body or program that holds `node` directly.
+    pub fn sibling_statements(&self, node: NodeId) -> Option<&'a [Statement<'a>]> {
+        match self.parent(node).1 {
+            AstKind::BlockStatement(b) => Some(&b.body),
+            AstKind::FunctionBody(b) => Some(&b.statements),
+            AstKind::Program(p) => Some(&p.body),
+            _ => None,
+        }
+    }
+
     /// Whether the comment at `index`, or another in the run of comments on consecutive lines
     /// around it, holds a URL.
     pub fn links_nearby(&self, index: usize) -> bool {

@@ -143,8 +143,29 @@ pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
     }
     for (index, node) in owners.nodes.iter().enumerate() {
         functions[index].body = body_shape(cx, *node, &functions[index].params, &resolve);
+        forwarded(cx, *node, &mut functions[index]);
     }
     functions
+}
+
+/// Marks each parameter whose only use is an argument of one of the function's own calls.
+fn forwarded(cx: &Cx, node: NodeId, function: &mut Function) {
+    let params = match cx.semantic.nodes().kind(node) {
+        AstKind::Function(f) => &f.params,
+        AstKind::ArrowFunctionExpression(f) => &f.params,
+        _ => return,
+    };
+    let scoping = cx.semantic.scoping();
+    for (param, facts) in params.items.iter().zip(&mut function.params) {
+        let Some(symbol) = param.pattern.get_binding_identifier().and_then(|id| id.symbol_id.get()) else { continue };
+        let uses: Vec<_> = scoping.get_resolved_references(symbol).filter(|r| !r.is_type()).collect();
+        let [only] = uses.as_slice() else { continue };
+        let at = cx.semantic.nodes().kind(only.node_id()).span();
+        let AstKind::CallExpression(call) = cx.parent(only.node_id()).1 else { continue };
+        let Some(arg) = call.arguments.iter().position(|a| a.span() == at) else { continue };
+        let span = cx.span(call.span.start, call.span.end);
+        facts.forwarded = function.calls.iter().position(|c| c.span == span).map(|c| (c, arg));
+    }
 }
 
 fn push_write(cx: &Cx, function: &mut Function, target: Option<Owner>, span: Span, memo_guarded: bool) {
@@ -279,12 +300,13 @@ fn parameters(cx: &Cx, params: &FormalParameters) -> Vec<Param> {
             name: p.pattern.get_binding_identifier().map(|id| id.name.to_string()),
             annotation: p.type_annotation.as_ref().map(|t| hash(t.type_annotation.span())),
             rest: false,
+            forwarded: None,
         })
         .collect();
     if let Some(rest) = &params.rest {
         let name = rest.rest.argument.get_binding_identifier().map(|id| id.name.to_string());
         let annotation = rest.type_annotation.as_ref().map(|t| hash(t.type_annotation.span()));
-        out.push(Param { name, annotation, rest: true });
+        out.push(Param { name, annotation, rest: true, forwarded: None });
     }
     out
 }

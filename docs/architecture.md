@@ -55,9 +55,11 @@ In diff mode `.zeroslop.toml` and `.zeroslop.allow` come from the base: a change
 
 `patch-pileup` correlates two signals. The history says a file keeps being patched: five fixes, reverts or workarounds among its recent commits, seven commits half of which are patches, or four commits on the branch under review. The code says the patches left marks: a function of cognitive complexity 15 or more, or two findings of rules that mark patched code (`silent-guard`, `swallowed-error`, `compat-shim`, `double-cast` and the like). Either alone is common; both together point at a module to consolidate. The finding's measure is its number of patches, so a branch that patches it once more worsens it.
 
+`temporal-coupling` reads the same history for pairs: two source files of one package that change together in five or more commits, seven in ten of the commits to either, with no import between them, share a contract that has no home. Sweeps (commits of more than ten files, releases, formatting) are not evidence, and neither are files kept in step by design: `x.client.ts` beside `x.server.ts`, or siblings that export the same names, such as one locale table per language.
+
 ## Adding a rule
 
 1. Pick how it runs. A rule that reads one file's syntax is `Run::Local` and lives in `src/front/local/`; one that needs other files is `Run::Program` in `src/rules/`, reading only `Program`; one that compares base and head is `Run::Delta`; a rule of the type checker is `Run::TypeAware` with its tsrs names and lives in `src/front/typecheck.rs`.
 2. Declare a `pub static RULE: Rule` with a kebab-case id that names the defect, a summary, a help line, a default per profile, a priority and a category, and the more generic rules its finding replaces on the same span (`shadows`). A rule a repository opts into defaults to `[Level::Off; 2]` and gets a key in the `[policy]` table and in `POLICY_RULES`.
 3. Add it to `RULES` in id order, and to the README table with its priority and default.
-4. Add corpus cases in `tests/corpus/<id>/tp/` and `fp/`: a file or a directory, where `// ^ <id>` expects a finding starting on the line above and a directory's own `.zeroslop.toml` applies. Diff-mode behavior gets a test in `tests/cli.rs`.
+4. Add corpus cases in `tests/corpus/<id>/tp/` and `fp/`: a file or a directory, where `// ^ <id>` expects a finding starting on the line above and a directory's own `.zeroslop.toml` applies. Diff-mode and history behavior gets a test in `tests/cli.rs`.

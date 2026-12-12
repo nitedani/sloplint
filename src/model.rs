@@ -1,5 +1,6 @@
 //! The facts every stage after the parser reads. No parser type and no rule verdict appears here.
 
+use crate::config::Layer;
 use crate::finding::Span;
 use crate::snapshot::Snapshot;
 use crate::workspace::Workspace;
@@ -281,6 +282,8 @@ pub struct Param {
     /// Hash of the type annotation's text.
     pub annotation: Option<u64>,
     pub rest: bool,
+    /// Its only use passes it on unchanged: argument `.1` of `calls[.0]`.
+    pub forwarded: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -523,6 +526,8 @@ pub struct Program {
     /// Per file, per member read, the class or interface its receiver names, by file and index
     /// into its `types`.
     pub receiver_types: Vec<Vec<Option<(FileId, usize)>>>,
+    /// The policy's `[[layer]]` tables, from the top layer down.
+    pub layers: Vec<Layer>,
     /// The texts the program was built from.
     pub snapshot: Snapshot,
 }

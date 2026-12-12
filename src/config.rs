@@ -48,6 +48,29 @@ struct ConfigFile {
     /// `[[package]]` tables, applied in order to the files their `path` matches.
     #[serde(default, rename = "package")]
     packages: Vec<PackageConfig>,
+    /// `[[layer]]` tables, from the top layer down.
+    #[serde(default, rename = "layer")]
+    layers: Vec<LayerConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayerConfig {
+    name: String,
+    paths: Vec<String>,
+}
+
+/// A `[[layer]]`: a layer may import the layers listed after it, never one listed before it.
+#[derive(Clone)]
+pub struct Layer {
+    pub name: String,
+    paths: GlobSet,
+}
+
+impl Layer {
+    pub fn contains(&self, path: &RepoPath) -> bool {
+        self.paths.is_match(path.as_str())
+    }
 }
 
 #[derive(Deserialize)]
@@ -246,6 +269,7 @@ pub struct Policy {
     /// `--strict` or `strict = true`: fail on warnings and tighten the limits that have a strict value.
     pub strict: bool,
     pub entries: GlobSet,
+    pub layers: Vec<Layer>,
     pub allow: BTreeSet<String>,
     /// A hash of everything above, so a report says which policy produced it.
     pub digest: u64,
@@ -271,6 +295,15 @@ impl Policy {
             let conventions = Conventions::compile(package.policy, &at)?;
             packages.push(PackagePolicy { path, profile: package.profile, rules, conventions });
         }
+        let mut layers: Vec<Layer> = Vec::new();
+        for (i, layer) in config.layers.into_iter().enumerate() {
+            let at = format!("[[layer]] {}", i + 1);
+            if layer.paths.is_empty() || layers.iter().any(|l| l.name == layer.name) {
+                return Err(format!("{CONFIG_FILE} {at}: a layer needs a unique `name` and at least one path"));
+            }
+            let globs: Vec<String> = layer.paths.iter().flat_map(|p| [p.clone(), format!("{p}/**")]).collect();
+            layers.push(Layer { name: layer.name, paths: glob_set(&globs, &format!("{at} paths"))? });
+        }
         let excludes: Vec<String> = BUILT_IN_EXCLUDES.iter().map(|p| p.to_string()).chain(config.exclude).collect();
         let exclude = glob_set(&excludes, "exclude")?;
         let entries = glob_set(&config.roots.entries, "[roots] entries")?;
@@ -290,7 +323,7 @@ impl Policy {
             digest.update(part.as_bytes());
             digest.update(&[0]);
         }
-        Ok(Policy { exclude, rules, conventions, packages, only, ignore, strict, entries, allow, digest: digest.digest() })
+        Ok(Policy { exclude, rules, conventions, packages, only, ignore, strict, entries, layers, allow, digest: digest.digest() })
     }
 
     /// The level of `rule` at `path`, in a package of `profile` unless a `[[package]]` says otherwise.
@@ -482,6 +515,10 @@ policy = { no_console_log = false }
             "[[package]]\npath = \"a\"\nrules = { \"no-such-rule\" = \"warn\" }\n",
             "[[package]]\npath = \"a\"\npolicy = { typo = true }\n",
             "[[package]]\npath = \"[\"\n",
+            "[[layer]]\nname = \"ui\"\npaths = []\n",
+            "[[layer]]\nname = \"ui\"\npaths = [\"a\"]\n[[layer]]\nname = \"ui\"\npaths = [\"b\"]\n",
+            "[[layer]]\nname = \"ui\"\npaths = [\"[\"]\n",
+            "[[layer]]\npaths = [\"a\"]\n",
         ] {
             assert!(policy(config).is_err(), "{config}");
         }

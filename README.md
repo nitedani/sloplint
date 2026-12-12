@@ -131,6 +131,29 @@ Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also 
 | `pr-oversized` | P3 | warn | A change over 100 source files or 2,500 lines of production code (diff mode) |
 | `surface-growth` | P2 | warn | An exported type that gains four or more members, or a file that gains eight or more exports, in one change (diff mode) |
 | `suppression-added` | P2 | warn | A `zeroslop-ignore` directive the change adds (diff mode) |
+| `promise-constructor-antipattern` | P1 | warn | `new Promise(async …)`, whose throws reject nothing, or a `new Promise` that only forwards another promise |
+| `layer-inversion` | P1 | warn | An import that reaches past another package's `exports` into its files, or up a `[[layer]]` the config forbids |
+| `zombie-branch` | P2 | warn | A branch that can never run: its condition is a private `const` set to `true` or `false`, or a parameter every caller passes the same literal |
+| `weak-boundary-type` | P2 | off / warn | An exported signature that takes or returns `Function`, `Object`, `{}` or `Record<string, any>` |
+| `speculative-option` | P2 | warn | An option of a function that no call passes: a choice nobody makes |
+| `boolean-state-soup` | P2 | warn | Three or more boolean states that always change together, one at a time true: one state spread over several flags |
+| `low-cohesion-module` | P2 | warn | A file of more than 200 lines that holds three or more groups of exported code that never use each other |
+| `deep-nesting` | P3 | warn | Loops, branches, `switch` and `try` nested five or more deep inside one function |
+| `variable-shadowing` | P3 | warn | A block declares a variable of the same name as one of its function's, which is read before and after the block |
+| `stringly-typed-params` | P3 | warn | An exported function with three required parameters in a row that are all `string`, or all `number` |
+| `flag-parameter` | P3 | warn | A boolean parameter whose only use picks between two different things the function does |
+| `data-clump` | P3 | warn | The same three parameters, by name and type, in a row in three or more functions of one package |
+| `micro-helper-fragmentation` | P3 | warn | A function that calls five or more one-line helpers in a row, each used only there |
+| `feature-envy` | P3 | warn | A method that uses five or more members of one parameter and nothing of its own class |
+| `prop-drilling` | P3 | warn | A value passed unchanged through four or more functions, over two or more files, before one reads it |
+| `barrel-bloat` | P3 | warn / off | An internal `index` file that re-exports ten or more modules, whose importers each use one or two of them |
+| `temporal-coupling` | P3 | warn | Two files with no import between them that change in the same commits most of the time |
+| `defensive-fallback-chain` | P3 | warn | `a?.b?.c?.d ?? ''` on a path the same function also reads without `?.`: a guess about what may be missing |
+| `log-and-rethrow` | P3 | warn | A `catch` that only logs the error and throws it again, under a caller that logs it too |
+| `over-mocked-test` | P3 | warn | A test with three or more modules of this repository mocked that asserts only what the mocks were called with |
+| `else-after-exit` | P4 | warn | An `else` after an `if` branch that always returns, throws, breaks or continues |
+| `early-let-mutation` | P4 | warn | `let x;` then `if (…) x = a; else x = b;`: a mutable binding for what is one expression |
+| `stateless-class` | P4 | warn | A class of only static methods, or of one method that uses no state, used only to call them |
 | `parse-error` | P1 | error | A file or workspace manifest the parser rejects; it cannot be turned off |
 | `invalid-suppression` | P2 | error | A `zeroslop-ignore` with an unknown rule or no reason |
 | `unused-suppression` | P3 | error | A `zeroslop-ignore` that hides nothing |
@@ -250,6 +273,13 @@ path = "packages/ui"
 profile = "library"          # app | library: which defaults apply
 rules = { "console-log" = "off" }
 policy = { no_arbitrary_px = true }
+
+[[layer]]                    # top layer first: a layer may import the ones listed after it, not before
+name = "ui"
+paths = ["src/components", "src/pages"]
+[[layer]]
+name = "domain"
+paths = ["src/domain"]
 ```
 
 Unknown keys, values and rule ids are errors, and so is `max` on a rule without a limit. In diff mode `.zeroslop.toml` and `.zeroslop.allow` are read from the base, so a PR cannot lower its own bar; its edits apply once it merges.

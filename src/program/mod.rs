@@ -73,6 +73,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
         implementers,
         clones,
         receiver_types,
+        layers: policy.layers.clone(),
         snapshot: snapshot.clone(),
     };
     findings.extend(front::typecheck::check(&program, policy)?);

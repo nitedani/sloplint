@@ -9,7 +9,7 @@ pub static RULE: Rule = Rule {
     default: [Level::Error; 2],
     priority: Priority::P2,
     category: Category::Tests,
-    shadows: &[],
+    shadows: &["layer-inversion"],
     suppressible: true,
     max: None,
     run: Run::Program(run),

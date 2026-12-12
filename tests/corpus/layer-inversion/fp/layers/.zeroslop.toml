@@ -1,0 +1,7 @@
+[[layer]]
+name = "ui"
+paths = ["layers/src/ui"]
+
+[[layer]]
+name = "domain"
+paths = ["layers/src/domain"]

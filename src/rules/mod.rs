@@ -1,6 +1,8 @@
 //! The one list of what zeroslop checks. `--list-rules`, every rule-id validation, SARIF and severities read it.
 
+mod barrel_bloat;
 mod complexity_regression;
+mod data_clump;
 mod deleted_assertion;
 mod duplicate_code;
 mod duplicate_type_shape;
@@ -8,12 +10,14 @@ mod field_leak;
 mod forwarding_chain;
 mod generated_marker_added;
 mod internal_mock;
+mod layer_inversion;
 pub mod lexicon;
 mod module_cycle;
 mod mutating_query;
 mod near_duplicate;
 mod patch_pileup;
 mod pr_oversized;
+mod prop_drilling;
 mod pure_forwarder;
 mod sibling_naming;
 mod single_implementation_interface;
@@ -22,6 +26,7 @@ pub mod suppression;
 mod suppression_added;
 mod surface_growth;
 mod tangle;
+mod temporal_coupling;
 mod test_app_source_import;
 mod test_only_export;
 mod test_without_assertion;
@@ -161,15 +166,20 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::ASYNC_WITHOUT_AWAIT,
     &front::local::await_in_loop::RULE,
     &front::typecheck::AWAIT_NON_PROMISE,
+    &barrel_bloat::RULE,
     &front::typecheck::BOOLEAN_COERCION_TRAP,
     &front::local::boolean_naming::RULE,
     &front::local::boolean_positional_args::RULE,
+    &front::local::boolean_state_soup::RULE,
     &front::local::callback_pyramid::RULE,
     &front::local::cognitive_complexity::RULE,
     &front::local::compat_shim::RULE,
     &complexity_regression::RULE,
     &front::typecheck::CONFUSING_VOID_EXPRESSION,
     &front::local::console_log::RULE,
+    &data_clump::RULE,
+    &front::local::deep_nesting::RULE,
+    &front::local::defensive_fallback_chain::RULE,
     &deleted_assertion::RULE,
     &front::typecheck::DEPRECATED_USE,
     &front::local::double_cast::RULE,
@@ -178,11 +188,15 @@ pub static RULES: &[&Rule] = &[
     &front::local::duplicate_store_factory::RULE,
     &front::typecheck::DUPLICATE_TYPE_CONSTITUENT,
     &duplicate_type_shape::RULE,
+    &front::local::early_let_mutation::RULE,
     &front::local::effect_fetch_setstate::RULE,
+    &front::local::else_after_exit::RULE,
     &front::local::empty_string_sentinel::RULE,
     &front::typecheck::EXHAUSTIVE_UNION,
+    &front::local::feature_envy::RULE,
     &field_leak::RULE,
     &front::typecheck::FILTER_FIRST,
+    &front::local::flag_parameter::RULE,
     &front::local::flatmap_filter::RULE,
     &front::typecheck::FLOATING_PROMISE,
     &front::local::focused_test::RULE,
@@ -201,11 +215,15 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::INDEX_MEMBERSHIP,
     &internal_mock::RULE,
     &suppression::INVALID,
+    &layer_inversion::RULE,
     &front::local::leaked_listener::RULE,
+    &front::local::log_and_rethrow::RULE,
     &front::local::long_comment::RULE,
     &front::local::long_condition::RULE,
+    &front::local::low_cohesion_module::RULE,
     &front::typecheck::MANUAL_STARTS_ENDS_WITH,
     &front::typecheck::MEANINGLESS_VOID,
+    &front::local::micro_helper_fragmentation::RULE,
     &front::typecheck::MISUSED_PROMISE,
     &front::typecheck::MISUSED_SPREAD,
     &front::typecheck::MIXED_ENUM,
@@ -226,6 +244,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::NULLISH_DEFAULT_OPPORTUNITY,
     &front::typecheck::OBJECT_TO_STRING,
     &front::typecheck::OPTIONAL_CHAIN_OPPORTUNITY,
+    &front::local::over_mocked_test::RULE,
     &front::local::overlapping_cleanup::RULE,
     &front::local::param_mutation::RULE,
     &front::PARSE_ERROR,
@@ -233,6 +252,8 @@ pub static RULES: &[&Rule] = &[
     &front::local::plain_error_throw::RULE,
     &pr_oversized::RULE,
     &front::local::private_hash::RULE,
+    &front::local::promise_constructor_antipattern::RULE,
+    &prop_drilling::RULE,
     &pure_forwarder::RULE,
     &front::local::raw_sql::RULE,
     &front::typecheck::REDUCE_INITIALIZER_CAST,
@@ -250,7 +271,10 @@ pub static RULES: &[&Rule] = &[
     &front::local::silent_guard::RULE,
     &single_implementation_interface::RULE,
     &front::typecheck::SINGLE_USE_TYPE_PARAMETER,
+    &front::local::speculative_option::RULE,
     &stacked_retry::RULE,
+    &front::local::stateless_class::RULE,
+    &front::local::stringly_typed_params::RULE,
     &suppression_added::RULE,
     &surface_growth::RULE,
     &front::local::swallowed_error::RULE,
@@ -258,6 +282,7 @@ pub static RULES: &[&Rule] = &[
     &tangle::RULE,
     &front::local::tautological_assertion::RULE,
     &front::local::tautological_jsdoc::RULE,
+    &temporal_coupling::RULE,
     &test_app_source_import::RULE,
     &test_only_export::RULE,
     &test_without_assertion::RULE,
@@ -299,10 +324,13 @@ pub static RULES: &[&Rule] = &[
     &unused_file::RULE,
     &suppression::UNUSED,
     &front::typecheck::USELESS_DEFAULT_ASSIGNMENT,
+    &front::local::variable_shadowing::RULE,
     &front::local::wall_clock_assertion::RULE,
     &front::local::weak_assertions::RULE,
+    &front::local::weak_boundary_type::RULE,
     &front::local::workaround_without_link::RULE,
     &front::local::wrapper_registry::RULE,
+    &front::local::zombie_branch::RULE,
 ];
 
 /// A finding about function `id`, keyed by its normalized body.

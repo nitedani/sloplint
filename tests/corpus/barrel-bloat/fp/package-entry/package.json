@@ -1,0 +1,1 @@
+{ "name": "parts", "private": true, "main": "./src/parts/index.ts" }

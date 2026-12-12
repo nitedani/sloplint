@@ -673,6 +673,35 @@ fn a_scarred_file_patched_again_and_again_is_reported() {
     assert_eq!((status, rules(&report)), (0, Vec::<String>::new()), "outside git there is no history");
 }
 
+#[test]
+fn files_that_always_change_together_without_an_import_are_coupled() {
+    let td = repo(&[
+        ("src/cart.ts", "export const cart = 0\n"),
+        ("src/invoice.ts", "export const invoice = 0\n"),
+        ("src/en.ts", "export const greeting = 'hi'\n"),
+        ("src/hu.ts", "export const greeting = 'szia'\n"),
+    ]);
+    let dir = td.path();
+    git(dir, &["checkout", "-q", "main"]);
+    for i in 0..5 {
+        write(dir, "src/cart.ts", &format!("export const cart = {i}\n"));
+        write(dir, "src/invoice.ts", &format!("export const invoice = {i}\n"));
+        commit(dir, &format!("Change pricing {i}"));
+        write(dir, "src/en.ts", &format!("export const greeting = 'hi {i}'\n"));
+        write(dir, "src/hu.ts", &format!("export const greeting = 'szia {i}'\n"));
+        commit(dir, &format!("Reword the greeting {i}"));
+    }
+    let (_, report) = json(dir, &["--only", "temporal-coupling", "--fail-on", "none"]);
+    assert_eq!(rules(&report), ["temporal-coupling"], "locale tables of one shape are kept in step on purpose: {report}");
+    let finding = &report["findings"][0];
+    assert_eq!((finding["path"].as_str(), finding["witness"][0]["path"].as_str()), (Some("src/cart.ts"), Some("src/invoice.ts")));
+
+    write(dir, "src/invoice.ts", "import { cart } from './cart'\nexport const invoice = cart\n");
+    commit(dir, "Link the invoice to the cart");
+    let (_, report) = json(dir, &["--only", "temporal-coupling", "--fail-on", "none"]);
+    assert_eq!(rules(&report), Vec::<String>::new(), "an import explains the shared commits");
+}
+
 const IGNORED: &str = "export function load(read: () => string) {\n  // zeroslop-ignore swallowed-error: the cache is optional\n  try {\n    return read()\n  } catch {\n    return ''\n  }\n}\n";
 
 #[test]
