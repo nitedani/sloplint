@@ -1,5 +1,6 @@
 //! Runs every case under `tests/corpus/<rule>/{tp,fp}/` and asserts its exact finding set. A
-//! `// ^ rule-id [rule-id…]` comment expects one finding of each rule starting on the line above.
+//! `// ^ rule-id [rule-id…]` comment, or `<!-- ^ rule-id -->` in Markdown, expects one finding of
+//! each rule starting on the line above.
 //! A case is a file or a directory, copied alone into an empty root; a directory's own
 //! `.zeroslop.toml` becomes the root's.
 
@@ -46,7 +47,8 @@ fn expected(root: &Path) -> FindingSet {
     files(root, root, &mut all);
     for (path, text) in all {
         for (index, line) in text.lines().enumerate() {
-            let Some((_, ids)) = line.split_once("// ^ ") else { continue };
+            let Some((_, ids)) = line.split_once("// ^ ").or_else(|| line.split_once("<!-- ^ ")) else { continue };
+            let ids = ids.trim_end().trim_end_matches("-->");
             for id in ids.split_whitespace() {
                 *set.entry((path.clone(), index as u64, id.to_string())).or_default() += 1;
             }

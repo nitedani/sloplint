@@ -1,8 +1,10 @@
 //! The one list of what zeroslop checks. `--list-rules`, every rule-id validation, SARIF and severities read it.
 
+mod ai_markdown_slop;
 mod asymmetric_clone_edit;
 mod barrel_bloat;
 mod bolted_on_parameter;
+mod broken_markdown_table;
 mod call_site_ritual;
 mod complexity_regression;
 mod data_clump;
@@ -58,6 +60,7 @@ mod unused_file;
 
 use crate::finding::{Finding, Witness};
 use crate::front;
+use crate::markdown;
 use crate::model::{FileKind, Function, FunctionId, Profile, Program, RepoPath};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -166,6 +169,10 @@ impl Category {
 pub enum Run {
     /// Pattern-matches one file's syntax inside `front`.
     Local(front::LocalCheck),
+    /// Reads one Markdown file's lines.
+    Markdown(markdown::Check),
+    /// A `Local` check on each source file and a `Markdown` check on each Markdown file.
+    LocalAndMarkdown(front::LocalCheck, markdown::Check),
     /// Reads the linked program of one snapshot.
     Program(fn(&Program, &mut Vec<Finding>)),
     /// Reads the linked program and what the `Local` and `Program` rules found in it, before
@@ -181,6 +188,8 @@ pub enum Run {
 
 /// Sorted by id.
 pub static RULES: &[&Rule] = &[
+    &front::local::ai_artifact_leak::RULE,
+    &ai_markdown_slop::RULE,
     &front::local::ai_prose_comment::RULE,
     &front::local::alibi_comment::RULE,
     &front::local::any_type::RULE,
@@ -196,6 +205,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::boolean_naming::RULE,
     &front::local::boolean_positional_args::RULE,
     &front::local::boolean_state_soup::RULE,
+    &broken_markdown_table::RULE,
     &call_site_ritual::RULE,
     &front::local::callback_pyramid::RULE,
     &front::local::catch_falls_through::RULE,

@@ -10,6 +10,7 @@ use super::local::LineIndex;
 use super::{fingerprint, narrowing};
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR, RuleId, Witness};
+use crate::markdown;
 use crate::model::{FileId, FileKind, Program, RepoPath, Resolution};
 use crate::rules::{Category, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
@@ -627,7 +628,7 @@ pub fn check(program: &Program, policy: &Policy) -> Result<Vec<Finding>, String>
         return Ok(Vec::new());
     }
     let mut source_overrides = OrderedMap::default();
-    for (path, text) in snapshot.texts() {
+    for (path, text) in snapshot.texts().filter(|(path, _)| !markdown::is_doc(path)) {
         source_overrides.insert(format!("{root}/{path}"), text.to_string());
     }
     if !snapshot.paths().iter().any(|p| p.file_name() == "tsconfig.json") {

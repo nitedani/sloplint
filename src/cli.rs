@@ -190,7 +190,7 @@ fn priority_key(r: &Reported) -> impl Ord + '_ {
 fn file_counts(program: &Program, snapshot: &Snapshot, shown: &impl Fn(&RepoPath) -> bool) -> FileCounts {
     let files: Vec<_> = program.files.iter().filter(|f| shown(&f.path)).collect();
     FileCounts {
-        analyzed: files.len(),
+        analyzed: files.len() + program.docs.iter().filter(|d| shown(&d.path)).count(),
         generated: files.iter().filter(|f| f.kind == FileKind::Generated).count(),
         unparsed: files.iter().filter(|f| !f.parsed).count(),
         skipped: snapshot.skipped.iter().filter(|p| shown(p)).cloned().collect(),
@@ -200,7 +200,7 @@ fn file_counts(program: &Program, snapshot: &Snapshot, shown: &impl Fn(&RepoPath
 /// How many directives of each text the shown files hold, so the head's extra ones can be counted.
 fn directive_counts(program: &Program, shown: &impl Fn(&RepoPath) -> bool) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
-    for suppression in program.files.iter().filter(|f| shown(&f.path)).flat_map(|f| &f.suppressions) {
+    for suppression in program.suppressions().filter(|(path, _)| shown(path)).flat_map(|(_, s)| s) {
         *counts.entry(suppression.text.clone()).or_default() += 1;
     }
     counts

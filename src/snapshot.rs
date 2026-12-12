@@ -1,5 +1,6 @@
 //! The repository at one moment, read from the worktree or from a git tree with two subprocesses.
 
+use crate::markdown;
 use crate::model::RepoPath;
 use crate::workspace;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +21,7 @@ pub struct Snapshot {
     pub root: Option<PathBuf>,
     /// Every file, read or not, outside `node_modules`.
     paths: BTreeSet<RepoPath>,
-    /// Sources, manifests and zeroslop's own files.
+    /// Sources, Markdown documents, manifests and zeroslop's own files.
     texts: BTreeMap<RepoPath, Arc<str>>,
     /// Files zeroslop would read but did not: over 1 MB, or not UTF-8.
     pub skipped: Vec<RepoPath>,
@@ -207,6 +208,7 @@ pub fn history(root: &Path, rev: &str, base: Option<&str>) -> Vec<Commit> {
 fn wanted(path: &RepoPath) -> bool {
     let name = path.file_name();
     workspace::is_source(path)
+        || markdown::is_doc(path)
         || CONTROL_FILES.contains(&path.as_str())
         || MANIFEST_NAMES.contains(&name)
         || (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json")

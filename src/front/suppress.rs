@@ -36,7 +36,7 @@ pub fn directives(cx: &Cx) -> Vec<Suppression> {
 }
 
 /// `zeroslop-ignore a, b: reason words` → (`[a, b]`, reason when it has two or more words).
-fn parse(body: &str) -> Option<(Vec<String>, Option<String>)> {
+pub fn parse(body: &str) -> Option<(Vec<String>, Option<String>)> {
     let body = body.trim_start_matches(|c: char| c == '*' || c.is_whitespace());
     let rest = body.strip_prefix(DIRECTIVE)?;
     if rest.chars().next().is_some_and(|c| !c.is_whitespace() && c != ':') {

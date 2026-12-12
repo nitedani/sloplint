@@ -96,10 +96,13 @@ fn limits_come_from_the_config_and_strict() {
 fn a_repo_without_typescript_passes() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/main.rs", "fn main() {}\n");
-    write(td.path(), "README.md", "# x\n");
+    write(td.path(), "README.md", "# x\n\nA robust tool.\n");
+    write(td.path(), "CHANGELOG.md", "# 1.0\n\nFixed a leak.:contentReference[oaicite:0]{index=0}\n");
     let (status, report) = json(td.path(), &[]);
-    assert_eq!(status, 0);
-    assert_eq!(report["files"]["analyzed"], 0);
+    assert_eq!((status, rules(&report)), (0, vec!["ai-prose-comment".to_string()]), "{report}");
+    assert_eq!((report["files"]["analyzed"].as_u64(), report["files"]["unparsed"].as_u64()), (Some(1), Some(0)));
+    write(td.path(), "README.md", "# x\n\nA tool.:contentReference[oaicite:0]{index=0}\n");
+    assert_eq!(code(&zeroslop(td.path(), &[])), 1);
 }
 
 #[test]

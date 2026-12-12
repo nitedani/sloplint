@@ -1,5 +1,6 @@
 //! Rules that pattern-match one file's syntax, and the context they share.
 
+pub mod ai_artifact_leak;
 pub mod ai_prose_comment;
 pub mod alibi_comment;
 pub mod any_type;

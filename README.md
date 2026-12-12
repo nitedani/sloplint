@@ -4,11 +4,11 @@
 
 zeroslop catches the code that compiles, passes review and slowly rots a codebase: errors swallowed in a `catch`, promises nobody awaits, tests that prove nothing, logic pasted three times, exports nobody imports, types that quietly turn into `any`. Every rule is on from the first run, and every finding says how much it matters, from **P1** (a runtime bug) to **P4** (polish).
 
-- **Zero config.** One opinionated rule set, the same for every repository. `.zeroslop.toml` exists for the exceptions, not the setup.
-- **One native binary.** Written in Rust. Parses with [oxc](https://oxc.rs), so rules see scopes, bindings, control flow and the module graph, not text, and type-checks with [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker in Rust, built into the same binary. No Node, no `typescript` package, no `node_modules` needed.
-- **The whole program.** Imports resolve the way TypeScript resolves them, across workspace packages; rules follow calls, re-exports and copies from file to file.
-- **Ranked by priority.** Findings come sorted from critical to polish, so `--top 20` is a review in itself.
-- **A fair PR gate.** `--diff main` analyzes the base and the head and reports only what the change adds: existing debt never blocks a PR, and code that only moved is not new.
+- Zero config. One opinionated rule set, the same for every repository. `.zeroslop.toml` exists for the exceptions, not the setup.
+- One native binary. Written in Rust. Parses with [oxc](https://oxc.rs), so rules see scopes, bindings, control flow and the module graph, not text, and type-checks with [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker in Rust, built into the same binary. No Node, no `typescript` package, no `node_modules` needed.
+- The whole program. Imports resolve the way TypeScript resolves them, across workspace packages; rules follow calls, re-exports and copies from file to file.
+- Ranked by priority. Findings come sorted from critical to polish, so `--top 20` is a review in itself.
+- A fair PR gate. `--diff main` analyzes the base and the head and reports only what the change adds: existing debt never blocks a PR, and code that only moved is not new.
 
 ## Quick start
 
@@ -159,7 +159,7 @@ What one file's syntax, scopes and control flow show.
 | `race-timer-leak` | P2 | async | `Promise.race` against a `setTimeout` that nothing clears |
 | `raw-sql` | P2 | correctness | `$queryRaw`, `$executeRaw`, their `Unsafe` forms or a `sql` template with no `// raw: <why>` on its line or the line above |
 | `redundant-state-flag` | P2 | correctness | `hasError` or `isItemsEmpty` kept beside the `error` or `items` it describes; set in a `catch` aside |
-| `repeated-condition` | P2 | correctness | The same test twice in one `if`/`else if` chain or one `&&`/`||` chain |
+| `repeated-condition` | P2 | correctness | The same test twice in one `if`/`else if` chain or one `&&`/`\|\|` chain |
 | `silent-guard` | P2 | errors | `if (!x) return` (or `return null`, `continue`) on a value not typed `unknown`, with no comment, outside `parse*`/`validate*`/`is*` |
 | `skipped-test` | P2 | tests | `it.skip`, `describe.skip`, `xit`, `xdescribe`, `xtest`, `test.fixme` |
 | `speculative-option` | P2 | contracts | An option of a function that no call passes: a choice nobody makes |
@@ -191,7 +191,7 @@ What one file's syntax, scopes and control flow show.
 | `in-narrowing` | P3 | types | `'p' in x` in an `if` or `?:` test, where `x` is typed as a union of this repository's types |
 | `local-symbol-key` | P3 | correctness | `globalThis[Symbol('x')]`: a module-local symbol as a global key, which a second copy of the module misses; use `Symbol.for` |
 | `log-and-rethrow` | P3 | errors | A `catch` that only logs the error and throws it again, under a caller that logs it too |
-| `long-condition` | P3 | readability | An `if` test with more than three `&&`/`\ |
+| `long-condition` | P3 | readability | An `if` test with more than three `&&`/`\|\|` |
 | `low-cohesion-class` | P3 | architecture | A class of four or more methods whose members split into groups that never touch each other |
 | `micro-helper-fragmentation` | P3 | readability | A function that calls five or more one-line helpers in a row, each used only there |
 | `mirrored-expectation` | P3 | tests | `expect(f(x)).toEqual(f(x))`: a test whose expected value is computed the way the actual one is; determinism tests aside |
@@ -218,7 +218,6 @@ What one file's syntax, scopes and control flow show.
 | `wall-clock-assertion` | P3 | tests | `Date.now()` or `performance.now()` inside `expect(..)` |
 | `weak-assertions` | P3 | tests | A test whose every assertion is `toBeTruthy`, `toBeDefined`, `not.toThrow` or a bare `toHaveBeenCalled()` |
 | `workaround-without-link` | P3 | comments | `workaround`, `hack`, `FIXME`, `XXX`… with no link anywhere in the comment block around it |
-| `ai-prose-comment` | P4 | comments | `ensure`, `robust`, `seamless`, `comprehensive`, `leverage`, `Note that` |
 | `console-log` | P4 | readability | `console.log(…)` outside tests, scripts, command lines (`bin/`, `cli/`, a `#!` file) and examples |
 | `early-let-mutation` | P4 | readability | `let x;` then `if (…) x = a; else x = b;`: a mutable binding for what is one expression |
 | `else-after-exit` | P4 | readability | An `else` after an `if` branch that always returns, throws, breaks or continues |
@@ -239,6 +238,17 @@ What one file's syntax, scopes and control flow show.
 | `todo-without-link` | P4 | comments | A `TODO` with no link; `TODO/<label>` aside |
 | `unthrowing-try` | P4 | errors | A `try` around code that cannot throw: no call, `new`, `await`, iteration or member access |
 | `vague-error-message` | P4 | errors | `throw new Error()`, `new Error('failed')`, `'something went wrong'`; an error class of its own with no message aside |
+
+### Prose rules
+
+What comments and Markdown files say. zeroslop reads every `.md` file except changelogs, licenses and community files, and skips fenced and indented code, inline code, double-quoted text and URLs; `<!-- zeroslop-ignore <rule>: <reason> -->` covers the block after it.
+
+| Rule | Priority | Category | What it catches |
+|---|---|---|---|
+| `ai-artifact-leak` | P1 | integrity | `oaicite`, `:contentReference[`, `turn0search3`, `grok_card` or `utm_source=chatgpt.com` in a source file or a Markdown file: a marker an AI chat assistant left in pasted text |
+| `broken-markdown-table` | P2 | correctness | A Markdown table row with more or fewer cells than its header, or a `\|` inside a code span that splits a cell |
+| `ai-markdown-slop` | P4 | comments | Bullets led by emoji, three `- **Lead-in.** text` bullets in a row, a headline heading (`The Hidden …`, `The … Trap`), two or more em-dashes in a file's prose or one in a heading |
+| `ai-prose-comment` | P4 | comments | A comment or Markdown line with `delve`, `leverage`, `robust`, `seamless`, `it's worth noting`, `in today's`, `furthermore` and the like, or `it's not X, it's Y`; `ensure` and `Note that` in comments only |
 
 ### Semantic rules
 
@@ -272,7 +282,7 @@ How modules, packages and layers depend on each other.
 | `field-leak` | P2 | architecture | Another module reads a `private`, `protected` or `_`-prefixed member of a class or interface of this repository, on a receiver typed by annotation, `new Class()` or the class itself; subclasses and tests aside |
 | `forwarding-chain` | P2 | architecture | Three or more pure forwarders in a row |
 | `generic-imports-specific` | P2 | architecture | A module under `utils/`, `shared/`, `common/`, `core/` or `lib/` importing one under `pages/`, `features/` or `components/` |
-| `hotspot-function` | P2 | architecture | A function with four or more findings of three or more rules: where a refactor pays most |
+| `hotspot-function` | P2 | architecture | A function with five or more P1 to P3 findings of three or more rules: where a refactor pays most |
 | `hub-module` | P2 | architecture | A module that ten or more modules import and that imports `max` (15) or more itself |
 | `module-cycle` | P2 | architecture | Modules that import each other at runtime; `import type`, type-only uses and `import()` do not count |
 | `patch-pileup` | P2 | architecture | A source file that keeps being patched (five fixes, reverts or workarounds in the last 200 commits; seven commits, half of them patches; or four commits on the branch) and carries the marks: a function of cognitive complexity 15 or more, or two findings such as `silent-guard`, `swallowed-error`, `compat-shim` or `double-cast` |
@@ -358,7 +368,7 @@ A type the checker cannot find (a package that is not installed, a missing `@typ
 | `generated-empty-object-type` | P3 | types | A type that resolves to `{}`, such as `Omit<{ a: number }, 'a'>` |
 | `incompatible-accessors` | P3 | types | A getter whose type its setter does not accept |
 | `mixed-enum` | P3 | types | An enum with both number and string members |
-| `redundant-type-constituent` | P3 | types | A union or intersection member another member overrides: `string \ |
+| `redundant-type-constituent` | P3 | types | A union or intersection member another member overrides: `string \| any`, `unknown & T` |
 | `single-use-type-parameter` | P3 | types | A type parameter used once, such as `parse<T>(raw: string): T` |
 | `throw-non-error` | P3 | errors | Throwing a string, a number or a plain object instead of an `Error` |
 | `unchecked-rejection-parameter` | P3 | errors | A `.catch` callback parameter not typed `unknown` |
@@ -371,7 +381,7 @@ A type the checker cannot find (a package that is not installed, a missing `@typ
 | `manual-starts-ends-with` | P4 | readability | A prefix or suffix check by index, `slice` or regex instead of `startsWith`/`endsWith` |
 | `meaningless-void` | P4 | readability | `void` on a call that returns nothing, or on a value |
 | `mutable-private-field` | P4 | types | A private field never reassigned after construction but not `readonly` |
-| `nullish-default-opportunity` | P4 | readability | `a \ |
+| `nullish-default-opportunity` | P4 | readability | `a \|\| b` or `a ? a : b` for a default, which also replaces `0`, `''` and `false` |
 | `optional-chain-opportunity` | P4 | readability | `a && a.b && a.b.c` instead of `a?.b?.c` |
 | `reduce-initializer-cast` | P4 | types | `reduce(.., [] as T[])` instead of `reduce<T[]>(.., [])` |
 | `redundant-boolean-comparison` | P4 | readability | A boolean compared with `true` or `false` |

@@ -21,6 +21,7 @@ use oxc_span::SourceType;
 
 pub use local::LocalCheck;
 pub use resolve::{Entry, Resolver};
+pub use suppress::parse as parse_directive;
 
 pub static PARSE_ERROR: Rule = Rule {
     id: "parse-error",
@@ -114,7 +115,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
     let mut findings = Vec::new();
     if kind != FileKind::Generated {
         for rule in RULES {
-            if let Run::Local(check) = rule.run {
+            if let Run::Local(check) | Run::LocalAndMarkdown(check, _) = rule.run {
                 check(&cx, &mut findings);
             }
         }

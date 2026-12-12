@@ -177,6 +177,12 @@ pub struct Suppression {
     pub text: String,
 }
 
+/// A Markdown file and its `<!-- zeroslop-ignore … -->` directives.
+pub struct Doc {
+    pub path: RepoPath,
+    pub suppressions: Vec<Suppression>,
+}
+
 #[derive(Clone, Debug)]
 pub struct FileFacts {
     pub path: RepoPath,
@@ -572,6 +578,8 @@ pub struct Program {
     pub layers: Vec<Layer>,
     /// The texts the program was built from.
     pub snapshot: Snapshot,
+    /// The Markdown files the prose rules read, sorted by path.
+    pub docs: Vec<Doc>,
 }
 
 impl Program {
@@ -586,6 +594,12 @@ impl Program {
 
     pub fn function_path(&self, id: FunctionId) -> &RepoPath {
         &self.files[self.calls.functions[id].0].path
+    }
+
+    /// Each source and Markdown file's `zeroslop-ignore` directives.
+    pub fn suppressions(&self) -> impl Iterator<Item = (&RepoPath, &[Suppression])> {
+        let files = self.files.iter().map(|f| (&f.path, &f.suppressions[..]));
+        files.chain(self.docs.iter().map(|d| (&d.path, &d.suppressions[..])))
     }
 
     pub fn profile(&self, path: &RepoPath) -> Profile {

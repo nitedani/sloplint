@@ -8,7 +8,8 @@ mod roots;
 use crate::config::Policy;
 use crate::finding::Finding;
 use crate::front::{self, FileAnalysis, FilePolicy, PARSE_ERROR, Resolver};
-use crate::model::{FileFacts, FileId, JsxRuntime, Program, RepoPath, Resolution};
+use crate::markdown::{self, Markdown};
+use crate::model::{Doc, FileFacts, FileId, JsxRuntime, Program, RepoPath, Resolution};
 use crate::rules::{RULES, Run, suppression};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Workspace};
@@ -44,6 +45,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
         files.push(analysis.facts);
         findings.extend(analysis.findings);
     }
+    let docs = read_docs(snapshot, policy, &mut findings);
     let resolver = Resolver::new(snapshot, &workspace);
     let resolutions: Vec<Vec<Resolution>> =
         files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve(&f.path, &i.specifier)).collect()).collect();
@@ -75,6 +77,7 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
         receiver_types,
         layers: policy.layers.clone(),
         snapshot: snapshot.clone(),
+        docs,
     };
     findings.extend(front::typecheck::check(&program, policy)?);
     for rule in RULES {
@@ -96,9 +99,24 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
     let active = |rule, path: &RepoPath| policy.priority(rule, path, program.profile(path)).is_some();
     findings.retain(|f| active(f.rule, &f.path));
     let findings = shadow(findings);
-    let mut findings = suppression::apply(&program.files, findings, active);
+    let mut findings = suppression::apply(program.suppressions(), findings, active);
     findings.retain(|f| active(f.rule, &f.path));
     Ok(Analysis { program, findings })
+}
+
+/// Runs the `Markdown` checks on each Markdown file the policy does not exclude.
+fn read_docs(snapshot: &Snapshot, policy: &Policy, findings: &mut Vec<Finding>) -> Vec<Doc> {
+    let mut docs = Vec::new();
+    for (path, text) in snapshot.texts().filter(|(path, _)| markdown::is_doc(path) && !policy.is_excluded(path)) {
+        let doc = Markdown::parse(path, text);
+        for rule in RULES {
+            if let Run::Markdown(check) | Run::LocalAndMarkdown(_, check) = rule.run {
+                check(&doc, findings);
+            }
+        }
+        docs.push(Doc { path: path.clone(), suppressions: doc.directives() });
+    }
+    docs
 }
 
 /// Without each finding that another rule's finding replaces: one that lists it in `shadows` and

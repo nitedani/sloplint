@@ -5,6 +5,7 @@ mod config;
 mod diff;
 mod finding;
 mod front;
+mod markdown;
 mod model;
 mod output;
 mod program;

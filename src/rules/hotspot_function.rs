@@ -5,7 +5,7 @@ use crate::finding::{Finding, Witness};
 
 pub static RULE: Rule = Rule {
     id: "hotspot-function",
-    summary: "A function with four or more findings of three or more rules: the place a refactor pays most",
+    summary: "A function with five or more P1 to P3 findings of three or more rules: the place a refactor pays most",
     help: "rework the function as a whole rather than one finding at a time",
     profile: None,
     priority: Priority::P2,
@@ -19,12 +19,13 @@ pub static RULE: Rule = Rule {
 use crate::model::{FileKind, Program};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MIN_FINDINGS: usize = 4;
+const MIN_FINDINGS: usize = 5;
 const MIN_RULES: usize = 3;
 
 fn run(program: &Program, findings: &[Finding], out: &mut Vec<Finding>) {
     let mut by_function: BTreeMap<(usize, usize), Vec<&Finding>> = BTreeMap::new();
-    for finding in findings {
+    // Polish (P4) clusters around any long function; rot is what makes a hotspot.
+    for finding in findings.iter().filter(|f| f.rule.rule().priority <= Priority::P3) {
         let Some(file) = program.file(&finding.path).filter(|f| program.files[*f].kind == FileKind::Source) else { continue };
         let innermost = program.files[file]
             .functions

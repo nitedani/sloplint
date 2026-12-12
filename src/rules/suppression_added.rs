@@ -1,6 +1,6 @@
 use super::{Category, Priority, Rule, Run};
 use crate::finding::Finding;
-use crate::model::{Program, Suppression};
+use crate::model::{Program, RepoPath, Suppression};
 use std::collections::BTreeMap;
 
 pub static RULE: Rule = Rule {
@@ -27,17 +27,18 @@ fn key(suppression: &Suppression) -> DirectiveKey<'_> {
 }
 
 fn run(head: &Program, base: &Program, out: &mut Vec<Finding>) {
-    for facts in &head.files {
+    let base_suppressions: BTreeMap<&RepoPath, &[Suppression]> = base.suppressions().collect();
+    for (path, suppressions) in head.suppressions() {
         let mut at_base: BTreeMap<DirectiveKey, usize> = BTreeMap::new();
-        for suppression in base.file(&facts.path).into_iter().flat_map(|f| &base.files[f].suppressions) {
+        for suppression in base_suppressions.get(path).copied().unwrap_or_default() {
             *at_base.entry(key(suppression)).or_default() += 1;
         }
-        for suppression in &facts.suppressions {
+        for suppression in suppressions {
             match at_base.get_mut(&key(suppression)) {
                 Some(count) if *count > 0 => *count -= 1,
                 _ => {
                     let message = format!("this change adds `{}`", suppression.text);
-                    out.push(Finding::new(&RULE, &facts.path, suppression.span, &suppression.anchor, &suppression.text, message));
+                    out.push(Finding::new(&RULE, path, suppression.span, &suppression.anchor, &suppression.text, message));
                 }
             }
         }
