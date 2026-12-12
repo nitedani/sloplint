@@ -16,6 +16,7 @@ export async function first(id: string) {
 
 export async function second(id: string) {
   void id
+  // ^ meaningless-void
   const page = await load(id)
   const items = page.items.filter((item) => item.length > 0)
   items.sort()

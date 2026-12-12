@@ -6,4 +6,5 @@ class Money {
 }
 export function label(price: Money, count: number) {
   return `${price} x ${count}`
+  // ^ unsafe-template-value
 }

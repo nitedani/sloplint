@@ -9,6 +9,7 @@ export function memo<F extends (...args: any[]) => any>(fn: F): F {
   return fn
 }
 export function keys<T extends Record<string, any>>(value: T): string[] {
+// ^ single-use-type-parameter
   return Object.keys(value)
 }
 export function format(value: string): string

@@ -11,7 +11,7 @@ pub static RULE: Rule = Rule {
     default: [Level::Error; 2],
     priority: Priority::P2,
     category: Category::Types,
-    shadows: &["any-type", "type-assertion"],
+    shadows: &["any-type", "type-assertion", "unsafe-type-assertion"],
     suppressible: true,
     max: None,
     run: Run::Local(check),

@@ -19,6 +19,7 @@ const PLATFORMS = [
 const packageName = (p) => `zeroslop-${p.os}-${p.cpu}`
 const writeJson = (path, value) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`)
 
+/** @returns {never} */
 function fail(message) {
   console.error(`prepare-npm: ${message}`)
   process.exit(1)

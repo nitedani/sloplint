@@ -1,4 +1,4 @@
-export function load(raw: string) {
-  return JSON.parse(raw) as { port: number }
+export function widen(port: 8080) {
+  return port as number
   // ^ type-assertion
 }

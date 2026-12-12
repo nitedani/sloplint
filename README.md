@@ -146,7 +146,7 @@ Generated files are parsed but not linted: `@generated`, `auto-generated`, `do n
 
 ### Type-aware rules
 
-These read the types TypeScript infers, through [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker ported to Rust and built into the binary: no Node, no `typescript` package, no `node_modules` needed. Each snapshot is checked as committed, with the repository's `tsconfig.json` (a strict one when there is none) and the types of installed packages when `node_modules` is there. They run on production source files. A type the checker cannot find (a package that is not installed, a missing `@types/node`) reads as `any`, so in a file that reads one, itself or through its imports, the rules `any` could mislead stay silent: `implied-eval`, `unnecessary-type-assertion`, `redundant-type-constituent`, `duplicate-type-constituent`, `object-to-string` and `unsorted-array-sort`. `unnecessary-condition` leaves alone what TypeScript cannot judge: a property or reassigned variable a call may have changed, an index read, a global some runtimes lack, `while (true)`, and files without `strictNullChecks`.
+These read the types TypeScript infers, through [tsrs](https://github.com/oxc-project/tsrs), the TypeScript 7.1 checker ported to Rust and built into the binary: no Node, no `typescript` package, no `node_modules` needed. Each snapshot is checked as committed, with the repository's `tsconfig.json` (a strict one when there is none) and the types of installed packages when `node_modules` is there. They run on production source files. A type the checker cannot find (a package that is not installed, a missing `@types/node`) reads as `any`, so in a file that reads one, itself or through its imports, the rules `any` could mislead stay silent: `implied-eval`, `unnecessary-type-assertion`, `redundant-type-constituent`, `duplicate-type-constituent`, `object-to-string`, `unsorted-array-sort`, `inconsistent-return`, `reject-non-error`, `unsafe-type-assertion`, `unsafe-template-value`, `unnecessary-type-conversion`, and the policy rules `unsafe-any-leak`, `unsafe-argument`, `non-instance-assignment`, `boolean-coercion-trap` and `nullish-default-opportunity`. `unnecessary-condition` leaves alone what TypeScript cannot judge: a property or reassigned variable a call may have changed, an index read, a global some runtimes lack, and `while (true)`; a rule that needs `strictNullChecks` stays silent in files without it.
 
 | Rule | Priority | Default | What it catches |
 |---|---|---|---|
@@ -164,6 +164,37 @@ These read the types TypeScript infers, through [tsrs](https://github.com/oxc-pr
 | `for-in-array` | P2 | warn | `for..in` over an array |
 | `unsorted-array-sort` | P2 | warn | `.sort()` without a comparator on an array that is not of strings |
 | `unbound-method` | P2 | warn | A class method that uses `this`, taken off its object without binding it |
+| `array-delete` | P1 | warn | `delete items[i]` on an array, which leaves a hole |
+| `unsafe-unary-minus` | P1 | warn | `-x` on a value that is not a number or a bigint |
+| `unawaited-return-in-try` | P1 | warn | `return promise` without `await` inside `try`, so a rejection skips the `catch` |
+| `misused-spread` | P1 | warn | A promise, `Map`, function, array or class instance spread into an object |
+| `mixed-plus-operands` | P1 | warn | `+` on an object, a symbol, or a number and a bigint; number and string is fine |
+| `useless-default-assignment` | P2 | warn | A default for a value the types say is never `undefined` |
+| `confusing-void-expression` | P2 | warn | The result of a call that returns nothing used as a value; `() => log(x)` is fine |
+| `inconsistent-return` | P2 | warn | A function that returns a value on some paths and nothing on others, unless it declares its return type |
+| `reject-non-error` | P2 | warn | A promise rejected with a value that is not an `Error` |
+| `unsafe-type-assertion` | P2 | warn | An `as T` that narrows to a type the checker cannot prove; it replaces `type-assertion` there |
+| `unsafe-template-value` | P2 | warn | An object, array or symbol in a template literal |
+| `unsafe-enum-comparison` | P2 | warn | An enum compared with a raw value or another enum |
+| `async-without-await` | P3 | warn | An `async` function with no `await` |
+| `deprecated-use` | P3 | warn | A use of something marked `@deprecated` |
+| `single-use-type-parameter` | P3 | warn | A type parameter used once, such as `parse<T>(raw: string): T` |
+| `unnecessary-type-conversion` | P3 | warn | `String(str)`, `!!bool`, `+num`: a conversion to the type the value has |
+| `incompatible-accessors` | P3 | warn | A getter whose type its setter does not accept |
+| `mixed-enum` | P3 | warn | An enum with both number and string members |
+| `unsafe-enum-assignment` | P3 | warn | A raw value or another enum's member where an enum is expected |
+| `generated-empty-object-type` | P3 | warn | A type that resolves to `{}`, such as `Omit<{ a: number }, 'a'>` |
+| `redundant-boolean-comparison` | P4 | warn | A boolean compared with `true` or `false` |
+| `unnecessary-template-expression` | P4 | warn | `${name}` alone in a template literal |
+| `unnecessary-type-arguments` | P4 | warn | A type argument equal to the parameter's default |
+| `unnecessary-qualifier` | P4 | warn | A namespace or enum qualifier inside that namespace or enum |
+| `meaningless-void` | P4 | warn | `void` on a call that returns nothing, or on a value |
+| `filter-first` | P4 | warn | `.filter(..)[0]` instead of `.find(..)` |
+| `index-membership` | P4 | warn | `indexOf(x) !== -1` instead of `.includes(x)` |
+| `manual-starts-ends-with` | P4 | warn | A prefix or suffix check by index, `slice` or regex instead of `startsWith`/`endsWith` |
+| `reduce-initializer-cast` | P4 | warn | `reduce(.., [] as T[])` instead of `reduce<T[]>(.., [])` |
+| `return-this-type` | P4 | warn | A method returning `this` typed as its class instead of `this` |
+| `mutable-private-field` | P4 | warn | A private field never reassigned after construction but not `readonly` |
 
 ### Policy rules
 
@@ -180,6 +211,13 @@ Off until `[policy]` in `.zeroslop.toml` turns them on, as errors unless `[rules
 | `reexport-only-module` | P3 | off | A file the globs match whose every statement is `export … from` | `no_reexport_only = ["src/**/index.ts"]` |
 | `console-log` | P4 | off | `console.log(…)` outside tests | `no_console_log = true` |
 | `tailwind-arbitrary-px` | P4 | off | An arbitrary pixel value such as `w-[13px]` in a JSX `className` or `class` | `no_arbitrary_px = true` |
+| `unsafe-any-leak` | P2 | off | An `any` assigned, called, read from or returned | `strict_types = true` |
+| `unsafe-argument` | P2 | off | An `any` passed to a typed parameter | `strict_types = true` |
+| `non-instance-assignment` | P2 | off | A plain object where a class instance is expected | `strict_types = true` |
+| `boolean-coercion-trap` | P3 | off | A number, string or nullable value as a condition, where `0` and `''` read as false | `strict_types = true` |
+| `unchecked-rejection-parameter` | P3 | off | A `.catch` callback parameter not typed `unknown` | `strict_types = true` |
+| `optional-chain-opportunity` | P4 | off | `a && a.b && a.b.c` instead of `a?.b?.c` | `strict_nullish_style = true` |
+| `nullish-default-opportunity` | P4 | off | `a \|\| b` for a default, which also replaces `0`, `''` and `false` | `strict_nullish_style = true` |
 
 ## Suppressions
 

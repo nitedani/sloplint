@@ -75,6 +75,8 @@ struct PolicyTable {
     no_reexport_only: Option<Vec<String>>,
     no_console_log: Option<bool>,
     no_arbitrary_px: Option<bool>,
+    strict_types: Option<bool>,
+    strict_nullish_style: Option<bool>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -140,6 +142,8 @@ pub struct Conventions {
     no_reexport_only: Option<GlobSet>,
     no_console_log: Option<bool>,
     no_arbitrary_px: Option<bool>,
+    strict_types: Option<bool>,
+    strict_nullish_style: Option<bool>,
 }
 
 /// Whether a file's conventions turn an opt-in rule on.
@@ -147,15 +151,22 @@ type TurnsOn = fn(&Conventions) -> bool;
 
 /// Each opt-in rule, and when its convention applies.
 const POLICY_RULES: &[(&str, TurnsOn)] = &[
+    ("boolean-coercion-trap", |c| c.strict_types == Some(true)),
     ("console-log", |c| c.no_console_log == Some(true)),
     ("module-state", |c| c.global_state.is_some()),
+    ("non-instance-assignment", |c| c.strict_types == Some(true)),
+    ("nullish-default-opportunity", |c| c.strict_nullish_style == Some(true)),
+    ("optional-chain-opportunity", |c| c.strict_nullish_style == Some(true)),
     ("plain-error-throw", |c| c.require_assert_usage == Some(true)),
     ("private-hash", |c| c.no_private_hash == Some(true)),
     ("raw-sql", |c| c.no_raw_sql == Some(true)),
     ("reexport-only-module", |c| c.no_reexport_only.is_some()),
     ("tailwind-arbitrary-px", |c| c.no_arbitrary_px == Some(true)),
     ("then-chain", |c| c.async_style.is_some()),
+    ("unchecked-rejection-parameter", |c| c.strict_types == Some(true)),
     ("unit-spec-policy", |c| c.unit_specs.is_some()),
+    ("unsafe-any-leak", |c| c.strict_types == Some(true)),
+    ("unsafe-argument", |c| c.strict_types == Some(true)),
 ];
 
 impl Conventions {
@@ -171,6 +182,8 @@ impl Conventions {
             no_reexport_only: table.no_reexport_only.map(|g| glob_set(&g, &format!("{at}.no_reexport_only"))).transpose()?,
             no_console_log: table.no_console_log,
             no_arbitrary_px: table.no_arbitrary_px,
+            strict_types: table.strict_types,
+            strict_nullish_style: table.strict_nullish_style,
         })
     }
 
@@ -187,6 +200,8 @@ impl Conventions {
             no_reexport_only: other.no_reexport_only.clone().or(self.no_reexport_only),
             no_console_log: other.no_console_log.or(self.no_console_log),
             no_arbitrary_px: other.no_arbitrary_px.or(self.no_arbitrary_px),
+            strict_types: other.strict_types.or(self.strict_types),
+            strict_nullish_style: other.strict_nullish_style.or(self.strict_nullish_style),
         }
     }
 

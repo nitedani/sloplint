@@ -12,6 +12,7 @@ const PACKAGES = {
   'win32 x64': 'zeroslop-win32-x64',
 }
 
+/** @returns {never} */
 function fail(message) {
   console.error(`zeroslop: ${message}`)
   process.exit(2)

@@ -5,6 +5,7 @@ interface Store {
 
 class MemoryStore implements Store {
   private values = new Map<string, string>()
+  // ^ mutable-private-field
 
   get(key: string) {
     return this.values.get(key)
@@ -18,6 +19,7 @@ abstract class Shape {
 
 class Square extends Shape {
   constructor(private side: number) {
+  // ^ mutable-private-field
     super()
   }
 

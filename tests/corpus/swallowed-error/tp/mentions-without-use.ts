@@ -5,6 +5,7 @@ export function a(f: () => number) {
   } catch (e) {
     // ^ swallowed-error
     void e
+    // ^ meaningless-void
     return 0
   }
 }
