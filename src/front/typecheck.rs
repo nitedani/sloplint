@@ -855,6 +855,11 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
             if std::ptr::eq(rule, &MIXED_PLUS_OPERANDS) && node.is_some_and(|n| never_runs(&semantic, n)) {
                 continue;
             }
+            let message = if std::ptr::eq(rule, &FLOATING_PROMISE) {
+                floating_message(&semantic, range, &frame.message.id)
+            } else {
+                frame.message.description
+            };
             let (anchor, content) = match node {
                 Some(node) => (fingerprint::anchor(&semantic, node), fingerprint::content(&semantic, node)),
                 None => (MODULE_ANCHOR.to_string(), 0),
@@ -866,7 +871,7 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
                 anchor,
                 content,
                 measure: 1,
-                message: frame.message.description,
+                message,
                 witness: frame
                     .labeled_ranges
                     .into_iter()
@@ -876,6 +881,32 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
         }
     }
     Ok(findings)
+}
+
+/// Why a promise nobody handles is a bug, naming the call that makes it when the call is short.
+fn floating_message(semantic: &Semantic, range: Range, id: &str) -> String {
+    let unhandled = "the error goes unhandled: Node's default is to crash the process, and a browser only logs it";
+    if id.starts_with("floatingPromiseArray") {
+        return format!(
+            "these promises are neither awaited nor caught, so if one rejects, {unhandled}; `await Promise.all(..)` them, or mark a deliberate fire-and-forget with `void`"
+        );
+    }
+    let callee = semantic.nodes().iter().find_map(|n| {
+        let callee = match n.kind() {
+            AstKind::CallExpression(c) => &c.callee,
+            AstKind::NewExpression(c) => &c.callee,
+            _ => return None,
+        };
+        let span = n.kind().span();
+        (range.pos <= span.start && span.end <= range.end).then(|| callee.span().source_text(semantic.source_text()))
+    });
+    let promise = match callee.filter(|c| c.len() <= 40 && !c.contains('\n')) {
+        Some(callee) => format!("the promise from `{callee}(..)`"),
+        None => "this promise".to_string(),
+    };
+    format!(
+        "{promise} is neither awaited nor caught, so if it rejects, {unhandled}; `await` it, add `.catch(..)`, or mark a deliberate fire-and-forget with `void`"
+    )
 }
 
 /// Code in the branch of an `if` that a constant condition never takes, such as
