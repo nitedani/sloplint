@@ -1,4 +1,4 @@
-//! The one list of what sloplint checks. `--list-rules`, every rule-id validation, SARIF and severities read it.
+//! The one list of what zeroslop checks. `--list-rules`, every rule-id validation, SARIF and severities read it.
 
 mod complexity_regression;
 mod deleted_assertion;
@@ -39,9 +39,9 @@ pub struct Rule {
     pub help: &'static str,
     /// Per profile: `[app, library]`.
     pub default: [Level; 2],
-    /// False for findings about sloplint's own inputs: no directive can hide them.
+    /// False for findings about zeroslop's own inputs: no directive can hide them.
     pub suppressible: bool,
-    /// The default of the rule's configurable limit (`max` in `.sloplint.toml`), if it has one.
+    /// The default of the rule's configurable limit (`max` in `.zeroslop.toml`), if it has one.
     pub max: Option<u32>,
     pub run: Run,
     /// In diff mode, replaces the witness of a new or worsened finding with evidence from the base.

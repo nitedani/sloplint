@@ -1,4 +1,4 @@
-//! The names sloplint gives a meaning: what asserts, what mutates, what retries, what waits on
+//! The names zeroslop gives a meaning: what asserts, what mutates, what retries, what waits on
 //! time and what listens. Every rule reads them from here.
 
 /// Prefixes of calls that fail a test when something is wrong: `expect` matchers, Playwright's

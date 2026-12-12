@@ -64,7 +64,7 @@ impl FileSystem for SnapshotFs {
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
         match path.to_str().and_then(|p| self.0.files.get(p)) {
             Some(Some(text)) => Ok(text.to_string()),
-            Some(None) => Err(io::Error::new(io::ErrorKind::Unsupported, "sloplint does not read this file")),
+            Some(None) => Err(io::Error::new(io::ErrorKind::Unsupported, "zeroslop does not read this file")),
             None => Err(io::ErrorKind::NotFound.into()),
         }
     }

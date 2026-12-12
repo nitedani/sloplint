@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 const MAX_FILE_BYTES: u64 = 1 << 20;
-const CONTROL_FILES: &[&str] = &[".sloplint.toml", ".sloplint.allow"];
+const CONTROL_FILES: &[&str] = &[".zeroslop.toml", ".zeroslop.allow"];
 const MANIFEST_NAMES: &[&str] = &["package.json", "pnpm-workspace.yaml", ".gitattributes", "index.html"];
 
 #[derive(Clone)]
@@ -18,9 +18,9 @@ pub struct Snapshot {
     pub rev: Option<String>,
     /// Every file, read or not, outside `node_modules`.
     paths: BTreeSet<RepoPath>,
-    /// Sources, manifests and sloplint's own files.
+    /// Sources, manifests and zeroslop's own files.
     texts: BTreeMap<RepoPath, Arc<str>>,
-    /// Files sloplint would read but did not: over 1 MB, or not UTF-8.
+    /// Files zeroslop would read but did not: over 1 MB, or not UTF-8.
     pub skipped: Vec<RepoPath>,
     /// The latest commits up to this snapshot, newest first; empty outside git.
     pub history: Vec<Commit>,

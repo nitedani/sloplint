@@ -1,0 +1,28 @@
+{
+  "name": "zeroslop",
+  "version": "0.2.0",
+  "description": "State-of-the-art TypeScript anti-slop linter powered by oxc",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "zeroslop": "./bin/zeroslop.mjs"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nitedani/sloplint"
+  },
+  "optionalDependencies": {
+    "zeroslop-linux-x64": "0.2.0",
+    "zeroslop-linux-arm64": "0.2.0",
+    "zeroslop-darwin-arm64": "0.2.0",
+    "zeroslop-darwin-x64": "0.2.0",
+    "zeroslop-win32-x64": "0.2.0"
+  }
+}

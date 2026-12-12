@@ -161,7 +161,7 @@ pub enum Resolution {
     Unresolved,
 }
 
-/// A `sloplint-ignore` directive as written; the core decides whether it is valid.
+/// A `zeroslop-ignore` directive as written; the core decides whether it is valid.
 #[derive(Clone, Debug)]
 pub struct Suppression {
     pub span: Span,

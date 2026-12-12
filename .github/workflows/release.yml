@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/zeroslop${{ contains(matrix.target, 'windows') && '.exe' || '' }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: node scripts/prepare-npm.mjs --check-sync
+      # Each target's binary lands in binaries/<target>/.
+      - uses: actions/download-artifact@v4
+        with:
+          path: binaries
+      - name: Archives and checksums
+        run: |
+          mkdir release
+          for dir in binaries/*/; do
+            target=$(basename "$dir")
+            if [ -f "$dir/zeroslop.exe" ]; then
+              (cd "$dir" && zip -q "$GITHUB_WORKSPACE/release/zeroslop-$target.zip" zeroslop.exe)
+            else
+              chmod +x "$dir/zeroslop"
+              tar -czf "release/zeroslop-$target.tar.gz" -C "$dir" zeroslop
+            fi
+          done
+          (cd release && sha256sum * > SHA256SUMS)
+      - run: node scripts/prepare-npm.mjs --binaries binaries --out npm-dist
+      - name: Publish to npm
+        run: |
+          for package in npm-dist/zeroslop-*/; do
+            npm publish "$package" --provenance --access public
+          done
+          npm publish npm-dist/zeroslop --provenance --access public
+      - name: GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --generate-notes

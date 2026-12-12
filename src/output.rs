@@ -84,7 +84,7 @@ fn text(report: &Report) -> String {
     let files = &report.files;
     let _ = write!(
         out,
-        "sloplint: {errors} error(s), {warnings} warning(s); {} files analyzed, {} generated, {} skipped, {} unparsed; {} suppression(s)",
+        "zeroslop: {errors} error(s), {warnings} warning(s); {} files analyzed, {} generated, {} skipped, {} unparsed; {} suppression(s)",
         files.analyzed,
         files.generated,
         files.skipped.len(),
@@ -107,7 +107,7 @@ fn text(report: &Report) -> String {
         );
     }
     if report.policy_changed {
-        out.push_str("note: this change edits .sloplint.toml or .sloplint.allow; the base's copy applies until it merges\n");
+        out.push_str("note: this change edits .zeroslop.toml or .zeroslop.allow; the base's copy applies until it merges\n");
     }
     out
 }
@@ -204,7 +204,7 @@ fn sarif(report: &Report) -> Value {
                 "message": { "text": f.message },
                 "locations": [location(&f.path, f.span)],
                 "relatedLocations": related,
-                "partialFingerprints": { "sloplint/v1": f.key().as_str() },
+                "partialFingerprints": { "zeroslop/v1": f.key().as_str() },
             })
         })
         .collect();
@@ -213,7 +213,7 @@ fn sarif(report: &Report) -> Value {
         "version": "2.1.0",
         "runs": [{
             "tool": { "driver": {
-                "name": "sloplint",
+                "name": "zeroslop",
                 "version": env!("CARGO_PKG_VERSION"),
                 "informationUri": "https://github.com/nitedani/sloplint",
                 "rules": rules,

@@ -41,7 +41,7 @@ const CONVENTIONS: &[Convention] = &[
     },
 ];
 
-/// Frameworks whose file conventions sloplint does not model: a package that uses one has
+/// Frameworks whose file conventions zeroslop does not model: a package that uses one has
 /// entries nothing here can see.
 const UNMODELED_FRAMEWORKS: &[&str] = &[
     "@remix-run/dev",
@@ -74,12 +74,12 @@ const SCRIPT_DIRS: &[&str] = &["scripts", "bin"];
 /// Entry files a package that names none is likely run from.
 const FALLBACK_ENTRIES: &str = "{,src/}{index,main,server,app,cli}.{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
 
-/// Files that sloplint cannot read but that import TypeScript modules.
+/// Files that zeroslop cannot read but that import TypeScript modules.
 const OPAQUE_EXTENSIONS: &[&str] = &[".vue", ".svelte", ".astro", ".mdx"];
 
 pub struct Roots {
     pub files: BTreeSet<FileId>,
-    /// Per file: something sloplint cannot read may import it, so being unreachable proves nothing.
+    /// Per file: something zeroslop cannot read may import it, so being unreachable proves nothing.
     pub open: Vec<bool>,
 }
 

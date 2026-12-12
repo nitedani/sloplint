@@ -13,8 +13,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: node scripts/prepare-npm.mjs --check-sync
       - run: cargo build --release
       - name: Self-lint
-        run: ./target/release/sloplint .
+        run: ./target/release/zeroslop .

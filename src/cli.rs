@@ -23,7 +23,7 @@ enum FailOn {
 }
 
 #[derive(Parser)]
-#[command(name = "sloplint", version, about = "TypeScript anti-slop linter that gates what a change adds")]
+#[command(name = "zeroslop", version, about = "TypeScript anti-slop linter that gates what a change adds")]
 struct Cli {
     /// Directory to lint. The whole repository is analyzed; findings under this path are shown
     #[arg(default_value = ".")]
@@ -53,7 +53,7 @@ struct Cli {
     #[arg(long, value_delimiter = ',')]
     only: Vec<String>,
 
-    /// Allowlist of finding keys to mute [default: .sloplint.allow at the root]
+    /// Allowlist of finding keys to mute [default: .zeroslop.allow at the root]
     #[arg(long)]
     allow: Option<PathBuf>,
 
@@ -77,7 +77,7 @@ pub fn run() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     lint(&cli).unwrap_or_else(|e| {
-        eprintln!("sloplint: {e}");
+        eprintln!("zeroslop: {e}");
         ExitCode::from(2)
     })
 }
@@ -145,7 +145,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     if let Some(target) = &cli.update_allow {
         let keys: BTreeSet<String> = reported.iter().filter(|r| mutable(r)).map(|r| r.finding.key().as_str().to_string()).collect();
         config::write_allowlist(target, &keys)?;
-        eprintln!("sloplint: wrote {} keys to {}", keys.len(), target.display());
+        eprintln!("zeroslop: wrote {} keys to {}", keys.len(), target.display());
         return Ok(ExitCode::SUCCESS);
     }
 

@@ -1,4 +1,4 @@
-//! Reads `sloplint-ignore` directives from line, block, JSDoc and JSX comments, and finds the node
+//! Reads `zeroslop-ignore` directives from line, block, JSDoc and JSX comments, and finds the node
 //! each one attaches to.
 
 use super::fingerprint;
@@ -10,7 +10,7 @@ use oxc_ast::ast::Comment;
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
 
-const DIRECTIVE: &str = "sloplint-ignore";
+const DIRECTIVE: &str = "zeroslop-ignore";
 
 pub fn directives(cx: &Cx) -> Vec<Suppression> {
     let text = cx.semantic.source_text();
@@ -35,7 +35,7 @@ pub fn directives(cx: &Cx) -> Vec<Suppression> {
     out
 }
 
-/// `sloplint-ignore a, b: reason words` → (`[a, b]`, reason when it has two or more words).
+/// `zeroslop-ignore a, b: reason words` → (`[a, b]`, reason when it has two or more words).
 fn parse(body: &str) -> Option<(Vec<String>, Option<String>)> {
     let body = body.trim_start_matches(|c: char| c == '*' || c.is_whitespace());
     let rest = body.strip_prefix(DIRECTIVE)?;
@@ -86,12 +86,12 @@ mod tests {
 
     #[test]
     fn parses_rules_and_reason() {
-        let (rules, reason) = parse(" sloplint-ignore a-rule, b-rule: the SDK lacks types").unwrap();
+        let (rules, reason) = parse(" zeroslop-ignore a-rule, b-rule: the SDK lacks types").unwrap();
         assert_eq!(rules, ["a-rule", "b-rule"]);
         assert_eq!(reason.as_deref(), Some("the SDK lacks types"));
-        assert_eq!(parse("* sloplint-ignore a-rule: one").unwrap().1, None);
-        assert_eq!(parse(" sloplint-ignore a-rule").unwrap().1, None);
-        assert!(parse(" sloplint-ignored a-rule: x y").is_none());
-        assert!(parse(" see sloplint-ignore docs").is_none());
+        assert_eq!(parse("* zeroslop-ignore a-rule: one").unwrap().1, None);
+        assert_eq!(parse(" zeroslop-ignore a-rule").unwrap().1, None);
+        assert!(parse(" zeroslop-ignored a-rule: x y").is_none());
+        assert!(parse(" see zeroslop-ignore docs").is_none());
     }
 }

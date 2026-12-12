@@ -1,4 +1,4 @@
-//! The policy a run applies: `.sloplint.toml`, the allowlist and the rule filters, all validated.
+//! The policy a run applies: `.zeroslop.toml`, the allowlist and the rule filters, all validated.
 //! In diff mode both files come from the base, so a PR cannot lower its own bar.
 
 use crate::finding::{Level, RuleId};
@@ -11,8 +11,8 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub const CONFIG_FILE: &str = ".sloplint.toml";
-pub const ALLOW_FILE: &str = ".sloplint.allow";
+pub const CONFIG_FILE: &str = ".zeroslop.toml";
+pub const ALLOW_FILE: &str = ".zeroslop.allow";
 
 const BUILT_IN_EXCLUDES: &[&str] = &[
     "**/node_modules/**",
@@ -335,7 +335,7 @@ fn is_parse_error(rule: RuleId) -> bool {
 fn rule_settings(rules: &BTreeMap<String, RuleSetting>, at: &str) -> Result<RuleSettings, String> {
     let mut settings = RuleSettings::default();
     for (id, setting) in rules {
-        let rule = RuleId::parse(id).ok_or_else(|| format!("{CONFIG_FILE} {at}: `{id}` is not a sloplint rule"))?;
+        let rule = RuleId::parse(id).ok_or_else(|| format!("{CONFIG_FILE} {at}: `{id}` is not a zeroslop rule"))?;
         let (level, limit) = match setting {
             RuleSetting::Level(level) => (Some(*level), None),
             RuleSetting::Table(table) => (table.level, table.max),
@@ -363,13 +363,13 @@ fn glob_set(patterns: &[String], at: &str) -> Result<GlobSet, String> {
 fn rule_set(ids: &[String], flag: &str) -> Result<BTreeSet<RuleId>, String> {
     ids.iter()
         .filter(|id| !id.is_empty())
-        .map(|id| RuleId::parse(id).ok_or_else(|| format!("{flag}: `{id}` is not a sloplint rule")))
+        .map(|id| RuleId::parse(id).ok_or_else(|| format!("{flag}: `{id}` is not a zeroslop rule")))
         .collect()
 }
 
 /// Writes exactly `keys`, sorted, so entries for fixed findings disappear.
 pub fn write_allowlist(path: &Path, keys: &BTreeSet<String>) -> Result<(), String> {
-    let mut out = String::from("# sloplint allowlist: one finding key per line\n");
+    let mut out = String::from("# zeroslop allowlist: one finding key per line\n");
     for key in keys {
         out.push_str(key);
         out.push('\n');
@@ -386,7 +386,7 @@ mod tests {
 
     fn policy(config: &str) -> Result<Policy, String> {
         let filters = Filters { strict: false, only: &[], ignore: &[], allow: None };
-        Policy::load(&Snapshot::from_texts(&[(".sloplint.toml", config)]), &filters)
+        Policy::load(&Snapshot::from_texts(&[(".zeroslop.toml", config)]), &filters)
     }
 
     fn level(policy: &Policy, rule: &str, path: &str) -> Level {

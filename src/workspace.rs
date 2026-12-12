@@ -214,7 +214,7 @@ fn member_globs(patterns: &[String]) -> (GlobSet, GlobSet) {
     (glob_set(&include), glob_set(&exclude))
 }
 
-/// The compiler options sloplint reads from one package's tsconfig.
+/// The compiler options zeroslop reads from one package's tsconfig.
 struct Tsconfig {
     out_dir: Option<String>,
     root_dir: Option<String>,

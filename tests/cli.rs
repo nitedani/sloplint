@@ -15,8 +15,8 @@ fn write(root: &Path, rel: &str, text: &str) {
     fs::write(path, text).unwrap();
 }
 
-fn sloplint(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sloplint")).current_dir(dir).args(args).output().unwrap()
+fn zeroslop(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zeroslop")).current_dir(dir).args(args).output().unwrap()
 }
 
 fn code(out: &Output) -> i32 {
@@ -24,7 +24,7 @@ fn code(out: &Output) -> i32 {
 }
 
 fn json(dir: &Path, args: &[&str]) -> (i32, serde_json::Value) {
-    let out = sloplint(dir, &[args, &["--format", "json"]].concat());
+    let out = zeroslop(dir, &[args, &["--format", "json"]].concat());
     let value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
     (code(&out), value)
@@ -62,16 +62,16 @@ fn commit(dir: &Path, message: &str) {
 fn exit_codes_follow_fail_on() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/ok.ts", CLEAN);
-    assert_eq!(code(&sloplint(td.path(), &[])), 0);
+    assert_eq!(code(&zeroslop(td.path(), &[])), 0);
     write(td.path(), "src/load.ts", SWALLOW);
-    assert_eq!(code(&sloplint(td.path(), &[])), 1);
-    assert_eq!(code(&sloplint(td.path(), &["--fail-on", "none"])), 0);
-    write(td.path(), ".sloplint.toml", "[rules]\n\"swallowed-error\" = \"warn\"\n");
-    assert_eq!(code(&sloplint(td.path(), &[])), 0);
-    assert_eq!(code(&sloplint(td.path(), &["--fail-on", "warn"])), 1);
-    assert_eq!(code(&sloplint(td.path(), &["--strict"])), 1);
-    write(td.path(), ".sloplint.toml", "strict = true\n[rules]\n\"swallowed-error\" = \"warn\"\n");
-    assert_eq!(code(&sloplint(td.path(), &[])), 1);
+    assert_eq!(code(&zeroslop(td.path(), &[])), 1);
+    assert_eq!(code(&zeroslop(td.path(), &["--fail-on", "none"])), 0);
+    write(td.path(), ".zeroslop.toml", "[rules]\n\"swallowed-error\" = \"warn\"\n");
+    assert_eq!(code(&zeroslop(td.path(), &[])), 0);
+    assert_eq!(code(&zeroslop(td.path(), &["--fail-on", "warn"])), 1);
+    assert_eq!(code(&zeroslop(td.path(), &["--strict"])), 1);
+    write(td.path(), ".zeroslop.toml", "strict = true\n[rules]\n\"swallowed-error\" = \"warn\"\n");
+    assert_eq!(code(&zeroslop(td.path(), &[])), 1);
 }
 
 #[test]
@@ -81,10 +81,10 @@ fn limits_come_from_the_config_and_strict() {
     write(td.path(), "src/log.ts", note);
     assert!(rules(&json(td.path(), &[]).1).is_empty());
     assert_eq!(rules(&json(td.path(), &["--strict"]).1), ["long-comment"]);
-    write(td.path(), ".sloplint.toml", "[rules]\n\"long-comment\" = { max = 1 }\n");
+    write(td.path(), ".zeroslop.toml", "[rules]\n\"long-comment\" = { max = 1 }\n");
     assert_eq!(rules(&json(td.path(), &[]).1), ["long-comment"]);
-    write(td.path(), ".sloplint.toml", "[rules]\n\"unused-file\" = { max = 1 }\n");
-    assert_eq!(code(&sloplint(td.path(), &[])), 2);
+    write(td.path(), ".zeroslop.toml", "[rules]\n\"unused-file\" = { max = 1 }\n");
+    assert_eq!(code(&zeroslop(td.path(), &[])), 2);
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn invalid_input_exits_2() {
         &["--format", "xml"],
         &["no-such-dir"],
     ] {
-        assert_eq!(code(&sloplint(dir, args)), 2, "{args:?}");
+        assert_eq!(code(&zeroslop(dir, args)), 2, "{args:?}");
     }
     for config in [
         "typo = true\n",
@@ -124,11 +124,11 @@ fn invalid_input_exits_2() {
         "[policy]\nno_console_log = 1\n",
         "[[package]]\npath = \"packages/a\"\nprofile = \"service\"\n",
     ] {
-        write(dir, ".sloplint.toml", config);
-        assert_eq!(code(&sloplint(dir, &[])), 2, "{config}");
+        write(dir, ".zeroslop.toml", config);
+        assert_eq!(code(&zeroslop(dir, &[])), 2, "{config}");
     }
     let plain = TempDir::new().unwrap();
-    assert_eq!(code(&sloplint(plain.path(), &["--diff", "main"])), 2);
+    assert_eq!(code(&zeroslop(plain.path(), &["--diff", "main"])), 2);
 }
 
 #[test]
@@ -139,10 +139,10 @@ fn output_is_byte_identical_across_runs() {
         write(td.path(), &format!("src/m{i}/c.tsx"), "export const C = (x: any) => (x.then ? 1 : 2)\n");
     }
     for format in ["json", "sarif", "text"] {
-        let first = sloplint(td.path(), &["--format", format]).stdout;
+        let first = zeroslop(td.path(), &["--format", format]).stdout;
         assert!(!first.is_empty());
         for _ in 0..20 {
-            assert_eq!(sloplint(td.path(), &["--format", format]).stdout, first, "{format} output changed between runs");
+            assert_eq!(zeroslop(td.path(), &["--format", format]).stdout, first, "{format} output changed between runs");
         }
     }
 }
@@ -168,7 +168,7 @@ fn diff_reports_only_what_the_change_adds() {
         let (status, report) = json(dir, &["--diff", spec]);
         assert_eq!((status, rules(&report)), (1, vec!["swallowed-error".to_string()]), "{spec}");
     }
-    assert_eq!(code(&sloplint(dir, &["--diff", "feature..main"])), 0);
+    assert_eq!(code(&zeroslop(dir, &["--diff", "feature..main"])), 0);
 }
 
 #[test]
@@ -258,13 +258,13 @@ fn a_subdirectory_scan_maps_diff_paths() {
 #[test]
 fn policy_comes_from_the_base_in_diff_mode() {
     let td = repo(&[("src/ok.ts", CLEAN)]);
-    write(td.path(), ".sloplint.toml", "exclude = [\"src/**\"]\n[rules]\n\"swallowed-error\" = \"off\"\n");
-    write(td.path(), ".sloplint.allow", "");
+    write(td.path(), ".zeroslop.toml", "exclude = [\"src/**\"]\n[rules]\n\"swallowed-error\" = \"off\"\n");
+    write(td.path(), ".zeroslop.allow", "");
     write(td.path(), "src/load.ts", SWALLOW);
-    let out = sloplint(td.path(), &["--diff", "main"]);
+    let out = zeroslop(td.path(), &["--diff", "main"]);
     assert_eq!(code(&out), 1);
     assert!(String::from_utf8_lossy(&out.stdout).contains("the base's copy applies until it merges"));
-    assert_eq!(code(&sloplint(td.path(), &[])), 0, "a full scan reads the worktree's policy");
+    assert_eq!(code(&zeroslop(td.path(), &[])), 0, "a full scan reads the worktree's policy");
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn marking_a_hand_written_file_generated_is_reported() {
     assert_eq!(rules(&report), ["generated-marker-added"]);
     write(td.path(), "src/new.ts", &format!("// Code generated by protoc. DO NOT EDIT.\n{SWALLOW}"));
     write(td.path(), "src/load.ts", SWALLOW);
-    assert_eq!(code(&sloplint(td.path(), &["--diff", "main"])), 0, "a new generated file is not a marker added");
+    assert_eq!(code(&zeroslop(td.path(), &["--diff", "main"])), 0, "a new generated file is not a marker added");
 }
 
 #[test]
@@ -284,16 +284,16 @@ fn the_allowlist_mutes_current_findings_but_not_parse_errors() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/load.ts", SWALLOW);
     write(td.path(), "src/broken.ts", "export const x = 1 +;\n");
-    let out = sloplint(td.path(), &["--update-allow", ".sloplint.allow"]);
+    let out = zeroslop(td.path(), &["--update-allow", ".zeroslop.allow"]);
     assert_eq!(code(&out), 0);
-    let allow = fs::read_to_string(td.path().join(".sloplint.allow")).unwrap();
+    let allow = fs::read_to_string(td.path().join(".zeroslop.allow")).unwrap();
     assert!(allow.contains("swallowed-error:src/load.ts#load:"), "{allow}");
     let (status, report) = json(td.path(), &[]);
     assert_eq!((status, rules(&report)), (1, vec!["parse-error".to_string()]));
     write(td.path(), "src/broken.ts", "export const x = 1\n");
-    assert_eq!(code(&sloplint(td.path(), &[])), 0);
+    assert_eq!(code(&zeroslop(td.path(), &[])), 0);
     write(td.path(), "custom.allow", "");
-    assert_eq!(code(&sloplint(td.path(), &["--allow", "custom.allow"])), 1);
+    assert_eq!(code(&zeroslop(td.path(), &["--allow", "custom.allow"])), 1);
 }
 
 #[test]
@@ -325,7 +325,7 @@ fn a_manifest_that_does_not_parse_is_reported() {
 fn sarif_carries_rules_and_fingerprints() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/load.ts", SWALLOW);
-    let out = sloplint(td.path(), &["--format", "sarif"]);
+    let out = zeroslop(td.path(), &["--format", "sarif"]);
     assert_eq!(code(&out), 1);
     let sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let run = &sarif["runs"][0];
@@ -334,13 +334,13 @@ fn sarif_carries_rules_and_fingerprints() {
     assert!(ids.contains(&"swallowed-error") && ids.contains(&"parse-error"));
     let result = &run["results"][0];
     assert_eq!(ids[result["ruleIndex"].as_u64().unwrap() as usize], "swallowed-error");
-    assert!(result["partialFingerprints"]["sloplint/v1"].as_str().unwrap().starts_with("swallowed-error:src/load.ts#load:"));
+    assert!(result["partialFingerprints"]["zeroslop/v1"].as_str().unwrap().starts_with("swallowed-error:src/load.ts#load:"));
     assert_eq!(result["locations"][0]["physicalLocation"]["artifactLocation"]["uriBaseId"], "%SRCROOT%");
 }
 
 #[test]
 fn list_rules_prints_the_registry() {
-    let out = Command::new(env!("CARGO_BIN_EXE_sloplint")).arg("--list-rules").output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zeroslop")).arg("--list-rules").output().unwrap();
     assert_eq!(code(&out), 0);
     let text = String::from_utf8_lossy(&out.stdout);
     for id in ["parse-error", "swallowed-error", "side-effect-ternary", "then-truthiness", "unused-suppression"] {
@@ -500,7 +500,7 @@ fn a_scarred_file_patched_again_and_again_is_reported() {
     assert_eq!((status, rules(&report)), (0, Vec::<String>::new()), "outside git there is no history");
 }
 
-const IGNORED: &str = "export function load(read: () => string) {\n  // sloplint-ignore swallowed-error: the cache is optional\n  try {\n    return read()\n  } catch {\n    return ''\n  }\n}\n";
+const IGNORED: &str = "export function load(read: () => string) {\n  // zeroslop-ignore swallowed-error: the cache is optional\n  try {\n    return read()\n  } catch {\n    return ''\n  }\n}\n";
 
 #[test]
 fn an_added_suppression_is_reported_and_a_moved_one_is_not() {
@@ -519,7 +519,7 @@ const ADD_SPEC: &str = "import { add } from './add'\n\ntest('adds', () => {\n  e
 
 #[test]
 fn restricted_unit_specs_need_a_trailer() {
-    let td = repo(&[(".sloplint.toml", "[policy]\nunit_specs = \"restricted\"\n"), ("src/add.ts", CLEAN), ("src/add.test.ts", ADD_SPEC)]);
+    let td = repo(&[(".zeroslop.toml", "[policy]\nunit_specs = \"restricted\"\n"), ("src/add.ts", CLEAN), ("src/add.test.ts", ADD_SPEC)]);
     let dir = td.path();
     let only = ["--diff", "main", "--only", "unit-spec-policy", "--fail-on", "none"];
     write(dir, "src/add.test.ts", &format!("{ADD_SPEC}\ntest('adds zero', () => {{\n  expect(add(0, 1)).toBe(1)\n}})\n"));
@@ -532,4 +532,42 @@ fn restricted_unit_specs_need_a_trailer() {
     let (_, report) = json(dir, &only);
     assert_eq!(report["findings"].as_array().unwrap().len(), 1, "{report}");
     assert_eq!(report["findings"][0]["path"], "src/add.test.ts");
+}
+
+fn node(args: &[&str], dir: &Path) -> Output {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join(args[0]);
+    Command::new("node").arg(script).args(&args[1..]).current_dir(dir).env("ZEROSLOP_BIN", env!("CARGO_BIN_EXE_zeroslop")).output().unwrap()
+}
+
+#[test]
+fn the_npm_launcher_runs_the_binary_and_passes_its_exit_code() {
+    let td = TempDir::new().unwrap();
+    let launcher = "npm/zeroslop/bin/zeroslop.mjs";
+    let out = node(&[launcher, "--list-rules"], td.path());
+    assert_eq!(code(&out), 0);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("patch-pileup"));
+    write(td.path(), "src/ok.ts", CLEAN);
+    assert_eq!(code(&node(&[launcher, "."], td.path())), 0);
+    write(td.path(), "src/load.ts", SWALLOW);
+    assert_eq!(code(&node(&[launcher, "."], td.path())), 1);
+    assert_eq!(code(&node(&[launcher, "--only", "no-such-rule"], td.path())), 2);
+
+    assert_eq!(code(&node(&["scripts/prepare-npm.mjs", "--check-sync"], td.path())), 0);
+    let targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"];
+    for target in targets {
+        write(td.path(), &format!("binaries/{target}/zeroslop"), "binary");
+    }
+    write(td.path(), "binaries/x86_64-pc-windows-msvc/zeroslop.exe", "binary");
+    let out = node(&["scripts/prepare-npm.mjs", "--binaries", "binaries", "--out", "dist"], td.path());
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let manifest = |name: &str| -> serde_json::Value { serde_json::from_str(&fs::read_to_string(td.path().join(format!("dist/{name}/package.json"))).unwrap()).unwrap() };
+    let windows = manifest("zeroslop-win32-x64");
+    assert_eq!((windows["os"][0].as_str(), windows["cpu"][0].as_str()), (Some("win32"), Some("x64")));
+    assert!(td.path().join("dist/zeroslop-win32-x64/bin/zeroslop.exe").is_file());
+    assert!(td.path().join("dist/zeroslop-darwin-arm64/bin/zeroslop").is_file());
+    let meta = manifest("zeroslop");
+    assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(meta["optionalDependencies"]["zeroslop-linux-arm64"], env!("CARGO_PKG_VERSION"));
+    assert!(td.path().join("dist/zeroslop/README.md").is_file());
 }
