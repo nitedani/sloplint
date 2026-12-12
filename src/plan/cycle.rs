@@ -1,9 +1,9 @@
 //! `break-cycle`: each runtime cycle classified accidental or essential, and cut by a bounded exhaustive search over symbol moves, retargets and inversions; package cycles by an exact minimum feedback arc set.
 
 use super::board::ModuleId;
-use super::{Board, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step};
+use super::{Board, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step, legality};
 use crate::finding::{Finding, Span};
-use crate::model::{DeclId, DeclKind, FileId, FileKind, ImportKind, Init, Program, Resolution, TopDecl, Use, Uses};
+use crate::model::{DeclId, DeclKind, FileId, FileKind, Program, TopDecl, Use, Uses};
 use crate::rules::module_cycle;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -12,8 +12,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const BUDGET: u32 = 5_000;
 /// The most moves in one cut; the search deepens one move at a time up to it.
 const MAX_DEPTH: usize = 8;
-/// A new module of fewer lines is a file for a helper, which a person would rather not create.
-const MICRO_LINES: u32 = 10;
 /// Cuts printed per cycle: the best and the next ones it beats.
 const KEPT: usize = 3;
 
@@ -31,7 +29,7 @@ impl Generator for BreakCycle {
                 let first = components.iter().find(|c| c[0] < program.files.len() && program.files[c[0]].path == finding.path);
                 cycles.extend(first.map(|component| (aim, component)));
             } else if finding.rule.name() == "package-cycle" {
-                packages.extend(package_cut(program, finding, aim));
+                packages.extend(package_cut(board, finding, aim));
             }
         }
         let searched: Vec<Vec<Move>> = cycles.par_iter().map(|(aim, component)| Search::new(board, component).run(*aim)).collect();
@@ -104,50 +102,43 @@ struct Rank {
 #[derive(Clone)]
 struct Pos<'p> {
     board: Board<'p>,
-    /// The candidates applied, in order, and the edits they became.
+    /// The candidates applied, in order: one per edit past the start Board's.
     path: Vec<Cand>,
-    edits: Vec<Edit>,
-    moved: BTreeSet<DeclId>,
-    retargets: BTreeSet<(ModuleId, ModuleId, DeclId)>,
-    inverted: BTreeSet<(DeclId, DeclId)>,
 }
 
 impl<'p> Pos<'p> {
     fn start(board: &Board<'p>) -> Pos<'p> {
-        Pos {
-            board: board.clone(),
-            path: Vec::new(),
-            edits: Vec::new(),
-            moved: BTreeSet::new(),
-            retargets: BTreeSet::new(),
-            inverted: BTreeSet::new(),
-        }
+        Pos { board: board.clone(), path: Vec::new() }
     }
 
     fn then(&self, cand: &Cand) -> Pos<'p> {
         let mut next = self.clone();
         let edit = match cand {
-            Cand::Retarget { importer, via, decls } => {
-                next.retargets.extend(decls.iter().map(|d| (*importer, *via, *d)));
-                Edit::Retarget { importer: *importer, via: *via, decls: decls.clone() }
-            }
+            Cand::Retarget { importer, via, decls } => Edit::Retarget { importer: *importer, via: *via, decls: decls.clone() },
             Cand::Move { decls, from, to } => {
-                next.moved.extend(decls);
                 let to = match to {
                     Dest::Leaf => next.board.modules(),
                     Dest::Into(module) => *module,
                 };
                 Edit::Move { decls: decls.clone(), from: *from, to }
             }
-            Cand::Invert { user, target } => {
-                next.inverted.insert((*user, *target));
-                Edit::Invert { user: *user, target: *target }
-            }
+            Cand::Invert { user, target } => Edit::Invert { user: *user, target: *target },
         };
-        next.board.apply(edit.clone());
-        next.edits.push(edit);
+        next.board.apply(edit);
         next.path.push(cand.clone());
         next
+    }
+
+    /// The edits the candidates became.
+    fn edits(&self) -> &[Edit] {
+        let edits = self.board.edits();
+        &edits[edits.len() - self.path.len()..]
+    }
+
+    /// The declarations the candidates moved.
+    fn moved(&self) -> BTreeSet<DeclId> {
+        let moved = self.path.iter().filter_map(|c| if let Cand::Move { decls, .. } = c { Some(decls) } else { None });
+        moved.flatten().copied().collect()
     }
 }
 
@@ -155,8 +146,6 @@ impl<'p> Pos<'p> {
 struct Node<'p> {
     pos: Pos<'p>,
     key: Key,
-    /// Per module a cycle through the component can pass through, the modules it loads.
-    heads: BTreeMap<ModuleId, Vec<ModuleId>>,
     cyclic: Vec<Vec<ModuleId>>,
     /// No module outside the cycle that took declarations joined a cycle.
     legal: bool,
@@ -171,23 +160,16 @@ struct Search<'b, 'p> {
     start: &'b Board<'p>,
     program: &'p Program,
     component: Vec<ModuleId>,
-    /// Import statements and declarations the start Board already removed.
-    cut: BTreeSet<(FileId, usize)>,
-    deleted: BTreeSet<DeclId>,
     /// The groups of declarations that call each other across files.
     knots: Vec<Vec<DeclId>>,
     /// The edges of the knots between files, and what inverting each costs; purest first.
     knot_edges: Vec<((DeclId, DeclId), Rank)>,
     /// Per module of the cycle, modules beside it that it loads and that load nothing of the cycle.
     near: BTreeMap<ModuleId, Vec<ModuleId>>,
-    /// Per declaration, the files whose own imports (re-exports, whole-module imports) reach it.
-    file_users: BTreeMap<DeclId, BTreeSet<FileId>>,
-    /// Of those, the files whose import names the declaration's own file.
-    reexporters: BTreeMap<DeclId, BTreeSet<FileId>>,
+    /// Per declaration of the cycle, the files whose own import names its file and reaches it.
+    reexporters: BTreeMap<DeclId, Vec<FileId>>,
     /// Lines of each declaration of the cycle: the only ones a move takes.
     lines: BTreeMap<DeclId, u32>,
-    /// Per module, the modules it loads on the start Board.
-    start_heads: Vec<Vec<ModuleId>>,
     seen: BTreeMap<Sig, Node<'p>>,
     searched: u32,
     capped: bool,
@@ -204,15 +186,11 @@ impl<'b, 'p> Search<'b, 'p> {
             start,
             program,
             component: component.to_vec(),
-            cut: BTreeSet::new(),
-            deleted: BTreeSet::new(),
             knots: Vec::new(),
             knot_edges: Vec::new(),
             near: BTreeMap::new(),
-            file_users: BTreeMap::new(),
             reexporters: BTreeMap::new(),
             lines: BTreeMap::new(),
-            start_heads: start.runtime_edges(),
             seen: BTreeMap::new(),
             searched: 0,
             capped: false,
@@ -220,31 +198,15 @@ impl<'b, 'p> Search<'b, 'p> {
             kept: Vec::new(),
             partial: None,
         };
-        for edit in start.edits() {
-            match edit {
-                Edit::CutImport { file, import } => {
-                    search.cut.insert((*file, *import));
-                }
-                Edit::Delete { decls } => search.deleted.extend(decls),
-                _ => {}
-            }
-        }
-        for (file, uses) in program.symbols.file_uses.iter().enumerate() {
-            for u in uses {
-                if let Some(target) = u.target {
-                    search.file_users.entry(target).or_default().insert(file);
-                    if program.symbols.decls[target].0 == u.via {
-                        search.reexporters.entry(target).or_default().insert(file);
-                    }
-                }
-            }
-        }
+        let symbols = &program.symbols;
         for decl in component.iter().flat_map(|m| start.members(*m)) {
-            let (file, _) = program.symbols.decls[decl];
-            let text = program.snapshot.text(&program.files[file].path).map_or("", |t| t.as_ref());
-            let span = search.decl(decl).span;
-            let lines = text.get(span.start as usize..span.end as usize).map_or(1, |body| body.matches('\n').count() as u32 + 1);
-            search.lines.insert(decl, lines);
+            let file = symbols.decls[decl].0;
+            let names_its_file = |f: &FileId| symbols.file_uses[*f].iter().any(|u| u.target == Some(decl) && u.via == file);
+            let reexporters: Vec<FileId> = start.file_users(decl).iter().copied().filter(names_its_file).collect();
+            if !reexporters.is_empty() {
+                search.reexporters.insert(decl, reexporters);
+            }
+            search.lines.insert(decl, start.lines(decl));
         }
         search.classify();
         search.find_near();
@@ -258,41 +220,6 @@ impl<'b, 'p> Search<'b, 'p> {
 
     fn lines(&self, decl: DeclId) -> u32 {
         self.lines[&decl]
-    }
-
-    /// Where a use leads on the position, as the Board reads it, before a use inside one module is dropped.
-    fn lead(&self, pos: &Pos, user: Option<DeclId>, file: FileId, from: ModuleId, u: &Use) -> Option<ModuleId> {
-        let symbols = &self.program.symbols;
-        let inverted = matches!((user, u.target), (Some(user), Some(target)) if pos.inverted.contains(&(user, target)));
-        let removed = u.target.is_some_and(|t| self.deleted.contains(&t)) || u.import.is_some_and(|i| self.cut.contains(&(file, i)));
-        if !u.value || inverted || removed {
-            return None;
-        }
-        Some(match (u.import, u.target) {
-            (None, Some(target)) => pos.board.home(target),
-            (Some(_), Some(target)) if u.via == symbols.decls[target].0 || pos.retargets.contains(&(from, u.via, target)) => {
-                pos.board.home(target)
-            }
-            _ => u.via,
-        })
-    }
-
-    /// The module a use of `from` loads, as `Board::heads` counts it.
-    fn loads(&self, pos: &Pos, user: Option<DeclId>, file: FileId, from: ModuleId, u: &Use) -> Option<ModuleId> {
-        self.lead(pos, user, file, from, u).filter(|to| *to != from || (u.import.is_some() && u.via == file))
-    }
-
-    /// The uses a module makes: its declarations' and, for a file, its own.
-    fn uses_of(&self, pos: &Pos, module: ModuleId) -> Vec<(Option<DeclId>, FileId, &'p Use)> {
-        let symbols = &self.program.symbols;
-        let mut out = Vec::new();
-        for decl in pos.board.members(module) {
-            out.extend(symbols.uses[decl].iter().map(|u| (Some(decl), symbols.decls[decl].0, u)));
-        }
-        if let Some(uses) = symbols.file_uses.get(module) {
-            out.extend(uses.iter().map(|u| (None, module, u)));
-        }
-        out
     }
 
     /// Tarjan over the value references among the cycle's declarations: a group that spans files is a knot.
@@ -345,7 +272,7 @@ impl<'b, 'p> Search<'b, 'p> {
 
     /// Modules beside each cyclic module, in its directory, that it loads and that reach nothing of the cycle.
     fn find_near(&mut self) {
-        let edges = &self.start_heads;
+        let edges = self.start.runtime_edges();
         let mut reverse: Vec<Vec<ModuleId>> = vec![Vec::new(); edges.len()];
         for (from, heads) in edges.iter().enumerate() {
             for to in heads {
@@ -380,18 +307,30 @@ impl<'b, 'p> Search<'b, 'p> {
     }
 
     fn sig(&self, pos: &Pos) -> Sig {
-        // A module a move created holds only moved declarations; the first names it.
+        let moved = pos.moved();
+        // A module this search created holds only moved declarations; the first names it.
         let mut first: BTreeMap<ModuleId, DeclId> = BTreeMap::new();
-        for decl in &pos.moved {
+        for decl in &moved {
             first.entry(pos.board.home(*decl)).or_insert(*decl);
         }
-        let home = |m: ModuleId| match m < self.program.files.len() {
+        let home = |m: ModuleId| match m < self.start.modules() {
             true => Home::File(m),
             false => Home::Leaf(first[&m]),
         };
-        let moved = pos.moved.iter().map(|d| (*d, home(pos.board.home(*d)))).collect();
-        let retargets = pos.retargets.iter().map(|(i, v, d)| (home(*i), home(*v), *d)).collect();
-        (moved, retargets, pos.inverted.iter().copied().collect())
+        let mut retargets = BTreeSet::new();
+        let mut inverted = BTreeSet::new();
+        for cand in &pos.path {
+            match cand {
+                Cand::Retarget { importer, via, decls } => retargets.extend(decls.iter().map(|d| (*importer, *via, *d))),
+                Cand::Invert { user, target } => {
+                    inverted.insert((*user, *target));
+                }
+                Cand::Move { .. } => {}
+            }
+        }
+        let moved = moved.iter().map(|d| (*d, home(pos.board.home(*d)))).collect();
+        let retargets = retargets.into_iter().map(|(i, v, d)| (home(i), home(v), d)).collect();
+        (moved, retargets, inverted.into_iter().collect())
     }
 
     /// The modules a cycle through the component can pass through on the position.
@@ -401,69 +340,21 @@ impl<'b, 'p> Search<'b, 'p> {
         modules
     }
 
-    /// Evaluates a position, reading again only the imports of the modules its last edit changed.
-    fn evaluate(&mut self, pos: Pos<'p>, parent: Option<&BTreeMap<ModuleId, Vec<ModuleId>>>) -> Node<'p> {
+    /// Evaluates a position: its cycles are read on its Board, which reads again only the modules its edits touched.
+    fn evaluate(&mut self, pos: Pos<'p>) -> Node<'p> {
         self.searched += 1;
-        let modules = self.modules(&pos.board);
-        let changed = pos.path.last().map(|cand| self.changed(&pos, cand)).unwrap_or_default();
-        let kept = |m: &ModuleId| parent.filter(|_| !changed.contains(m)).and_then(|p| p.get(m)).cloned();
-        let heads: BTreeMap<ModuleId, Vec<ModuleId>> =
-            modules.iter().map(|m| (*m, kept(m).unwrap_or_else(|| self.heads(&pos, *m)))).collect();
-        let cyclic = cycles_among(&modules, &heads);
-        debug_assert_eq!(cyclic, pos.board.components_among(&modules), "the search reads the position's imports as the Board does");
+        let cyclic = pos.board.components_among(&self.modules(&pos.board));
         let key = self.key(&pos, cyclic.iter().map(|c| c.len() as u32).sum());
         let legal = self.outside_acyclic(&pos);
-        Node { pos, key, heads, cyclic, legal, depth: 0, children: None }
+        Node { pos, key, cyclic, legal, depth: 0, children: None }
     }
 
-    /// The modules whose imports an edit can change: where it acts, and for a move, the modules and
-    /// files that use what moved.
-    fn changed(&self, pos: &Pos, cand: &Cand) -> BTreeSet<ModuleId> {
-        let symbols = &self.program.symbols;
-        match cand {
-            Cand::Retarget { importer, .. } => BTreeSet::from([*importer]),
-            Cand::Invert { user, .. } => BTreeSet::from([pos.board.home(*user)]),
-            Cand::Move { decls, from, to } => {
-                let mut out = BTreeSet::from([*from]);
-                if let Dest::Into(module) = to {
-                    out.insert(*module);
-                }
-                for decl in decls {
-                    out.insert(pos.board.home(*decl));
-                    out.extend(symbols.users[*decl].iter().map(|u| pos.board.home(*u)));
-                    out.extend(self.file_users.get(decl).into_iter().flatten());
-                }
-                out
-            }
-        }
-    }
-
-    /// A module outside the cycle that takes declarations must not join a cycle; one that does not
-    /// reach itself is in none, and every import the edits change touches it or the cycle. A module
-    /// no edit changed loads what it loaded on the start Board.
+    /// A module outside the cycle that takes declarations must not join a cycle.
     fn outside_acyclic(&self, pos: &Pos) -> bool {
-        let outside = pos.path.iter().filter_map(|c| match c {
-            Cand::Move { to: Dest::Into(m), .. } if !self.component.contains(m) => Some(*m),
-            _ => None,
-        });
-        let outside: BTreeSet<ModuleId> = outside.collect();
-        if outside.is_empty() {
-            return true;
-        }
-        let changed: BTreeSet<ModuleId> = pos.path.iter().flat_map(|c| self.changed(pos, c)).collect();
-        let heads = |m: ModuleId| match changed.contains(&m) || m >= self.start_heads.len() {
-            true => pos.board.heads(m),
-            false => self.start_heads[m].clone(),
-        };
-        outside.into_iter().all(|m| !reaches(m, heads))
-    }
-
-    fn heads(&self, pos: &Pos, module: ModuleId) -> Vec<ModuleId> {
-        let uses = self.uses_of(pos, module).into_iter();
-        let mut heads: Vec<ModuleId> = uses.filter_map(|(user, file, u)| self.loads(pos, user, file, module, u)).collect();
-        heads.sort_unstable();
-        heads.dedup();
-        heads
+        pos.path.iter().all(|c| match c {
+            Cand::Move { to: Dest::Into(m), .. } if !self.component.contains(m) => !pos.board.in_cycle(*m),
+            _ => true,
+        })
     }
 
     fn key(&self, pos: &Pos, cyclic: u32) -> Key {
@@ -477,23 +368,17 @@ impl<'b, 'p> Search<'b, 'p> {
                 key.callers += rank.callers;
             }
         }
-        for &decl in &pos.moved {
-            key.order_sensitive += self.sensitive(decl) as u32;
+        for decl in pos.moved() {
+            key.order_sensitive += legality::ordered(self.decl(decl)) as u32;
             key.decls_moved += 1;
             key.lines_moved += self.lines(decl);
         }
         let leaves = self.start.modules()..pos.board.modules();
         key.micro_leaves =
-            leaves.filter(|m| pos.board.members(*m).iter().map(|d| self.lines(*d)).sum::<u32>() < MICRO_LINES).count() as u32;
+            leaves.filter(|m| pos.board.members(*m).iter().map(|d| self.lines(*d)).sum::<u32>() < legality::MICRO_LINES).count() as u32;
         key.newly_exported = self.newly_exported(pos).len() as u32;
         key.files_edited = self.files_edited(pos).len() as u32;
         key
-    }
-
-    /// It runs code at load, or is a `let`.
-    fn sensitive(&self, decl: DeclId) -> bool {
-        let top = self.decl(decl);
-        top.init == Init::Effect || top.kind == DeclKind::Let
     }
 
     /// Private declarations the position makes another module use.
@@ -501,7 +386,7 @@ impl<'b, 'p> Search<'b, 'p> {
         let symbols = &self.program.symbols;
         let private = |d: DeclId| self.decl(d).exports.is_empty() && !self.decl(d).names.is_empty();
         let mut out = BTreeSet::new();
-        for &moved in &pos.moved {
+        for moved in pos.moved() {
             let home = pos.board.home(moved);
             if private(moved) && symbols.users[moved].iter().any(|u| pos.board.home(*u) != home) {
                 out.insert(moved);
@@ -533,7 +418,7 @@ impl<'b, 'p> Search<'b, 'p> {
                 }
             }
         }
-        for &moved in &pos.moved {
+        for moved in pos.moved() {
             let (file, home) = (symbols.decls[moved].0, pos.board.home(moved));
             for &user in &symbols.users[moved] {
                 let named = symbols.uses[user].iter().any(|u| u.target == Some(moved) && (u.import.is_none() || u.via == file));
@@ -554,8 +439,8 @@ impl<'b, 'p> Search<'b, 'p> {
             let inside: BTreeSet<ModuleId> = set.iter().copied().collect();
             for &x in set {
                 let mut through: BTreeMap<ModuleId, Vec<&Use>> = BTreeMap::new();
-                for (user, file, u) in self.uses_of(pos, x) {
-                    if let Some(g) = self.loads(pos, user, file, x, u).filter(|g| *g != x && inside.contains(g)) {
+                for (user, file, u) in pos.board.uses(x) {
+                    if let Some(g) = pos.board.loads(user, file, x, u).filter(|g| *g != x && inside.contains(g)) {
                         through.entry(g).or_default().push(u);
                     }
                 }
@@ -565,8 +450,9 @@ impl<'b, 'p> Search<'b, 'p> {
             }
             for ((user, target), _) in &self.knot_edges {
                 let both = inside.contains(&pos.board.home(*user)) && inside.contains(&pos.board.home(*target));
-                if both && !pos.inverted.contains(&(*user, *target)) {
-                    out.insert(Cand::Invert { user: *user, target: *target });
+                let cand = Cand::Invert { user: *user, target: *target };
+                if both && !pos.path.contains(&cand) {
+                    out.insert(cand);
                 }
             }
         }
@@ -593,7 +479,7 @@ impl<'b, 'p> Search<'b, 'p> {
         let users = closure.iter().flat_map(|d| &self.program.symbols.users[*d]).filter(|u| !closure.contains(u));
         let homes: BTreeSet<ModuleId> = users.map(|u| pos.board.home(*u)).filter(|m| *m != x).collect();
         let into_x = !homes.contains(&g) && homes.iter().all(|m| pos.board.heads(*m).contains(&x));
-        let micro = closure.iter().map(|d| self.lines(*d)).sum::<u32>() < MICRO_LINES;
+        let micro = closure.iter().map(|d| self.lines(*d)).sum::<u32>() < legality::MICRO_LINES;
         let near = [g, x].into_iter().filter(|_| micro).flat_map(|m| self.near.get(&m).into_iter().flatten()).map(|m| Dest::Into(*m));
         let dests = [Some(Dest::Leaf), into_x.then_some(Dest::Into(x))].into_iter().flatten().chain(near);
         let decls: Vec<DeclId> = closure.iter().copied().collect();
@@ -613,7 +499,7 @@ impl<'b, 'p> Search<'b, 'p> {
         while let Some(decl) = queue.pop() {
             for u in &symbols.uses[decl] {
                 if let Some(target) = u.target
-                    && self.lead(pos, Some(decl), symbols.decls[decl].0, g, u) == Some(g)
+                    && pos.board.resolve(Some(decl), symbols.decls[decl].0, g, u) == Some(g)
                     && closure.insert(target)
                 {
                     queue.push(target);
@@ -629,11 +515,12 @@ impl<'b, 'p> Search<'b, 'p> {
     fn order_blocks(&self, pos: &Pos, closure: &BTreeSet<DeclId>, g: ModuleId, to: Dest) -> bool {
         let symbols = &self.program.symbols;
         let production = |u: DeclId| self.program.files[symbols.decls[u].0].kind == FileKind::Source;
-        closure.iter().filter(|d| self.sensitive(**d)).any(|&decl| {
+        closure.iter().filter(|d| legality::ordered(self.decl(**d))).any(|&decl| {
             let mut staying = symbols.users[decl].iter().filter(|u| !closure.contains(u));
             staying.any(|u| {
                 let writes = self.decl(decl).kind == DeclKind::Let && pos.board.home(*u) == g;
-                let reads = production(*u) && symbols.uses[*u].iter().any(|r| r.target == Some(decl) && r.value && r.at_load);
+                let reads = production(*u)
+                    && symbols.uses[*u].iter().any(|r| r.target == Some(decl) && legality::load_order_blocks(self.decl(decl), r));
                 writes || (reads && Dest::Into(pos.board.home(*u)) != to)
             })
         })
@@ -645,7 +532,7 @@ impl<'b, 'p> Search<'b, 'p> {
         if let Some(children) = &node.children {
             return children.clone();
         }
-        let (pos, cyclic, heads) = (node.pos.clone(), node.cyclic.clone(), node.heads.clone());
+        let (pos, cyclic) = (node.pos.clone(), node.cyclic.clone());
         let mut out: Vec<Sig> = Vec::new();
         for cand in self.candidates(&pos, &cyclic) {
             let child = pos.then(&cand);
@@ -655,7 +542,7 @@ impl<'b, 'p> Search<'b, 'p> {
                     self.capped = true;
                     break;
                 }
-                let node = self.evaluate(child, Some(&heads));
+                let node = self.evaluate(child);
                 self.seen.insert(child_sig.clone(), node);
             }
             if self.seen[&child_sig].legal && !out.contains(&child_sig) {
@@ -734,12 +621,18 @@ impl<'b, 'p> Search<'b, 'p> {
         let mut moves = Vec::new();
         for sig in chosen {
             let node = &self.seen[&sig];
-            let after = self.verify(&node.pos.edits);
-            debug_assert_eq!(after, Some(node.key.cyclic), "a cut holds when its edits are replayed on the start Board");
-            if let Some(after) = after.filter(|after| *after < before) {
+            let after = node.key.cyclic;
+            if after < before {
                 let proof = Proof::Acyclic { before, after, searched: self.searched, exhaustive };
                 let steps = self.steps(&node.pos);
-                moves.push(Move { kind: MoveKind::BreakCycle, edits: node.pos.edits.clone(), aims: vec![aim], proof, steps, text: None });
+                moves.push(Move {
+                    kind: MoveKind::BreakCycle,
+                    edits: node.pos.edits().to_vec(),
+                    aims: vec![aim],
+                    proof,
+                    steps,
+                    text: None,
+                });
             }
         }
         moves
@@ -748,7 +641,7 @@ impl<'b, 'p> Search<'b, 'p> {
     /// Searches the cuts, keeping the best; returns the cyclic modules before and whether the
     /// search was exhaustive.
     fn search(&mut self) -> (u32, bool) {
-        let root = self.evaluate(Pos::start(self.start), None);
+        let root = self.evaluate(Pos::start(self.start));
         let (before, root_sig) = (root.key.cyclic, self.sig(&root.pos));
         self.seen.insert(root_sig.clone(), root);
         // A greedy line first: its cut bounds the exhaustive search, and it reaches past the depth the budget allows.
@@ -774,22 +667,6 @@ impl<'b, 'p> Search<'b, 'p> {
             }
         }
         (before, !self.capped && !self.cut_off)
-    }
-
-    /// Cyclic modules left when the edits are replayed on the start Board, or `None` when a module
-    /// outside the cycle that took declarations joins a cycle.
-    fn verify(&self, edits: &[Edit]) -> Option<u32> {
-        let mut board = self.start.clone();
-        for edit in edits {
-            board.apply(edit.clone());
-        }
-        let cyclic = board.components_among(&self.modules(&board)).iter().map(|c| c.len() as u32).sum();
-        let outside = edits.iter().filter_map(|e| match e {
-            Edit::Move { to, .. } if *to < self.start.modules() && !self.component.contains(to) => Some(*to),
-            _ => None,
-        });
-        let outside: BTreeSet<ModuleId> = outside.collect();
-        outside.into_iter().all(|m| !reaches(m, |m| board.heads(m))).then_some(cyclic)
     }
 
     fn path(&self, module: ModuleId) -> String {
@@ -837,7 +714,7 @@ impl<'b, 'p> Search<'b, 'p> {
             steps.push(Step { text, at: first_user });
         }
         let mut board = self.start.clone();
-        for (cand, edit) in pos.path.iter().zip(&pos.edits) {
+        for (cand, edit) in pos.path.iter().zip(pos.edits()) {
             steps.push(self.step(&board, cand, edit));
             board.apply(edit.clone());
         }
@@ -898,7 +775,7 @@ impl<'b, 'p> Search<'b, 'p> {
                         }
                     }
                 };
-                let sensitive: Vec<DeclId> = decls.iter().copied().filter(|d| self.sensitive(*d)).collect();
+                let sensitive: Vec<DeclId> = decls.iter().copied().filter(|d| legality::ordered(self.decl(*d))).collect();
                 let note = match sensitive.len() {
                     0 => String::new(),
                     1 => format!("; {} runs code at load, now when its new module loads", self.names(&sensitive)),
@@ -925,46 +802,12 @@ fn plural(count: usize, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
-/// The runtime cycles among `modules` by their heads, as `Board::components_among` gives them.
-fn cycles_among(modules: &[ModuleId], heads: &BTreeMap<ModuleId, Vec<ModuleId>>) -> Vec<Vec<ModuleId>> {
-    let local: BTreeMap<ModuleId, usize> = modules.iter().enumerate().map(|(i, m)| (*m, i)).collect();
-    let edges: Vec<Vec<usize>> = modules.iter().map(|m| heads[m].iter().filter_map(|h| local.get(h).copied()).collect()).collect();
-    let mut out: Vec<Vec<ModuleId>> = module_cycle::components(&edges, |i| *i)
-        .into_iter()
-        .filter(|c| c.len() > 1 || edges[c[0]].contains(&c[0]))
-        .map(|c| {
-            let mut c: Vec<ModuleId> = c.into_iter().map(|i| modules[i]).collect();
-            c.sort_unstable();
-            c
-        })
-        .collect();
-    out.sort_unstable();
-    out
-}
-
-/// Whether `module` reaches itself by one or more runtime imports.
-fn reaches(module: ModuleId, heads: impl Fn(ModuleId) -> Vec<ModuleId>) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut stack = heads(module);
-    while let Some(next) = stack.pop() {
-        if next == module {
-            return true;
-        }
-        if seen.insert(next) {
-            stack.extend(heads(next));
-        }
-    }
-    false
-}
-
-/// An import statement: its file and index.
-type Site = (FileId, usize);
-
 /// The fewest import statements whose removal leaves the finding's packages acyclic: an exact
 /// minimum feedback arc set, weighted by the statements that make each package edge.
-fn package_cut(program: &Program, finding: &Finding, aim: usize) -> Option<Move> {
-    let sites = package_sites(program);
-    let start = package_index(program, program.file(&finding.path)?)?;
+fn package_cut(board: &Board, finding: &Finding, aim: usize) -> Option<Move> {
+    let program = board.program();
+    let sites = board.package_sites();
+    let start = board.package(program.file(&finding.path)?)?;
     let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); program.workspace.packages.len()];
     for (from, to) in sites.keys() {
         adjacency[*from].push(*to);
@@ -1008,35 +851,6 @@ fn package_cut(program: &Program, finding: &Finding, aim: usize) -> Option<Move>
     }
     let proof = Proof::Acyclic { before: group.len() as u32, after: 0, searched: fas.nodes, exhaustive: !fas.capped };
     Some(Move { kind: MoveKind::BreakCycle, edits, aims: vec![aim], proof, steps, text: None })
-}
-
-fn package_index(program: &Program, file: FileId) -> Option<usize> {
-    let package = program.workspace.package_of(&program.files[file].path)?;
-    program.workspace.packages.binary_search_by(|p| p.dir.cmp(&package.dir)).ok()
-}
-
-/// Per package edge, the import statements that make it, read as `package-cycle` reads them:
-/// source files only, imports read as a value at runtime and `import()`.
-fn package_sites(program: &Program) -> BTreeMap<(usize, usize), BTreeSet<Site>> {
-    let symbols = &program.symbols;
-    let mut out: BTreeMap<(usize, usize), BTreeSet<Site>> = BTreeMap::new();
-    for (file, facts) in program.files.iter().enumerate().filter(|(_, f)| f.kind == FileKind::Source) {
-        let Some(from) = package_index(program, file) else { continue };
-        let decls = symbols.decls.partition_point(|(f, _)| *f < file)..symbols.decls.partition_point(|(f, _)| *f <= file);
-        let uses = decls.flat_map(|d| &symbols.uses[d]).chain(&symbols.file_uses[file]);
-        let mut runtime: BTreeSet<usize> = uses.filter(|u| u.value).filter_map(|u| u.import).collect();
-        let spans: BTreeSet<Span> = program.runtime_edges[file].iter().map(|e| e.span).collect();
-        let imports = facts.imports.iter().enumerate();
-        runtime.extend(
-            imports.filter(|(_, i)| spans.contains(&i.span) || (i.kind == ImportKind::Dynamic && !i.type_only)).map(|(index, _)| index),
-        );
-        for index in runtime {
-            let Resolution::File(path) = &program.resolutions[file][index] else { continue };
-            let Some(to) = program.file(path).and_then(|to| package_index(program, to)).filter(|to| *to != from) else { continue };
-            out.entry((from, to)).or_default().insert((file, index));
-        }
-    }
-    out
 }
 
 struct Fas<'a> {
@@ -1148,14 +962,14 @@ mod tests {
     /// Every cut of at most `depth` moves, without bound or order: the cheapest by the search's order.
     fn brute_force(board: &Board, component: &[ModuleId], depth: usize) -> Option<(Key, Sig)> {
         let mut search = Search::new(board, component);
-        let root = search.evaluate(Pos::start(board), None);
+        let root = search.evaluate(Pos::start(board));
         let mut seen = BTreeSet::from([search.sig(&root.pos)]);
         let (mut level, mut best) = (vec![root], None::<(Key, Sig)>);
         for _ in 0..depth {
             let mut next = Vec::new();
             for node in &level {
                 for cand in search.candidates(&node.pos, &node.cyclic) {
-                    let child = search.evaluate(node.pos.then(&cand), None);
+                    let child = search.evaluate(node.pos.then(&cand));
                     let sig = search.sig(&child.pos);
                     if !child.legal || !seen.insert(sig.clone()) {
                         continue;
@@ -1400,6 +1214,25 @@ mod tests {
                 let found = search.kept.first().map(|(k, s)| (*k, s.clone()));
                 assert!(found.is_some(), "{files:?}");
                 assert_eq!(found, brute_force(&board, &component, 5), "{files:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_cut_leaves_what_its_proof_says_when_replayed_on_a_fresh_board() {
+        let spokes = spokes();
+        let spokes: Vec<(&str, &str)> = spokes.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        for files in [&HOST[..], &LOAD_ORDER, &KNOT, &MICRO, &spokes] {
+            let (program, _) = analyzed(files);
+            let moves = moves(files);
+            assert!(!moves.is_empty(), "{files:?}");
+            for m in moves {
+                let mut board = Board::new(&program);
+                for edit in &m.edits {
+                    board.apply(edit.clone());
+                }
+                let Proof::Acyclic { after, .. } = m.proof else { panic!("{m:?}") };
+                assert_eq!(board.components().iter().map(|c| c.len() as u32).sum::<u32>(), after, "{files:?}: {m:#?}");
             }
         }
     }

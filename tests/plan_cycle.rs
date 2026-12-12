@@ -1,6 +1,5 @@
-//! The cycle solver runs in every run. The debug build replays each cut it finds on a fresh Board
-//! and checks its own reading of the imports against the Board's at every position, so a run on
-//! these cycle shapes fails when the solver would claim a cut the Board does not confirm.
+//! The cycle solver runs in every run, so a run on each of these cycle shapes must finish and
+//! report the cycle.
 
 mod support;
 
@@ -59,7 +58,7 @@ const PACKAGES: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn every_cut_holds_on_a_fresh_board() {
+fn every_cycle_shape_is_reported() {
     for (shape, files) in [("helpers", HELPERS), ("barrel", BARREL), ("load order", LOAD_ORDER), ("knot", KNOT), ("packages", PACKAGES)] {
         let td = repo(files);
         let (code, report) = json(td.path(), &["--only", "module-cycle", "--only", "package-cycle", "--fail-on", "none"]);

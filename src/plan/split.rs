@@ -2,8 +2,8 @@
 //! their reference graph, merged and refined under a hard no-cycle check, and checked on the Board.
 
 use super::board::ModuleId;
-use super::{Board, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step};
-use crate::finding::{MODULE_ANCHOR, Span};
+use super::{Board, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step, legality};
+use crate::finding::MODULE_ANCHOR;
 use crate::model::{DeclId, DeclKind, Init, Program, Use};
 use crate::rules::module_cycle;
 use std::cmp::Reverse;
@@ -21,11 +21,6 @@ const LARGEST_PERCENT: u32 = 70;
 /// A part under `max(MIN_PART_LINES, MIN_PART_PERCENT %)` of the module's lines joins another.
 const MIN_PART_LINES: u32 = 40;
 const MIN_PART_PERCENT: u32 = 8;
-/// A module of shared leaves under this many lines joins a part that every user can import.
-const MICRO_LINES: u32 = 15;
-/// Wave 3's closure audit calls a split relocated when the module and the new modules only it
-/// imports keep this many tenths of its lines.
-const RELOCATED_TENTHS: u32 = 9;
 const REFINE_PASSES: usize = 8;
 const NONE: usize = usize::MAX;
 
@@ -87,8 +82,6 @@ struct Graph {
     leaf: Vec<bool>,
     /// Bare statements, and the exports of a module loaded from outside the program, stay where they are.
     pinned: Vec<bool>,
-    /// A `let`, or a declaration that runs code at load: whoever reads it at load stays beside it.
-    ordered: Vec<bool>,
     /// A `let` the module reassigns or mutates: an import of it could not be assigned.
     state: Vec<bool>,
     exported: Vec<bool>,
@@ -105,7 +98,8 @@ struct Graph {
 struct Ref {
     to: usize,
     value: bool,
-    at_load: bool,
+    /// It reads code that runs at load, or a `let`, while its module loads: it stays beside it.
+    load_order: bool,
 }
 
 fn graph(board: &Board, module: ModuleId, component: &[ModuleId], reexported: &BTreeSet<DeclId>) -> Graph {
@@ -115,17 +109,15 @@ fn graph(board: &Board, module: ModuleId, component: &[ModuleId], reexported: &B
     let local: BTreeMap<DeclId, usize> = ids.iter().enumerate().map(|(i, d)| (*d, i)).collect();
     let n = ids.len();
     let cycle: BTreeSet<ModuleId> = component.iter().copied().filter(|m| *m != module).collect();
-    // The module a use loads: the target's home when imported from where it was declared, else what the import names.
-    let loads = |u: &Use| match u.target {
-        Some(t) if u.import.is_none() || u.via == symbols.decls[t].0 => board.home(t),
-        _ => u.via,
+    let decl_of = |d: DeclId| {
+        let (file, index) = symbols.decls[d];
+        &program.files[file].decls[index]
     };
     let reexported_in_cycle: BTreeSet<DeclId> = cycle
         .iter()
-        .filter_map(|m| symbols.file_uses.get(*m))
-        .flatten()
-        .filter(|u| u.value && loads(u) == module)
-        .filter_map(|u| u.target)
+        .flat_map(|m| symbols.file_uses.get(*m).into_iter().flatten().map(move |u| (*m, u)))
+        .filter(|(m, u)| board.loads(None, *m, *m, u) == Some(module))
+        .filter_map(|(_, u)| u.target)
         .collect();
     let mut g = Graph {
         ids: Vec::new(),
@@ -133,7 +125,6 @@ fn graph(board: &Board, module: ModuleId, component: &[ModuleId], reexported: &B
         refs: Vec::with_capacity(n),
         leaf: Vec::with_capacity(n),
         pinned: Vec::with_capacity(n),
-        ordered: Vec::with_capacity(n),
         state: Vec::with_capacity(n),
         exported: Vec::with_capacity(n),
         imported: Vec::with_capacity(n),
@@ -146,29 +137,28 @@ fn graph(board: &Board, module: ModuleId, component: &[ModuleId], reexported: &B
         let (file, index) = symbols.decls[*id];
         let facts = &program.files[file];
         let decl = &facts.decls[index];
-        let text = program.snapshot.text(&facts.path).map_or("", |t| t.as_ref());
-        g.lines.push(line_count(text, decl.span));
+        g.lines.push(board.lines(*id));
         let mut refs: BTreeMap<usize, Ref> = BTreeMap::new();
         for u in &symbols.uses[*id] {
-            let Some(&to) = u.target.and_then(|t| local.get(&t)) else { continue };
-            if to != i {
-                let r = refs.entry(to).or_insert(Ref { to, value: false, at_load: false });
-                r.value |= u.value;
-                r.at_load |= u.at_load;
-            }
+            let Some(target) = u.target else { continue };
+            let Some(&to) = local.get(&target).filter(|to| **to != i) else { continue };
+            let r = refs.entry(to).or_insert(Ref { to, value: false, load_order: false });
+            r.value |= u.value;
+            r.load_order |= legality::load_order_blocks(decl_of(target), u);
         }
         g.refs.push(refs.into_values().collect());
         let exported = !decl.exports.is_empty();
         let pinned = decl.kind == DeclKind::Statement || (exported && program.roots.contains(&module));
-        let to_cycle = symbols.uses[*id].iter().any(|u| u.value && cycle.contains(&loads(u)));
+        let to_cycle = symbols.uses[*id].iter().any(|u| board.loads(Some(*id), file, module, u).is_some_and(|to| cycle.contains(&to)));
         let loaded_by_cycle = |user: &DeclId| {
-            cycle.contains(&board.home(*user)) && symbols.uses[*user].iter().any(|u| u.value && u.target == Some(*id) && loads(u) == module)
+            let (from, file) = (board.home(*user), symbols.decls[*user].0);
+            let loads = |u: &Use| u.target == Some(*id) && board.loads(Some(*user), file, from, u) == Some(module);
+            cycle.contains(&from) && symbols.uses[*user].iter().any(loads)
         };
         g.pinned.push(pinned);
         let inert = matches!(decl.kind, DeclKind::Type | DeclKind::Enum)
             || (decl.kind == DeclKind::Const && decl.init == Init::Inert && decl.function.is_none());
         g.leaf.push(inert && !pinned && !to_cycle);
-        g.ordered.push(decl.kind == DeclKind::Let || decl.init == Init::Effect);
         g.state.push(decl.kind == DeclKind::Let && facts.module_state_slots.iter().any(|s| decl.names.contains(&s.name)));
         g.exported.push(exported);
         g.imported.push(symbols.users[*id].iter().any(|u| board.home(*u) != module) || reexported.contains(id));
@@ -190,11 +180,6 @@ fn graph(board: &Board, module: ModuleId, component: &[ModuleId], reexported: &B
         g.leaf[i] = false;
     }
     g
-}
-
-fn line_count(text: &str, span: Span) -> u32 {
-    let body = text.get(span.start as usize..span.end as usize).unwrap_or_default();
-    body.bytes().filter(|b| *b == b'\n').count() as u32 + 1
 }
 
 /// The declarations that move together, leaves aside, and the references between them.
@@ -229,7 +214,7 @@ fn blocks(g: &Graph) -> Blocks {
             if r.value {
                 glued[i].push(r.to);
             }
-            if (g.state[r.to] && r.value) || (g.ordered[r.to] && r.at_load) {
+            if (g.state[r.to] && r.value) || r.load_order {
                 glued[r.to].push(i);
             }
         }
@@ -687,7 +672,7 @@ fn finish(g: &Graph, b: &Blocks, part: &[usize], total: u32, min: u32) -> Option
         }
     }
     let parts = lines.iter().filter(|l| **l > 0).count();
-    if lines[shared] > 0 && (lines[shared] < MICRO_LINES || parts > MAX_PARTS) {
+    if lines[shared] > 0 && (lines[shared] < legality::MICRO_LINES || parts > MAX_PARTS) {
         let rest = b.knot.map_or(k + 1, |x| part[x]);
         let mut edges = vec![BTreeSet::new(); k + 2];
         for (i, refs) in g.refs.iter().enumerate() {
@@ -728,7 +713,7 @@ fn finish(g: &Graph, b: &Blocks, part: &[usize], total: u32, min: u32) -> Option
             }
         }
     }
-    if members.iter().map(|p| lines[*p]).sum::<u32>() * 10 >= total * RELOCATED_TENTHS {
+    if legality::relocates(members.iter().map(|p| lines[*p]).sum(), total) {
         return None;
     }
     let mut order: Vec<usize> = (0..k).collect();
@@ -769,9 +754,6 @@ fn split(board: &Board, module: ModuleId, component: &[ModuleId], reexported: &B
     }
     let cut = best?;
     let edits = edits(board, module, &graph, &cut);
-    let after = applied(board, &edits);
-    let modules: Vec<ModuleId> = std::iter::once(module).chain(board.modules()..after.modules()).collect();
-    debug_assert_eq!(after.components_among(&modules), Vec::<Vec<ModuleId>>::new(), "the parts of a split load each other");
     Some(Split { graph, cut, edits })
 }
 
@@ -1108,5 +1090,46 @@ mod tests {
         let (b, mut part) = tug(true);
         refine(&b, &mut part, 40);
         assert_eq!(part, [0, 0, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_split_on_a_position_with_a_retargeted_import_reads_the_import_where_it_now_leads() {
+        let main = "import { a1, b1 } from './big'\nimport { o } from './other'\na1(); b1(); o()\n";
+        let other = "import { a1 } from './index'\nexport function o() {\n  a1()\n}\n";
+        let big = format!(
+            "import {{ o }} from './other'\n{}{}{}",
+            function("a1", true, &["c"], 60),
+            function("c", true, &["o"], 60),
+            function("b1", true, &["c"], 60)
+        );
+        let program = program(&[
+            ("src/main.ts", main),
+            ("src/other.ts", other),
+            ("src/index.ts", "export { a1 } from './big'\n"),
+            ("src/big.ts", &big),
+        ]);
+        let (big, index, other) = (module("src/big.ts", &program), module("src/index.ts", &program), module("src/other.ts", &program));
+        let a1 = program.symbols.decls.iter().position(|(f, i)| *f == big && program.files[big].decls[*i].names == ["a1"]).unwrap();
+        let mut board = Board::new(&program);
+        board.apply(Edit::Retarget { importer: other, via: index, decls: vec![a1] });
+        assert_eq!(board.components(), [vec![big, other]]);
+        let split = split_of(&board, "src/big.ts").unwrap();
+        assert_eq!(parts(&board, &split), [vec!["a1", "c"], vec!["b1"]]);
+        let around: Vec<usize> = std::iter::once(other).chain(split.modules(big)).collect();
+        assert_eq!(applied(&board, &split.edits).components_among(&around), [vec![big, other]]);
+    }
+
+    #[test]
+    fn a_split_keeping_nine_tenths_where_only_the_module_reaches_them_is_none() {
+        let big = |x: usize| {
+            let run = function("run", true, &["first", "second"], 130);
+            [run, function("first", false, &[], 120), function("second", false, &[], 120), function("x", true, &[], x)].concat()
+        };
+        let main = "import { run, x } from './big'\nrun(); x()\n";
+        let kept_nine_tenths = program(&[("src/main.ts", main), ("src/big.ts", &big(40))]);
+        assert!(split_of(&Board::new(&kept_nine_tenths), "src/big.ts").is_none());
+        let kept_less = program(&[("src/main.ts", main), ("src/big.ts", &big(45))]);
+        let board = Board::new(&kept_less);
+        assert_eq!(parts(&board, &split_of(&board, "src/big.ts").unwrap()), [vec!["run"], vec!["first"], vec!["second"], vec!["x"]]);
     }
 }

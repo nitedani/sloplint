@@ -2,9 +2,11 @@
 //! modules, with the edits of the moves applied so far.
 
 use crate::finding::Span;
-use crate::model::{DeclId, FileId, Program, Use};
+use crate::model::{DeclId, FileId, FileKind, ImportKind, Program, Resolution, Use};
 use crate::rules::module_cycle;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 /// A file, or `files.len() + n` for the n-th module a move creates.
 pub type ModuleId = usize;
@@ -52,11 +54,14 @@ pub enum Edit {
     },
 }
 
-/// A position: the program with some edits applied. It holds only the edits, so cloning one and
-/// applying an edit gives the next cheaply.
+/// A position: the program with some edits applied. It holds the edits and what the unedited
+/// program loads, so cloning one and applying an edit gives the next cheaply.
 #[derive(Clone)]
 pub struct Board<'p> {
     program: &'p Program,
+    start: Arc<Start>,
+    /// Modules an edit can have changed the imports of: their heads are read again.
+    touched: BTreeSet<ModuleId>,
     /// Declarations a move re-homed, and their module now.
     moved: BTreeMap<DeclId, ModuleId>,
     /// Files, then the modules the moves created.
@@ -71,12 +76,26 @@ pub struct Board<'p> {
     edits: Vec<Edit>,
 }
 
+/// What every position of one program shares.
+#[derive(Default)]
+struct Start {
+    /// Per file, the modules it loads on the unedited program.
+    heads: Vec<Vec<ModuleId>>,
+    /// Per declaration, the files whose own imports (re-exports, whole-module imports) reach it.
+    file_users: Vec<Vec<FileId>>,
+}
+
+/// An import statement: its file and index.
+pub type Site = (FileId, usize);
+
 #[allow(dead_code, reason = "the v4 streams read it")]
 impl<'p> Board<'p> {
-    /// The program as it is. Its runtime edges are the program's, which the debug build checks.
+    /// The program as it is.
     pub fn new(program: &'p Program) -> Self {
-        let board = Board {
+        let mut board = Board {
             program,
+            start: Arc::default(),
+            touched: BTreeSet::new(),
             moved: BTreeMap::new(),
             modules: program.files.len(),
             retargets: BTreeSet::new(),
@@ -85,7 +104,16 @@ impl<'p> Board<'p> {
             deleted: BTreeSet::new(),
             edits: Vec::new(),
         };
-        debug_assert_eq!(board.differences(), Vec::<String>::new(), "the unedited Board differs from the program's runtime imports");
+        let mut file_users = vec![Vec::new(); program.symbols.decls.len()];
+        for (file, uses) in program.symbols.file_uses.iter().enumerate() {
+            for target in uses.iter().filter_map(|u| u.target) {
+                if file_users[target].last() != Some(&file) {
+                    file_users[target].push(file);
+                }
+            }
+        }
+        let heads = (0..program.files.len()).map(|m| board.read_heads(m)).collect();
+        board.start = Arc::new(Start { heads, file_users });
         board
     }
 
@@ -102,11 +130,30 @@ impl<'p> Board<'p> {
         self.moved.get(&decl).copied().unwrap_or(self.program.symbols.decls[decl].0)
     }
 
+    /// The declarations `file` declares, wherever they live now.
+    pub fn declared_in(&self, file: FileId) -> Range<DeclId> {
+        let decls = &self.program.symbols.decls;
+        decls.partition_point(|(f, _)| *f < file)..decls.partition_point(|(f, _)| *f <= file)
+    }
+
+    /// The files whose own imports (re-exports, whole-module imports) reach `decl`.
+    pub fn file_users(&self, decl: DeclId) -> &[FileId] {
+        &self.start.file_users[decl]
+    }
+
+    /// The lines a declaration spans.
+    pub fn lines(&self, decl: DeclId) -> u32 {
+        let (file, index) = self.program.symbols.decls[decl];
+        let facts = &self.program.files[file];
+        let span = facts.decls[index].span;
+        let text = self.program.snapshot.text(&facts.path).map_or("", |t| t.as_ref());
+        text.get(span.start as usize..span.end as usize).map_or(1, |body| body.bytes().filter(|b| *b == b'\n').count() as u32 + 1)
+    }
+
     /// The declarations that live in `module` and are not deleted, in order.
     pub fn members(&self, module: ModuleId) -> Vec<DeclId> {
-        let decls = &self.program.symbols.decls;
         let own = match module < self.program.files.len() {
-            true => decls.partition_point(|(f, _)| *f < module)..decls.partition_point(|(f, _)| *f <= module),
+            true => self.declared_in(module),
             false => 0..0,
         };
         let stayed = own.filter(|d| !self.moved.contains_key(d));
@@ -122,6 +169,8 @@ impl<'p> Board<'p> {
     }
 
     pub fn apply(&mut self, edit: Edit) {
+        let touched = self.touches(&edit);
+        self.touched.extend(touched);
         match &edit {
             Edit::Move { decls, from, to } => {
                 for decl in decls {
@@ -143,20 +192,54 @@ impl<'p> Board<'p> {
         self.edits.push(edit);
     }
 
+    /// The modules whose heads `edit` can change, read before it is applied.
+    fn touches(&self, edit: &Edit) -> Vec<ModuleId> {
+        let symbols = &self.program.symbols;
+        let around = |decls: &[DeclId]| {
+            let users = decls.iter().flat_map(|d| symbols.users[*d].iter().map(|u| self.home(*u)));
+            let file_users = decls.iter().flat_map(|d| self.file_users(*d).iter().copied());
+            decls.iter().map(|d| self.home(*d)).chain(users).chain(file_users).collect::<Vec<_>>()
+        };
+        match edit {
+            Edit::Move { decls, to, .. } => [around(decls), vec![*to]].concat(),
+            Edit::Delete { decls } => around(decls),
+            Edit::Retarget { importer, .. } => vec![*importer],
+            Edit::Invert { user, .. } => vec![self.home(*user)],
+            // A declaration that left the file took its uses to a module its move touched.
+            Edit::CutImport { file, .. } => vec![*file],
+            Edit::Unite { .. } | Edit::Rewrite { .. } => Vec::new(),
+        }
+    }
+
     /// The modules `module` loads when it loads, sorted.
     pub fn heads(&self, module: ModuleId) -> Vec<ModuleId> {
-        let symbols = &self.program.symbols;
-        let mut heads = Vec::new();
-        for decl in self.members(module) {
-            let file = symbols.decls[decl].0;
-            heads.extend(symbols.uses[decl].iter().filter_map(|u| self.head(Some(decl), file, module, u)));
+        match self.start.heads.get(module).filter(|_| !self.touched.contains(&module)) {
+            Some(heads) => heads.clone(),
+            None => self.read_heads(module),
         }
-        if let Some(uses) = symbols.file_uses.get(module) {
-            heads.extend(uses.iter().filter_map(|u| self.head(None, module, module, u)));
-        }
+    }
+
+    /// The heads of `module`, read from its uses.
+    fn read_heads(&self, module: ModuleId) -> Vec<ModuleId> {
+        let mut heads: Vec<ModuleId> =
+            self.uses(module).into_iter().filter_map(|(user, file, u)| self.loads(user, file, module, u)).collect();
         heads.sort_unstable();
         heads.dedup();
         heads
+    }
+
+    /// The uses a module makes: each with the declaration that makes it and that declaration's
+    /// file, then, for a file, its own uses.
+    pub fn uses(&self, module: ModuleId) -> Vec<(Option<DeclId>, FileId, &'p Use)> {
+        let symbols = &self.program.symbols;
+        let mut out = Vec::new();
+        for decl in self.members(module) {
+            out.extend(symbols.uses[decl].iter().map(|u| (Some(decl), symbols.decls[decl].0, u)));
+        }
+        if let Some(uses) = symbols.file_uses.get(module) {
+            out.extend(uses.iter().map(|u| (None, module, u)));
+        }
+        out
     }
 
     /// Per module, the modules it loads when it loads.
@@ -184,8 +267,24 @@ impl<'p> Board<'p> {
         out
     }
 
-    /// The module a use loads when `from` loads, or `None` when it loads nothing.
-    fn head(&self, user: Option<DeclId>, file: FileId, from: ModuleId, u: &Use) -> Option<ModuleId> {
+    /// Whether `module` reaches itself by one or more runtime imports.
+    pub fn in_cycle(&self, module: ModuleId) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack = self.heads(module);
+        while let Some(next) = stack.pop() {
+            if next == module {
+                return true;
+            }
+            if seen.insert(next) {
+                stack.extend(self.heads(next));
+            }
+        }
+        false
+    }
+
+    /// The module a use reaches when `from` loads: its target's home, or the module the import
+    /// names; `from` itself for a local use. `None` when it loads nothing at runtime.
+    pub fn resolve(&self, user: Option<DeclId>, file: FileId, from: ModuleId, u: &Use) -> Option<ModuleId> {
         if !u.value {
             return None;
         }
@@ -197,31 +296,53 @@ impl<'p> Board<'p> {
         if u.target.is_some_and(|t| self.deleted.contains(&t)) || u.import.is_some_and(|i| self.cut.contains(&(file, i))) {
             return None;
         }
-        let to = match (u.import, u.target) {
+        Some(match (u.import, u.target) {
             (None, Some(target)) => self.home(target),
             (Some(_), Some(target)) if u.via == self.program.symbols.decls[target].0 || self.retargets.contains(&(from, u.via, target)) => {
                 self.home(target)
             }
             _ => u.via,
-        };
-        // Only an import that originally named its own file loads it; a local use or a move into the imported module does not.
-        (to != from || (u.import.is_some() && u.via == file)).then_some(to)
+        })
     }
 
-    /// How the unedited Board differs from the program: runtime edges, then `module-cycle`'s components.
-    fn differences(&self) -> Vec<String> {
-        let edges = self.runtime_edges();
-        let path = |m: ModuleId| self.program.files[m].path.as_str();
-        let mut out = Vec::new();
-        for (file, program_edges) in self.program.runtime_edges.iter().enumerate() {
-            let expected: Vec<ModuleId> = program_edges.iter().map(|e| e.to).collect();
-            if edges[file] != expected {
-                let names = |heads: &[ModuleId]| heads.iter().map(|m| path(*m)).collect::<Vec<_>>().join(", ");
-                out.push(format!("{} loads [{}] on the Board, [{}] in the program", path(file), names(&edges[file]), names(&expected)));
+    /// The module a use loads when `from` loads, or `None` when it loads nothing.
+    pub fn loads(&self, user: Option<DeclId>, file: FileId, from: ModuleId, u: &Use) -> Option<ModuleId> {
+        // Only an import that originally named its own file loads it; a local use or a move into the imported module does not.
+        self.resolve(user, file, from, u).filter(|to| *to != from || (u.import.is_some() && u.via == file))
+    }
+
+    /// The workspace package a module belongs to: a file's, or for a module a move created, the
+    /// package of the first declaration it holds.
+    pub fn package(&self, module: ModuleId) -> Option<usize> {
+        let program = self.program;
+        let file = match module < program.files.len() {
+            true => module,
+            false => program.symbols.decls[*self.members(module).first()?].0,
+        };
+        let package = program.workspace.package_of(&program.files[file].path)?;
+        program.workspace.packages.binary_search_by(|p| p.dir.cmp(&package.dir)).ok()
+    }
+
+    /// Per package edge, the import statements left that make it, read as `package-cycle` reads
+    /// them: source files only, imports read as a value at runtime and `import()`.
+    pub fn package_sites(&self) -> BTreeMap<(usize, usize), BTreeSet<Site>> {
+        let program = self.program;
+        let symbols = &program.symbols;
+        let mut out: BTreeMap<(usize, usize), BTreeSet<Site>> = BTreeMap::new();
+        for (file, facts) in program.files.iter().enumerate().filter(|(_, f)| f.kind == FileKind::Source) {
+            let Some(from) = self.package(file) else { continue };
+            let uses = self.declared_in(file).flat_map(|d| &symbols.uses[d]).chain(&symbols.file_uses[file]);
+            let mut runtime: BTreeSet<usize> = uses.filter(|u| u.value).filter_map(|u| u.import).collect();
+            let spans: BTreeSet<Span> = program.runtime_edges[file].iter().map(|e| e.span).collect();
+            let imports = facts.imports.iter().enumerate();
+            runtime.extend(
+                imports.filter(|(_, i)| spans.contains(&i.span) || (i.kind == ImportKind::Dynamic && !i.type_only)).map(|(index, _)| index),
+            );
+            for index in runtime.into_iter().filter(|i| !self.cut.contains(&(file, *i))) {
+                let Resolution::File(path) = &program.resolutions[file][index] else { continue };
+                let Some(to) = program.file(path).and_then(|to| self.package(to)).filter(|to| *to != from) else { continue };
+                out.entry((from, to)).or_default().insert((file, index));
             }
-        }
-        if out.is_empty() && self.components() != cycles(&self.program.runtime_edges, |e| e.to) {
-            out.push("the components differ from module-cycle's".to_string());
         }
         out
     }
@@ -238,7 +359,7 @@ fn cycles<E>(edges: &[Vec<E>], to: impl Fn(&E) -> usize + Copy) -> Vec<Vec<usize
 }
 #[cfg(test)]
 mod tests {
-    use super::{Board, Edit};
+    use super::{Board, Edit, cycles};
     use crate::config::{Filters, Policy};
     use crate::model::{DeclId, Program};
     use crate::snapshot::Snapshot;
@@ -291,5 +412,83 @@ mod tests {
         deleted.apply(Edit::Delete { decls: vec![x] });
         assert_eq!(deleted.runtime_edges(), [vec![], vec![0], vec![1]]);
         assert_eq!(deleted.edits().len(), 1);
+    }
+
+    #[test]
+    fn an_unedited_board_loads_what_the_program_loads() {
+        let shapes: [&[(&str, &str)]; 2] = [
+            &CYCLE,
+            &[
+                ("src/lazy.ts", "export const l = 1\n"),
+                ("src/ns.ts", "export const g = (s: string) => s\n"),
+                ("src/req.ts", "const r = require('./ns')\nexport const h = () => r\n"),
+                ("src/self.ts", "import { y } from './self'\nexport const y = 1\nexport const x = () => y\n"),
+                ("src/side.ts", "console.log('side')\n"),
+                ("src/types.ts", "export type T = { a: string }\n"),
+                (
+                    "src/user.ts",
+                    "import type { T } from './types'\nimport './side'\nimport * as ns from './ns'\n\
+                     export const f = (t: T) => ns.g(t.a)\nexport const lazy = () => import('./lazy')\n",
+                ),
+            ],
+        ];
+        for files in shapes {
+            let program = program(files);
+            let board = Board::new(&program);
+            let expected: Vec<Vec<usize>> = program.runtime_edges.iter().map(|e| e.iter().map(|e| e.to).collect()).collect();
+            assert_eq!(board.runtime_edges(), expected, "{files:?}");
+            assert_eq!(board.components(), cycles(&program.runtime_edges, |e| e.to), "{files:?}");
+        }
+    }
+
+    #[test]
+    fn moving_a_declaration_into_the_module_it_imports_from_is_no_self_import() {
+        let program = program(&[
+            ("src/a.ts", "import { y } from './b'\nexport const x = () => y\n"),
+            ("src/b.ts", "export const y = 2\n"),
+            ("src/self.ts", "import { y } from './self'\nexport const y = 1\nexport const x = () => y\n"),
+        ]);
+        let mut board = Board::new(&program);
+        assert_eq!(board.runtime_edges(), [vec![1], vec![], vec![2]], "a file that imports itself loads itself");
+        board.apply(Edit::Move { decls: vec![decl(&program, "src/a.ts", "x")], from: 0, to: 1 });
+        board.apply(Edit::Move { decls: vec![decl(&program, "src/self.ts", "x")], from: 2, to: 3 });
+        assert_eq!(board.runtime_edges(), [vec![], vec![], vec![], vec![2]]);
+    }
+
+    /// `x` moves out of `a.ts` and its import of `./c` is cut there afterwards.
+    const EDITED: [(&str, &str); 4] = [
+        ("src/a.ts", "import { y } from './index'\nimport { k } from './c'\nexport const z = 1\nexport const x = () => y() + k\n"),
+        ("src/b.ts", "import { z } from './a'\nexport const y = () => z\n"),
+        ("src/c.ts", "export const k = 3\nexport const q = () => k\n"),
+        ("src/index.ts", "export { y } from './b'\n"),
+    ];
+
+    #[test]
+    fn heads_kept_from_the_start_equal_heads_read_again_after_every_edit_kind() {
+        let program = program(&EDITED);
+        let decl = |path: &str, name: &str| decl(&program, path, name);
+        let (x, y, z) = (decl("src/a.ts", "x"), decl("src/b.ts", "y"), decl("src/a.ts", "z"));
+        let import_c = program.files[0].imports.iter().position(|i| i.specifier == "./c").unwrap();
+        let span = program.files[2].decls[1].span;
+        let edits = [
+            (Edit::Move { decls: vec![x], from: 0, to: 4 }, vec![vec![], vec![0], vec![], vec![1], vec![2, 3]]),
+            (Edit::Move { decls: vec![z], from: 0, to: 2 }, vec![vec![], vec![2], vec![], vec![1], vec![2, 3]]),
+            (Edit::CutImport { file: 0, import: import_c }, vec![vec![], vec![2], vec![], vec![1], vec![3]]),
+            (Edit::Retarget { importer: 4, via: 3, decls: vec![y] }, vec![vec![], vec![2], vec![], vec![1], vec![1]]),
+            (Edit::Invert { user: y, target: z }, vec![vec![], vec![], vec![], vec![1], vec![1]]),
+            (Edit::CutImport { file: 3, import: 0 }, vec![vec![], vec![], vec![], vec![], vec![1]]),
+            (Edit::Rewrite { file: 2, span, text: "export const q = () => 3".to_string() }, vec![vec![], vec![], vec![], vec![], vec![1]]),
+            (Edit::Unite { file: 2, machine: 0, slots: vec![0], variants: 2 }, vec![vec![], vec![], vec![], vec![], vec![1]]),
+            (Edit::Delete { decls: vec![y] }, vec![vec![], vec![], vec![], vec![], vec![]]),
+        ];
+        let mut board = Board::new(&program);
+        assert_eq!(board.runtime_edges(), [vec![2, 3], vec![0], vec![], vec![1]]);
+        for (edit, expected) in edits {
+            let name = format!("{edit:?}");
+            board.apply(edit);
+            assert_eq!(board.runtime_edges(), expected, "after {name}");
+            let read: Vec<Vec<usize>> = (0..board.modules()).map(|m| board.read_heads(m)).collect();
+            assert_eq!(board.runtime_edges(), read, "after {name}");
+        }
     }
 }

@@ -7,6 +7,7 @@ mod causal;
 mod chunks;
 mod cycle;
 mod demand;
+pub mod legality;
 mod recheck;
 pub mod search;
 mod split;
