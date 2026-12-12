@@ -1,139 +1,59 @@
-pub mod architecture;
-pub mod clones;
-pub mod hygiene;
+//! The one list of what sloplint checks. `--list-rules`, every rule-id validation, SARIF and severities read it.
 
-use crate::config::Config;
-use crate::git::DiffScope;
-use crate::ir::{Diagnostic, Severity, Workspace};
-use std::collections::HashSet;
+mod generated_marker_added;
+pub mod suppression;
 
-pub struct RuleInfo {
+use crate::finding::{Finding, Level};
+use crate::front;
+use crate::model::Program;
+
+pub struct Rule {
+    /// Kebab-case, names the defect.
     pub id: &'static str,
-    pub default_severity: Severity,
-    pub source: &'static str,
     pub summary: &'static str,
+    pub help: &'static str,
+    pub default: Level,
+    /// False for findings about sloplint's own inputs: no directive can hide them.
+    pub suppressible: bool,
+    pub run: Run,
 }
 
-pub const ALL_RULES: &[RuleInfo] = &[
-    RuleInfo {
-        id: "module-cycle",
-        default_severity: Severity::Error,
-        source: "deslop-please",
-        summary: "Circular runtime imports between workspace modules",
-    },
-    RuleInfo {
-        id: "tangle",
-        default_severity: Severity::Warn,
-        source: "deslop-please",
-        summary: "Parent and child directories mutually depend on each other",
-    },
-    RuleInfo {
-        id: "field-leak",
-        default_severity: Severity::Warn,
-        source: "deslop-please",
-        summary: "Internal `_field` accessed across multiple external modules",
-    },
-    RuleInfo {
-        id: "shallow-module",
-        default_severity: Severity::Warn,
-        source: "deslop-please",
-        summary: "Wide export surface made of tiny pass-through functions",
-    },
-    RuleInfo {
-        id: "time-in-test",
-        default_severity: Severity::Error,
-        source: "deslop-please",
-        summary: "Wall-clock sleep/setTimeout delay in tests instead of signal or fake clock",
-    },
-    RuleInfo {
-        id: "unused-export",
-        default_severity: Severity::Error,
-        source: "deslop-js",
-        summary: "Exported symbol in an internal module never imported anywhere",
-    },
-    RuleInfo {
-        id: "identity-wrapper",
-        default_severity: Severity::Error,
-        source: "deslop-js",
-        summary: "Pass-through wrapper that only forwards its arguments unchanged",
-    },
-    RuleInfo {
-        id: "duplicate-blocks",
-        default_severity: Severity::Error,
-        source: "deslop-js",
-        summary: "Structurally duplicated code block (normalized AST clone)",
-    },
-    RuleInfo {
-        id: "complex-function",
-        default_severity: Severity::Error,
-        source: "deslop-js",
-        summary: "High cognitive complexity, deep control-flow nesting, or oversized function",
-    },
-    RuleInfo {
-        id: "ts-escape-hatch",
-        default_severity: Severity::Error,
-        source: "deslop-js",
-        summary: "TypeScript type escape hatch (`any`, `as any`, `as unknown as`, `@ts-ignore`)",
-    },
-    RuleInfo {
-        id: "fail-open-catch",
-        default_severity: Severity::Error,
-        source: "deslop-GPT",
-        summary: "Empty or silent fail-open catch/except block hiding internal errors",
-    },
-    RuleInfo {
-        id: "test-bloat",
-        default_severity: Severity::Warn,
-        source: "deslop-GPT",
-        summary: "Assertion-free test or tautological assertion (`expect(true).toBe(true)`)",
-    },
-    RuleInfo {
-        id: "mutating-query",
-        default_severity: Severity::Warn,
-        source: "desloppify",
-        summary: "Query-named function (`get*`/`is*`/`has*`/`waitFor*`) mutating object state",
-    },
-    RuleInfo {
-        id: "comment-slop",
-        default_severity: Severity::Warn,
-        source: "desloppify",
-        summary: "Diff-narration comment ('now', 'instead of', 'no longer') or bare ignore directive",
-    },
+pub enum Run {
+    /// Pattern-matches one file's syntax inside `front`.
+    Local(front::LocalCheck),
+    /// Compares the head program with the base; runs in diff mode only.
+    Delta(fn(&Program, &Program, &mut Vec<Finding>)),
+    /// Emitted by the pipeline itself.
+    Core,
+}
+
+/// Sorted by id.
+pub static RULES: &[&Rule] = &[
+    &generated_marker_added::RULE,
+    &suppression::INVALID,
+    &front::PARSE_ERROR,
+    &front::local::side_effect_ternary::RULE,
+    &front::local::swallowed_error::RULE,
+    &front::local::then_truthiness::RULE,
+    &suppression::UNUSED,
 ];
 
-pub fn run_all(
-    ws: &Workspace,
-    cfg: &Config,
-    diff: Option<&DiffScope>,
-    allow: &HashSet<String>,
-) -> Vec<Diagnostic> {
-    let mut diags = Vec::new();
-    architecture::run(ws, cfg, diff, &mut diags);
-    hygiene::run(ws, cfg, diff, &mut diags);
-    clones::run(ws, cfg, diff, &mut diags);
+#[cfg(test)]
+mod tests {
+    use super::RULES;
 
-    diags.retain(|d| {
-        if !cfg.rule_enabled(d.rule) {
-            return false;
+    #[test]
+    fn ids_are_sorted_unique_kebab_case() {
+        for pair in RULES.windows(2) {
+            assert!(pair[0].id < pair[1].id, "{} must sort before {}", pair[0].id, pair[1].id);
         }
-        if allow.contains(&d.fingerprint) {
-            return false;
+        for rule in RULES {
+            assert!(
+                rule.id.split('-').all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase())),
+                "{} is not kebab-case",
+                rule.id
+            );
+            assert!(!rule.summary.is_empty() && !rule.help.is_empty(), "{} needs a summary and help", rule.id);
         }
-        if let Some(file) = ws.files.get(&d.file)
-            && d.rule != "comment-slop"
-            && file.is_suppressed(d.rule, d.line)
-        {
-            return false;
-        }
-        true
-    });
-
-    diags.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.rule.cmp(b.rule))
-    });
-    diags
+    }
 }

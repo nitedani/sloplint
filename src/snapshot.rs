@@ -1,0 +1,197 @@
+//! The repository at one moment, read from the worktree or from a git tree with two subprocesses.
+
+use crate::model::RepoPath;
+use crate::workspace;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+const MAX_FILE_BYTES: u64 = 1 << 20;
+const CONTROL_FILES: &[&str] = &[".sloplint.toml", ".sloplint.allow"];
+
+pub struct Snapshot {
+    /// The commit, or `None` for the worktree.
+    pub rev: Option<String>,
+    texts: BTreeMap<RepoPath, Arc<str>>,
+    /// Files sloplint would read but did not: over 1 MB, or not UTF-8.
+    pub skipped: Vec<RepoPath>,
+}
+
+impl Snapshot {
+    pub fn from_worktree(root: &Path) -> Result<Self, String> {
+        let mut snapshot = Snapshot { rev: None, texts: BTreeMap::new(), skipped: Vec::new() };
+        let walk = ignore::WalkBuilder::new(root)
+            .hidden(false)
+            .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "node_modules")))
+            .build();
+        for entry in walk {
+            let entry = entry.map_err(|e| format!("failed to walk {}: {e}", root.display()))?;
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let Some(path) = repo_path(root, entry.path()) else { continue };
+            if !wanted(&path) {
+                continue;
+            }
+            let len = entry.metadata().map_err(|e| format!("failed to stat {path}: {e}"))?.len();
+            if len > MAX_FILE_BYTES {
+                snapshot.skipped.push(path);
+                continue;
+            }
+            let bytes = std::fs::read(entry.path()).map_err(|e| format!("failed to read {path}: {e}"))?;
+            snapshot.insert(path, bytes);
+        }
+        snapshot.skipped.sort();
+        Ok(snapshot)
+    }
+
+    pub fn from_tree(root: &Path, rev: &str) -> Result<Self, String> {
+        let mut snapshot = Snapshot { rev: Some(rev.to_string()), texts: BTreeMap::new(), skipped: Vec::new() };
+        let listing = git(root, &["ls-tree", "-r", "-z", "-l", "--full-tree", rev])?;
+        let mut blobs = Vec::new();
+        for entry in listing.split('\0').filter(|e| !e.is_empty()) {
+            let (meta, path) = entry.split_once('\t').ok_or_else(|| format!("unexpected `git ls-tree` line: {entry}"))?;
+            let fields: Vec<&str> = meta.split_whitespace().collect();
+            let [mode, kind, object, size] = fields[..] else {
+                return Err(format!("unexpected `git ls-tree` line: {entry}"));
+            };
+            let path = RepoPath::new(path);
+            if kind != "blob" || mode == "120000" || !wanted(&path) || path.as_str().split('/').any(|s| s == "node_modules") {
+                continue;
+            }
+            if size.parse::<u64>().map_or(true, |n| n > MAX_FILE_BYTES) {
+                snapshot.skipped.push(path);
+                continue;
+            }
+            blobs.push((path, object.to_string()));
+        }
+        for ((path, _), bytes) in blobs.iter().zip(cat_blobs(root, &blobs)?) {
+            snapshot.insert(path.clone(), bytes);
+        }
+        snapshot.skipped.sort();
+        Ok(snapshot)
+    }
+
+    fn insert(&mut self, path: RepoPath, bytes: Vec<u8>) {
+        match String::from_utf8(bytes) {
+            Ok(text) => {
+                self.texts.insert(path, text.into());
+            }
+            Err(_) => self.skipped.push(path),
+        }
+    }
+
+    pub fn text(&self, path: &RepoPath) -> Option<&Arc<str>> {
+        self.texts.get(path)
+    }
+
+    pub fn texts(&self) -> impl Iterator<Item = (&RepoPath, &Arc<str>)> {
+        self.texts.iter()
+    }
+}
+
+fn wanted(path: &RepoPath) -> bool {
+    workspace::is_source(path) || CONTROL_FILES.contains(&path.as_str())
+}
+
+fn repo_path(root: &Path, path: &Path) -> Option<RepoPath> {
+    let relative = path.strip_prefix(root).ok()?;
+    let parts: Option<Vec<&str>> = relative.components().map(|c| c.as_os_str().to_str()).collect();
+    Some(RepoPath::new(parts?.join("/")))
+}
+
+/// Reads blobs in one `git cat-file --batch`; a writer thread keeps the pipes from deadlocking.
+fn cat_blobs(root: &Path, blobs: &[(RepoPath, String)]) -> Result<Vec<Vec<u8>>, String> {
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run git cat-file: {e}"))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let request: String = blobs.iter().map(|(_, object)| format!("{object}\n")).collect();
+    let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let mut out = Vec::with_capacity(blobs.len());
+    let mut header = String::new();
+    for _ in blobs {
+        header.clear();
+        reader.read_line(&mut header).map_err(|e| format!("git cat-file failed: {e}"))?;
+        let size: usize = header
+            .split_whitespace()
+            .nth(2)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("unexpected `git cat-file` header: {}", header.trim()))?;
+        let mut bytes = vec![0; size + 1];
+        reader.read_exact(&mut bytes).map_err(|e| format!("git cat-file failed: {e}"))?;
+        bytes.pop();
+        out.push(bytes);
+    }
+    writer.join().expect("writer thread").map_err(|e| format!("git cat-file failed: {e}"))?;
+    child.wait().map_err(|e| format!("git cat-file failed: {e}"))?;
+    Ok(out)
+}
+
+/// Where a scan path sits: the root every `RepoPath` is relative to, and the scan path under it.
+pub struct Location {
+    pub root: PathBuf,
+    /// The scan path relative to `root`, `""` when they are the same.
+    pub prefix: String,
+    pub in_git: bool,
+}
+
+pub fn locate(scan: &Path) -> Result<Location, String> {
+    let scan = scan.canonicalize().map_err(|e| format!("cannot open {}: {e}", scan.display()))?;
+    if !scan.is_dir() {
+        return Err(format!("{} is not a directory", scan.display()));
+    }
+    let Ok(toplevel) = git(&scan, &["rev-parse", "--show-toplevel"]) else {
+        return Ok(Location { root: scan, prefix: String::new(), in_git: false });
+    };
+    let root = PathBuf::from(toplevel.trim_end_matches('\n'))
+        .canonicalize()
+        .map_err(|e| format!("cannot open the git toplevel: {e}"))?;
+    let prefix = repo_path(&root, &scan).ok_or_else(|| format!("{} is outside its git toplevel", scan.display()))?;
+    Ok(Location { root, prefix: prefix.as_str().to_string(), in_git: true })
+}
+
+/// The base commit and, unless the head is the worktree, the head commit of a `--diff` spec:
+/// `A` is merge-base(A, HEAD) against the worktree, `A..B` is A against B, `A...B` is
+/// merge-base(A, B) against B. An empty side means `HEAD`, as in git.
+pub fn revisions(root: &Path, spec: &str) -> Result<(String, Option<String>), String> {
+    let side = |rev: &str| commit(root, if rev.is_empty() { "HEAD" } else { rev });
+    if let Some((a, b)) = spec.split_once("...") {
+        let head = side(b)?;
+        Ok((merge_base(root, &side(a)?, &head)?, Some(head)))
+    } else if let Some((a, b)) = spec.split_once("..") {
+        Ok((side(a)?, Some(side(b)?)))
+    } else {
+        Ok((merge_base(root, &side(spec)?, &side("HEAD")?)?, None))
+    }
+}
+
+fn commit(root: &Path, rev: &str) -> Result<String, String> {
+    git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{rev}^{{commit}}")])
+        .map(|s| s.trim().to_string())
+        .map_err(|_| format!("unknown revision `{rev}`"))
+}
+
+fn merge_base(root: &Path, a: &str, b: &str) -> Result<String, String> {
+    git(root, &["merge-base", a, b]).map(|s| s.trim().to_string()).map_err(|e| format!("no merge base of {a} and {b}: {e}"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    String::from_utf8(out.stdout).map_err(|_| format!("git {} printed non-UTF-8 output", args.join(" ")))
+}

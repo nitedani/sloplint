@@ -1,13 +1,6 @@
 # sloplint
 
-Fast, multi-language anti-slop structural linter written in Rust (`tree-sitter` + `rayon`), combining the strongest deterministic checks from:
-
-- **[`deslop-please`](https://github.com/deterministic-machines/deslop-please)** — Ousterhout deep-module architecture (`module-cycle`, `tangle`, `field-leak`, `shallow-module`, `time-in-test`)
-- **[`deslop-js`](https://github.com/millionco/deslop-js)** — dead surface, normalized AST clones, cognitive complexity, and TypeScript hygiene (`unused-export`, `identity-wrapper`, `duplicate-blocks`, `complex-function`, `ts-escape-hatch`)
-- **[`deslop-GPT`](https://github.com/MrZoyo/deslop-GPT)** — deletion-first fail-visible hygiene & test-suite subtraction (`fail-open-catch`, `test-bloat`)
-- **[`desloppify`](https://github.com/peteromallet/desloppify)** — query/command discipline, diff-narration comment hygiene, and anti-gaming suppressions (`mutating-query`, `comment-slop`)
-
-Supports **TypeScript, TSX, JavaScript, JSX, Python, Rust, and Go** in a single static binary with **diff-scoped PR gating** (`--diff origin/main`) so existing repo debt never blocks new PRs while newly introduced slop fails immediately.
+A TypeScript and JavaScript anti-slop linter in one static binary. It parses with [oxc](https://oxc.rs), so rules see scopes, bindings and control flow, not text. As a PR gate it analyzes both the base and the head and reports only the findings the head adds: existing slop never blocks a PR, and slop that only moved is not new.
 
 ## Install
 
@@ -25,66 +18,60 @@ install -m 755 target/release/sloplint ~/.local/bin/sloplint
 ## Usage
 
 ```bash
-# Lint the entire workspace (fails on high-confidence errors)
+# Lint the repository
 sloplint
 
-# PR gate mode: analyze the full module graph, report ONLY slop introduced in the diff
-sloplint --diff origin/main
+# PR gate: what this branch adds over its merge-base with main (worktree included)
+sloplint --diff main
 
-# Strict mode: fail on warnings too
-sloplint --diff origin/main --strict
+# Two commits, or the merge-base of two commits against the second
+sloplint --diff origin/main..HEAD
+sloplint --diff main...feature
 
-# Machine-readable output
-sloplint --format json
-sloplint --format sarif
+# One package of a monorepo: the whole repository is analyzed, findings under the path are shown
+sloplint packages/app --diff main
 
-# Baseline existing debt into .sloplint.allow
-sloplint --update-allow .sloplint.allow
-
-# Filter rules or languages
-sloplint --ignore shallow-module,comment-slop
-sloplint --only module-cycle,duplicate-blocks,fail-open-catch
-sloplint --lang ts,py
-
-# List all rules
+sloplint --format json        # or sarif
+sloplint --strict             # fail on warnings too (same as --fail-on warn)
+sloplint --only swallowed-error
 sloplint --list-rules
 ```
 
-## Built-in Rules
+Exit codes: `0` when nothing is at or above `--fail-on` (default `error`), also in a repository with no TypeScript or JavaScript; `1` when something is; `2` for a wrong flag, rule id, config, allowlist or git revision.
 
-| Rule | Default | Origin | What it catches |
-|---|---|---|---|
-| `module-cycle` | error | `deslop-please` | Circular runtime imports between workspace modules (ignores TS `import type` cycles) |
-| `tangle` | warn | `deslop-please` | Parent and child directories mutually importing each other |
-| `field-leak` | warn | `deslop-please` | Internal `_field` accessed across multiple external modules |
-| `shallow-module` | warn | `deslop-please` | Wide export surface of tiny pass-through functions |
-| `time-in-test` | error | `deslop-please` | Wall-clock `setTimeout`/`sleep`/`thread::sleep`/`time.Sleep` in tests (skips fake-timer suites) |
-| `unused-export` | error | `deslop-js` | Exported symbol in an internal module never imported or referenced elsewhere |
-| `identity-wrapper` | error | `deslop-js` | Pass-through function forwarding identical arguments unchanged |
-| `duplicate-blocks` | error | `deslop-js` | Structurally duplicated code blocks across renamed identifiers/literals |
-| `complex-function` | error/warn | `deslop-js` | High SonarSource cognitive complexity, deep control-flow nesting, or oversized functions |
-| `ts-escape-hatch` | error | `deslop-js` | `any`, `as any`, `as unknown as`, `@ts-ignore`, `@ts-nocheck`, bare `@ts-expect-error` |
-| `fail-open-catch` | error | `deslop-GPT` | Empty `catch {}` / `except: pass` or silent fail-open `return null/false/[]/{}` |
-| `test-bloat` | warn | `deslop-GPT` | Assertion-free tests (verification theater) or tautological assertions (`expect(true).toBe(true)`) |
-| `mutating-query` | warn | `desloppify` | Query-named functions (`get*`/`is*`/`has*`/`waitFor*`) mutating receiver state |
-| `comment-slop` | warn | `desloppify` | Diff-narration comments (`no longer`, `previously`, `now uses`) or bare `sloplint-ignore` directives |
+## Rules
 
-## Inline Suppressions (Anti-Gaming)
+| Rule | Default | What it catches |
+|---|---|---|
+| `swallowed-error` | error | An empty `catch`, a `catch` path that ends without using the error (`void e` and `_ = e` do not count), `.catch(() => {})`, `.catch(noop)`, `.then(ok, () => null)` |
+| `side-effect-ternary` | error | `ok ? resolve() : reject()` as a statement |
+| `then-truthiness` | error | `if (x.then)`, `x && x.then`, `!!x?.then` on a value typed `any`, `unknown` or generic, instead of `typeof x.then === 'function'` |
+| `parse-error` | error | A file the parser rejects; it cannot be turned off |
+| `invalid-suppression` | error | A `sloplint-ignore` with an unknown rule or no reason |
+| `unused-suppression` | error | A `sloplint-ignore` that hides nothing |
+| `generated-marker-added` | error | A hand-written file that gains a generated-code marker (diff mode) |
 
-Suppress a specific line only with an explicit reason (bare suppressions are ignored and flagged by `comment-slop`):
+Generated files (`@generated`, `auto-generated`, `do not edit` and similar in the leading comment, or `*.gen.ts`, `*.generated.ts(x)`) are parsed but not linted.
+
+## Suppressions
 
 ```ts
-// sloplint-ignore ts-escape-hatch: third-party SDK lacks generic typings
-return payload as any
+// sloplint-ignore swallowed-error: a missing file means "absent" here
+try { statSync(path); return true } catch { return false }
 ```
 
-## Optional Config (`.sloplint.toml`)
+A directive covers the statement or declaration after it, or the one it ends, and names its rules and a reason of two or more words. Block, JSDoc and JSX (`{/* … */}`) comments work too.
+
+## Config (`.sloplint.toml`)
 
 ```toml
-ignore_rules = ["shallow-module"]
-exclude_paths = ["generated", "vendor"]
-max_cognitive_warn = 25
-max_cognitive_error = 40
-clone_min_tokens = 70
-clone_min_lines = 7
+strict = false               # true: fail on warnings
+exclude = ["scripts/**"]     # added to node_modules, dist, build and the other built-in excludes
+
+[rules]
+"side-effect-ternary" = "warn"   # off | warn | error
 ```
+
+Unknown keys and rule ids are errors. In diff mode `.sloplint.toml` and `.sloplint.allow` are read from the base, so a PR cannot lower its own bar; its edits apply once it merges.
+
+`sloplint --update-allow .sloplint.allow` writes the key of every current finding; listed findings are not reported. Keys hold no line numbers, so unrelated edits do not invalidate them.

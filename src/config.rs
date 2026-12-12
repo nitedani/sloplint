@@ -1,120 +1,136 @@
+//! The policy a run applies: `.sloplint.toml`, the allowlist and the rule filters, all validated.
+//! In diff mode both files come from the base, so a PR cannot lower its own bar.
+
+use crate::finding::{Level, RuleId};
+use crate::front::PARSE_ERROR;
+use crate::model::RepoPath;
+use crate::snapshot::Snapshot;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct Config {
-    pub ignore_rules: HashSet<String>,
-    pub only_rules: HashSet<String>,
-    pub exclude_paths: Vec<String>,
-    pub max_cognitive_warn: usize,
-    pub max_cognitive_error: usize,
-    pub max_nesting_warn: usize,
-    pub max_nesting_error: usize,
-    pub max_fn_lines: usize,
-    pub clone_min_tokens: usize,
-    pub clone_min_lines: usize,
-    pub field_leak_min_modules: usize,
-    pub shallow_min_exports: usize,
-    pub shallow_max_avg_lines: usize,
+pub const CONFIG_FILE: &str = ".sloplint.toml";
+pub const ALLOW_FILE: &str = ".sloplint.allow";
+
+const BUILT_IN_EXCLUDES: &[&str] = &[
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/out/**",
+    "**/target/**",
+    "**/coverage/**",
+    "**/.next/**",
+    "**/.nuxt/**",
+    "**/.output/**",
+    "**/.svelte-kit/**",
+    "**/.turbo/**",
+    "**/.vercel/**",
+    "**/.cache/**",
+    "**/storybook-static/**",
+    "**/*.min.js",
+];
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ConfigFile {
+    #[serde(default)]
+    strict: bool,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    rules: BTreeMap<String, Level>,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            ignore_rules: HashSet::new(),
-            only_rules: HashSet::new(),
-            exclude_paths: vec![
-                "node_modules".into(),
-                "dist".into(),
-                "build".into(),
-                "target".into(),
-                "vendor".into(),
-                ".git".into(),
-                ".next".into(),
-                "coverage".into(),
-                "fixtures".into(),
-                "__fixtures__".into(),
-            ],
-            max_cognitive_warn: 25,
-            max_cognitive_error: 40,
-            max_nesting_warn: 4,
-            max_nesting_error: 6,
-            max_fn_lines: 180,
-            clone_min_tokens: 70,
-            clone_min_lines: 7,
-            field_leak_min_modules: 2,
-            shallow_min_exports: 6,
-            shallow_max_avg_lines: 4,
-        }
-    }
+/// The rule filters given on the command line.
+pub struct Filters<'a> {
+    pub only: &'a [String],
+    pub ignore: &'a [String],
+    pub allow: Option<&'a Path>,
 }
 
-impl Config {
-    pub fn load(root: &Path) -> Result<Self, String> {
-        let cfg_path = root.join(".sloplint.toml");
-        if !cfg_path.is_file() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&cfg_path)
-            .map_err(|e| format!("failed to read {}: {e}", cfg_path.display()))?;
-        toml::from_str(&raw).map_err(|e| format!("invalid {}: {e}", cfg_path.display()))
-    }
+pub struct Policy {
+    exclude: GlobSet,
+    levels: BTreeMap<RuleId, Level>,
+    only: BTreeSet<RuleId>,
+    ignore: BTreeSet<RuleId>,
+    /// `strict = true`: fail on warnings, like `--strict`.
+    pub strict: bool,
+    pub allow: BTreeSet<String>,
+    /// A hash of everything above, so a report says which policy produced it.
+    pub digest: u64,
+}
 
-    pub fn rule_enabled(&self, rule: &str) -> bool {
-        if self.ignore_rules.contains(rule) {
-            return false;
-        }
-        self.only_rules.is_empty() || self.only_rules.contains(rule)
-    }
-
-    pub fn is_excluded(&self, rel_path: &str) -> bool {
-        let norm = rel_path.replace('\\', "/");
-        for pat in &self.exclude_paths {
-            let p = pat.trim_matches('/');
-            if p.is_empty() {
-                continue;
+impl Policy {
+    pub fn load(snapshot: &Snapshot, filters: &Filters) -> Result<Policy, String> {
+        let config_text = snapshot.text(&RepoPath::new(CONFIG_FILE)).map_or("", |t| t);
+        let config: ConfigFile = toml::from_str(config_text).map_err(|e| format!("invalid {CONFIG_FILE}: {e}"))?;
+        let mut levels = BTreeMap::new();
+        for (id, level) in &config.rules {
+            let rule = RuleId::parse(id).ok_or_else(|| format!("{CONFIG_FILE}: `{id}` is not a sloplint rule"))?;
+            if *level == Level::Off && is_parse_error(rule) {
+                return Err(format!("{CONFIG_FILE}: `{id}` cannot be turned off"));
             }
-            if norm == p
-                || norm.starts_with(&format!("{p}/"))
-                || norm.contains(&format!("/{p}/"))
-                || norm.ends_with(&format!("/{p}"))
-            {
-                return true;
-            }
+            levels.insert(rule, *level);
         }
-        // Skip generated / minified artifacts by convention.
-        norm.ends_with(".min.js")
-            || norm.ends_with(".d.ts")
-            || norm.ends_with(".generated.ts")
-            || norm.ends_with(".pb.go")
+        let mut exclude = GlobSetBuilder::new();
+        for pattern in BUILT_IN_EXCLUDES.iter().copied().chain(config.exclude.iter().map(String::as_str)) {
+            exclude.add(Glob::new(pattern).map_err(|e| format!("{CONFIG_FILE}: bad exclude `{pattern}`: {e}"))?);
+        }
+        let exclude = exclude.build().map_err(|e| format!("{CONFIG_FILE}: {e}"))?;
+        let only = rule_set(filters.only, "--only")?;
+        let ignore = rule_set(filters.ignore, "--ignore")?;
+        if ignore.iter().any(|r| is_parse_error(*r)) {
+            return Err(format!("`{}` cannot be ignored", PARSE_ERROR.id));
+        }
+        let allow_text = match filters.allow {
+            Some(path) => std::fs::read_to_string(path).map_err(|e| format!("cannot read allowlist {}: {e}", path.display()))?,
+            None => snapshot.text(&RepoPath::new(ALLOW_FILE)).map_or_else(String::new, |t| t.to_string()),
+        };
+        let allow = allow_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(String::from)
+            .collect();
+        let mut digest = xxhash_rust::xxh3::Xxh3::new();
+        for part in [config_text, &allow_text, &filters.only.join(","), &filters.ignore.join(",")] {
+            digest.update(part.as_bytes());
+            digest.update(&[0]);
+        }
+        Ok(Policy { exclude, levels, only, ignore, strict: config.strict, allow, digest: digest.digest() })
+    }
+
+    pub fn level(&self, rule: RuleId) -> Level {
+        let filtered = (!self.only.is_empty() && !self.only.contains(&rule)) || self.ignore.contains(&rule);
+        if filtered && !is_parse_error(rule) {
+            return Level::Off;
+        }
+        self.levels.get(&rule).copied().unwrap_or(rule.rule().default)
+    }
+
+    pub fn is_excluded(&self, path: &RepoPath) -> bool {
+        self.exclude.is_match(path.as_str())
     }
 }
 
-pub fn load_allowlist(path: &Path) -> Result<HashSet<String>, String> {
-    if !path.is_file() {
-        return Ok(HashSet::new());
-    }
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read allowlist {}: {e}", path.display()))?;
-    Ok(raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_string)
-        .collect())
+fn is_parse_error(rule: RuleId) -> bool {
+    std::ptr::eq(rule.rule(), &PARSE_ERROR)
 }
 
-pub fn write_allowlist(path: &Path, fingerprints: &[String]) -> Result<(), String> {
-    let mut sorted: Vec<&str> = fingerprints.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut out = String::from("# sloplint allowlist (one finding fingerprint per line)\n");
-    for fp in sorted {
-        out.push_str(fp);
+fn rule_set(ids: &[String], flag: &str) -> Result<BTreeSet<RuleId>, String> {
+    ids.iter()
+        .filter(|id| !id.is_empty())
+        .map(|id| RuleId::parse(id).ok_or_else(|| format!("{flag}: `{id}` is not a sloplint rule")))
+        .collect()
+}
+
+/// Writes exactly `keys`, sorted, so entries for fixed findings disappear.
+pub fn write_allowlist(path: &Path, keys: &BTreeSet<String>) -> Result<(), String> {
+    let mut out = String::from("# sloplint allowlist: one finding key per line\n");
+    for key in keys {
+        out.push_str(key);
         out.push('\n');
     }
-    fs::write(path, out).map_err(|e| format!("failed to write allowlist {}: {e}", path.display()))
+    std::fs::write(path, out).map_err(|e| format!("cannot write allowlist {}: {e}", path.display()))
 }

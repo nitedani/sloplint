@@ -1,0 +1,79 @@
+//! What a PR adds: the head's findings minus the base's, by key and measure. Rules never see this.
+
+use crate::config::Policy;
+use crate::finding::{Finding, Key, Level, RuleId, Status};
+use crate::model::RepoPath;
+use crate::program::Analysis;
+use crate::rules::{RULES, Run};
+use std::collections::BTreeMap;
+
+pub struct Reported {
+    pub finding: Finding,
+    pub status: Status,
+    /// The base's total measure under the same key; 0 when new.
+    pub base_measure: u32,
+}
+
+pub fn full_scan(head: Analysis) -> Vec<Reported> {
+    head.findings.into_iter().map(|finding| Reported { finding, status: Status::New, base_measure: 0 }).collect()
+}
+
+/// Classifies every head finding against the base, then adds the delta rules' findings as new.
+/// `changed` says whether a file's text differs between the two snapshots.
+pub fn report(head: Analysis, base: &Analysis, policy: &Policy, changed: impl Fn(&RepoPath) -> bool) -> Vec<Reported> {
+    let mut base_keys: BTreeMap<Key, (u32, u32, RuleId, u64)> = BTreeMap::new();
+    for f in &base.findings {
+        let entry = base_keys.entry(f.key()).or_insert((0, 0, f.rule, f.content));
+        entry.0 += 1;
+        entry.1 += f.measure;
+    }
+    let mut head_keys: BTreeMap<Key, Vec<Finding>> = BTreeMap::new();
+    for f in head.findings {
+        head_keys.entry(f.key()).or_default().push(f);
+    }
+    let mut reported = Vec::new();
+    let mut vanished: BTreeMap<(RuleId, u64), u32> = BTreeMap::new();
+    for (key, mut instances) in head_keys {
+        let (base_count, base_measure, ..) = base_keys.remove(&key).unwrap_or((0, 0, instances[0].rule, 0));
+        let head_count = instances.len() as u32;
+        let head_measure: u32 = instances.iter().map(|f| f.measure).sum();
+        if base_count > head_count {
+            *vanished.entry((instances[0].rule, instances[0].content)).or_default() += base_count - head_count;
+        }
+        let excess = match head_measure > base_measure {
+            false => 0,
+            true if head_count > base_count => head_count - base_count,
+            true => 1,
+        };
+        let status = if base_count == 0 { Status::New } else { Status::Worsened };
+        instances.sort_by(|a, b| (!changed(&a.path), &a.path, a.span).cmp(&(!changed(&b.path), &b.path, b.span)));
+        for (i, finding) in instances.into_iter().enumerate() {
+            let status = if (i as u32) < excess { status } else { Status::Inherited };
+            reported.push(Reported { finding, status, base_measure });
+        }
+    }
+    for (count, _, rule, content) in base_keys.into_values() {
+        *vanished.entry((rule, content)).or_default() += count;
+    }
+    // Slop that only moved (a renamed file or function) keeps its content hash: it is inherited.
+    reported.sort_by(|a, b| (&a.finding.path, a.finding.span).cmp(&(&b.finding.path, b.finding.span)));
+    for r in reported.iter_mut().filter(|r| r.status == Status::New) {
+        if let Some(count) = vanished.get_mut(&(r.finding.rule, r.finding.content)).filter(|c| **c > 0) {
+            *count -= 1;
+            r.status = Status::Inherited;
+        }
+    }
+    for rule in RULES {
+        if let Run::Delta(run) = rule.run {
+            let mut findings = Vec::new();
+            run(&head.program, &base.program, &mut findings);
+            reported.extend(
+                findings
+                    .into_iter()
+                    .filter(|f| policy.level(f.rule) != Level::Off)
+                    .map(|finding| Reported { finding, status: Status::New, base_measure: 0 }),
+            );
+        }
+    }
+    reported
+}

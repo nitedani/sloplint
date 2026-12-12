@@ -1,0 +1,167 @@
+//! What a rule reports, and the identity that baselines, suppressions and subtraction rely on.
+
+use crate::model::RepoPath;
+use crate::rules::{RULES, Rule};
+use serde::Deserialize;
+use std::fmt;
+
+/// A registered rule. Ordered and compared by its id.
+#[derive(Clone, Copy)]
+pub struct RuleId(&'static Rule);
+
+impl RuleId {
+    pub fn of(rule: &'static Rule) -> Self {
+        debug_assert!(RULES.iter().any(|r| std::ptr::eq(*r, rule)), "{} is not in RULES", rule.id);
+        Self(rule)
+    }
+
+    pub fn parse(id: &str) -> Option<Self> {
+        RULES.iter().find(|r| r.id == id).map(|r| Self(r))
+    }
+
+    pub fn name(self) -> &'static str {
+        self.0.id
+    }
+
+    pub fn rule(self) -> &'static Rule {
+        self.0
+    }
+}
+
+impl PartialEq for RuleId {
+    fn eq(&self, other: &Self) -> bool {
+        self.name() == other.name()
+    }
+}
+
+impl Eq for RuleId {}
+
+impl PartialOrd for RuleId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RuleId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.name().cmp(other.name())
+    }
+}
+
+impl fmt::Debug for RuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl fmt::Display for RuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Off,
+    Warn,
+    Error,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Off => "off",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        }
+    }
+}
+
+/// How a head finding relates to the base in diff mode. A full scan reports everything as new.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    New,
+    Worsened,
+    Inherited,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::New => "new",
+            Status::Worsened => "worsened",
+            Status::Inherited => "inherited",
+        }
+    }
+}
+
+/// Byte offsets into the file, plus the 1-based line and column of `start` for display.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl Span {
+    pub fn contains(self, other: Span) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+}
+
+/// A location that proves a finding: another cycle member, an importer at base, a clone member.
+#[derive(Clone, Debug)]
+pub struct Witness {
+    pub path: RepoPath,
+    pub span: Span,
+    pub note: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Finding {
+    pub rule: RuleId,
+    pub path: RepoPath,
+    pub span: Span,
+    /// The chain of enclosing named declarations, `<module>` at top level.
+    pub anchor: String,
+    /// Hash of the rule's subject in normalized form: no positions, local names numbered.
+    pub content: u64,
+    /// How bad the finding is when more is meaningful; 1 otherwise.
+    pub measure: u32,
+    pub message: String,
+    pub witness: Vec<Witness>,
+}
+
+impl Finding {
+    /// A finding about a whole file, anchored at its first byte.
+    pub fn at_file(rule: &'static Rule, path: &RepoPath, message: String) -> Self {
+        Finding {
+            rule: RuleId::of(rule),
+            path: path.clone(),
+            span: Span { start: 0, end: 0, line: 1, column: 1 },
+            anchor: MODULE_ANCHOR.to_string(),
+            content: xxhash_rust::xxh3::xxh3_64(path.as_str().as_bytes()),
+            measure: 1,
+            message,
+            witness: Vec::new(),
+        }
+    }
+
+    pub fn key(&self) -> Key {
+        Key(format!("{}:{}#{}:{:016x}", self.rule, self.path, self.anchor, self.content))
+    }
+}
+
+pub const MODULE_ANCHOR: &str = "<module>";
+
+/// `rule:path#anchor:content`. Holds no line number, so unrelated edits never re-key a finding.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Key(String);
+
+impl Key {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}

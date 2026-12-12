@@ -1,0 +1,305 @@
+//! The command-line contract the PR gate depends on: exit codes, fail-closed input checks,
+//! deterministic output, and diff mode reporting only what a change adds.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+const SWALLOW: &str = "export function load(read: () => string) {\n  try {\n    return read()\n  } catch {\n    return ''\n  }\n}\n";
+const CLEAN: &str = "export function add(a: number, b: number) {\n  return a + b\n}\n";
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn sloplint(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_sloplint")).current_dir(dir).args(args).output().unwrap()
+}
+
+fn code(out: &Output) -> i32 {
+    out.status.code().unwrap()
+}
+
+fn json(dir: &Path, args: &[&str]) -> (i32, serde_json::Value) {
+    let out = sloplint(dir, &[args, &["--format", "json"]].concat());
+    let value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+    (code(&out), value)
+}
+
+fn rules(report: &serde_json::Value) -> Vec<String> {
+    report["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap().to_string()).collect()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A repo whose `main` holds `files`, with a `feature` branch checked out.
+fn repo(files: &[(&str, &str)]) -> TempDir {
+    let td = TempDir::new().unwrap();
+    git(td.path(), &["init", "-q", "-b", "main"]);
+    git(td.path(), &["config", "user.name", "t"]);
+    git(td.path(), &["config", "user.email", "t@example.com"]);
+    for (path, text) in files {
+        write(td.path(), path, text);
+    }
+    commit(td.path(), "base");
+    git(td.path(), &["checkout", "-q", "-b", "feature"]);
+    td
+}
+
+fn commit(dir: &Path, message: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+}
+
+#[test]
+fn exit_codes_follow_fail_on() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/ok.ts", CLEAN);
+    assert_eq!(code(&sloplint(td.path(), &[])), 0);
+    write(td.path(), "src/load.ts", SWALLOW);
+    assert_eq!(code(&sloplint(td.path(), &[])), 1);
+    assert_eq!(code(&sloplint(td.path(), &["--fail-on", "none"])), 0);
+    write(td.path(), ".sloplint.toml", "[rules]\n\"swallowed-error\" = \"warn\"\n");
+    assert_eq!(code(&sloplint(td.path(), &[])), 0);
+    assert_eq!(code(&sloplint(td.path(), &["--fail-on", "warn"])), 1);
+    assert_eq!(code(&sloplint(td.path(), &["--strict"])), 1);
+    write(td.path(), ".sloplint.toml", "strict = true\n[rules]\n\"swallowed-error\" = \"warn\"\n");
+    assert_eq!(code(&sloplint(td.path(), &[])), 1);
+}
+
+#[test]
+fn a_repo_without_typescript_passes() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/main.rs", "fn main() {}\n");
+    write(td.path(), "README.md", "# x\n");
+    let (status, report) = json(td.path(), &[]);
+    assert_eq!(status, 0);
+    assert_eq!(report["files"]["analyzed"], 0);
+}
+
+#[test]
+fn invalid_input_exits_2() {
+    let td = repo(&[("src/a.ts", CLEAN)]);
+    let dir = td.path();
+    for args in [
+        &["--only", "no-such-rule"][..],
+        &["--ignore", "no-such-rule"],
+        &["--ignore", "parse-error"],
+        &["--allow", "missing.allow"],
+        &["--diff", "no-such-rev"],
+        &["--diff", "main..no-such-rev"],
+        &["--lang", "ts"],
+        &["--update-allow", "x.allow", "--diff", "main"],
+        &["--format", "xml"],
+        &["no-such-dir"],
+    ] {
+        assert_eq!(code(&sloplint(dir, args)), 2, "{args:?}");
+    }
+    for config in [
+        "typo = true\n",
+        "[rules]\n\"no-such-rule\" = \"error\"\n",
+        "[rules]\n\"swallowed-error\" = \"fatal\"\n",
+        "[rules]\n\"parse-error\" = \"off\"\n",
+        "exclude = [\"[\"]\n",
+    ] {
+        write(dir, ".sloplint.toml", config);
+        assert_eq!(code(&sloplint(dir, &[])), 2, "{config}");
+    }
+    let plain = TempDir::new().unwrap();
+    assert_eq!(code(&sloplint(plain.path(), &["--diff", "main"])), 2);
+}
+
+#[test]
+fn output_is_byte_identical_across_runs() {
+    let td = TempDir::new().unwrap();
+    for i in 0..30 {
+        write(td.path(), &format!("src/m{i}/index.ts"), SWALLOW);
+        write(td.path(), &format!("src/m{i}/c.tsx"), "export const C = (x: any) => (x.then ? 1 : 2)\n");
+    }
+    for format in ["json", "sarif", "text"] {
+        let first = sloplint(td.path(), &["--format", format]).stdout;
+        assert!(!first.is_empty());
+        for _ in 0..20 {
+            assert_eq!(sloplint(td.path(), &["--format", format]).stdout, first, "{format} output changed between runs");
+        }
+    }
+}
+
+#[test]
+fn diff_reports_only_what_the_change_adds() {
+    let td = repo(&[("src/legacy.ts", SWALLOW), ("src/clean.ts", CLEAN)]);
+    let dir = td.path();
+    write(dir, "src/clean.ts", &CLEAN.replace("a + b", "b + a"));
+    let (status, report) = json(dir, &["--diff", "main"]);
+    assert_eq!(status, 0, "{report}");
+    assert_eq!(report["inherited"], 1);
+
+    write(dir, "src/clean.ts", &format!("{CLEAN}{}", SWALLOW.replace("load", "load2")));
+    let (status, report) = json(dir, &["--diff", "main"]);
+    assert_eq!(status, 1);
+    assert_eq!(rules(&report), ["swallowed-error"]);
+    assert_eq!(report["findings"][0]["path"], "src/clean.ts");
+    assert_eq!(report["findings"][0]["status"], "new");
+
+    commit(dir, "add slop");
+    for spec in ["main..feature", "main...feature", "main..HEAD"] {
+        let (status, report) = json(dir, &["--diff", spec]);
+        assert_eq!((status, rules(&report)), (1, vec!["swallowed-error".to_string()]), "{spec}");
+    }
+    assert_eq!(code(&sloplint(dir, &["--diff", "feature..main"])), 0);
+}
+
+#[test]
+fn keys_ignore_line_shifts_and_local_names() {
+    let fallback = "export function load(read: () => string) {\n  try {\n    return read()\n  } catch {\n    const fallback = ''\n    return fallback\n  }\n}\n";
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/load.ts", fallback);
+    let key = |dir: &Path| json(dir, &[]).1["findings"][0]["key"].as_str().unwrap().to_string();
+    let before = key(td.path());
+    write(td.path(), "src/load.ts", &format!("// header\n\n{}", fallback.replace("fallback", "empty")));
+    assert_eq!(key(td.path()), before);
+    write(td.path(), "src/load.ts", &fallback.replace("''", "'?'"));
+    assert_ne!(key(td.path()), before, "a different subject must get a different key");
+}
+
+#[test]
+fn moving_and_renaming_slop_adds_nothing() {
+    let td = repo(&[("src/legacy.ts", SWALLOW)]);
+    let dir = td.path();
+    fs::create_dir_all(dir.join("src/moved")).unwrap();
+    git(dir, &["mv", "src/legacy.ts", "src/moved/old.ts"]);
+    write(dir, "src/moved/old.ts", &format!("\n{}", SWALLOW.replace("load", "loadText")));
+    commit(dir, "move the file and rename the function");
+    let (status, report) = json(dir, &["--diff", "main..feature"]);
+    assert_eq!(status, 0, "{report}");
+    assert_eq!(report["inherited"], 1);
+}
+
+#[test]
+fn a_second_copy_of_existing_slop_is_new() {
+    let td = repo(&[("src/a.ts", SWALLOW)]);
+    write(td.path(), "src/b.ts", SWALLOW);
+    let (status, report) = json(td.path(), &["--diff", "main"]);
+    assert_eq!(status, 1);
+    assert_eq!(report["findings"][0]["path"], "src/b.ts");
+}
+
+#[test]
+fn a_subdirectory_scan_maps_diff_paths() {
+    let td = repo(&[("packages/app/src/ok.ts", CLEAN), ("packages/lib/src/ok.ts", CLEAN)]);
+    write(td.path(), "packages/app/src/load.ts", SWALLOW);
+    write(td.path(), "packages/lib/src/load.ts", SWALLOW);
+    let (status, report) = json(&td.path().join("packages/app"), &["--diff", "main"]);
+    assert_eq!(status, 1);
+    let paths: Vec<&str> = report["findings"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["packages/app/src/load.ts"]);
+    let (status, _) = json(td.path(), &["packages/lib", "--diff", "main"]);
+    assert_eq!(status, 1);
+}
+
+#[test]
+fn policy_comes_from_the_base_in_diff_mode() {
+    let td = repo(&[("src/ok.ts", CLEAN)]);
+    write(td.path(), ".sloplint.toml", "exclude = [\"src/**\"]\n[rules]\n\"swallowed-error\" = \"off\"\n");
+    write(td.path(), ".sloplint.allow", "");
+    write(td.path(), "src/load.ts", SWALLOW);
+    let out = sloplint(td.path(), &["--diff", "main"]);
+    assert_eq!(code(&out), 1);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("the base's copy applies until it merges"));
+    assert_eq!(code(&sloplint(td.path(), &[])), 0, "a full scan reads the worktree's policy");
+}
+
+#[test]
+fn marking_a_hand_written_file_generated_is_reported() {
+    let td = repo(&[("src/load.ts", SWALLOW)]);
+    write(td.path(), "src/load.ts", &format!("// @generated\n{SWALLOW}"));
+    let (status, report) = json(td.path(), &["--diff", "main"]);
+    assert_eq!(status, 1);
+    assert_eq!(rules(&report), ["generated-marker-added"]);
+    write(td.path(), "src/new.ts", &format!("// Code generated by protoc. DO NOT EDIT.\n{SWALLOW}"));
+    write(td.path(), "src/load.ts", SWALLOW);
+    assert_eq!(code(&sloplint(td.path(), &["--diff", "main"])), 0, "a new generated file is not a marker added");
+}
+
+#[test]
+fn the_allowlist_mutes_current_findings_but_not_parse_errors() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/load.ts", SWALLOW);
+    write(td.path(), "src/broken.ts", "export const x = 1 +;\n");
+    let out = sloplint(td.path(), &["--update-allow", ".sloplint.allow"]);
+    assert_eq!(code(&out), 0);
+    let allow = fs::read_to_string(td.path().join(".sloplint.allow")).unwrap();
+    assert!(allow.contains("swallowed-error:src/load.ts#load:"), "{allow}");
+    let (status, report) = json(td.path(), &[]);
+    assert_eq!((status, rules(&report)), (1, vec!["parse-error".to_string()]));
+    write(td.path(), "src/broken.ts", "export const x = 1\n");
+    assert_eq!(code(&sloplint(td.path(), &[])), 0);
+    write(td.path(), "custom.allow", "");
+    assert_eq!(code(&sloplint(td.path(), &["--allow", "custom.allow"])), 1);
+}
+
+#[test]
+fn generated_and_oversized_files_are_counted_not_linted() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/api.ts", &format!("/* auto-generated by OpenAPI Generator */\n{SWALLOW}"));
+    write(td.path(), "src/big.ts", &"export const x = 1\n".repeat(60_000));
+    let (status, report) = json(td.path(), &[]);
+    assert_eq!(status, 0, "{report}");
+    assert_eq!(report["files"]["generated"], 1);
+    assert_eq!(report["files"]["skipped"][0], "src/big.ts");
+}
+
+#[test]
+fn sarif_carries_rules_and_fingerprints() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/load.ts", SWALLOW);
+    let out = sloplint(td.path(), &["--format", "sarif"]);
+    assert_eq!(code(&out), 1);
+    let sarif: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let run = &sarif["runs"][0];
+    assert_eq!(sarif["version"], "2.1.0");
+    let ids: Vec<&str> = run["tool"]["driver"]["rules"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"swallowed-error") && ids.contains(&"parse-error"));
+    let result = &run["results"][0];
+    assert_eq!(ids[result["ruleIndex"].as_u64().unwrap() as usize], "swallowed-error");
+    assert!(result["partialFingerprints"]["sloplint/v1"].as_str().unwrap().starts_with("swallowed-error:src/load.ts#load:"));
+    assert_eq!(result["locations"][0]["physicalLocation"]["artifactLocation"]["uriBaseId"], "%SRCROOT%");
+}
+
+#[test]
+fn list_rules_prints_the_registry() {
+    let out = Command::new(env!("CARGO_BIN_EXE_sloplint")).arg("--list-rules").output().unwrap();
+    assert_eq!(code(&out), 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    for id in ["parse-error", "swallowed-error", "side-effect-ternary", "then-truthiness", "unused-suppression"] {
+        assert!(text.contains(id), "{id} missing from {text}");
+    }
+}
+
+/// Only `src/front/` may name the parser crates, so a parser upgrade touches one directory.
+#[test]
+fn only_the_front_end_names_oxc() {
+    fn scan(dir: &Path, offenders: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.ends_with("src/front") {
+                continue;
+            }
+            if path.is_dir() {
+                scan(&path, offenders);
+            } else if fs::read_to_string(&path).unwrap().contains("oxc_") {
+                offenders.push(path.display().to_string());
+            }
+        }
+    }
+    let mut offenders = Vec::new();
+    scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut offenders);
+    assert!(offenders.is_empty(), "outside src/front: {offenders:?}");
+}
