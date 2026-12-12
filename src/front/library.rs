@@ -109,6 +109,10 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<FileFacts> 
         pending: Vec::new(),
         oracle_types: Default::default(),
         imported_sites: Vec::new(),
+        type_exposers: Vec::new(),
+        references: Default::default(),
+        lines: (0, 0),
+        rewrites: Default::default(),
     })
 }
 
