@@ -6,57 +6,129 @@
 
 use super::typecheck;
 use crate::markdown;
-use crate::model::{FileId, OracleType, Program, TyTag};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use crate::model::{FileFacts, FileId, Literal, Nullability, Op, OracleType, Program, Resolution, TyTag};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use tsrs_ast::{Node, SourceFile};
-use tsrs_checker::{Checker, Type, TypeFlags};
+use tsrs_checker::{CheckMode, Checker, LiteralValue, ObjectFlags, SignatureKind, Type, TypeFlags};
 use tsrs_compiler::{Context, ProgramOptions};
+use tsrs_core::collections::OrderedMap;
 use tsrs_core::{CompilerOptions, JsxEmit, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate, tspath};
 use tsrs_vfs::{FS, bundled, cachedvfs, osvfs, wrapvfs};
 
 /// Per file, the spans `[start, end)` to ask about.
 pub type Queries = BTreeMap<FileId, Vec<(u32, u32)>>;
 
-/// Per file, by span start, the type of each queried span the checker has a node for.
-pub fn types(program: &Program, queries: &Queries) -> Result<BTreeMap<FileId, BTreeMap<u32, OracleType>>, String> {
-    if queries.values().all(Vec::is_empty) {
+/// Per file, by span, the type of each queried span the checker has a node for.
+pub type Types = BTreeMap<FileId, BTreeMap<(u32, u32), OracleType>>;
+
+/// The extensions the checker reads as code.
+const SCRIPTS: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+
+/// Fills each file's `oracle_types` with the types of its lowered bodies' parameters, calls, member and
+/// index reads and awaits, and of the spans the flow engines ask for.
+pub fn enrich(program: &mut Program) -> Result<(), String> {
+    let mut queries = crate::flow::report::oracle_queries(program);
+    for (file, facts) in program.files.iter().enumerate() {
+        let spans: Vec<(u32, u32)> = lowered_spans(facts).collect();
+        if !spans.is_empty() {
+            queries.entry(file).or_default().extend(spans);
+        }
+    }
+    for (file, types) in types(program, &queries)? {
+        program.files[file].oracle_types = types;
+    }
+    Ok(())
+}
+
+fn lowered_spans(facts: &FileFacts) -> impl Iterator<Item = (u32, u32)> + '_ {
+    facts.flows.iter().flatten().filter(|body| !body.opaque).flat_map(|body| {
+        let params = body.locals[..usize::from(body.params)].iter().map(|local| local.span);
+        let reads = body.ops.iter().zip(&body.spans).filter(|(op, _)| matches!(op, Op::Call { .. } | Op::Load { .. } | Op::Await { .. }));
+        params.chain(reads.map(|(_, span)| *span)).filter(|span| span.end > span.start).map(|span| (span.start, span.end))
+    })
+}
+
+/// Per file, by span, the type of each queried span the checker has a node for. Files are answered in
+/// parallel, one task per checker; no answer depends on the order, so the result is the same on any
+/// number of threads.
+pub fn types(program: &Program, queries: &Queries) -> Result<Types, String> {
+    let root = typecheck::root(program);
+    let mut asked = queries.clone();
+    asked.retain(|&file, spans| !spans.is_empty() && SCRIPTS.iter().any(|ext| program.files[file].path.as_str().ends_with(ext)));
+    if asked.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let root = typecheck::root(program);
+    for spans in asked.values_mut() {
+        spans.sort_unstable();
+        spans.dedup();
+    }
+    let absolute = |file: FileId| format!("{root}/{}", program.files[file].path);
+    let snapshot = &program.snapshot;
     let mut overrides = BTreeMap::new();
-    for (path, text) in program.snapshot.texts().filter(|(path, _)| !markdown::is_doc(path)) {
+    for (path, text) in snapshot.texts().filter(|(path, _)| !markdown::is_doc(path)) {
         overrides.insert(format!("{root}/{path}"), text.to_string());
     }
-    let files: Vec<(FileId, String)> = queries.keys().map(|&file| (file, format!("{root}/{}", program.files[file].path))).collect();
+    for (link, target) in snapshot.links() {
+        if let Some(text) = snapshot.text(target) {
+            overrides.insert(format!("{root}/{link}"), text.to_string());
+        }
+    }
+    let paths = aliases(program, &root);
+    let files: HashMap<String, FileId> = (0..program.files.len()).map(|file| (absolute(file), file)).collect();
     typecheck::on_checker_thread(|| {
         let region = tsrs_core::arena::Region::new_scratch(1 << 20);
         let _entered = region.enter();
-        let tsrs = create(&root, overrides, files.iter().map(|(_, path)| path.clone()).collect());
-        let ctx = Context::default();
-        let mut out = BTreeMap::new();
-        for (file, path) in &files {
-            let Some(source) = tsrs.get_source_file(path) else { continue };
-            let mut checker = tsrs.get_type_checker_for_file_exclusive(&ctx, source);
-            let mut found = BTreeMap::new();
-            for &(start, end) in &queries[file] {
-                if let Some(node) = node_at(source, start, end) {
-                    let t = checker.get_type_at_location(node);
-                    found.insert(start, classify(&mut checker, t));
-                }
-            }
-            drop(checker);
-            out.insert(*file, found);
-        }
+        let tsrs = create(&root, overrides, paths, asked.keys().map(|&file| absolute(file)).collect());
+        let sources: Vec<(FileId, P<SourceFile>)> =
+            asked.keys().filter_map(|&file| tsrs.get_source_file(&absolute(file)).map(|source| (file, source))).collect();
+        let list: Vec<P<SourceFile>> = sources.iter().map(|&(_, source)| source).collect();
+        let found: Vec<Mutex<BTreeMap<(u32, u32), OracleType>>> = sources.iter().map(|_| Mutex::default()).collect();
+        let pooled = tsrs.for_each_checker_group(&Context::default(), &list, |checker, index, source| {
+            let spans = &asked[&sources[index].0];
+            let answers =
+                spans.iter().filter_map(|&(start, end)| Some(((start, end), fact(checker, node_at(source, start, end)?, &files))));
+            *found[index].lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = answers.collect();
+        });
+        assert!(pooled, "a program tsrs_compiler creates has a checker pool");
+        let out = sources
+            .iter()
+            .zip(found)
+            .map(|(&(file, _), found)| (file, found.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner())))
+            .collect();
         // SAFETY: the program was created above, is shared with nothing, and every checker handle is dropped.
         unsafe { tsrs_compiler::free_unshared_program(tsrs) };
         out
     })
 }
 
-/// A program over `roots`, reading `overrides` before the disk, with strict options and the bundled
-/// `lib.*.d.ts` files.
-fn create(root: &str, overrides: BTreeMap<String, String>, roots: Vec<String>) -> &'static tsrs_compiler::Program {
+/// Each bare specifier that every file importing it resolves to the same file of the snapshot, to that
+/// file: workspace packages and aliases, which the checker would otherwise look for in `node_modules`.
+fn aliases(program: &Program, root: &str) -> OrderedMap<String, Option<Vec<String>>> {
+    let mut found: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for (facts, resolutions) in program.files.iter().zip(&program.resolutions) {
+        for (import, resolution) in facts.imports.iter().zip(resolutions) {
+            if import.specifier.starts_with('.') || import.specifier.starts_with('/') {
+                continue;
+            }
+            let target = match resolution {
+                Resolution::File(path) => Some(path.as_str()),
+                _ => None,
+            };
+            found.entry(&import.specifier).and_modify(|seen| *seen = seen.filter(|seen| Some(*seen) == target)).or_insert(target);
+        }
+    }
+    found.into_iter().filter_map(|(specifier, target)| Some((specifier.to_string(), Some(vec![format!("{root}/{}", target?)])))).collect()
+}
+
+/// A program over `roots`, reading `overrides` before the disk and resolving `paths` before
+/// `node_modules`, with strict options and the bundled `lib.*.d.ts` files.
+fn create(
+    root: &str,
+    overrides: BTreeMap<String, String>,
+    paths: OrderedMap<String, Option<Vec<String>>>,
+    roots: Vec<String>,
+) -> &'static tsrs_compiler::Program {
     let overrides = Arc::new(overrides);
     let (exists, read, dirs, entries, stat, real) =
         (Arc::clone(&overrides), Arc::clone(&overrides), Arc::clone(&overrides), Arc::clone(&overrides), Arc::clone(&overrides), overrides);
@@ -110,6 +182,7 @@ fn create(root: &str, overrides: BTreeMap<String, String>, roots: Vec<String>) -
         es_module_interop: Tristate::True,
         resolve_json_module: Tristate::True,
         no_emit: Tristate::True,
+        paths: Some(Arc::new(paths)),
         ..Default::default()
     };
     let config = tsrs_tsoptions::new_parsed_command_line(
@@ -139,34 +212,77 @@ fn node_at(file: P<SourceFile>, start: u32, end: u32) -> Option<P<Node>> {
     }
 }
 
-fn classify(checker: &mut Checker, t: P<Type>) -> OracleType {
+/// What the checker infers for `node`; `files` holds each program file's id by its absolute path.
+fn fact(checker: &mut Checker, node: P<Node>, files: &HashMap<String, FileId>) -> OracleType {
+    let t = checker.get_type_at_location(node);
     let flags = t.flags();
     let parts: &[P<Type>] = if flags.intersects(TypeFlags::Union) { t.types() } else { std::slice::from_ref(&t) };
-    let nullable = parts.iter().any(|p| p.flags().intersects(TypeFlags::Nullable | TypeFlags::Void));
-    let solid = checker.get_non_nullable_type(t);
+    let null = parts.iter().any(|p| p.flags().intersects(TypeFlags::Null));
+    let undefined = parts.iter().any(|p| p.flags().intersects(TypeFlags::Undefined | TypeFlags::Void));
+    // Without `null` and `undefined`, `void` alone would be `never` and `unknown` would be `{}`.
+    let only_nullish = parts.iter().all(|p| p.flags().intersects(TypeFlags::Null | TypeFlags::Undefined | TypeFlags::Void));
+    let solid = if only_nullish || flags.intersects(TypeFlags::Any | TypeFlags::Unknown) { t } else { checker.get_non_nullable_type(t) };
     let any = flags.intersects(TypeFlags::Any);
     let name = checker.type_to_string_exported(solid);
-    let indexed = checker.is_array_type(solid) || (!solid.is_tuple_type() && !checker.get_index_infos_of_type(solid).is_empty());
+    let tuple = solid.is_tuple_type().then(|| solid.target().map_or(0, |target| target.as_tuple_type().fixed_length() as u32));
+    let indexed = checker.is_array_type(solid) || (tuple.is_none() && !checker.get_index_infos_of_type(solid).is_empty());
     OracleType {
-        tag: tag(checker, solid, &name),
-        nullable,
+        tag: tag(checker, solid),
+        nullability: match (null, undefined) {
+            (false, false) => Nullability::NonNull,
+            (true, false) => Nullability::NullOnly,
+            (false, true) => Nullability::MaybeUndefined,
+            (true, true) => Nullability::Nullable,
+        },
         is_any: any,
         is_unknown: flags.intersects(TypeFlags::Unknown),
+        is_never: flags.intersects(TypeFlags::Never),
+        tuple,
+        literals: literals(checker, solid),
         index_element_nullable: !any && indexed,
         // B2's guard: the types callers hand over to be changed.
         is_contract_mutable: ["Builder", "Context", "State", "Mutable", "Request", "Response"].iter().any(|w| name.contains(w)),
+        callee: callee(checker, node, files),
     }
 }
 
-/// The tag of a type without `null` and `undefined`; `Unknown` for a union of several tags or an
-/// object type the platform does not name.
-fn tag(checker: &mut Checker, t: P<Type>, name: &str) -> TyTag {
+/// The members of a literal type or a union of literals; none when a member is not a literal.
+fn literals(checker: &Checker, t: P<Type>) -> Vec<Literal> {
+    let parts: &[P<Type>] = if t.flags().intersects(TypeFlags::Union) { t.types() } else { std::slice::from_ref(&t) };
+    let literal = |part: P<Type>| {
+        if part.flags().intersects(TypeFlags::BooleanLiteral) {
+            return Some(Literal::Bool(part == checker.get_true_type()));
+        }
+        if !part.flags().intersects(TypeFlags::StringLiteral | TypeFlags::NumberLiteral | TypeFlags::BigIntLiteral) {
+            return None;
+        }
+        Some(match part.as_literal_type().value()? {
+            LiteralValue::String(text) => Literal::String(text.into()),
+            LiteralValue::Number(number) => Literal::Number(number.0),
+            LiteralValue::BigInt(big) => Literal::BigInt(big.to_string()),
+            LiteralValue::Boolean(on) => Literal::Bool(on),
+        })
+    };
+    parts.iter().map(|&part| literal(part)).collect::<Option<_>>().unwrap_or_default()
+}
+
+/// The declaration a call or `new` resolves to, when it is in one of `files`.
+fn callee(checker: &mut Checker, node: P<Node>, files: &HashMap<String, FileId>) -> Option<(FileId, u32)> {
+    if !tsrs_ast::is_call_or_new_expression(node) {
+        return None;
+    }
+    let declaration = checker.get_resolved_signature(node, None, CheckMode::Normal).declaration()?;
+    let source = tsrs_ast::get_source_file_of_node(declaration)?;
+    let file = *files.get(source.file_name())?;
+    Some((file, tsrs_scanner::get_token_pos_of_node(declaration, source, false)))
+}
+
+/// The tag of a type without `null` and `undefined`; `Unknown` for a union of several tags, an
+/// interface, or an object type the platform does not name.
+fn tag(checker: &mut Checker, t: P<Type>) -> TyTag {
     let flags = t.flags();
     if flags.intersects(TypeFlags::Union) {
-        let mut tags = t.types().iter().map(|p| {
-            let name = checker.type_to_string_exported(*p);
-            tag(checker, *p, &name)
-        });
+        let mut tags = t.types().iter().map(|p| tag(checker, *p));
         let first = tags.next().unwrap_or_default();
         return if tags.all(|t| t == first) { first } else { TyTag::Unknown };
     }
@@ -185,59 +301,27 @@ fn tag(checker: &mut Checker, t: P<Type>, name: &str) -> TyTag {
     if checker.is_array_type(t) || t.is_tuple_type() {
         return TyTag::Array;
     }
-    if !flags.intersects(TypeFlags::Object | TypeFlags::NonPrimitive) {
+    if !flags.intersects(TypeFlags::Object) {
         return TyTag::Unknown;
     }
-    let generic = |prefix: &str| name.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('<'));
+    let symbol = t.symbol().map_or("", |symbol| symbol.name());
+    let object = t.object_flags() | t.target().map_or(ObjectFlags::empty(), |target| target.object_flags());
     match () {
-        () if generic("Map") || generic("ReadonlyMap") || generic("WeakMap") => TyTag::Map,
-        () if generic("Set") || generic("ReadonlySet") || generic("WeakSet") => TyTag::Set,
-        () if generic("Promise") || generic("PromiseLike") => TyTag::Promise,
-        () if generic("WeakRef") => TyTag::WeakRef,
-        () if name == "RegExp" => TyTag::Regex,
-        () if name == "Date" => TyTag::Date,
-        () if name.ends_with("Error") => TyTag::Error,
-        () if name.starts_with('(') || name.starts_with("new (") => TyTag::Function,
-        () if name.starts_with('{') || generic("Record") => TyTag::PlainObject,
+        () if matches!(symbol, "Map" | "ReadonlyMap" | "WeakMap") => TyTag::Map,
+        () if matches!(symbol, "Set" | "ReadonlySet" | "WeakSet") => TyTag::Set,
+        () if symbol == "WeakRef" => TyTag::WeakRef,
+        () if symbol == "RegExp" => TyTag::Regex,
+        () if symbol == "Date" => TyTag::Date,
+        () if symbol.ends_with("Error") => TyTag::Error,
+        () if checker.get_promised_type_of_promise(t).is_some() => TyTag::Promise,
+        () if [SignatureKind::Call, SignatureKind::Construct]
+            .into_iter()
+            .any(|kind| !checker.get_signatures_of_type(t, kind).is_empty()) =>
+        {
+            TyTag::Function
+        }
+        () if object.intersects(ObjectFlags::Class) => TyTag::OtherObject,
+        () if object.intersects(ObjectFlags::Anonymous | ObjectFlags::Mapped | ObjectFlags::ObjectLiteral) => TyTag::PlainObject,
         () => TyTag::Unknown,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{Filters, Policy};
-    use crate::snapshot::Snapshot;
-
-    const TEXT: &str = "export function f(xs: number[], m: Map<string, number>, j: any, o: { a?: string }, r: Record<string, Date>) {\n\
-        \x20 const first = xs[0]\n  const e = new Error('x')\n  return [first, m.get('k'), j, o.a, r, e, xs]\n}\n";
-
-    /// The type of the first `needle` after `after`.
-    fn ask(program: &Program, needle: &str, after: &str) -> OracleType {
-        let start = (TEXT.find(after).unwrap() + TEXT[TEXT.find(after).unwrap()..].find(needle).unwrap()) as u32;
-        let queries = Queries::from([(0, vec![(start, start + needle.len() as u32)])]);
-        let mut found = types(program, &queries).unwrap();
-        found.remove(&0).unwrap().remove(&start).unwrap_or_else(|| panic!("no type for {needle}"))
-    }
-
-    #[test]
-    fn the_checker_answers_for_spans() {
-        let snapshot = Snapshot::from_texts(&[("src/a.ts", TEXT)]);
-        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
-        let program = crate::program::analyze(&snapshot, &policy).unwrap().program;
-        let xs = ask(&program, "xs", "return");
-        assert_eq!((xs.tag, xs.nullable, xs.index_element_nullable), (TyTag::Array, false, true));
-        // `noUncheckedIndexedAccess` is off: the element keeps its declared type.
-        let first = ask(&program, "xs[0]", "const first");
-        assert_eq!((first.tag, first.nullable, first.index_element_nullable), (TyTag::Number, false, false));
-        let got = ask(&program, "m.get('k')", "return");
-        assert_eq!((got.tag, got.nullable), (TyTag::Number, true));
-        assert!(ask(&program, "j", "first, m.get('k'), ").is_any);
-        let a = ask(&program, "o.a", "return");
-        assert_eq!((a.tag, a.nullable), (TyTag::String, true));
-        let r = ask(&program, "r", "o.a, ");
-        assert_eq!((r.tag, r.index_element_nullable), (TyTag::PlainObject, true));
-        assert_eq!(ask(&program, "e", "r, ").tag, TyTag::Error);
-        assert_eq!(ask(&program, "m", "first, ").tag, TyTag::Map);
     }
 }

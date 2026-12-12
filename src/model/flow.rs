@@ -437,18 +437,57 @@ pub struct RegexLiteral {
 }
 
 /// What the TypeScript checker infers for one expression or binding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OracleType {
+    /// The tag of the type without `null` and `undefined`.
     pub tag: TyTag,
-    /// The type includes `null` or `undefined`.
-    pub nullable: bool,
+    /// Which of `null` and `undefined` the type includes; `NonNull` for `any` and `unknown`, which claim nothing.
+    pub nullability: Nullability,
     pub is_any: bool,
     pub is_unknown: bool,
+    /// `never`: no value gets here.
+    pub is_never: bool,
+    /// A tuple's fixed length; its tag is `Array`.
+    pub tuple: Option<u32>,
+    /// The members of a type that is a literal or a union of literals, without `null` and `undefined`, in the
+    /// checker's order: by kind, then by value.
+    pub literals: Vec<Literal>,
     /// Reading an element of it by index or key may give `undefined` although the type does not say
     /// so: an array, a tuple's rest, a type with an index signature (`noUncheckedIndexedAccess` off).
     pub index_element_nullable: bool,
     /// A type callers hand over to be changed: a builder, a context, a request or a response.
     pub is_contract_mutable: bool,
+    /// For a call or `new`: the file and byte offset of the declaration it resolves to, when the program has it.
+    pub callee: Option<(FileId, u32)>,
+}
+
+impl OracleType {
+    /// The type includes `null` or `undefined`.
+    pub fn nullable(&self) -> bool {
+        self.nullability != Nullability::NonNull
+    }
+}
+
+/// Which of `null` and `undefined` a type includes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Nullability {
+    #[default]
+    NonNull,
+    NullOnly,
+    /// `undefined` or `void`, not `null`: an optional property, `Map.get`, `Array.find`.
+    MaybeUndefined,
+    /// Both `null` and `undefined`.
+    Nullable,
+}
+
+/// One member of a literal type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Literal {
+    Bool(bool),
+    Number(f64),
+    /// Its decimal digits, with a leading `-` when negative.
+    BigInt(String),
+    String(String),
 }
 
 /// What calling a function does, in terms of its parameters.

@@ -260,9 +260,9 @@ pub struct FileFacts {
     /// Findings a syntax pack cannot decide without summaries.
     #[allow(dead_code, reason = "read by the Wave-5 streams")]
     pub pending: Vec<Pending>,
-    /// By byte offset of an expression or binding: what the TypeScript checker infers for it.
+    /// By the span `[start, end)` of an expression or binding: what the TypeScript checker infers for it.
     #[allow(dead_code, reason = "read by the Wave-5 streams")]
-    pub oracle_types: BTreeMap<u32, OracleType>,
+    pub oracle_types: BTreeMap<(u32, u32), OracleType>,
     /// Types imported from another file whose every value here the file follows to the object
     /// literals that build it. A type named here in a way the walk cannot follow has no entry.
     pub imported_sites: Vec<ImportedSites>,

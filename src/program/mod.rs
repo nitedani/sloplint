@@ -107,9 +107,7 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
     };
     program.library = externals::load(&program, policy);
     program.summaries = summaries::compute(&program);
-    for (file, types) in front::oracle::types(&program, &crate::flow::report::oracle_queries(&program))? {
-        program.files[file].oracle_types = types;
-    }
+    front::oracle::enrich(&mut program)?;
     program.flow = crate::flow::report::report(&program);
     program.evolution = evolution::trace(&program, policy);
     program.geometry = geometry::measure(&program);
