@@ -169,8 +169,23 @@ fn diff_output_carries_schema_4_and_is_byte_identical() {
     assert!(report["closures"][0]["key"].as_str().unwrap().starts_with("floating-promise:src/run.ts#run:"), "{report}");
     let sarif: Value = serde_json::from_slice(&slopzero(td.path(), &["--diff", "main", "--format", "sarif"]).stdout).unwrap();
     assert_eq!(sarif["runs"][0]["results"][0]["properties"]["status"], "masked");
+    let strip_timing = |bytes: Vec<u8>, format: &str| -> Vec<u8> {
+        if format == "text" {
+            return bytes;
+        }
+        let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+        for ptr in ["/plan/budget", "/runs/0/properties/plan/budget"] {
+            if let Some(b) = v.pointer_mut(ptr) {
+                b["analysis_ms"] = serde_json::json!(0);
+                b["planning_ms"] = serde_json::json!(0);
+            }
+        }
+        serde_json::to_vec(&v).unwrap()
+    };
     for format in ["text", "json", "sarif"] {
-        let runs: Vec<Vec<u8>> = (0..3).map(|_| slopzero(td.path(), &["--diff", "main", "--format", format]).stdout).collect();
+        let runs: Vec<Vec<u8>> = (0..3)
+            .map(|_| strip_timing(slopzero(td.path(), &["--diff", "main", "--format", format, "--budget", "none"]).stdout, format))
+            .collect();
         assert!(runs.windows(2).all(|w| w[0] == w[1]), "{format}");
     }
     let text = String::from_utf8(slopzero(td.path(), &["--diff", "main"]).stdout).unwrap();

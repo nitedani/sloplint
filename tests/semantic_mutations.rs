@@ -107,7 +107,7 @@ fn detached_hook_uses_the_named_commits_and_preserves_filters_across_formats() {
     assert_eq!(code(&hook("main..HEAD", &["--only", "no-such-rule"])), 2);
     assert_eq!(code(&hook("main..HEAD", &["--only", "nested-ternary"])), 0);
     for format in ["json", "sarif", "text", "html"] {
-        let out = hook("main..HEAD", &["--only", FILTER, "--format", format, "--top", "1"]);
+        let out = hook("main..HEAD", &["--only", FILTER, "--format", format]);
         assert_eq!(code(&out), 1, "{format}: {}", String::from_utf8_lossy(&out.stderr));
         let body = String::from_utf8(out.stdout).unwrap();
         match format {
@@ -121,7 +121,7 @@ fn detached_hook_uses_the_named_commits_and_preserves_filters_across_formats() {
                 assert_eq!(report["runs"][0]["results"].as_array().unwrap().len(), 3);
             }
             "html" => assert!(body.starts_with("<!doctype html>") && body.contains("client.ts")),
-            _ => assert!(body.contains("client.ts") && body.matches("P1[").count() == 1, "{body}"),
+            _ => assert!(body.contains("client.ts") && body.matches("P1[").count() == 3, "{body}"),
         }
     }
     let version = slopzero(dir, &["--version"]);
