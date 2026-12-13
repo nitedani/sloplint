@@ -18,9 +18,6 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-/// Files a finding lists.
-const WITNESSES: usize = 5;
-
 fn run(program: &Program, out: &mut Vec<Finding>) {
     let mut packages: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (file, facts) in program.files.iter().enumerate() {
@@ -43,7 +40,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         let message = format!("{name} spreads an optional property in only when it is defined {total} times, in {spread}");
         let mut finding = Finding::new(&RULE, &top.path, first.span, MODULE_ANCHOR, package, message);
         finding.measure = total as u32;
-        for file in files.iter().take(WITNESSES) {
+        for file in files.iter() {
             let facts = &program.files[*file];
             let note = format!("{} here", facts.seams.optional_spreads.len());
             finding.witness.push(Witness { path: facts.path.clone(), span: facts.seams.optional_spreads[0].span, note });

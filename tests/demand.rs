@@ -211,3 +211,17 @@ export function uses(rows: string[]) {
     write(dir.path(), "src/uses.test.tsx", &format!("{uses}test('uses', () => expect(uses([])).toHaveLength(4))\n"));
     assert!(findings(dir.path(), "unpassed-prop,unused-result,dead-default").is_empty());
 }
+
+#[test]
+fn caller_witnesses_include_the_last_site() {
+    let calls = "  connect('loopback', 5)\n".repeat(37);
+    let main = format!("import {{ connect }} from './connect'\nfunction run() {{\n{calls}}}\nrun()\n");
+    let connect = "export function connect(url: string, retries = 3): string { return url + retries }\n";
+    let dir = app(&[("src/index.ts", &main), ("src/connect.ts", connect)]);
+    let list = findings(dir.path(), "constant-parameter,dead-default,unused-result");
+    assert_eq!(list.len(), 4);
+    let expected: Vec<_> = (3..=39).map(|line| ("src/index.ts".to_string(), line)).collect();
+    for finding in list {
+        assert_eq!(lines(&finding), expected, "{finding}");
+    }
+}

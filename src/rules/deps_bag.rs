@@ -18,9 +18,6 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-/// Default sites a finding lists.
-const WITNESSES: usize = 8;
-
 fn run(program: &Program, out: &mut Vec<Finding>) {
     for facts in program.files.iter().filter(|f| f.kind == FileKind::Source) {
         let mut bags: BTreeMap<(usize, &str), Vec<&DepsBagFact>> = BTreeMap::new();
@@ -42,7 +39,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             let mut finding = Finding::new(&RULE, &facts.path, function.span, &function.anchor, param, message);
             finding.content = function.content;
             finding.measure = members.len() as u32;
-            for site in sites.iter().take(WITNESSES) {
+            for site in sites.iter() {
                 let note = if param.starts_with('{') {
                     format!("`{}` defaulted", site.member)
                 } else {

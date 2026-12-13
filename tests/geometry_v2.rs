@@ -192,6 +192,8 @@ export async function update(key: string) {
     const changes = {...state, changed: true};
     await refresh();
     await audit();
+    await count();
+    await publish();
     await store.saveState((key), changes);
     await store.saveState(otherKey, changes);
 }
@@ -215,8 +217,9 @@ export async function updater(key: string) {
     );
     let found = findings(root, &["persisted-rmw-across-await"]);
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0]["measure"], 2);
-    assert_eq!(found[0]["witness"].as_array().unwrap().len(), 4);
+    assert_eq!(found[0]["measure"], 4);
+    let lines: Vec<_> = found[0]["witness"].as_array().unwrap().iter().map(|w| w["span"]["line"].as_u64().unwrap()).collect();
+    assert_eq!(lines, [3, 5, 6, 7, 8, 9]);
 }
 
 #[test]

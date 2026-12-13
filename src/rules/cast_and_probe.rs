@@ -22,8 +22,6 @@ pub static RULE: Rule = Rule {
 const FUNCTION_MIN: usize = 5;
 /// Probes in one file that make a finding at its worst function.
 const FILE_MIN: usize = 8;
-/// Probes a finding lists.
-const WITNESSES: usize = 6;
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
     for facts in program.files.iter().filter(|f| f.kind == FileKind::Source) {
@@ -62,7 +60,7 @@ fn finding(facts: &FileFacts, function: Option<usize>, probes: &[&CastProbeFact]
         None => Finding::new(&RULE, &facts.path, probes[0].span, MODULE_ANCHOR, &probes[0].text, message),
     };
     finding.measure = count as u32;
-    for probe in probes.iter().take(WITNESSES) {
+    for probe in probes.iter() {
         finding.witness.push(Witness { path: facts.path.clone(), span: probe.span, note: format!("`{}`", probe.text) });
     }
     finding

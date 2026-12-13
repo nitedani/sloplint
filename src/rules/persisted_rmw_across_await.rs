@@ -49,7 +49,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 let mut finding = Finding::new(&RULE, &file.path, write.span, &function.anchor, &subject, message);
                 finding.measure = awaits.len() as u32;
                 finding.witness.push(Witness { path: file.path.clone(), span: read.span, note: format!("reads with `{}`", read.callee) });
-                for awaited in awaits.into_iter().take(3) {
+                for awaited in awaits {
                     finding.witness.push(Witness {
                         path: file.path.clone(),
                         span: awaited.span,

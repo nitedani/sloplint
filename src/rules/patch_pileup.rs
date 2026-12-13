@@ -38,7 +38,6 @@ const SCARS: &[&str] = &[
     "wrapper-registry",
 ];
 const COMPLEX: u32 = 15;
-const SHOWN_COMMITS: usize = 5;
 /// Commits that each added a surviving patch, and patches that survive, to report a function.
 const PATCH_COMMITS: usize = 3;
 const PATCHES: &[DecisionKind] = &[DecisionKind::Guard, DecisionKind::Catch, DecisionKind::Fallback];
@@ -90,7 +89,7 @@ fn piled_up_function(program: &Program, facts: &FileFacts, lineage: &Lineage) ->
     );
     let mut finding = Finding::new(&RULE, &facts.path, function.span, &function.anchor, anchor, message);
     finding.measure = credited.len() as u32;
-    for (step, decisions) in credited.iter().take(SHOWN_COMMITS) {
+    for (step, decisions) in credited.iter() {
         let decision = decisions[0];
         let commit = &commits[step.commit];
         let note = format!(
@@ -191,7 +190,7 @@ fn scarred_files(program: &Program, findings: &[Finding], reported: &BTreeSet<&R
         let mut finding = Finding::at_file(&RULE, &facts.path, message);
         finding.measure = patches.len().max(1) as u32;
         let start = Span { start: 0, end: 0, line: 1, column: 1 };
-        for commit in patches.iter().take(SHOWN_COMMITS) {
+        for commit in patches.iter() {
             let note = format!("{} {}", short(commit), commit.subject);
             finding.witness.push(Witness { path: facts.path.clone(), span: start, note });
         }

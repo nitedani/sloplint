@@ -20,7 +20,6 @@ pub static RULE: Rule = Rule {
 };
 
 const SHARED: usize = 5;
-const SHOWN_COMMITS: usize = 3;
 /// Name parts that mark one file of a set kept in step on purpose, one per platform.
 const PLATFORMS: &[&str] = &["client", "server", "browser", "node", "web", "native", "ios", "android", "edge", "worker", "rsc", "ssr"];
 
@@ -54,7 +53,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         finding.content = xxhash_rust::xxh3::xxh3_64(format!("{a}\n{b}").as_bytes());
         let start = Span { start: 0, end: 0, line: 1, column: 1 };
         finding.witness.push(Witness { path: b.clone(), span: start, note: "the other file".to_string() });
-        for commit in commits.iter().take(SHOWN_COMMITS) {
+        for commit in commits.iter() {
             let note = format!("{} {}", &commit.sha[..commit.sha.len().min(7)], commit.subject);
             finding.witness.push(Witness { path: a.clone(), span: start, note });
         }

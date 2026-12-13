@@ -23,7 +23,6 @@ const COMMITS: usize = 4;
 const OPTIONAL: usize = 5;
 /// Half optional counts from this many optional members on.
 const HALF_FROM: usize = 2;
-const SHOWN_COMMITS: usize = 6;
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
     for (file, lineages) in program.evolution.lineages.iter().enumerate() {
@@ -55,7 +54,7 @@ fn churned(program: &Program, facts: &FileFacts, lineage: &Lineage) -> Option<Fi
     let mut finding = Finding::new(&RULE, &facts.path, decl.span, anchor, anchor, message);
     finding.measure = changes.len() as u32;
     let commits = &program.snapshot.history.commits;
-    for step in changes.iter().take(SHOWN_COMMITS) {
+    for step in changes.iter() {
         let mark = |(name, optional): &(String, bool)| format!("{name}{}", if *optional { "?" } else { "" });
         let mut parts: Vec<String> = step.added.members.iter().map(|m| format!("+{}", mark(m))).collect();
         parts.extend(step.removed.members.iter().map(|m| format!("-{}", mark(m))));

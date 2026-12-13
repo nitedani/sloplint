@@ -21,7 +21,6 @@ pub static RULE: Rule = Rule {
 /// Commits after the creating one that each added a branch still there.
 const COMMITS: usize = 4;
 const COMPLEX: u32 = 15;
-const SHOWN_COMMITS: usize = 6;
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
     for (file, lineages) in program.evolution.lineages.iter().enumerate() {
@@ -54,7 +53,7 @@ fn accreted(program: &Program, facts: &FileFacts, lineage: &Lineage) -> Option<F
     let mut finding = Finding::new(&RULE, &facts.path, function.span, &function.anchor, anchor, message);
     finding.measure = credited.len() as u32;
     let commits = &program.snapshot.history.commits;
-    for (step, branches) in credited.iter().take(SHOWN_COMMITS) {
+    for (step, branches) in credited.iter() {
         let branch = branches[0];
         let commit = &commits[step.commit];
         let note = format!("{} +`{}` at :{}", short(commit), line_text(program, &facts.path, branch.span), branch.span.line);

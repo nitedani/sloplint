@@ -18,9 +18,6 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-/// Sites or readers a finding lists.
-pub(super) const WITNESSES: usize = 6;
-
 /// Calls a function needs before a member none of them passes says more than that the function is new.
 const MIN_SITES: usize = 2;
 
@@ -90,7 +87,7 @@ fn unpassed_options<'p>(program: &'p Program, out: &mut Vec<Finding>) -> BTreeSe
                 let subject = format!("{}.{member}", function.label());
                 let mut finding = Finding::new(&RULE, &facts.path, span, &function.anchor, &subject, message);
                 finding.measure = sites.len() as u32;
-                for ((path, call), shape) in sites.iter().zip(&shapes).take(WITNESSES) {
+                for ((path, call), shape) in sites.iter().zip(&shapes) {
                     finding.witness.push(Witness { path: (*path).clone(), span: call.span, note: passes(*shape) });
                 }
                 out.push(finding);
@@ -182,7 +179,7 @@ fn open_param_types(program: &Program) -> BTreeSet<&str> {
 pub(super) fn uses(program: &Program, files: &[FileId], (declared_in, decl): (FileId, &TypeDecl), name: &str, note: &str) -> Vec<Witness> {
     let mut out = Vec::new();
     let ordered = files.iter().filter(|&&f| f == declared_in).chain(files.iter().filter(|&&f| f != declared_in));
-    for &file in ordered.take(WITNESSES) {
+    for &file in ordered {
         let facts: &FileFacts = &program.files[file];
         let text = program.snapshot.text(&facts.path).map_or("", AsRef::as_ref);
         let mut from = 0;

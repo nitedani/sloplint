@@ -22,7 +22,6 @@ pub static RULE: Rule = Rule {
 const GROWTHS: usize = 3;
 /// State the window may have taken away while it grew.
 const LOST: usize = 1;
-const SHOWN_COMMITS: usize = 6;
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
     for (file, lineages) in program.evolution.lineages.iter().enumerate() {
@@ -63,7 +62,7 @@ fn accreted(program: &Program, facts: &FileFacts, lineage: &Lineage) -> Option<F
     let mut finding = Finding::new(&RULE, &facts.path, lineage.span, anchor, &format!("{what} {anchor}"), message);
     finding.measure = added.saturating_sub(lost) as u32;
     let commits = &program.snapshot.history.commits;
-    for step in growths.iter().take(SHOWN_COMMITS) {
+    for step in growths.iter() {
         let names: Vec<String> = step.added.cells.iter().map(|c| format!("+{c}")).collect();
         let note = format!("{} {}", short(&commits[step.commit]), names.join(" "));
         finding.witness.push(Witness { path: facts.path.clone(), span: lineage.span, note });

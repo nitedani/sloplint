@@ -22,7 +22,6 @@ pub static RULE: Rule = Rule {
 };
 
 const MIN_SITES: usize = 2;
-const WITNESSES: usize = 6;
 /// Props a component takes to fit wherever it is placed; one finding per package says it.
 const PLACEMENT: &[&str] = &["className", "style", "key", "ref"];
 
@@ -93,7 +92,6 @@ fn finding(program: &Program, unpassed: &Unpassed) -> Finding {
     finding.witness = unpassed
         .sites
         .iter()
-        .take(WITNESSES)
         .map(|(path, render)| Witness { path: (*path).clone(), span: render.span, note: format!("renders it without `{name}`") })
         .collect();
     finding

@@ -20,8 +20,6 @@ pub static RULE: Rule = Rule {
 
 const MIN_ESCAPES: usize = 5;
 const MIN_FILES: usize = 3;
-/// Escape sites a finding lists.
-const WITNESSES: usize = 8;
 
 /// A declaration, by its file and index into that file's `exports`.
 type Declaration = (FileId, usize);
@@ -46,7 +44,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         let message = format!("uses of `{}` need {} type escapes in {} files", export.name, sites.len(), files.len());
         let mut finding = Finding::new(&RULE, &program.files[file].path, export.span, &export.anchor, &export.name, message);
         finding.measure = sites.len() as u32;
-        for (site_file, escape) in sites.iter().take(WITNESSES) {
+        for (site_file, escape) in sites.iter() {
             let note = match escape.kind {
                 EscapeKind::TsIgnore => "`@ts-ignore`",
                 EscapeKind::TsExpectError => "`@ts-expect-error`",

@@ -22,7 +22,6 @@ pub static RULE: Rule = Rule {
 };
 
 const MIN_SITES: usize = 3;
-const WITNESSES: usize = 6;
 
 /// A parameter of `function` that every call passes as `literal`.
 struct Constant<'p> {
@@ -41,7 +40,6 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         finding.measure = sites.len() as u32;
         finding.witness = sites
             .iter()
-            .take(WITNESSES)
             .map(|(caller, call)| Witness {
                 path: program.function_path(*caller).clone(),
                 span: program.function(*caller).calls[*call].span,

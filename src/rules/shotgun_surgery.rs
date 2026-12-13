@@ -26,7 +26,6 @@ const FILES: usize = 4;
 const DIRECTORIES: usize = 2;
 /// Of the group's files, the share in percent each counted commit must change.
 const COVER: usize = 75;
-const SHOWN_COMMITS: usize = 5;
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
     let production: BTreeSet<&RepoPath> =
@@ -113,7 +112,7 @@ fn finding(group: &[&RepoPath], commits: &[&Commit]) -> Finding {
     for path in group.iter().filter(|p| **p != at) {
         finding.witness.push(Witness { path: (*path).clone(), span: start, note: "changes with it".to_string() });
     }
-    for commit in commits.iter().take(SHOWN_COMMITS) {
+    for commit in commits.iter() {
         let note = format!("{} {}", short(commit), commit.subject);
         finding.witness.push(Witness { path: at.clone(), span: start, note });
     }
