@@ -405,6 +405,8 @@ struct Seen {
 /// What the domain needs to know about the file a function is in.
 struct FileInfo {
     callers: super::presence::Callers,
+    forwarded: BTreeSet<(FunctionId, Local)>,
+    elements: BTreeSet<(u32, u32)>,
     /// Module-level `const` bindings initialized by an object or array literal, by name.
     literals: HashMap<String, TyTag>,
     /// Functions passed to `.catch(f)` or as `.then`'s second argument of a promise some unresolved
@@ -438,7 +440,14 @@ impl FileInfo {
                 literals.insert(decl.names[0].clone(), tag);
             }
         }
-        FileInfo { callers: Default::default(), literals, handlers: handlers(program, facts), exported_classes }
+        FileInfo {
+            callers: Default::default(),
+            forwarded: BTreeSet::new(),
+            elements: crate::front::oracle::dom::present(program, facts),
+            literals,
+            handlers: handlers(program, facts),
+            exported_classes,
+        }
     }
 }
 
@@ -753,7 +762,9 @@ impl<'p> ValueDomain<'p> {
                 })
                 .collect(),
             live: live_in(cx, &preds),
-            initial: (0..=body.this()).map(|local| initial(cx, local, info.handlers.contains(&index))).collect(),
+            initial: (0..=body.this())
+                .map(|local| initial(cx, local, info.handlers.contains(&index), info.forwarded.contains(&(cx.id, local))))
+                .collect(),
             text,
             op_block,
             preds,
@@ -900,6 +911,9 @@ impl<'p> ValueDomain<'p> {
         v = v.typed(cx, at, Producer::Return);
         let span = cx.body.spans[at as usize];
         if oracle(cx, span).is_some_and(|ty| ty.bundled) {
+            if self.info.elements.contains(&(span.start, span.end)) {
+                v.clear_absent();
+            }
             match named(cx, at) {
                 Named::Namespace("document", "createTreeWalker") if text_filter(cx, at) => v.dom = Dom::TextWalker,
                 Named::Method("nextNode" | "previousNode", receiver)
@@ -931,6 +945,9 @@ impl<'p> ValueDomain<'p> {
         }
         if let Named::Method(name, receiver) = named(cx, at) {
             let r = self.known(state, receiver).unwrap_or(AbsVal::UNKNOWN);
+            if name == "address" && v.presence.may_be_null() && super::presence::listening(cx, at, receiver).is_some() {
+                v.presence.exclude(true, false);
+            }
             if r.tag == TyTag::Map && name == "get" {
                 let Op::Call { args, .. } = &cx.body.ops[at as usize] else { unreachable!() };
                 let entry =
@@ -2324,7 +2341,7 @@ fn live_in(cx: &Cx, preds: &[Vec<BlockId>]) -> Vec<BTreeSet<Local>> {
     live
 }
 
-fn initial(cx: &Cx, local: Local, handler: bool) -> AbsVal {
+fn initial(cx: &Cx, local: Local, handler: bool, forwarded: bool) -> AbsVal {
     let info = &cx.body.locals[local as usize];
     if local == cx.body.this() {
         return AbsVal::new(info.tag, OUTER);
@@ -2336,7 +2353,7 @@ fn initial(cx: &Cx, local: Local, handler: bool) -> AbsVal {
     if handler && local == 0 {
         v.caught = ON_BLOCK;
     }
-    if (!cx.function.exported_as.is_empty() || cx.function.used_as_value || cx.function.inline)
+    if (forwarded || !cx.function.exported_as.is_empty() || cx.function.used_as_value || cx.function.inline)
         && tag == TyTag::String
         && t.is_none_or(|t| t.literals.is_empty())
     {
@@ -3017,6 +3034,10 @@ impl ValueDomain<'_> {
             }
         }
         if index {
+            if v.presence.may_be_undefined() && super::presence::initialized_entry(cx, base, key).is_some() {
+                v.presence.exclude(true, true);
+                return v;
+            }
             let may_miss = self.may_be_missing(cx, base, &b, key, state);
             if may_miss || v.presence.may_be_undefined() && !self.bounded(cx, base, &b, key, state) {
                 v.absent = at;
@@ -3103,9 +3124,58 @@ fn is_arith(op: BinOp) -> bool {
     matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Exp)
 }
 
+/// A helper gets an external key when an entry point forwards the actual argument
+/// unchanged. Follow only direct, unconditional forwarding, before any guard or write.
+fn forward_keys(program: &Program, infos: &mut [FileInfo]) {
+    let mut edges = HashMap::<_, Vec<_>>::new();
+    let mut work = Vec::new();
+    for (id, &(file, index)) in program.calls.functions.iter().enumerate() {
+        let facts = &program.files[file];
+        let function = &facts.functions[index];
+        let Some(body) = &facts.flows[index] else { continue };
+        if body.params == 0 || body.opaque || body.blocks.is_empty() {
+            continue;
+        }
+        for (_, op) in body.block_ops(0) {
+            if let Op::Call { callee: CalleeRef::Site(site), args, .. } = op
+                && let Some(target) = program.calls.targets[id][*site as usize]
+            {
+                for (i, arg) in args.iter().take_while(|a| !a.spread).enumerate() {
+                    if arg.value >= body.this() {
+                        continue;
+                    }
+                    let input = &body.locals[arg.value as usize];
+                    let ty = facts.oracle_types.get(&(input.span.start, input.span.end));
+                    if ty.is_some_and(|ty| !ty.literals.is_empty()) {
+                        continue;
+                    }
+                    let from = (id, arg.value);
+                    edges.entry(from).or_default().push((target, i as Local));
+                    if (!function.exported_as.is_empty() || function.used_as_value || function.inline)
+                        && (input.tag == TyTag::String || ty.is_some_and(|t| t.tag == TyTag::String))
+                    {
+                        work.push(from);
+                    }
+                }
+            }
+            if matches!(op, Op::Call { .. } | Op::Await { .. } | Op::Yield { .. }) || op.defines().is_some_and(|l| l < body.this()) {
+                break;
+            }
+        }
+    }
+    while let Some(from) = work.pop() {
+        for &(id, param) in edges.get(&from).into_iter().flatten() {
+            if infos[program.calls.functions[id].0].forwarded.insert((id, param)) {
+                work.push((id, param));
+            }
+        }
+    }
+}
+
 /// Every finding of Engine 1 in the program, in function order.
 pub fn findings(program: &Program) -> Vec<FlowFinding> {
     let mut infos: Vec<FileInfo> = program.files.iter().map(|f| FileInfo::new(program, f)).collect();
+    forward_keys(program, &mut infos);
     for (caller, targets) in program.calls.targets.iter().enumerate() {
         for (site, target) in targets.iter().enumerate() {
             if let Some(target) = *target {

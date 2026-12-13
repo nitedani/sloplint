@@ -158,3 +158,162 @@ impl Callers {
         })
     }
 }
+
+/// On both paths out of `acc[k] ??= {}` the same entry exists. A subsequent
+/// synchronous iteration can read it through its captured bindings.
+pub(super) fn initialized_entry(cx: &super::interp::Cx, base: crate::model::Local, key: &crate::model::Key) -> Option<()> {
+    use super::interp::{Cx, Target, resolve};
+    use crate::model::{AllocKind, CalleeRef, Effects, Key, Local, Op, Slot, Term, Test};
+    let Key::Dynamic(index) = *key else { return None };
+    if !cx.function.inline {
+        return None;
+    }
+    let parent = cx.function.parent?;
+    let (file, child) = cx.program.calls.functions[cx.id];
+    let outer = Cx::new(cx.program, cx.summaries, cx.program.functions_of(file).start + parent)?;
+    let captured = |cx: &Cx, local: Local| {
+        let at = cx.defs[local as usize]?;
+        match cx.body.ops[at as usize] {
+            Op::LoadOuter { slot: Slot::Captured { function, local }, .. } => Some((function, local)),
+            _ => None,
+        }
+    };
+    let root = captured(cx, base)?;
+    let key = captured(cx, index)?;
+    let identity = |l: Local| captured(&outer, l).unwrap_or((parent, l));
+    let invalidates = |op: &Op| match op {
+        Op::StoreOuter { slot: Slot::Captured { function, local }, .. } => [root, key].contains(&(*function, *local)),
+        Op::Delete { .. } | Op::Await { .. } | Op::Yield { .. } => true,
+        _ => false,
+    };
+    let may_write = |context: &Cx, at: u32| match resolve(context, at) {
+        Target::Function { summary, .. } => summary.effects.any(Effects::CLOBBERS.with(Effects::UNKNOWN)),
+        Target::Platform(row) => row.effects.any(Effects::CLOBBERS) || row.writes_arg.is_some(),
+        Target::Unknown => true,
+    };
+    if cx.body.ops.iter().enumerate().any(|(i, op)| {
+        invalidates(op)
+            || match op {
+                Op::Store { base, .. } => captured(cx, *base) == Some(root),
+                Op::Call { args, this, .. } => {
+                    may_write(cx, i as u32)
+                        || this.is_some_and(|l| captured(cx, l) == Some(root))
+                        || args.iter().any(|a| captured(cx, a.value) == Some(root))
+                }
+                _ => false,
+            }
+    }) {
+        return None;
+    }
+    for block in &outer.body.blocks {
+        let Term::Branch { on, test: Test::Nullish, then, otherwise } = block.term else { continue };
+        let Some(at) = outer.defs[on as usize] else { continue };
+        let Op::Load { base, key: Key::Dynamic(k), .. } = outer.body.ops[at as usize] else { continue };
+        if identity(base) != root || identity(k) != key {
+            continue;
+        }
+        if !matches!(outer.body.blocks[then as usize].term,Term::Goto(join) if join==otherwise) {
+            continue;
+        }
+        let initialized = outer.body.block_ops(then).any(|(_, op)| {
+            let Op::Store { base: b, key: Key::Dynamic(i), from } = op else {
+                return false;
+            };
+            *b == base
+                && *i == k
+                && outer.defs[*from as usize]
+                    .is_some_and(|d| matches!(outer.body.ops[d as usize], Op::Alloc { kind: AllocKind::Object, .. }))
+        });
+        if !initialized {
+            continue;
+        }
+        let mut closure = None;
+        for (i, op) in outer.body.block_ops(otherwise) {
+            if invalidates(op) || op.defines().is_some_and(|l| [root, key].contains(&identity(l))) {
+                break;
+            }
+            match op {
+                Op::Closure { to, function } if *function == child => closure = Some(*to),
+                Op::Store { .. } => break,
+                Op::Call { callee: CalleeRef::Site(site), args, .. }
+                    if closure.is_some() && args.first().is_some_and(|a| Some(a.value) == closure && !a.spread) =>
+                {
+                    let span = outer.body.spans[i as usize];
+                    if outer.function.calls[*site as usize].name == "forEach"
+                        && outer.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|ty| ty.bundled)
+                    {
+                        return Some(());
+                    }
+                    break;
+                }
+                Op::Call { args, this, .. }
+                    if may_write(&outer, i)
+                        || this.is_some_and(|l| identity(l) == root)
+                        || args.iter().any(|a| identity(a.value) == root) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Node's address is nullable before 'listening' and after 'close'. The awaited
+/// Promise below can only fulfill via this fresh server's listening callback.
+pub(super) fn listening(cx: &super::interp::Cx, at: u32, server: crate::model::Local) -> Option<()> {
+    use crate::model::{Callee, CalleeRef, Op, Slot};
+    let creation = cx.defs[server as usize]?;
+    let creation = match cx.body.ops[creation as usize] {
+        Op::Copy { from, .. } => cx.defs[from as usize]?,
+        _ => creation,
+    };
+    let Op::Call { callee: CalleeRef::Site(site), .. } = &cx.body.ops[creation as usize] else { return None };
+    let Callee::Import { import, name } = &cx.function.calls[*site as usize].callee else { return None };
+    if name != "createServer" || !matches!(cx.facts.imports[*import].specifier.as_str(), "node:http" | "node:https" | "http" | "https") {
+        return None;
+    }
+    let block = cx.body.blocks.iter().find(|block| block.ops.contains(&creation) && block.ops.contains(&at))?;
+    let before = cx.body.ops.get((creation + 1) as usize..at as usize)?;
+    let [
+        prefix @ ..,
+        Op::Closure { to: executor, function },
+        Op::Call { to, callee: CalleeRef::Global(name), args, new: true, .. },
+        Op::Await { of, .. },
+    ] = before
+    else {
+        return None;
+    };
+    if cx.atom(*name) != "Promise"
+        || to != of
+        || !matches!(args.as_slice(),[arg] if !arg.spread && arg.value==*executor)
+        || !prefix.iter().all(|op| matches!(op,Op::Copy{to,..} if *to==server))
+        || block.unwind.is_some()
+    {
+        return None;
+    }
+    let (_, parent) = cx.program.calls.functions[cx.id];
+    let body = cx.facts.flows[*function].as_ref()?;
+    if body.params == 0 || body.order.len() != 1 {
+        return None;
+    }
+    let [
+        Op::LoadOuter { to: receiver, slot: Slot::Captured { function: owner, local } },
+        params @ ..,
+        Op::Call { callee: CalleeRef::Site(site), this: Some(this), args, .. },
+    ] = body.ops.as_slice()
+    else {
+        return None;
+    };
+    if *owner != parent
+        || *local != server
+        || receiver != this
+        || cx.facts.functions[*function].calls[*site as usize].name != "listen"
+        || !params.iter().all(|op| matches!(op, Op::Const { .. }))
+        || !args.last().is_some_and(|arg| !arg.spread && arg.value == 0)
+    {
+        return None;
+    }
+    Some(())
+}

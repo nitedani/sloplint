@@ -1,5 +1,6 @@
 //! TypeScript evidence for a snapshot. Only owned answers leave the checker pool.
 
+pub(crate) mod dom;
 use super::typecheck;
 use crate::model::{FileId, Literal, Nullability, Program, Resolution, TyTag};
 use std::collections::{BTreeMap, HashMap};

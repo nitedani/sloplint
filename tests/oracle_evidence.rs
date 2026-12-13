@@ -639,3 +639,207 @@ fn a_text_only_tree_walker_yields_text_nodes() {
         )],
     );
 }
+
+#[test]
+fn forwarding_an_external_key_keeps_its_provenance() {
+    let source = "const names:Record<string,string>={};const get=(k:string)=>names[k] ?? 'other'; const forward=(s:string)=>get(s); export const show=(external:string)=>forward('abc')";
+    pairs("prototype-chain-lookup", &[("forward", source, "forward('abc')", "forward(external)")]);
+}
+
+#[test]
+fn a_dom_read_needs_the_same_document_and_a_live_element() {
+    pairs(
+        "null-deref-on-feasible-path",
+        &[
+            (
+                "document",
+                r#"export function f(other:Document){document.body.innerHTML='<b id="ok"></b>';return document.getElementById('ok').title}"#,
+                "return document",
+                "return other",
+            ),
+            (
+                "id",
+                r#"export function f(){document.body.innerHTML='<b id="ok"></b>';return document.getElementById('ok').title}"#,
+                "id=\"ok\"",
+                "id=\"other\"",
+            ),
+            (
+                "dynamic",
+                r#"export function f(key:string){document.body.innerHTML='<b id="ok"></b>';return document.getElementById('ok').title}"#,
+                "('ok')",
+                "(key)",
+            ),
+            (
+                "clear",
+                r#"export function f(){document.body.innerHTML='<b id="ok"></b>';return document.getElementById('ok').title}"#,
+                "return document",
+                "document.body.innerHTML='';return document",
+            ),
+            (
+                "later",
+                "export function f(){document.body.innerHTML='<b></b>';const el=document.querySelector('b');return el.title}",
+                "document.body.innerHTML='<b></b>';const el=document.querySelector('b');",
+                "const el=document.querySelector('b');document.body.innerHTML='<b></b>';",
+            ),
+            (
+                "conditional",
+                "export function f(ok:boolean){document.body.innerHTML='<b></b>';return document.querySelector('b').title}",
+                "document.body",
+                "if(ok)document.body",
+            ),
+            (
+                "unrelated",
+                "export function f(){const parent=document.createElement('div'),elsewhere=document.createElement('section'),child=document.createElement('span');child.className='msg';parent.append(child);return parent.querySelector('.msg').textContent}",
+                "parent.append",
+                "elsewhere.append",
+            ),
+            (
+                "removed",
+                "export function f(){const parent=document.createElement('div'),child=document.createElement('span');child.className='msg';parent.append(child);return parent.querySelector('.msg').textContent}",
+                "return parent",
+                "child.remove();return parent",
+            ),
+            (
+                "ordered",
+                "export function f(){const parent=document.createElement('div'),child=document.createElement('span');child.className='msg';parent.append(child);return parent.querySelector('.msg').textContent}",
+                "parent.append(child);",
+                "",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn mounting_a_subtree_preserves_only_its_own_descendants() {
+    let source = "const key='widget'; function mount(){if(!document.getElementById(key))document.body.appendChild(make())} function make(){const box=document.createElement('div');box.id=key;const group=document.createElement('section');const label=document.createElement('span');label.className='text';group.append(label);box.append(group);return box} export function run(){mount();const box=document.getElementById(key);if(!box)return;return box.querySelector('.text').textContent}";
+    pairs(
+        "null-deref-on-feasible-path",
+        &[
+            ("mount", source, "box.append(group);", ""),
+            ("detached", source, "document.body.appendChild(make())", "make()"),
+            ("wrong-root", source, "box.id=key", "box.id='unrelated'"),
+            ("never-mounted", source, "mount();", ""),
+            ("wrong-test", source, "if(!document.getElementById(key))", "if(!document.getElementById('another'))"),
+            ("stale", source, "mount();", "mount();document.body.innerHTML='';"),
+        ],
+    );
+}
+
+#[test]
+fn each_client_uses_only_its_own_rendered_markup() {
+    let renderer = r#"import {escapeInject} from 'vike/server';export function onRenderHtml(){return escapeInject`<html><body><main id="root"></main></body></html>`}"#;
+    let client = "export function onRenderClient(){return document.getElementById('root').innerHTML}";
+    let layout = "export function onPageTransitionStart(){document.querySelector('body').classList.add('loading')}";
+    let page = "export default function Page(){return <><p><button>OK</button></p></>}";
+    let script = "function install(){document.querySelector('button').onclick=install} install()";
+    let rule = "null-deref-on-feasible-path";
+    let check = |render: &str, html: &str| {
+        findings(
+            rule,
+            &[
+                ("a/+onRenderHtml.js", render),
+                ("a/+onRenderClient.js", client),
+                ("a/+onPageTransitionStart.js", layout),
+                ("b/+onRenderHtml.js", renderer),
+                ("a/p/+Page.jsx", html),
+                ("a/p/+renderMode.js", "export default 'HTML'"),
+                ("a/p/+client.js", script),
+            ],
+        )
+    };
+    assert!(check(renderer, page).is_empty(), "{:#?}", check(renderer, page));
+    assert_eq!(check(&renderer.replace("root", "other"), page).len(), 1);
+    assert_eq!(check(&renderer.replace("<body>", ""), page).len(), 1);
+    assert_eq!(check(renderer, &page.replace("button", "span")).len(), 1);
+    assert_eq!(check(&renderer.replace("root", "${id}"), page).len(), 1);
+}
+
+#[test]
+fn rendered_links_recover_the_key_of_the_same_row() {
+    let source = r#"import {JSDOM} from 'jsdom'
+    export function run(items:{id:string, title:string}[],others:{id:string,title:string}[]){
+        const link=(item:{id:string,title:string})=>`<a href="/detail/${item.id}">${item.title}</a>`
+        const page=new JSDOM(`<div id="rows">${items.map(link).join('')}</div>`)
+        const w=page.window
+        const d=w.document
+        const update=()=>{d.querySelector('[role="feed"]')?.insertAdjacentHTML('beforeend','<p>Text</p>')}
+        for(const a of d.querySelectorAll('#rows a')){
+            const found=items.find(x=>a.getAttribute('href').endsWith(x.id))
+            return found.title
+        }
+    }"#;
+    pairs(
+        "unchecked-index-deref",
+        &[
+            ("container", source, "#rows a", "#others a"),
+            ("attribute", source, "href=\"", "title=\""),
+            ("key", source, "x.id", "x.title"),
+            ("moved", source, "items.find", "others.find"),
+            ("changed", source, "const found", "items.pop();const found"),
+            ("field", source, "item.id}", "item.title}"),
+            ("loader", source, "from 'jsdom'", "from 'other'"),
+            ("attribute-tail", source, "/detail/", "/detail/\" data-detail=\""),
+            ("list-write", source, "const found", "items[0].id='changed';const found"),
+            ("anchor-write", source, "const found", "a.setAttribute('href','wrong');const found"),
+            ("replaced", source, "for(const a", "d.getElementById('rows').innerHTML='<a href=\"/other\">New</a>';for(const a"),
+        ],
+    );
+}
+
+#[test]
+fn descendant_identity_is_frozen_at_the_lookup() {
+    let markup = r#"export function run(){document.body.innerHTML='<b id="ok"></b>';return document.getElementById('ok').title}"#;
+    let local = "export function run(){const p=document.createElement('div'),c=document.createElement('b');p.id='root';c.className='label';document.body.append(p);const r=document.getElementById('root');if(!r)return;p.append(c);const x=r.querySelector('.label');return x.title}";
+    pairs(
+        "null-deref-on-feasible-path",
+        &[
+            ("hidden", markup, "<b id=\"ok\"></b>", "<!-- <b id=\"ok\"></b> -->"),
+            ("template", markup, "<b id=\"ok\"></b>", "<template><b id=\"ok\"></b></template>"),
+            ("remove", markup, "return document", "document.getElementById('ok')?.remove();return document"),
+            ("remove-alias", markup, "return document", "const el=document.getElementById('ok');el?.remove();return document"),
+            ("remove-child", local, "const x=", "c.remove();const x="),
+            ("rename-child", local, "const x=", "c.classList.remove('label');const x="),
+            ("late-child", local, "p.append(c);const x=r.querySelector('.label');", "const x=r.querySelector('.label');p.append(c);"),
+            (
+                "late-parent",
+                local,
+                "document.body.append(p);const r=document.getElementById('root');",
+                "const r=document.getElementById('root');document.body.append(p);",
+            ),
+            ("sibling-write", local, "p.append(c);", "function unused(){p.append(c)}"),
+        ],
+    );
+}
+
+#[test]
+fn initialized_entries_reach_synchronous_callbacks() {
+    let source = "export function read(k:string,other:string,xs:string[]){const result:Record<string,{[k:string]:string}|undefined>={};result[k]??={};xs.forEach(x=>{result[k][x]=x})}";
+    pairs(
+        "unchecked-index-deref",
+        &[
+            ("missing", source, "result[k]??={};", ""),
+            ("other", source, "result[k]??=", "result[other]??="),
+            ("deleted", source, "xs.forEach", "delete result[k];xs.forEach"),
+            ("clobbered", source, "xs.forEach", "function clear(){delete result[k]}clear();xs.forEach"),
+            ("changed", source, "xs.forEach", "k=other;xs.forEach"),
+            ("later", source, "xs.forEach(x=>", "setTimeout(()=>"),
+        ],
+    );
+}
+
+#[test]
+fn the_listening_callback_belongs_to_one_server() {
+    let source = "/// <reference path=\"./node.d.ts\" />\nimport {createServer} from 'node:http'; export async function start(){const other=createServer();const server=createServer(); await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve)); return server.address().port}";
+    let types = "declare module 'node:http'{interface Server{listen(port:number,host:string,cb:Function):void;address():{port:number}|null;close():void} export function createServer():Server}";
+    let probe = |s: &str| findings("null-deref-on-feasible-path", &[("entry.ts", s), ("node.d.ts", types)]);
+    assert!(probe(source).is_empty(), "{:#?}", probe(source));
+    for (before, after) in [
+        ("await new", "new"),
+        ("server.listen", "other.listen"),
+        ("return server", "server.close();return server"),
+        ("'127.0.0.1',resolve", "'127.0.0.1',reject"),
+        ("return server", "return other"),
+    ] {
+        assert_eq!(probe(&source.replace(before, after)).len(), 1, "{after}");
+    }
+}
