@@ -4,7 +4,6 @@
 use super::board::ModuleId;
 use super::{Board, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step};
 use crate::finding::{Finding, Span};
-use crate::front::local::LineIndex;
 use crate::model::{ArgShape, DeclId, ExportSource, FileId, Function, FunctionId, ImportKind, Program, Resolution};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -45,15 +44,46 @@ impl Generator for Demand {
     /// A forwarder's head moves to where its end lives now, and a shared copy goes where no runtime
     /// cycle closes now: both read the position.
     fn on(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+        self.generate(board, cx, None)
+    }
+
+    fn on_line(&self, board: &Board, cx: &PlanCx, line: &super::search::Continuation) -> Vec<Move> {
+        self.generate(board, cx, Some(line))
+    }
+}
+
+impl Demand {
+    fn generate(&self, board: &Board, cx: &PlanCx, line: Option<&super::search::Continuation>) -> Vec<Move> {
         let program = cx.program;
         let mut moves = Vec::new();
+        let mut runtime_edges: Option<Vec<Vec<ModuleId>>> = None;
         for (aim, reported) in cx.reported.iter().enumerate() {
             let finding = &reported.finding;
+            if line.is_some_and(|l| l.solved.contains(&aim)) {
+                continue;
+            }
+            let rule = finding.rule.name();
+            if !matches!(rule, "pure-forwarder" | "forwarding-chain" | "duplicate-code") {
+                continue;
+            }
             let Some(file) = program.file(&finding.path) else { continue };
             let at = At { program, aim, file, finding };
-            moves.extend(match finding.rule.name() {
-                "pure-forwarder" | "forwarding-chain" => at.forwarder(board),
-                "duplicate-code" => at.duplicate_code(board),
+            moves.extend(match rule {
+                "pure-forwarder" | "forwarding-chain" => {
+                    if line.is_some_and(|l| !at.forwarder_interacts(l)) {
+                        None
+                    } else {
+                        at.forwarder(board)
+                    }
+                }
+                "duplicate-code" => {
+                    if line.is_some_and(|l| !at.duplicate_code_interacts(l)) {
+                        None
+                    } else {
+                        let edges = runtime_edges.get_or_insert_with(|| board.runtime_edges());
+                        at.duplicate_code(edges)
+                    }
+                }
                 _ => None,
             });
         }
@@ -304,9 +334,42 @@ impl<'p> At<'_, 'p> {
         Some(Move { kind: MoveKind::Inline, edits, aims: vec![self.aim], proof: Proof::Demand { sites: sites as u32 }, steps, text: None })
     }
 
+    /// Whether a forwarder candidate could interact with `line` (same cluster, finding file, any hop, or any caller).
+    fn forwarder_interacts(&self, line: &super::search::Continuation) -> bool {
+        if line.related(self.aim) || line.modules.contains(&self.file) {
+            return true;
+        }
+        let program = self.program();
+        let Some(head) = function_with_span(program, self.file, self.finding.span) else { return false };
+        if program.demand.callers[head].iter().any(|&(caller, _)| line.modules.contains(&program.calls.functions[caller].0)) {
+            return true;
+        }
+        let end = match self.finding.rule.name() {
+            "pure-forwarder" => program.calls.forwards[head],
+            _ => program.summaries[head].forwards_to,
+        };
+        let Some(end) = end else { return false };
+        let mut hops = vec![head];
+        while let Some(next) = program.calls.forwards[*hops.last().unwrap()].filter(|n| *n != end && !hops.contains(n)) {
+            if line.modules.contains(&program.calls.functions[next].0) {
+                return true;
+            }
+            hops.push(next);
+        }
+        false
+    }
+
+    /// Whether a duplicate-code candidate could interact with `line` (same cluster or any clone file).
+    fn duplicate_code_interacts(&self, line: &super::search::Continuation) -> bool {
+        let program = self.program();
+        line.related(self.aim)
+            || line.modules.contains(&self.file)
+            || self.finding.witness.iter().any(|w| program.file(&w.path).is_some_and(|f| line.modules.contains(&f)))
+    }
+
     /// Prefer an existing export with few additional import edges. A shared
     /// copy must not draw effectful code into another module or close a cycle.
-    fn duplicate_code(&self, board: &Board) -> Option<Move> {
+    fn duplicate_code(&self, edges: &[Vec<ModuleId>]) -> Option<Move> {
         let program = self.program();
         let members = self.members()?;
         let mut modules: Vec<ModuleId> = Vec::new();
@@ -315,11 +378,10 @@ impl<'p> At<'_, 'p> {
                 modules.push(*file);
             }
         }
-        let edges = board.runtime_edges();
         let home = modules
             .iter()
             .copied()
-            .filter(|m| !program.roots.contains(m) && reach(&edges, *m).iter().all(|r| !modules.contains(r) || r == m))
+            .filter(|m| !program.roots.contains(m) && reach(edges, *m).iter().all(|r| !modules.contains(r) || r == m))
             .min_by_key(|&m| {
                 let exported = members
                     .iter()
@@ -503,21 +565,19 @@ fn list_entry(text: &str, span: Span) -> Option<Span> {
         }
         _ => return None,
     };
-    let lines = LineIndex::new(text);
-    Some(lines.span(from as u32, to as u32))
+    Some(super::syntax::span(text, from..to))
 }
 
 /// The span of `export ` before or at the start of the declaration at `span`, when it is a named export.
 fn export_keyword(text: &str, span: Span) -> Option<Span> {
-    let lines = LineIndex::new(text);
     let at = span.start as usize;
     if text.get(at..)?.starts_with("export ") && !text[at..].starts_with("export default") {
-        return Some(lines.span(span.start, span.start + "export ".len() as u32));
+        return Some(super::syntax::span(text, at..at + "export ".len()));
     }
     let before = text.get(..at)?.trim_end();
     let start = before.strip_suffix("export")?.len();
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    (!before[..start].ends_with(word)).then(|| lines.span(start as u32, span.start))
+    (!before[..start].ends_with(word)).then(|| super::syntax::span(text, start..at))
 }
 
 /// The edit that removes the literal default of the parameter at `position`, when the text of its
@@ -546,7 +606,7 @@ fn dead_default(program: &Program, file: FileId, function: &Function, position: 
         }
     }
     let [(from, to)] = found[..] else { return None };
-    Some(Edit::Rewrite { file, span: LineIndex::new(text).span(from as u32, to as u32), text: String::new() })
+    Some(Edit::Rewrite { file, span: super::syntax::span(text, from..to), text: String::new() })
 }
 
 /// The length of `: <type>` at the start of `rest`, whose type reads `written` without whitespace.
