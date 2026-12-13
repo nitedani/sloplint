@@ -1,6 +1,7 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 use crate::model::{FileKind, MachineKind, Program, SlotDomain};
+use crate::program::relations::{MachineIndex, Participant, UseRole};
 
 pub static RULE: Rule = Rule {
     id: "impossible-states",
@@ -21,13 +22,15 @@ pub static RULE: Rule = Rule {
 const UNREACHED: u64 = 2;
 
 /// A group of a state machine's closed slots that reaches fewer combinations than its types allow,
-/// at least two fewer, in at most as many as a union prints.
+/// with a witness for each distributed participant.
 fn run(program: &Program, out: &mut Vec<Finding>) {
+    let index = MachineIndex::build(program);
     for (file, facts) in program.files.iter().enumerate().filter(|(_, f)| f.kind == FileKind::Source) {
-        for machine in &facts.machines {
-            for group in machine.groups(program, file) {
-                let reachable = group.reachable.len() as u64;
-                if !group.constrained() || group.raw - reachable < UNREACHED || !group.fits() {
+        for (m, machine) in facts.machines.iter().enumerate() {
+            for group in index.groups(program, (file, m)) {
+                let reachable = &group.reachable;
+                let excluded = group.excluded.as_u64().unwrap_or(u64::MAX);
+                if !group.constrained() || excluded < UNREACHED {
                     continue;
                 }
                 let slots: Vec<_> = group.slots.iter().map(|&s| &machine.slots[usize::from(s)]).collect();
@@ -41,7 +44,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 );
                 let subject = format!("{}:{}", machine.name, slots.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(","));
                 let mut finding = Finding::new(&RULE, &facts.path, machine.span, &machine.anchor, &subject, message);
-                finding.measure = (group.raw - reachable) as u32;
+                finding.measure = u32::try_from(excluded).unwrap_or(u32::MAX);
                 finding.witness = slots
                     .iter()
                     .map(|s| Witness {
@@ -50,9 +53,39 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                         note: format!("`{}`: {}", s.name, domain(&s.domain, &s.type_text)),
                     })
                     .collect();
+                finding.witness.extend(
+                    index
+                        .participants((file, m))
+                        .filter(|p| p.file != file || matches!(p.role, UseRole::Mutate | UseRole::Escape))
+                        .map(|p| witness(program, p)),
+                );
                 out.push(finding);
             }
         }
+    }
+    for protocol in &index.protocols {
+        let path = &program.files[protocol.at.file].path;
+        let message = format!("shared state `{}`: {}", protocol.owner, protocol.conclusions.join("; "));
+        let mut finding = Finding::new(&RULE, path, protocol.at.span, &protocol.owner, &protocol.owner, message);
+        finding.witness = protocol.observations.iter().map(|p| witness(program, p)).collect();
+        out.push(finding);
+    }
+}
+
+fn witness(program: &Program, site: &Participant) -> Witness {
+    let action = match site.role {
+        UseRole::Mutate => "writes",
+        UseRole::Escape => "open writer",
+        UseRole::Read => "reads",
+        UseRole::Construct => "builds",
+        UseRole::Publish => "publishes",
+        UseRole::PassThrough => "forwards",
+        UseRole::Invoke => "calls",
+    };
+    Witness {
+        path: program.files[site.file].path.clone(),
+        span: site.span,
+        note: format!("{action} {}", site.field).trim_end().to_string(),
     }
 }
 

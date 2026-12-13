@@ -3,8 +3,9 @@
 
 use super::{Edit, Generator, Move, MoveKind, PlanCx, Proof, Step};
 use crate::model::{FileId, MachineKind, Program, StateMachine};
-use crate::program::machines::{Cube, Group, proof_basis};
-use std::collections::BTreeMap;
+use crate::program::machines::Group;
+use crate::program::relations::{MachineIndex, Owner, UseRole};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The rules whose findings a union answers when they sit on the machine.
 const RULES: &[&str] = &[
@@ -38,11 +39,16 @@ impl Generator for SynthesizeUnion {
             }
         }
         let mut moves = Vec::new();
-        for ((file, m), aims) in aims {
-            let machine = &program.files[file].machines[m];
-            for group in machine.groups(program, file) {
-                if let Some(union) = group.union(machine) {
-                    moves.push(union_move(program, file, m, machine, &group, union, aims.clone()));
+        if aims.is_empty() {
+            return moves;
+        }
+        let index = MachineIndex::build(program);
+        for (owner, aims) in aims {
+            for group in index.groups(program, owner) {
+                if group.constrained()
+                    && let Some(mv) = union_move(program, &index, owner, &group, aims.clone())
+                {
+                    moves.push(mv);
                 }
             }
         }
@@ -50,38 +56,103 @@ impl Generator for SynthesizeUnion {
     }
 }
 
-fn union_move(
-    program: &Program,
-    file: FileId,
-    m: usize,
-    machine: &StateMachine,
-    group: &Group,
-    union: Vec<Cube>,
-    aims: Vec<usize>,
-) -> Move {
+fn union_move(program: &Program, index: &MachineIndex, owner: Owner, group: &Group, aims: Vec<usize>) -> Option<Move> {
+    let (file, m) = owner;
+    let facts = &program.files[file];
+    let machine = &facts.machines[m];
     let names = group.names(machine);
     let type_name = union_name(machine);
     let first = &machine.slots[usize::from(group.slots[0])];
     let mut steps = vec![Step {
-        text: format!("replace {names} with one value of type `{type_name}`: {} of {} combinations", group.reachable.len(), group.raw),
+        text: format!("replace {names} with one value of type `{type_name}`: {} of {} combinations", group.reachable, group.raw),
         at: Some((file, first.span)),
     }];
     if let Some(never) = group.never(machine) {
         steps.push(Step { text: format!("never: {never}"), at: None });
     }
-    steps.push(Step { text: proof_basis(program, file, machine), at: None });
-    let mut text = format!("type {type_name} =");
-    for cube in &union {
-        text.push_str(&format!("\n  | {}", group.variant(machine, cube)));
+    let raw = group.raw.as_u64()?;
+    let reachable = group.reachable.as_u64()?;
+    let variants = u16::try_from(group.union.len()).ok()?;
+    let mut edits = vec![Edit::Unite { file, machine: m, slots: group.slots.clone(), variants }];
+    let source = program.snapshot.text(&facts.path)?;
+    let mut printed = machine.clone();
+    for slot in &mut printed.slots {
+        if machine.kind == MachineKind::ObjectType {
+            let field = source.get(slot.span.start as usize..slot.span.end as usize)?;
+            if let Some((key, _)) = field.split_once(':') {
+                slot.name = key.trim().trim_end_matches('?').trim_end().to_owned();
+            }
+        } else if machine.kind == MachineKind::Class {
+            slot.name = slot.name.trim_start_matches('#').to_owned();
+        }
     }
-    Move {
-        kind: MoveKind::SynthesizeUnion,
-        edits: vec![Edit::Unite { file, machine: m, slots: group.slots.clone(), variants: union.len() as u16 }],
-        aims,
-        proof: Proof::States { raw: group.raw, reachable: group.reachable.len() as u64, variants: union.len() as u16 },
-        steps,
-        text: Some(text),
+    let render = |exclusive| {
+        let mut text = format!("type {type_name} =");
+        for cube in &group.union {
+            text.push_str(&format!("\n  | {}", group.variant(&printed, cube, exclusive)));
+        }
+        text
+    };
+    let mut text = render(false);
+    let mut files = BTreeSet::from([file]);
+    files.extend(index.participants(owner).map(|p| p.file));
+    if machine.kind == MachineKind::ObjectType {
+        let sites = index.sites(program, owner)?;
+        files.extend(&sites.files);
+        let decl = &source[machine.span.start as usize..machine.span.end as usize];
+        let (name_end, first_member) = index.families.get(&owner)?.header?;
+        let body = decl.get(..first_member.checked_sub(machine.span.start)? as usize)?.rfind('{')?;
+        let start = name_end.checked_sub(machine.span.start)? as usize;
+        let generic = decl.get(start..body)?.trim().trim_end_matches('=').trim_end();
+        let mut common = decl[body..=decl.rfind('}')?].to_string();
+        for &i in group.slots.iter().rev() {
+            let slot = &machine.slots[usize::from(i)];
+            let base = machine.span.start as usize + body;
+            common.replace_range(slot.span.start as usize - base..slot.span.end as usize - base, "");
+        }
+        let prefix = format!("type {type_name}{generic} =");
+        let rhs = render(true);
+        let rhs = rhs.strip_prefix(&format!("type {type_name} ="))?;
+        let fields = common.trim_matches(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | ';' | ','));
+        let exact = if fields.is_empty() { format!("{prefix}{rhs}") } else { format!("{prefix} {common} & ({rhs}\n)") };
+        let suffix = if decl.ends_with(';') { ";" } else { "" };
+        let changes = vec![(file, machine.span, format!("{exact}{suffix}"))];
+        if !MachineIndex::check_edits(program, &files, &changes) {
+            return None;
+        }
+        edits.extend(changes.into_iter().map(|(file, span, text)| Edit::Rewrite { file, span, text }));
+        if !machine.slots.iter().any(|s| s.domain == crate::model::SlotDomain::Bool) || !fields.is_empty() {
+            text = exact;
+        }
+        steps.push(Step {
+            text: format!(
+                "proved: closed type, built in {} file(s), checked under strict TypeScript with exact optional properties both on and off",
+                sites.files.len()
+            ),
+            at: None,
+        });
+    } else {
+        if let Some(changes) = machine.atomic_store(&facts.path, source, &group.slots, &type_name, &render(true)) {
+            // The declaration, writes and reads are inseparable. A partial application
+            // would reference a binding that does not exist in that version of the file.
+            let mut span = changes.first()?.0;
+            span.end = changes.last()?.0.end;
+            let mut replacement = source[span.start as usize..span.end as usize].to_owned();
+            for (at, value) in changes.into_iter().rev() {
+                replacement.replace_range((at.start - span.start) as usize..(at.end - span.start) as usize, &value);
+            }
+            if MachineIndex::check_edits(program, &files, &[(file, span, replacement.clone())]) {
+                edits.push(Edit::Rewrite { file, span, text: replacement });
+                steps
+                    .push(Step { text: "assign each complete variant together and preserve null at every original read".into(), at: None });
+            }
+        }
+        steps.push(Step { text: format!("proved at observable cuts across {} file(s)", files.len()), at: None });
     }
+    for p in index.participants(owner).filter(|p| matches!(p.role, UseRole::Mutate | UseRole::Escape)) {
+        steps.push(Step { text: format!("keep `{}` outside this union because of this write", p.field), at: Some((p.file, p.span)) });
+    }
+    Some(Move { kind: MoveKind::SynthesizeUnion, edits, aims, proof: Proof::States { raw, reachable, variants }, steps, text: Some(text) })
 }
 
 fn union_name(machine: &StateMachine) -> String {
@@ -146,9 +217,11 @@ mod tests {
         assert_eq!(moves.len(), 1);
         assert_eq!(
             moves[0].text.as_deref(),
-            Some("type Sending =\n  | { sent?: string }\n  | { unsent: string }\n  | { start: { prompt: string; title: string } }")
+            Some(
+                "type Sending =\n  | { unsent: string; sent?: never; start?: never }\n  | { start: { prompt: string; title: string }; sent?: never; unsent?: never }\n  | { sent: string; start?: never; unsent?: never }"
+            )
         );
-        assert!(matches!(moves[0].proof, Proof::States { raw: 8, reachable: 4, variants: 3 }), "{:?}", moves[0].proof);
+        assert!(matches!(moves[0].proof, Proof::States { raw: 8, reachable: 3, variants: 3 }), "{:?}", moves[0].proof);
         assert_eq!(moves[0].aims, [0]);
     }
 }

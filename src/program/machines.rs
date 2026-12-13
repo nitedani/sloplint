@@ -1,68 +1,13 @@
-//! State machines across the program: which slots code outside a machine may write, the reachable
-//! states factored into independent groups, and the union a constrained group prints as. An object
-//! type's states are the literals every file of the program builds as it.
+//! Join each declaration to the places that construct, read and change its instances.
 
-use crate::model::{FileId, Liveness, MachineKind, Profile, Program, SlotDomain, SlotValue, StateMachine, Uses, site_state};
-use std::collections::{BTreeMap, BTreeSet};
+use super::relations::{Count, Cube, Invariant, Machine, MachineIndex, Owner, Participant, Transition, UseRole};
+use crate::model::{FileId, Liveness, MachineKind, Profile, Program, SlotDomain, SlotValue, StateMachine, site_state};
+use std::collections::BTreeSet;
 
-/// The most slots of one component, and reachable states of one, solved; past either, no group is
-/// claimed on it.
-const SLOTS: usize = 16;
-const STATES: usize = 20_000;
-/// A group prints as a union when its reachable combinations fit in this many variants, and its
-/// invariant when it has at most this many slots.
-const VARIANTS: usize = 6;
-const INVARIANT_SLOTS: usize = 6;
-/// An object type's states are its construction sites; fewer than this says too little.
-const SITES: usize = 3;
-
-/// An object type's construction sites: each one's state, and the files that build them.
 #[derive(Debug)]
 pub struct Sites {
-    pub states: Vec<Vec<SlotValue>>,
+    pub states: Vec<(FileId, Vec<SlotValue>)>,
     pub files: BTreeSet<FileId>,
-}
-
-/// What the analyzer proved from the codebase for this union's soundness.
-pub fn proof_basis(program: &Program, file: FileId, machine: &StateMachine) -> String {
-    let files = program.files.len();
-    match machine.kind {
-        MachineKind::Component => match react_major(program, file) {
-            Some(major) => format!("proved: React {major} in package.json batches handler updates; all setter calls in scope"),
-            None => "proved: all setter calls in scope (no react version in package.json; requires React 18+ batching)".to_string(),
-        },
-        MachineKind::Class => {
-            format!("proved: 0 external field writes across {files} files; constructor intermediate states analyzed")
-        }
-        MachineKind::Module | MachineKind::Closure => "proved: lexically scoped; all writes in file analyzed".to_string(),
-        MachineKind::ObjectType => {
-            let built = machine.sites(program, file).map_or(0, |s| s.files.len());
-            format!("proved: closed type, built in {built} file(s), 0 post-construction field writes across {files} files")
-        }
-    }
-}
-
-/// The major version of `react` declared in the nearest enclosing `package.json`, if any.
-pub fn react_major(program: &Program, file: FileId) -> Option<u32> {
-    let path = &program.files[file].path;
-    let mut pkgs: Vec<_> = program.workspace.packages.iter().filter(|p| path.is_under(&p.dir)).collect();
-    pkgs.sort_by_key(|a| std::cmp::Reverse(a.dir.len()));
-    for pkg in pkgs {
-        for field in ["dependencies", "peerDependencies", "devDependencies", "optionalDependencies"] {
-            if let Some(spec) = pkg.manifest[field]["react"].as_str()
-                && let Some(major) = parse_major(spec)
-            {
-                return Some(major);
-            }
-        }
-    }
-    None
-}
-
-fn parse_major(spec: &str) -> Option<u32> {
-    let start = spec.find(|c: char| c.is_ascii_digit())?;
-    let digits: String = spec[start..].chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -75,29 +20,32 @@ fn list(items: impl Iterator<Item = String>) -> String {
     }
 }
 
-/// Slots of one machine that vary together, and the combinations of their values the code reaches.
 #[derive(Debug)]
 pub struct Group {
-    /// Indexes into the machine's slots, ascending.
     pub slots: Vec<u16>,
-    /// Combinations the slots' types allow.
-    pub raw: u64,
-    /// Each reachable combination: per slot of `slots`, an index into its domain's values.
-    pub reachable: BTreeSet<Vec<u8>>,
+    pub raw: Count,
+    pub reachable: Count,
+    pub excluded: Count,
+    pub union: Vec<Cube>,
+    forbidden: Vec<Cube>,
 }
 
-/// Per slot of a group, a value's index, or `None` for any value.
-pub type Cube = Vec<Option<u8>>;
+impl From<Invariant> for Group {
+    fn from(proof: Invariant) -> Self {
+        Self {
+            slots: proof.cells.into_iter().map(|i| u16::try_from(i).expect("a state slot index")).collect(),
+            raw: proof.raw,
+            reachable: proof.reachable,
+            excluded: proof.excluded,
+            union: proof.allowed,
+            forbidden: proof.forbidden,
+        }
+    }
+}
 
 impl Group {
-    /// A combination its types allow that the code never reaches.
     pub fn constrained(&self) -> bool {
-        self.slots.len() >= 2 && (self.reachable.len() as u64) < self.raw
-    }
-
-    /// Few enough reachable combinations for one variant each.
-    pub fn fits(&self) -> bool {
-        self.reachable.len() <= VARIANTS
+        self.slots.len() >= 2 && self.reachable != self.raw
     }
 
     /// The slots' names: "`a`, `b` and `c`".
@@ -105,34 +53,8 @@ impl Group {
         list(self.slots.iter().map(|&s| format!("`{}`", machine.slots[usize::from(s)].name)))
     }
 
-    /// The fewest disjoint variants that admit exactly the reachable combinations; `None` past
-    /// [`VARIANTS`] or for a group with nothing to unite.
-    pub fn union(&self, machine: &StateMachine) -> Option<Vec<Cube>> {
-        if !self.constrained() || self.reachable.len() > 4 * VARIANTS {
-            return None;
-        }
-        let sizes = self.sizes(machine);
-        let cubes = implicants(&self.reachable, &sizes)?;
-        let cover = cover(&self.reachable, &cubes, &sizes, true, VARIANTS)?;
-        (cover.len() <= VARIANTS).then_some(cover)
-    }
-
-    /// The combinations never reached, as the fewest conjunctions that cover them: "`saving` while
-    /// `failed` is set". `None` for a group too wide to print.
     pub fn never(&self, machine: &StateMachine) -> Option<String> {
-        if !self.constrained() || self.slots.len() > INVARIANT_SLOTS {
-            return None;
-        }
-        let sizes = self.sizes(machine);
-        let unreached: BTreeSet<Vec<u8>> =
-            expand(&vec![None; sizes.len()], &sizes).into_iter().filter(|s| !self.reachable.contains(s)).collect();
-        let primes = primes(&unreached, &sizes)?;
-        let cover = cover(&unreached, &primes, &sizes, false, unreached.len())?;
-        Some(cover.iter().map(|cube| self.conjunction(machine, cube)).collect::<Vec<_>>().join("; "))
-    }
-
-    fn sizes(&self, machine: &StateMachine) -> Vec<u8> {
-        self.slots.iter().map(|&s| domain_values(&machine.slots[usize::from(s)].domain).len() as u8).collect()
+        self.constrained().then(|| self.forbidden.iter().map(|cube| self.conjunction(machine, cube)).collect::<Vec<_>>().join("; "))
     }
 
     fn conjunction(&self, machine: &StateMachine, cube: &Cube) -> String {
@@ -145,7 +67,7 @@ impl Group {
                 (SlotDomain::Bool, _) => format!("not `{}`", slot.name),
                 (SlotDomain::Nullable, 1) => format!("`{}` is set", slot.name),
                 (SlotDomain::Nullable, _) => format!("`{}` is unset", slot.name),
-                (SlotDomain::Literals(literals), v) => format!("`{}` is '{}'", slot.name, literals[usize::from(*v)]),
+                (SlotDomain::Literals(literals), v) => format!("`{}` is '{}'", slot.name, literals[*v]),
             });
         }
         match parts.split_first() {
@@ -155,88 +77,190 @@ impl Group {
         }
     }
 
-    /// One variant as a TypeScript object type: literal and boolean slots always, a nullable slot
-    /// when it is set.
-    pub fn variant(&self, machine: &StateMachine, cube: &Cube) -> String {
+    /// The compact display can omit absent fields. An assignable type must explicitly forbid them.
+    pub fn variant(&self, machine: &StateMachine, cube: &Cube, exclusive: bool) -> String {
         let mut fields = Vec::new();
+        let mut absent = Vec::new();
         for (i, value) in cube.iter().enumerate() {
             let slot = &machine.slots[usize::from(self.slots[i])];
             let field = match (&slot.domain, value) {
-                (SlotDomain::Literals(literals), Some(v)) => format!("{}: '{}'", slot.name, literals[usize::from(*v)]),
-                (SlotDomain::Literals(_), None) => format!("{}: {}", slot.name, slot.type_text),
+                (SlotDomain::Literals(literals), Some(v)) => {
+                    format!("{}: '{}'", slot.name, literals[*v].replace('\\', "\\\\").replace('\'', "\\'"))
+                }
+                (SlotDomain::Literals(_) | SlotDomain::Bool, None) => format!("{}: {}", slot.name, slot.type_text),
                 (SlotDomain::Bool, Some(v)) => format!("{}: {}", slot.name, *v == 1),
-                (SlotDomain::Bool, None) => format!("{}: boolean", slot.name),
                 (SlotDomain::Nullable, Some(1)) => format!("{}: {}", slot.name, slot.type_text),
-                (SlotDomain::Nullable, Some(_)) => continue,
+                (SlotDomain::Nullable, Some(_)) => {
+                    if exclusive {
+                        absent.push(format!("{}?: never", slot.name));
+                    }
+                    continue;
+                }
                 (SlotDomain::Nullable, None) => format!("{}?: {}", slot.name, slot.type_text),
             };
             fields.push(field);
         }
+        fields.extend(absent);
         if fields.is_empty() { "{}".to_string() } else { format!("{{ {} }}", fields.join("; ")) }
     }
 }
 
-/// The values of a domain, in index order.
-fn domain_values(domain: &SlotDomain) -> Vec<SlotValue> {
-    match domain {
-        SlotDomain::Bool => vec![SlotValue::False, SlotValue::True],
-        SlotDomain::Nullable => vec![SlotValue::Null, SlotValue::Set],
-        SlotDomain::Literals(literals) => (0..literals.len()).map(|i| SlotValue::Literal(i as u16)).collect(),
+fn index(value: SlotValue) -> Option<usize> {
+    match value {
+        SlotValue::False | SlotValue::Null => Some(0),
+        SlotValue::True | SlotValue::Set => Some(1),
+        SlotValue::Literal(i) => Some(usize::from(i)),
+        SlotValue::Any => None,
     }
 }
 
-/// The domain indexes a written value stands for: one, or all for `Any`.
-fn indexes(domain: &SlotDomain, value: SlotValue) -> Vec<u8> {
-    let values = domain_values(domain);
-    match values.iter().position(|v| *v == value) {
-        Some(i) => vec![i as u8],
-        None => (0..values.len() as u8).collect(),
+impl MachineIndex {
+    /// An importer invokes a writer through the declaration that captured its live binding.
+    pub fn lexical(&mut self, program: &Program) {
+        let symbols = &program.symbols;
+        for (file, facts) in program.files.iter().enumerate() {
+            for (m, machine) in facts.machines.iter().enumerate() {
+                if machine.kind == MachineKind::ObjectType {
+                    continue;
+                }
+                let owner = (file, m);
+                let first = symbols.decls.partition_point(|(f, _)| *f < file);
+                let mut pending: Vec<_> = facts
+                    .decls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, decl)| {
+                        if machine.kind == MachineKind::Module {
+                            machine.slots.iter().any(|slot| decl.span.contains(slot.span))
+                        } else {
+                            decl.span.contains(machine.span)
+                        }
+                    })
+                    .map(|(i, _)| first + i)
+                    .collect();
+                let mut seen = BTreeSet::new();
+                while let Some(decl) = pending.pop() {
+                    if !seen.insert(decl) {
+                        continue;
+                    }
+                    for &consumer in &symbols.users[decl] {
+                        let (other, local) = symbols.decls[consumer];
+                        let user = &program.files[other].decls[local];
+                        if !symbols.uses[consumer].iter().any(|r| r.target == Some(decl) && r.value) {
+                            continue;
+                        }
+                        if other == file {
+                            pending.push(consumer);
+                        } else {
+                            let name = user.names.join(", ");
+                            let role = if user.function.is_some() { UseRole::Invoke } else { UseRole::Read };
+                            self.families.entry(owner).or_default().uses.insert(Participant {
+                                file: other,
+                                span: user.span,
+                                role,
+                                field: name,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn participants(&self, owner: Owner) -> impl Iterator<Item = &Participant> {
+        self.families.get(&owner).into_iter().flat_map(|f| &f.uses)
+    }
+
+    pub fn sites(&self, program: &Program, owner: Owner) -> Option<Sites> {
+        let machine = &program.files[owner.0].machines[owner.1];
+        let mut sites = machine.sites(program, owner.0)?;
+        if let Some(family) = self.families.get(&owner)
+            && !family.states.is_empty()
+        {
+            // The checker has expression types, including for loop elements and inferred calls.
+            // Keep syntax-only constructions in files for which it has no typed owner.
+            let typed: BTreeSet<_> = family.states.iter().map(|(file, _)| *file).collect();
+            sites.states.retain(|(file, _)| !typed.contains(file));
+            sites.files.extend(typed);
+            sites.states.extend_from_slice(&family.states);
+        }
+        Some(sites)
+    }
+
+    pub fn groups(&self, program: &Program, owner: Owner) -> Vec<Group> {
+        let (file, m) = owner;
+        let machine = &program.files[file].machines[m];
+        let mut open: Vec<_> = machine.slots.iter().map(|s| s.open).collect();
+        let mut sites = machine.constructed.clone();
+        let facts = &program.files[file];
+        match machine.kind {
+            MachineKind::Class => {
+                let Some(i) = machine.declared(program, file) else { return Vec::new() };
+                let outside = program.roots.contains(&file) || program.templated[file] || program.liveness[file] == Liveness::Unknown;
+                let exported = outside && !facts.types[i].exported_as.is_empty();
+                let public = exported || program.profile(&facts.path) == Profile::Library || program.implementers.contains_key(&(file, i));
+                for (slot, opened) in machine.slots.iter().zip(&mut open) {
+                    *opened |= public && !slot.name.starts_with('#');
+                }
+            }
+            MachineKind::ObjectType => {
+                let Some(found) = self.sites(program, owner) else { return Vec::new() };
+                sites = found.states.into_iter().map(|(_, state)| state).collect();
+            }
+            MachineKind::Module | MachineKind::Closure | MachineKind::Component => {}
+        }
+        for edge in self.participants(owner) {
+            if !matches!(edge.role, UseRole::Escape | UseRole::Mutate) {
+                continue;
+            }
+            for (slot, opened) in machine.slots.iter().zip(&mut open) {
+                *opened |= !slot.name.starts_with('#') && (edge.field.is_empty() || edge.field == slot.name);
+            }
+        }
+        machine.solve_guarded(&open, &sites, self.families.get(&owner))
     }
 }
 
 impl StateMachine {
-    /// The groups of closed slots that vary together, each with the combinations the code reaches.
-    /// Empty when code the program cannot see may change the state, or the machine is too large.
-    pub fn groups(&self, program: &Program, file: FileId) -> Vec<Group> {
-        let Some(open) = self.opened(program, file) else { return Vec::new() };
-        if self.kind != MachineKind::ObjectType {
-            return self.solve(&open, &[]);
-        }
-        match self.sites(program, file) {
-            Some(sites) if sites.states.len() >= SITES => self.solve(&open, &sites.states),
-            _ => Vec::new(),
-        }
+    #[cfg(test)]
+    fn groups(&self, program: &Program, file: FileId) -> Vec<Group> {
+        let m = program.files[file].machines.iter().position(|m| m.span == self.span && m.kind == self.kind).unwrap();
+        MachineIndex::build(program).groups(program, (file, m))
     }
 
-    /// An object type's construction sites across the program: its own file's, and each of every
-    /// file that imports it. `None` when one of those files names it where the walk cannot follow
-    /// the value, or code outside the program may build it.
+    /// Follow the declaration, including type-only barrels. A reader contributes no constructor.
     pub fn sites(&self, program: &Program, file: FileId) -> Option<Sites> {
-        let facts = &program.files[file];
         let index = self.declared(program, file)?;
-        let mut sites = Sites { states: self.constructed.clone(), files: BTreeSet::new() };
+        let facts = &program.files[file];
+        if !program.frontier.closed_types.contains(&(file, index)) && program.profile(&facts.path) == Profile::Library {
+            return None;
+        }
+        let mut sites = Sites { states: self.constructed.iter().map(|state| (file, state.clone())).collect(), files: BTreeSet::new() };
         if !sites.states.is_empty() {
             sites.files.insert(file);
         }
-        let exports = facts.exports.iter().enumerate().filter(|(_, e)| facts.types[index].exported_as.contains(&e.name));
-        for (export, _) in exports {
-            for referrer in program.referrers.get(&(file, export)).into_iter().flatten() {
-                if referrer.interface {
+        let linker = program.linker();
+        let mut seen = BTreeSet::new();
+        for (export, _) in facts.exports.iter().enumerate().filter(|(_, e)| facts.types[index].exported_as.contains(&e.name)) {
+            for r in program.referrers.get(&(file, export)).into_iter().flatten() {
+                if !seen.insert(r.file) {
+                    continue;
+                }
+                let other = &program.files[r.file];
+                if other.casts.iter().any(|cast| linker.type_decl(r.file, &cast.target) == Some((file, index))) {
                     return None;
                 }
-                let other = &program.files[referrer.file];
-                let imported = other.imported_sites.iter().find(|s| {
-                    let uses = match &other.imports[s.import].uses {
-                        Uses::Names(uses) => uses.as_slice(),
-                        _ => &[],
-                    };
-                    uses.iter().any(|u| u.name == s.name && u.span == referrer.span)
-                })?;
-                let built: Vec<Vec<SlotValue>> = imported.sites.iter().filter_map(|fields| site_state(fields, &self.slots)).collect();
-                if !built.is_empty() {
-                    sites.files.insert(referrer.file);
+                for imported in &other.imported_sites {
+                    if linker.origin(r.file, imported.import, &imported.name) != Some((file, export)) {
+                        continue;
+                    }
+                    for fields in &imported.sites {
+                        if let Some(state) = site_state(fields, &self.slots) {
+                            sites.files.insert(r.file);
+                            sites.states.push((r.file, state));
+                        }
+                    }
                 }
-                sites.states.extend(built);
             }
         }
         Some(sites)
@@ -247,286 +271,53 @@ impl StateMachine {
         program.files[file].types.iter().position(|t| t.span.start == self.span.start && t.name == self.name)
     }
 
-    /// Per slot, whether code outside the machine may write it, here or in any file of the program;
-    /// `None` when it may build the whole state: a library's users, a subclass, an open object type.
-    fn opened(&self, program: &Program, file: FileId) -> Option<Vec<bool>> {
-        let facts = &program.files[file];
-        let mut open: Vec<bool> = self.slots.iter().map(|s| s.open).collect();
-        let declared = self.declared(program, file);
-        match self.kind {
-            MachineKind::Class => {
-                let index = declared?;
-                if program.implementers.contains_key(&(file, index)) {
-                    return None;
-                }
-                // A library, or a file code outside the program may import, hands its objects to that code.
-                let outside = program.roots.contains(&file) || program.templated[file] || program.liveness[file] == Liveness::Unknown;
-                let exported = facts.types[index].exported_as.iter().any(|name| {
-                    let mut exports = facts.exports.iter().enumerate().filter(|(_, e)| e.name == *name);
-                    outside || exports.any(|(e, _)| program.referrers.get(&(file, e)).is_some_and(|r| r.iter().any(|r| r.interface)))
-                });
-                let public = exported || program.profile(&facts.path) == Profile::Library;
-                for (slot, open) in self.slots.iter().zip(open.iter_mut()) {
-                    // `private` binds only the type checker; a `#` field no other code can reach.
-                    let private = slot.name.starts_with('#');
-                    let elsewhere = || {
-                        program
-                            .files
-                            .iter()
-                            .enumerate()
-                            .any(|(f, other)| f != file && other.names.mutated.binary_search(&slot.name).is_ok())
-                    };
-                    *open |= !private && (public || elsewhere());
-                }
-            }
-            MachineKind::ObjectType => {
-                // Code outside the program builds an open type's values too.
-                if !program.frontier.closed_types.contains(&(file, declared?)) {
-                    return None;
-                }
-                for (slot, open) in self.slots.iter().zip(open.iter_mut()) {
-                    *open |= program.files.iter().any(|other| other.names.mutated.binary_search(&slot.name).is_ok());
-                }
-            }
-            MachineKind::Component => {
-                if react_major(program, file).is_some_and(|major| major < 18) {
-                    return None;
-                }
-            }
-            MachineKind::Module | MachineKind::Closure => {}
-        }
-        Some(open)
+    #[cfg(test)]
+    fn solve(&self, open: &[bool], sites: &[Vec<SlotValue>]) -> Vec<Group> {
+        self.solve_guarded(open, sites, None)
     }
 
-    /// The reachable set, factored: each slot with more than one reachable value and closed joins a
-    /// group, and two groups merge while their joint combinations are fewer than the product of
-    /// theirs, until no pair does.
-    pub fn solve(&self, open: &[bool], sites: &[Vec<SlotValue>]) -> Vec<Group> {
-        let mut out = Vec::new();
-        for component in self.components() {
-            let Some(states) = self.reach(&component, open, sites) else { continue };
-            let live: Vec<usize> = (0..component.len()).filter(|&i| !open[component[i]] && projection(&states, &[i]).len() > 1).collect();
-            let mut groups: Vec<Vec<usize>> = live.iter().map(|&i| vec![i]).collect();
-            let mut independent = BTreeSet::new();
-            while let Some((a, b)) = dependent_pair(&states, &groups, &mut independent) {
-                let merged = groups.remove(b);
-                groups[a].extend(merged);
-                groups[a].sort_unstable();
-            }
-            out.extend(groups.into_iter().map(|local| {
-                let raw = local.iter().map(|&i| domain_values(&self.slots[component[i]].domain).len() as u64).product();
-                Group { reachable: projection(&states, &local), raw, slots: local.iter().map(|&i| component[i] as u16).collect() }
-            }));
-        }
-        out.sort_unstable_by(|a, b| a.slots.cmp(&b.slots));
-        out
-    }
-
-    /// The slots some batch writes together, joined, in ascending order. Batches carry no guards,
-    /// so slots of two components change independently: the reachable set is the product of each
-    /// component's. An object type's sites tie all its slots.
-    fn components(&self) -> Vec<Vec<usize>> {
-        let mut root: Vec<usize> = (0..self.slots.len()).collect();
-        let find = |root: &mut Vec<usize>, mut s: usize| {
-            while root[s] != s {
-                root[s] = root[root[s]];
-                s = root[s];
-            }
-            s
-        };
-        let together: Vec<Vec<usize>> = if self.kind == MachineKind::ObjectType {
-            vec![(0..self.slots.len()).collect()]
-        } else {
-            self.batches.iter().map(|b| b.writes.iter().map(|&(s, _)| usize::from(s)).collect()).collect()
-        };
-        for slots in &together {
-            for pair in slots.windows(2) {
-                let (a, b) = (find(&mut root, pair[0]), find(&mut root, pair[1]));
-                root[a.max(b)] = a.min(b);
-            }
-        }
-        let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for s in 0..self.slots.len() {
-            let r = find(&mut root, s);
-            components.entry(r).or_default().push(s);
-        }
-        components.into_values().collect()
-    }
-
-    /// Every state of `component`'s slots reachable from a start state through any sequence of
-    /// batches, a value per slot in `component`'s order; an object type's states are its
-    /// construction `sites`. `None` past the size limits.
-    fn reach(&self, component: &[usize], open: &[bool], sites: &[Vec<SlotValue>]) -> Option<BTreeSet<Vec<u8>>> {
-        if component.len() > SLOTS {
-            return None;
-        }
-        let domain = |s: usize| &self.slots[s].domain;
-        let mut states = BTreeSet::new();
-        if self.kind == MachineKind::ObjectType {
-            for site in sites {
-                let choices: Vec<Vec<u8>> = component.iter().map(|&s| indexes(domain(s), site[s])).collect();
-                states.extend(product(&choices, STATES)?);
-            }
-            return (states.len() <= STATES).then_some(states);
-        }
-        let start: Vec<Vec<u8>> = component
+    fn solve_guarded(&self, open: &[bool], sites: &[Vec<SlotValue>], family: Option<&super::relations::Family>) -> Vec<Group> {
+        let sizes = self
+            .slots
             .iter()
-            .map(|&s| {
-                let slot = &self.slots[s];
-                let mut values: BTreeSet<u8> = slot.start.iter().flat_map(|v| indexes(&slot.domain, *v)).collect();
-                if values.is_empty() {
-                    values.extend(indexes(&slot.domain, SlotValue::Any));
-                }
-                values.into_iter().collect()
+            .map(|s| match &s.domain {
+                SlotDomain::Literals(values) => values.len(),
+                SlotDomain::Bool | SlotDomain::Nullable => 2,
             })
             .collect();
-        // Per batch, the positions it writes and every combination of the values it may write there.
-        let position = |s: usize| component.binary_search(&s).ok();
-        let mut batches: Vec<(Vec<usize>, Vec<Vec<u8>>)> = Vec::new();
-        for batch in &self.batches {
-            let Some(positions) = batch.writes.iter().map(|&(s, _)| position(usize::from(s))).collect::<Option<Vec<_>>>() else { continue };
-            let values: Vec<Vec<u8>> = batch.writes.iter().map(|&(s, v)| indexes(domain(usize::from(s)), v)).collect();
-            batches.push((positions, product(&values, STATES)?));
+        let mut machine = Machine::new(sizes);
+        if sites.is_empty() && self.kind != MachineKind::ObjectType {
+            let initial: Vec<_> = self
+                .slots
+                .iter()
+                .map(|s| match s.start.as_slice() {
+                    [value] => index(*value),
+                    _ => None,
+                })
+                .collect();
+            machine.start(&initial);
         }
-        for (i, &s) in component.iter().enumerate().filter(|(_, s)| open[**s]) {
-            batches.push((vec![i], indexes(domain(s), SlotValue::Any).into_iter().map(|v| vec![v]).collect()));
+        for site in sites {
+            machine.start(&site.iter().copied().map(index).collect::<Vec<_>>());
         }
-        let mut queue: Vec<Vec<u8>> = product(&start, STATES)?;
-        states.extend(queue.iter().cloned());
-        while let Some(state) = queue.pop() {
-            for (positions, writes) in &batches {
-                for values in writes {
-                    let mut next = state.clone();
-                    for (&p, &v) in positions.iter().zip(values) {
-                        next[p] = v;
-                    }
-                    if !states.contains(&next) {
-                        states.insert(next.clone());
-                        if states.len() > STATES {
-                            return None;
-                        }
-                        queue.push(next);
-                    }
-                }
-            }
+        for (i, batch) in self.batches.iter().enumerate() {
+            let writes: Vec<_> = batch.writes.iter().map(|&(s, v)| (usize::from(s), index(v))).collect();
+            let enabled = writes
+                .iter()
+                .filter_map(|&(slot, value)| {
+                    let &(guard, sense) = family?.guards.get(&(slot, value?))?;
+                    // A step that also writes the guard can test its new value.
+                    (!writes.iter().any(|&(i, _)| i == guard)).then_some((guard, sense))
+                })
+                .collect();
+            machine.step(Transition { enabled, writes, cut: i + 1 });
         }
-        Some(states)
-    }
-}
-
-/// Every combination of one value per position; `None` past `limit`.
-fn product(choices: &[Vec<u8>], limit: usize) -> Option<Vec<Vec<u8>>> {
-    let mut out = vec![Vec::with_capacity(choices.len())];
-    for values in choices {
-        if out.len() * values.len() > limit {
-            return None;
+        for (i, _) in open.iter().enumerate().filter(|(_, opened)| **opened) {
+            machine.step(Transition { enabled: Vec::new(), writes: vec![(i, None)], cut: self.batches.len() + i + 1 });
         }
-        out = out.iter().flat_map(|prefix| values.iter().map(move |&v| [prefix.as_slice(), &[v]].concat())).collect();
-    }
-    Some(out)
-}
-
-fn projection(states: &BTreeSet<Vec<u8>>, slots: &[usize]) -> BTreeSet<Vec<u8>> {
-    states.iter().map(|s| slots.iter().map(|&i| s[i]).collect()).collect()
-}
-
-/// Two groups whose joint combinations are fewer than the product of each one's. `independent`
-/// keeps the pairs already found independent, which a merge elsewhere leaves so.
-fn dependent_pair(
-    states: &BTreeSet<Vec<u8>>,
-    groups: &[Vec<usize>],
-    independent: &mut BTreeSet<(Vec<usize>, Vec<usize>)>,
-) -> Option<(usize, usize)> {
-    let sizes: Vec<usize> = groups.iter().map(|g| projection(states, g).len()).collect();
-    for a in 0..groups.len() {
-        for b in a + 1..groups.len() {
-            let pair = (groups[a].clone(), groups[b].clone());
-            if independent.contains(&pair) {
-                continue;
-            }
-            let joint: Vec<usize> = groups[a].iter().chain(&groups[b]).copied().collect();
-            if projection(states, &joint).len() < sizes[a] * sizes[b] {
-                return Some((a, b));
-            }
-            independent.insert(pair);
-        }
-    }
-    None
-}
-
-/// The combinations a cube stands for.
-fn expand(cube: &Cube, sizes: &[u8]) -> Vec<Vec<u8>> {
-    let choices: Vec<Vec<u8>> = cube.iter().zip(sizes).map(|(v, &n)| v.map_or_else(|| (0..n).collect(), |v| vec![v])).collect();
-    product(&choices, usize::MAX).unwrap_or_default()
-}
-
-/// Every cube all of whose combinations are in `set`; `None` when there are too many cubes to list.
-fn implicants(set: &BTreeSet<Vec<u8>>, sizes: &[u8]) -> Option<Vec<Cube>> {
-    let choices: Vec<Vec<Option<u8>>> = sizes.iter().map(|&n| std::iter::once(None).chain((0..n).map(Some)).collect()).collect();
-    let count: usize = choices.iter().map(Vec::len).product();
-    if count > 50_000 {
-        return None;
-    }
-    let mut cubes = vec![Vec::new()];
-    for values in &choices {
-        cubes = cubes.iter().flat_map(|prefix: &Cube| values.iter().map(move |v| [prefix.as_slice(), &[*v]].concat())).collect();
-    }
-    Some(cubes.into_iter().filter(|c| expand(c, sizes).iter().all(|s| set.contains(s))).collect())
-}
-
-/// The implicants no other implicant contains: Quine–McCluskey's prime implicants, by enumeration.
-fn primes(set: &BTreeSet<Vec<u8>>, sizes: &[u8]) -> Option<Vec<Cube>> {
-    let cubes = implicants(set, sizes)?;
-    let freed = |cube: &Cube, i: usize| -> Cube {
-        let mut wider = cube.clone();
-        wider[i] = None;
-        wider
-    };
-    let all: BTreeSet<&Cube> = cubes.iter().collect();
-    Some(cubes.iter().filter(|c| (0..c.len()).all(|i| c[i].is_none() || !all.contains(&freed(c, i)))).cloned().collect())
-}
-
-/// The fewest cubes covering `set` exactly, pairwise disjoint when asked; ties go to the cover with
-/// fewer fixed values, then to the first in order. `None` when no cover of at most `limit` exists.
-fn cover(set: &BTreeSet<Vec<u8>>, cubes: &[Cube], sizes: &[u8], disjoint: bool, limit: usize) -> Option<Vec<Cube>> {
-    let members: Vec<BTreeSet<Vec<u8>>> = cubes.iter().map(|c| expand(c, sizes).into_iter().collect()).collect();
-    let mut best: Option<Vec<usize>> = None;
-    let mut chosen = Vec::new();
-    search(set, &members, cubes, disjoint, limit, &BTreeSet::new(), &mut chosen, &mut best);
-    best.map(|b| b.into_iter().map(|i| cubes[i].clone()).collect())
-}
-
-#[allow(clippy::too_many_arguments, reason = "the recursion's state")]
-fn search(
-    set: &BTreeSet<Vec<u8>>,
-    members: &[BTreeSet<Vec<u8>>],
-    cubes: &[Cube],
-    disjoint: bool,
-    limit: usize,
-    covered: &BTreeSet<Vec<u8>>,
-    chosen: &mut Vec<usize>,
-    best: &mut Option<Vec<usize>>,
-) {
-    let fixed = |list: &[usize]| list.iter().map(|&i| cubes[i].iter().filter(|v| v.is_some()).count()).sum::<usize>();
-    let Some(first) = set.iter().find(|s| !covered.contains(*s)) else {
-        let better = best.as_ref().is_none_or(|b| chosen.len() < b.len() || (chosen.len() == b.len() && fixed(chosen) < fixed(b)));
-        if better {
-            *best = Some(chosen.clone());
-        }
-        return;
-    };
-    let bound = best.as_ref().map_or(limit, Vec::len);
-    if chosen.len() >= bound {
-        return;
-    }
-    for (i, cube) in members.iter().enumerate() {
-        if !cube.contains(first) || (disjoint && !cube.is_disjoint(covered)) {
-            continue;
-        }
-        chosen.push(i);
-        let covered: BTreeSet<Vec<u8>> = covered.union(cube).cloned().collect();
-        search(set, members, cubes, disjoint, limit, &covered, chosen, best);
-        chosen.pop();
+        machine.solve();
+        let closed: Vec<_> = (0..open.len()).filter(|&i| !open[i]).collect();
+        machine.factors(&closed).into_iter().map(Group::from).collect()
     }
 }
 
@@ -574,7 +365,10 @@ mod tests {
         // `loading` and `error` merge first; only the merged pair depends on `data`.
         let groups = fetching(&FETCH).solve(&[false; 3], &[]);
         assert_eq!(groups.len(), 1);
-        assert_eq!((groups[0].slots.as_slice(), groups[0].raw, groups[0].reachable.len()), (&[0, 1, 2][..], 8, 5));
+        assert_eq!(
+            (groups[0].slots.as_slice(), groups[0].raw.as_u64().unwrap(), groups[0].reachable.as_u64().unwrap()),
+            (&[0, 1, 2][..], 8, 5)
+        );
     }
 
     #[test]
@@ -582,7 +376,7 @@ mod tests {
         let groups = fetching(&FETCH).solve(&[false, true, false], &[]);
         let slots: Vec<&[u16]> = groups.iter().map(|g| g.slots.as_slice()).collect();
         assert_eq!(slots, [&[0, 2][..]]);
-        assert_eq!(groups[0].reachable.len(), 3);
+        assert_eq!(groups[0].reachable.as_u64().unwrap(), 3);
     }
 
     #[test]
@@ -601,15 +395,15 @@ mod tests {
         }
         let groups = machine.solve(&[false; 23], &[]);
         assert_eq!(groups.len(), 21);
-        assert_eq!((groups[0].slots.as_slice(), groups[0].reachable.len()), (&[0, 1, 2][..], 5));
+        assert_eq!((groups[0].slots.as_slice(), groups[0].reachable.as_u64().unwrap()), (&[0, 1, 2][..], 5));
     }
 
     #[test]
     fn the_union_merges_what_a_variant_leaves_free() {
         let machine = fetching(&FETCH);
         let group = &machine.solve(&[false; 3], &[])[0];
-        let union = group.union(&machine).unwrap();
-        let variants: Vec<String> = union.iter().map(|c| group.variant(&machine, c)).collect();
+        let union = &group.union;
+        let variants: Vec<String> = union.iter().map(|c| group.variant(&machine, c, false)).collect();
         assert_eq!(variants, ["{ loading: false; error?: string; data?: Data }", "{ loading: true }"]);
         assert_eq!(group.never(&machine).unwrap(), "`loading` while `data` is set; `loading` while `error` is set");
     }
@@ -627,7 +421,7 @@ mod tests {
             ..fetching(&[])
         };
         let group = &machine.solve(&[false; 2], &machine.constructed)[0];
-        let variants: Vec<String> = group.union(&machine).unwrap().iter().map(|c| group.variant(&machine, c)).collect();
+        let variants: Vec<String> = group.union.iter().map(|c| group.variant(&machine, c, false)).collect();
         assert_eq!(variants, ["{ status: 'queued' }", "{ status: 'failed' }", "{ sent: string; status: 'sent' }"]);
     }
 
@@ -663,9 +457,9 @@ mod tests {
         let (file, machine) = sending(&joined);
         let sites = machine.sites(&joined, file).unwrap();
         assert_eq!((sites.states.len(), sites.files.len()), (4, 2));
-        // The four states `sending.ts` builds, and `both.ts`'s `sent` and `unsent` together.
+        // The three states `sending.ts` builds, and `both.ts`'s `sent` and `unsent` together.
         let groups = machine.groups(&joined, file);
-        assert_eq!((groups.len(), groups[0].reachable.len(), groups[0].raw), (1, 5, 8));
+        assert_eq!((groups.len(), groups[0].reachable.as_u64().unwrap(), groups[0].raw.as_u64().unwrap()), (1, 4, 8));
         // A cast where another file names the type is a value the walk cannot follow.
         let cast = both.replace("both: Sending = { sent: 'a', unsent: 'b' }", "both = { sent: 'a', unsent: 'b' } as Sending");
         let cast = program(&[PACKAGE, ("src/main.ts", main), ("src/both.ts", &cast), ("src/sending.ts", &exported)]);
@@ -686,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn react_17_is_not_assumed_to_auto_batch_handlers() {
+    fn the_package_version_does_not_decide_when_a_handler_can_be_observed() {
         let pkg17 = ("package.json", "{ \"name\": \"app\", \"private\": true, \"dependencies\": { \"react\": \"^17.0.2\" } }\n");
         let comp = (
             "src/panel.tsx",
@@ -695,6 +489,9 @@ mod tests {
         let program = program(&[pkg17, comp]);
         let file = program.file(&RepoPath::new("src/panel.tsx")).unwrap();
         let machine = program.files[file].machines.iter().find(|m| m.kind == MachineKind::Component).unwrap();
-        assert!(machine.groups(&program, file).is_empty());
+        let groups = machine.groups(&program, file);
+        let pkg18 = ("package.json", pkg17.1.replace("17.0.2", "18.0.2"));
+        let other = self::program(&[(pkg18.0, &pkg18.1), comp]);
+        assert_eq!(groups.len(), machine.groups(&other, file).len());
     }
 }

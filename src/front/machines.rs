@@ -3,7 +3,7 @@
 //!
 //! A batch is what one run writes before other code can read the slots: the walk follows every path
 //! through a function, keeps the paths whose writes differ apart, and ends a batch at `await`,
-//! `yield` and, outside React, at a call that may run code reading the slots. Whatever the walk
+//! `yield` and at a call that may run code reading the slots. Whatever the walk
 //! does not follow becomes one batch per write, which is still sound: more batches only add states.
 
 use super::extract::{ImportBindings, is_value_read};
@@ -23,9 +23,6 @@ use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{GetSpan, Span as SourceSpan};
 use oxc_syntax::operator::{AssignmentOperator, LogicalOperator, UnaryOperator};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Distinct path states a function's walk keeps before its writes fall back to one batch each.
-const PATHS: usize = 256;
 
 pub fn machines(cx: &Cx, _bindings: &ImportBindings, _functions: &[Function]) -> Vec<StateMachine> {
     if cx.kind != FileKind::Source {
@@ -133,7 +130,6 @@ fn is_hook_argument(cx: &Cx, hooks: &Hooks, array: NodeId) -> bool {
 /// `Object.assign`.
 fn classes(cx: &Cx) -> Vec<StateMachine> {
     let writes = member_writes(cx);
-    let others: BTreeSet<&str> = writes.iter().filter(|w| w.receiver == Receiver::Other).map(|w| w.name.as_str()).collect();
     let mut out = Vec::new();
     for node in cx.nodes() {
         let AstKind::Class(class) = node.kind() else { continue };
@@ -212,7 +208,7 @@ fn classes(cx: &Cx) -> Vec<StateMachine> {
         let drafts: Vec<Draft> = drafts
             .into_values()
             .map(|mut d| {
-                d.open |= whole_open || others.contains(d.name.as_str());
+                d.open |= whole_open;
                 d
             })
             .collect();
@@ -314,7 +310,7 @@ fn this_class(cx: &Cx, node: NodeId) -> Receiver {
 }
 
 /// Top-level `let`s of the module, and the `let`s of each function that a function nested in it
-/// assigns. An exported module `let` is open.
+/// assigns. ESM importers see live, read-only bindings.
 fn lets(cx: &Cx) -> Vec<StateMachine> {
     let scoping = cx.semantic.scoping();
     let nodes = cx.semantic.nodes();
@@ -342,7 +338,6 @@ fn lets(cx: &Cx) -> Vec<StateMachine> {
             }
             match owner {
                 None => {
-                    draft.open = cx.is_exported(symbol);
                     module.push(draft);
                 }
                 Some(owner) if nested => closures.entry(owner).or_default().push(draft),
@@ -382,11 +377,10 @@ fn identifier_write<'a>(cx: &Cx<'_, 'a>, reference: NodeId) -> (NodeId, Written<
 /// without a machine; a field assigned after construction is open.
 fn object_types(cx: &Cx) -> Vec<StateMachine> {
     let mut out = Vec::new();
-    let mut assigned: Option<BTreeSet<String>> = None;
     for node in cx.nodes() {
         let (id, members, span) = match node.kind() {
-            AstKind::TSInterfaceDeclaration(i) if i.type_parameters.is_none() && i.extends.is_empty() => (&i.id, &i.body.body, i.span),
-            AstKind::TSTypeAliasDeclaration(a) if a.type_parameters.is_none() => match &a.type_annotation {
+            AstKind::TSInterfaceDeclaration(i) if i.extends.is_empty() => (&i.id, &i.body.body, i.span),
+            AstKind::TSTypeAliasDeclaration(a) => match &a.type_annotation {
                 TSType::TSTypeLiteral(literal) => (&a.id, &literal.members, a.span),
                 _ => continue,
             },
@@ -406,7 +400,6 @@ fn object_types(cx: &Cx) -> Vec<StateMachine> {
             continue;
         }
         let Some(sites) = Sites::new(cx, symbol).find() else { continue };
-        let assigned = assigned.get_or_insert_with(|| member_writes(cx).into_iter().map(|w| w.name).collect());
         let slots: Vec<StateSlot> = domains
             .iter()
             .map(|(d, domain)| StateSlot {
@@ -415,7 +408,7 @@ fn object_types(cx: &Cx) -> Vec<StateMachine> {
                 start: Vec::new(),
                 type_text: type_text(cx, d.annotation, domain),
                 span: cx.span(d.span.start, d.span.end),
-                open: assigned.contains(&d.name),
+                open: false,
             })
             .collect();
         let constructed = sites.iter().filter_map(|fields| site_state(fields, &slots)).collect();
@@ -468,15 +461,20 @@ impl<'c, 's, 'a> Sites<'c, 's, 'a> {
         Sites { cx, references, mentions }
     }
 
-    /// Each construction site's fields, or `None` when some value of the type may come from where
-    /// the file cannot be followed.
+    /// Collect local syntax as a fallback for unresolved type imports. The cross-file
+    /// pass follows values whose producers are outside this module.
     fn find(&self) -> Option<Vec<Vec<LiteralField>>> {
         let mut out = Vec::new();
         for &reference in &self.references {
-            let (position, whole) = self.position(reference)?;
+            let Some((position, whole)) = self.position(reference) else {
+                if self.cx.ancestors(reference).any(|(_, k)| matches!(k, AstKind::TSAsExpression(_) | AstKind::TSTypeAssertion(_))) {
+                    return None;
+                }
+                continue;
+            };
             for value in self.values(position)? {
                 if !self.site(value, whole, &mut out) {
-                    return None;
+                    continue;
                 }
             }
         }
@@ -548,7 +546,7 @@ impl<'c, 's, 'a> Sites<'c, 's, 'a> {
                 };
                 let index = params.items.iter().position(|item| item.span == p.span)?;
                 let mut values: Vec<&Expression> = p.initializer.iter().map(|e| &**e).collect();
-                for call in cx.only_calls(cx.function_symbol(function)?)? {
+                for call in cx.function_symbol(function).and_then(|s| cx.only_calls(s)).unwrap_or_default() {
                     if call.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_))) {
                         return None;
                     }
@@ -785,7 +783,7 @@ fn value(cx: &Cx, written: Written, domain: &SlotDomain) -> SlotValue {
             let literal = string_value(e.get_inner_expression());
             literal.and_then(|l| literals.iter().position(|x| *x == l)).map_or(SlotValue::Any, |i| SlotValue::Literal(i as u16))
         }
-        SlotDomain::Nullable => presence(cx, e, 0),
+        SlotDomain::Nullable => presence(cx, e, &mut BTreeSet::new()),
     }
 }
 
@@ -798,7 +796,7 @@ fn built(cx: &Cx, e: &Expression) -> Built {
     if let Expression::BooleanLiteral(b) = inner {
         return if b.value { Built::True } else { Built::False };
     }
-    match (string_value(inner), presence(cx, e, 0)) {
+    match (string_value(inner), presence(cx, e, &mut BTreeSet::new())) {
         (Some(text), _) => Built::Text(text),
         (None, SlotValue::Null) => Built::Nothing,
         (None, SlotValue::Set) => Built::Set,
@@ -808,7 +806,7 @@ fn built(cx: &Cx, e: &Expression) -> Built {
 
 /// `Null` for nothing, `Set` for a value that cannot be `null` or `undefined`, `Any` when the code
 /// does not say.
-fn presence(cx: &Cx, e: &Expression, depth: u8) -> SlotValue {
+fn presence(cx: &Cx, e: &Expression, seen: &mut BTreeSet<SymbolId>) -> SlotValue {
     if nullish(cx, e) {
         return SlotValue::Null;
     }
@@ -833,33 +831,36 @@ fn presence(cx: &Cx, e: &Expression, depth: u8) -> SlotValue {
         | Expression::BinaryExpression(_) => SlotValue::Set,
         Expression::UnaryExpression(u) if u.operator != UnaryOperator::Void => SlotValue::Set,
         Expression::ConditionalExpression(c) => {
-            let (a, b) = (presence(cx, &c.consequent, depth), presence(cx, &c.alternate, depth));
+            let (a, b) = (presence(cx, &c.consequent, seen), presence(cx, &c.alternate, seen));
             if a == b { a } else { SlotValue::Any }
         }
         Expression::LogicalExpression(l) if l.operator != LogicalOperator::And => {
-            if presence(cx, &l.right, depth) == SlotValue::Set {
+            if presence(cx, &l.right, seen) == SlotValue::Set {
                 SlotValue::Set
             } else {
                 SlotValue::Any
             }
         }
-        Expression::Identifier(id) if depth < 3 => declared_presence(cx, id, depth),
+        Expression::Identifier(id) => declared_presence(cx, id, seen),
         _ => SlotValue::Any,
     }
 }
 
 /// A binding's presence from its declaration: a `const`'s initializer, or a type without `null`.
-fn declared_presence(cx: &Cx, id: &IdentifierReference, depth: u8) -> SlotValue {
+fn declared_presence(cx: &Cx, id: &IdentifierReference, seen: &mut BTreeSet<SymbolId>) -> SlotValue {
     let scoping = cx.semantic.scoping();
     let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return SlotValue::Any };
+    if !seen.insert(symbol) {
+        return SlotValue::Any;
+    }
     let declaration = scoping.symbol_declaration(symbol);
     let declared = |t: &TSTypeAnnotation| if never_nullish(&t.type_annotation) { SlotValue::Set } else { SlotValue::Any };
-    match cx.semantic.nodes().kind(declaration) {
+    let value = match cx.semantic.nodes().kind(declaration) {
         AstKind::VariableDeclarator(d) => {
             let constant = matches!(cx.parent(declaration).1, AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const);
             match (&d.type_annotation, &d.init) {
                 (Some(t), _) => declared(t),
-                (None, Some(init)) if constant => presence(cx, init, depth + 1),
+                (None, Some(init)) if constant => presence(cx, init, seen),
                 _ => SlotValue::Any,
             }
         }
@@ -867,7 +868,9 @@ fn declared_presence(cx: &Cx, id: &IdentifierReference, depth: u8) -> SlotValue 
             p.type_annotation.as_deref().map_or(SlotValue::Any, declared)
         }
         _ => SlotValue::Any,
-    }
+    };
+    seen.remove(&symbol);
+    value
 }
 
 /// A type whose values are never `null` or `undefined`: a primitive keyword, a literal, an array,
@@ -946,6 +949,7 @@ fn build<'a>(
     let mut visited = BTreeSet::new();
     let mut coarse = false;
     let mut start = initial.clone();
+    let mut constructed = Vec::new();
     let ctor_exposes = constructor.is_some_and(|c| constructor_exposes_this(cx, c));
     for source in sources.values().copied().collect::<BTreeSet<_>>() {
         let initializing = Some(source) == constructor;
@@ -955,29 +959,20 @@ fn build<'a>(
             spans: &spans,
             sources: &sources,
             source,
-            breaks: kind != MachineKind::Component && (!initializing || ctor_exposes),
+            breaks: !initializing || ctor_exposes,
             batches: BTreeSet::new(),
             visited: BTreeSet::new(),
-            overflow: false,
         };
         let ends = walk.run();
-        if walk.overflow {
-            coarse = true;
-            for (&node, _) in sources.iter().filter(|(_, s)| **s == source) {
-                visited.insert(node);
-                for &(slot, value) in &ops[&node] {
-                    if initializing && !ctor_exposes {
-                        start[slot as usize].push(value);
-                    } else {
-                        batches.insert(vec![(slot, value)]);
-                    }
-                }
-            }
-            continue;
-        }
         visited.extend(walk.visited);
         if initializing && !ctor_exposes {
-            // Proved by AST scan: the constructor never reads or exposes `this` before returning.
+            for end in &ends {
+                let mut state: Vec<_> = initial.iter().map(|values| values.first().copied().unwrap_or(SlotValue::Any)).collect();
+                for &(s, v) in end {
+                    state[s as usize] = v;
+                }
+                constructed.push(state);
+            }
             for (slot, values) in start.iter_mut().enumerate() {
                 values.clear();
                 for end in &ends {
@@ -1017,7 +1012,7 @@ fn build<'a>(
         })
         .collect();
     let batches = batches.into_iter().map(|writes| Batch { writes }).collect();
-    Some(StateMachine { kind, name, anchor, span: cx.span(span.start, span.end), slots, batches, constructed: Vec::new(), coarse })
+    Some(StateMachine { kind, name, anchor, span: cx.span(span.start, span.end), slots, batches, constructed, coarse })
 }
 
 /// Whether a constructor reads or passes `this` anywhere other than a plain `this.field = value` write.
@@ -1080,7 +1075,6 @@ struct Walk<'w, 'c, 's, 'a> {
     breaks: bool,
     batches: BTreeSet<State>,
     visited: BTreeSet<NodeId>,
-    overflow: bool,
 }
 
 impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
@@ -1110,16 +1104,24 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
     }
 
     fn union(&mut self, mut a: Paths, mut b: Paths) -> Paths {
-        a.append(&mut b);
-        self.capped(a)
-    }
-
-    fn capped(&mut self, paths: Paths) -> Paths {
-        if paths.len() > PATHS {
-            self.overflow = true;
-            return Paths::from([State::new()]);
+        // A branch choosing either side of one binary domain writes a don't-care, even in a long chain.
+        if a.len() == 1 && b.len() == 1 {
+            let (left, right) = (a.first().unwrap(), b.first().unwrap());
+            if left.len() == right.len() {
+                let mut different = left.iter().zip(right).enumerate().filter(|(_, pair)| pair.0 != pair.1);
+                if let Some((i, (&(slot, x), &(other, y)))) = different.next()
+                    && slot == other
+                    && different.next().is_none()
+                    && matches!((x.min(y), x.max(y)), (SlotValue::False, SlotValue::True) | (SlotValue::Null, SlotValue::Set))
+                {
+                    let mut joined = left.clone();
+                    joined[i].1 = SlotValue::Any;
+                    return Paths::from([joined]);
+                }
+            }
         }
-        paths
+        a.append(&mut b);
+        a
     }
 
     /// Ends every path's batch: other code may now read the slots.
@@ -1137,7 +1139,7 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
             return paths;
         }
         self.visited.insert(node);
-        let written = paths
+        paths
             .into_iter()
             .map(|mut state| {
                 for &(slot, value) in ops {
@@ -1148,8 +1150,7 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
                 }
                 state
             })
-            .collect();
-        self.capped(written)
+            .collect()
     }
 
     /// A part the walk does not follow: each of its writes is a batch of its own.
@@ -1302,7 +1303,7 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
                 back = self.expression(update, back, &mut thrown);
             }
             flow.thrown.append(&mut thrown);
-            if back.is_subset(&head) || self.overflow {
+            if back.is_subset(&head) {
                 if body_first {
                     // A `do … while` leaves after the body, through its test.
                     let mut thrown = Paths::new();
@@ -1317,7 +1318,7 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
             }
             head = self.union(head, back);
         }
-        flow.next = self.capped(exit);
+        flow.next = exit;
         flow
     }
 
@@ -1339,23 +1340,23 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
             flow.absorb(&mut f);
         }
         exit.append(&mut falling);
-        flow.next = self.capped(exit);
+        flow.next = exit;
         flow
     }
 
-    /// `try`: the `catch` starts from any state the block reached; the `finally` runs on every way out.
+    /// `try`: the `catch` starts at a throwing operation; the `finally` runs on every way out.
     fn attempt(&mut self, t: &'a TryStatement<'a>, paths: Paths) -> Flow {
-        let mut tried = self.statements(&t.block.body, paths.clone());
+        let mut tried = self.statements(&t.block.body, paths);
         let mut flow = Flow::next(std::mem::take(&mut tried.next));
         flow.returned.append(&mut tried.returned);
         flow.broke.append(&mut tried.broke);
         flow.continued.append(&mut tried.continued);
         match &t.handler {
             Some(handler) => {
-                let entry = self.union(std::mem::take(&mut tried.thrown), paths);
+                let entry = std::mem::take(&mut tried.thrown);
                 let mut caught = self.statements(&handler.body.body, entry);
-                let next = std::mem::take(&mut caught.next);
-                flow.next = self.union(std::mem::take(&mut flow.next), next);
+                // Keep exceptional completion identifiable separately from the normal return.
+                flow.next.append(&mut caught.next);
                 flow.absorb(&mut caught);
             }
             None => flow.thrown.append(&mut tried.thrown),
@@ -1457,7 +1458,7 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
                 }
                 ChainElement::TSNonNullExpression(n) => self.expression(&n.expression, paths, thrown),
                 element => match element.as_member_expression() {
-                    Some(m) => self.member(m, paths, thrown),
+                    Some(m) => self.read_member(m, paths, thrown),
                     None => self.opaque(c.span, paths),
                 },
             },
@@ -1500,7 +1501,7 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
             }),
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) | Expression::ClassExpression(_) => paths,
             e => match e.as_member_expression() {
-                Some(m) => self.member(m, paths, thrown),
+                Some(m) => self.read_member(m, paths, thrown),
                 None if e.is_literal() || matches!(e, Expression::Identifier(_) | Expression::ThisExpression(_) | Expression::Super(_)) => {
                     paths
                 }
@@ -1517,6 +1518,16 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
         }
     }
 
+    /// Evaluating a property can run a getter before the next write or transfer control to a handler.
+    fn read_member(&mut self, m: &'a MemberExpression<'a>, paths: Paths, thrown: &mut Paths) -> Paths {
+        let paths = self.member(m, paths, thrown);
+        if self.breaks && !matches!(m, MemberExpression::PrivateFieldExpression(_)) {
+            thrown.extend(paths.iter().cloned());
+            return self.commit(paths);
+        }
+        paths
+    }
+
     /// The part of a callee evaluated before the arguments: a method's object.
     fn callee(&mut self, callee: &'a Expression<'a>, paths: Paths, thrown: &mut Paths) -> Paths {
         match callee.as_member_expression() {
@@ -1525,8 +1536,7 @@ impl<'w, 'c, 's, 'a> Walk<'w, 'c, 's, 'a> {
         }
     }
 
-    /// The arguments, then the call: a setter writes, any other call may throw, and outside React
-    /// may run code that reads the slots.
+    /// A setter writes. Any other call may throw or synchronously run an observer.
     fn call(&mut self, node: NodeId, callee: &Expression, arguments: &'a [Argument<'a>], paths: Paths, thrown: &mut Paths) -> Paths {
         let paths = arguments.iter().fold(paths, |p, argument| match argument {
             Argument::SpreadElement(s) => self.expression(&s.argument, p, thrown),
@@ -1668,17 +1678,1691 @@ mod tests {
     }
 
     #[test]
-    fn past_the_path_limit_every_write_is_a_batch_of_its_own_and_the_machine_says_so() {
-        let names: Vec<String> = (0..9).map(|i| format!("s{i}")).collect();
+    fn a_thousand_paths_share_one_symbolic_product() {
+        let names: Vec<String> = (0..10).map(|i| format!("s{i}")).collect();
         let lets: String = names.iter().map(|n| format!("let {n} = false\n")).collect();
-        let ifs: String = names.iter().map(|n| format!("  if (Math.random() > 0.5) {n} = true\n  else {n} = false\n")).collect();
-        let machine = machine(&format!("{lets}export function f() {{\n{ifs}}}\n"));
-        assert!(machine.coarse);
-        let expected: Vec<String> = {
-            let mut all: Vec<String> = names.iter().flat_map(|n| [format!("{n}=False"), format!("{n}=True")]).collect();
-            all.sort();
-            all
+        let args = names.iter().map(|n| format!("arg{n}:boolean")).collect::<Vec<_>>().join(",");
+        let ifs: String = names.iter().map(|n| format!("  if (arg{n}) {n} = true\n  else {n} = false\n")).collect();
+        let machine = machine(&format!("{lets}export function f({args}) {{\n{ifs}}}\n"));
+        assert!(!machine.coarse);
+        assert_eq!(machine.batches.len(), 1);
+        assert_eq!(machine.batches[0].writes.len(), 10);
+        assert!(machine.batches[0].writes.iter().all(|op| op.1 == crate::model::SlotValue::Any));
+    }
+}
+
+/// A closed lexical store can change representation when every update is a contiguous,
+/// complete assignment. Resolve each occurrence by symbol so shadowing and shorthand reads
+/// survive the edit. The original bindings must not be live exports or used as receivers.
+impl StateMachine {
+    pub fn atomic_store(
+        &self,
+        path: &crate::model::RepoPath,
+        source: &str,
+        slots: &[u16],
+        ty: &str,
+        definition: &str,
+    ) -> Option<Vec<(crate::finding::Span, String)>> {
+        if !matches!(self.kind, MachineKind::Module | MachineKind::Closure) || !path.as_str().ends_with(".ts") {
+            return None;
+        }
+        let allocator = oxc_allocator::Allocator::default();
+        let parsed = super::parse(&allocator, path, source);
+        let semantic = oxc_semantic::SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+        let nodes = semantic.nodes();
+        let lines = super::local::LineIndex::new(source);
+        let binding = format!("{}Value", ty);
+        if source.contains(&binding) || source.contains(ty) || source.contains("eval(") {
+            return None;
+        }
+        let mut declarations = Vec::new();
+        let mut writes = Vec::new();
+        let mut changes = Vec::new();
+        let simple = |expr: &Expression| {
+            if expr.is_literal() {
+                return true;
+            }
+            let Expression::Identifier(id) = expr else {
+                return false;
+            };
+            id.reference_id
+                .get()
+                .and_then(|r| semantic.scoping().get_reference(r).symbol_id())
+                .is_some_and(|s| matches!(nodes.kind(semantic.scoping().symbol_declaration(s)), AstKind::FormalParameter(_)))
         };
-        assert_eq!(batches(&machine), expected);
+        for &slot in slots {
+            let slot = &self.slots[usize::from(slot)];
+            let (id, d) = nodes.iter().find_map(|node| match node.kind() {
+                AstKind::VariableDeclarator(d) if d.span.start == slot.span.start => Some((node.id(), d)),
+                _ => None,
+            })?;
+            let AstKind::VariableDeclaration(stmt) = nodes.parent_kind(id) else {
+                return None;
+            };
+            if stmt.kind != VariableDeclarationKind::Let
+                || stmt.declarations.len() != 1
+                || !matches!(
+                    nodes.parent_kind(nodes.parent_id(id)),
+                    AstKind::Program(_) | AstKind::FunctionBody(_) | AstKind::BlockStatement(_)
+                )
+            {
+                return None;
+            }
+            let init = d.init.as_ref()?;
+            if !simple(init) {
+                return None;
+            }
+            let value = |expr: &Expression| {
+                let v = expr.span().source_text(source);
+                (v != "null").then(|| format!("{}: {v}", slot.name))
+            };
+            declarations.push((stmt.span, slot.name.as_str(), value(init)));
+            let symbol = d.id.get_binding_identifier()?.symbol_id.get()?;
+            for reference in semantic.scoping().get_resolved_references(symbol) {
+                let node = reference.node_id();
+                let parent = nodes.parent_kind(node);
+                if reference.is_write() {
+                    let AstKind::AssignmentExpression(a) = parent else {
+                        return None;
+                    };
+                    let statement = nodes.parent_id(nodes.parent_id(node));
+                    let AstKind::ExpressionStatement(expr) = nodes.kind(statement) else {
+                        return None;
+                    };
+                    if !matches!(nodes.parent_kind(statement), AstKind::BlockStatement(_) | AstKind::FunctionBody(_) | AstKind::Program(_))
+                        || a.operator != AssignmentOperator::Assign
+                        || !simple(&a.right)
+                    {
+                        return None;
+                    }
+                    writes.push((expr.span, slot.name.as_str(), value(&a.right)));
+                } else {
+                    if matches!(
+                        parent,
+                        AstKind::ExportSpecifier(_) | AstKind::TSTypeQuery(_) | AstKind::AssignmentTargetPropertyIdentifier(_)
+                    ) {
+                        return None;
+                    }
+                    let span = nodes.kind(node).span();
+                    let read = format!("{binding}.{}", slot.name);
+                    let read = if slot.domain == SlotDomain::Nullable { format!("({read} ?? null)") } else { read };
+                    let read =
+                        if matches!(parent,AstKind::ObjectProperty(p) if p.shorthand) { format!("{}: {read}", slot.name) } else { read };
+                    changes.push((lines.span(span.start, span.end), read));
+                }
+            }
+        }
+        declarations.sort_by_key(|s| s.0.start);
+        writes.sort_by_key(|s| s.0.start);
+        if writes.is_empty() || !writes.len().is_multiple_of(slots.len()) {
+            return None;
+        }
+        for (i, batch) in std::iter::once(declarations.as_slice()).chain(writes.chunks(slots.len())).enumerate() {
+            if batch.iter().map(|(_, name, _)| name).collect::<BTreeSet<_>>().len() != slots.len()
+                || batch.windows(2).any(|p| !source[p[0].0.end as usize..p[1].0.start as usize].trim().is_empty())
+            {
+                return None;
+            }
+            let span = lines.span(batch.first()?.0.start, batch.last()?.0.end);
+            let fields = batch.iter().filter_map(|(.., v)| v.clone()).collect::<Vec<_>>().join(", ");
+            let prefix = if i == 0 { format!("{definition}\nlet {binding}: {ty}") } else { binding.clone() };
+            changes.push((span, format!("{prefix} = {{ {fields} }};")));
+        }
+        changes.sort_by_key(|(span, _)| span.start);
+        (!changes.windows(2).any(|p| p[0].0.end > p[1].0.start)).then_some(changes)
+    }
+}
+
+/// Resolve receivers and type arguments in a single checker session for the snapshot, including module initializers.
+mod participants {
+    use super::super::{local::LineIndex, typecheck};
+    use crate::finding::Span;
+    use crate::model::{FileId, FileKind, Liveness, MachineKind, Program, SlotDomain, SlotValue};
+    use crate::program::relations::{MachineIndex, Owner, Participant, UseRole};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::sync::Arc;
+    use tsrs_ast::{
+        Kind as K, Node, SourceFile, SymbolFlags, get_containing_function, get_source_file_of_node, is_function_like_declaration,
+    };
+    use tsrs_checker::{Checker, TypeFlags};
+    use tsrs_compiler::{Context, ProgramOptions};
+    use tsrs_core::{CompilerOptions, JsxEmit, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate, tspath};
+    use tsrs_vfs::{FS, bundled, vfstest};
+
+    type Expr = P<Node>;
+
+    fn compiler(files: &BTreeMap<String, String>, exact: bool) -> &'static tsrs_compiler::Program {
+        let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::new(vfstest::from_map(files, true))));
+        let options = CompilerOptions {
+            allow_js: Tristate::True,
+            strict: Tristate::True,
+            exact_optional_property_types: if exact { Tristate::True } else { Tristate::False },
+            module: ModuleKind::ES_NEXT,
+            module_resolution: ModuleResolutionKind::BUNDLER,
+            target: ScriptTarget::ES2022,
+            jsx: JsxEmit::REACT_JSX,
+            allow_importing_ts_extensions: Tristate::True,
+            skip_lib_check: Tristate::True,
+            no_emit: Tristate::True,
+            ..Default::default()
+        };
+        let config = tsrs_tsoptions::new_parsed_command_line(
+            P::new(options),
+            files.keys().cloned().collect(),
+            Vec::new(),
+            tspath::ComparePathsOptions { current_directory: "/".into(), use_case_sensitive_file_names: true },
+        );
+        let host = tsrs_compiler::new_compiler_host("/", fs, &bundled::default_lib_path(), None, None, None);
+        tsrs_compiler::new_program(&Context::default(), ProgramOptions::new(P::new(config), host)).expect("uncancelled checker")
+    }
+
+    pub(super) fn diagnostics(files: &BTreeMap<String, String>, exact: bool) -> Vec<(String, i32, String)> {
+        let region = tsrs_core::arena::Region::new_scratch(1 << 20);
+        let _entered = region.enter();
+        let program = compiler(files, exact);
+        let ctx = Context::default();
+        let mut errors: Vec<_> = program
+            .get_syntactic_diagnostics(&ctx, None)
+            .into_iter()
+            .chain(program.get_semantic_diagnostics(&ctx, None))
+            .map(|d| (d.file().map_or_else(String::new, |f| f.file_name().to_owned()), d.code(), d.message_text().to_owned()))
+            .collect();
+        // SAFETY: this program is private to the thread and none of its nodes escape.
+        unsafe { tsrs_compiler::free_unshared_program(program) };
+        errors.sort();
+        errors
+    }
+
+    impl MachineIndex {
+        pub fn build(program: &Program) -> Self {
+            let paths: BTreeMap<_, _> = program
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.parsed && matches!(f.kind, FileKind::Source | FileKind::Test | FileKind::Story))
+                .map(|(i, f)| (format!("/{}", f.path), i))
+                .collect();
+            if paths.is_empty()
+                || !program.files.iter().any(|f| {
+                    !f.machines.is_empty() || !f.names.mutated.is_empty() || f.atoms.iter().any(|s| s == "globalThis" || s == "finally")
+                })
+            {
+                return Self::default();
+            }
+            typecheck::on_checker_thread(|| {
+                let region = tsrs_core::arena::Region::new_scratch(1 << 20);
+                let _entered = region.enter();
+                let texts = paths
+                    .iter()
+                    .map(|(path, &file)| (path.clone(), program.snapshot.text(&program.files[file].path).unwrap().to_string()))
+                    .collect();
+                let ts = compiler(&texts, false);
+                let index = {
+                    let mut checker = ts.get_type_checker(&Context::default());
+                    let mut graph = Graph::new(program, &mut checker);
+                    for (path, file) in paths {
+                        if let Some(source) = ts.get_source_file(&path) {
+                            graph.sources.insert(source, file);
+                            graph.lines.insert(file, LineIndex::new(source.text()));
+                        }
+                    }
+                    let mut ordered: Vec<_> = graph.sources.iter().map(|(&source, &file)| (file, source)).collect();
+                    ordered.sort_by_key(|&(file, _)| file);
+                    for (_, source) in ordered {
+                        graph.visit(source.as_node());
+                    }
+                    graph.link()
+                };
+                // SAFETY: the checker was dropped and the index contains only owned facts and source spans.
+                unsafe { tsrs_compiler::free_unshared_program(ts) };
+                index
+            })
+            .expect("resolve state participants")
+        }
+
+        /// Compare the actual edits with the same project before narrowing, under both optional-property modes.
+        pub fn check_edits(program: &Program, files: &BTreeSet<FileId>, edits: &[(FileId, Span, String)]) -> bool {
+            let mut original = BTreeMap::new();
+            // The import closure includes barrels and the payload types a reader imports.
+            // Omitting those declarations would turn a real type check into a check of any.
+            let mut pending: Vec<_> = files.iter().copied().collect();
+            let mut seen = BTreeSet::new();
+            while let Some(file) = pending.pop() {
+                if !seen.insert(file) {
+                    continue;
+                }
+                let path = &program.files[file].path;
+                let Some(text) = program.snapshot.text(path) else {
+                    return false;
+                };
+                original.insert(format!("/{path}"), text.to_string());
+                pending.extend(program.imports.of(file).map(|(_, target, _)| target));
+            }
+            let mut patched = original.clone();
+            let mut order: Vec<_> = edits.iter().collect();
+            order.sort_by_key(|(file, span, _)| (*file, std::cmp::Reverse(span.start)));
+            for (file, span, text) in order {
+                let Some(source) = patched.get_mut(&format!("/{}", program.files[*file].path)) else { return false };
+                source.replace_range(span.start as usize..span.end as usize, text);
+            }
+            typecheck::on_checker_thread(|| {
+                [false, true].into_iter().all(|exact| {
+                    let errors = diagnostics(&patched, exact);
+                    if errors.is_empty() {
+                        return true;
+                    }
+                    let mut before = diagnostics(&original, exact);
+                    errors.iter().all(|error| {
+                        if let Ok(i) = before.binary_search(error) {
+                            before.remove(i);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                })
+            })
+            .unwrap_or(false)
+        }
+    }
+
+    fn inner(mut n: Expr) -> Expr {
+        while matches!(
+            n.kind(),
+            K::ParenthesizedExpression
+                | K::AsExpression
+                | K::SatisfiesExpression
+                | K::TypeAssertionExpression
+                | K::NonNullExpression
+                | K::AwaitExpression
+        ) {
+            n = n.expression().unwrap();
+        }
+        n
+    }
+
+    fn name(n: Expr) -> Option<&'static str> {
+        matches!(n.kind(), K::Identifier | K::PrivateIdentifier | K::StringLiteral | K::NoSubstitutionTemplateLiteral | K::NumericLiteral)
+            .then(|| n.text())
+    }
+
+    fn member(n: Expr) -> Option<(Expr, &'static str)> {
+        let n = inner(n);
+        match n.kind() {
+            K::PropertyAccessExpression => Some((inner(n.expression()?), name(n.name()?)?)),
+            K::ElementAccessExpression => {
+                let index = n.as_element_access_expression().argument_expression;
+                let key = if index.kind() == K::Identifier { "" } else { name(index).unwrap_or_default() };
+                Some((inner(n.expression()?), key))
+            }
+            _ => None,
+        }
+    }
+
+    struct Graph<'a> {
+        program: &'a Program,
+        checker: &'a mut Checker,
+        sources: HashMap<P<SourceFile>, FileId>,
+        lines: BTreeMap<FileId, LineIndex<'static>>,
+        declarations: HashMap<Expr, Expr>,
+        types: HashMap<Expr, Owner>,
+        annotated: Vec<(Expr, Expr)>,
+        seeds: Vec<(Owner, Expr)>,
+        flows: HashMap<Expr, Vec<Expr>>,
+        inputs: HashMap<Expr, Vec<Expr>>,
+        events: HashMap<Expr, Vec<(Expr, UseRole, String)>>,
+        calls: Vec<(Expr, Expr)>,
+        assignments: Vec<(Expr, Expr, Expr)>,
+        reads: Vec<Expr>,
+        bindings: Vec<Expr>,
+        updates: Vec<Expr>,
+        deletes: Vec<Expr>,
+        tests: Vec<Expr>,
+        returns_early: Vec<Expr>,
+    }
+
+    impl<'a> Graph<'a> {
+        fn new(program: &'a Program, checker: &'a mut Checker) -> Self {
+            Self {
+                program,
+                checker,
+                sources: HashMap::new(),
+                lines: BTreeMap::new(),
+                declarations: HashMap::new(),
+                types: HashMap::new(),
+                annotated: Vec::new(),
+                seeds: Vec::new(),
+                flows: HashMap::new(),
+                inputs: HashMap::new(),
+                events: HashMap::new(),
+                calls: Vec::new(),
+                assignments: Vec::new(),
+                reads: Vec::new(),
+                bindings: Vec::new(),
+                updates: Vec::new(),
+                deletes: Vec::new(),
+                tests: Vec::new(),
+                returns_early: Vec::new(),
+            }
+        }
+
+        fn resolve(&mut self, n: Expr) -> Expr {
+            let value = inner(n);
+            if value.kind() != K::Identifier {
+                return value;
+            }
+            if let Some(&known) = self.declarations.get(&value) {
+                return known;
+            }
+            let result = self
+                .checker
+                .get_shorthand_assignment_value_symbol(value.parent())
+                .or_else(|| self.checker.get_symbol_at_location_exported(value))
+                .and_then(|mut symbol| {
+                    if symbol.flags().intersects(SymbolFlags::Alias) {
+                        symbol = self.checker.get_aliased_symbol(symbol);
+                    }
+                    symbol.value_declaration().or_else(|| symbol.declarations().first().copied())
+                })
+                .filter(|decl| get_source_file_of_node(*decl).is_some_and(|s| self.sources.contains_key(&s)))
+                .unwrap_or(value);
+            self.declarations.insert(value, result);
+            result
+        }
+
+        fn at(&self, n: Expr, role: UseRole, field: &str) -> Participant {
+            let source = get_source_file_of_node(n).unwrap();
+            let file = self.sources[&source];
+            let start = tsrs_scanner::get_token_pos_of_node(n, source, false);
+            let span = self.lines[&file].span(start, n.end().source_offset().unwrap_or(start));
+            Participant { file, span, role, field: field.to_string() }
+        }
+
+        fn flow(&mut self, from: Expr, to: Expr) {
+            let source = self.resolve(from);
+            let target = self.resolve(to);
+            self.flows.entry(source).or_default().push(target);
+            self.inputs.entry(target).or_default().push(source);
+        }
+
+        fn event(&mut self, receiver: Expr, at: Expr, role: UseRole, field: &str) {
+            let source = self.resolve(receiver);
+            self.events.entry(source).or_default().push((at, role, field.to_string()));
+        }
+
+        // Tuple and array annotations apply to their elements. Follow the producer before
+        // allocating an owner, so a sibling value in a factory result stays unrelated.
+        fn annotate(&mut self, binding: Expr, ty: Expr) {
+            let mut work = vec![(binding, ty)];
+            let mut seen = HashSet::new();
+            while let Some((binding, ty)) = work.pop() {
+                if !seen.insert((binding, ty)) {
+                    continue;
+                }
+                let mut elements = Vec::new();
+                let mut repeated = false;
+                match ty.kind() {
+                    K::TypeReference => {
+                        let t = ty.as_type_reference_node().type_name;
+                        let decl = self.resolve(t);
+                        if let Some(&owner) = self.types.get(&decl) {
+                            self.seeds.push((owner, binding));
+                        } else if decl.kind() == K::TypeAliasDeclaration {
+                            if let Some(rhs) = decl.type_node() {
+                                work.push((binding, rhs));
+                            }
+                        } else if matches!(name(t), Some("Readonly" | "Promise")) {
+                            work.extend(ty.type_arguments().iter().map(|&t| (binding, t)));
+                        } else if matches!(name(t), Some("Array" | "ReadonlyArray")) {
+                            repeated = true;
+                            elements.extend(ty.type_arguments());
+                        }
+                    }
+                    K::TupleType | K::ArrayType => {
+                        repeated = ty.kind() == K::ArrayType;
+                        ty.for_each_child(&mut |child| {
+                            elements.push(child);
+                            false
+                        });
+                    }
+                    K::IntersectionType | K::UnionType | K::ParenthesizedType | K::TypeOperator | K::NamedTupleMember | K::OptionalType => {
+                        ty.for_each_child(&mut |child| {
+                            work.push((binding, child));
+                            false
+                        });
+                    }
+                    _ => {}
+                }
+                if elements.is_empty() {
+                    continue;
+                }
+                let mut pending = vec![binding];
+                let mut producers = HashSet::new();
+                while let Some(producer) = pending.pop() {
+                    if !producers.insert(producer) {
+                        continue;
+                    }
+                    if producer.kind() == K::ArrayLiteralExpression {
+                        for (i, &item) in producer.as_array_literal_expression().elements.nodes().iter().enumerate() {
+                            if let Some(&t) = elements.get(if repeated { 0 } else { i }) {
+                                work.push((self.resolve(item), t));
+                            }
+                        }
+                    }
+                    pending.extend(self.inputs.get(&producer).into_iter().flatten().copied());
+                }
+            }
+        }
+
+        fn visit(&mut self, n: Expr) {
+            if (matches!(n.kind(), K::VariableDeclaration | K::Parameter | K::SatisfiesExpression | K::PropertyDeclaration)
+                || is_function_like_declaration(n))
+                && let Some(ty) = n.type_node()
+            {
+                let binding = if n.kind() == K::SatisfiesExpression { self.resolve(n) } else { n };
+                self.annotated.push((binding, ty));
+            }
+            if matches!(n.kind(), K::InterfaceDeclaration | K::TypeAliasDeclaration | K::ClassDeclaration) {
+                let file = self.sources[&get_source_file_of_node(n).unwrap()];
+                if let Some(i) = self.program.files[file].machines.iter().position(|m| {
+                    n.name().and_then(name) == Some(m.name.as_str())
+                        && matches!(m.kind, MachineKind::ObjectType | MachineKind::Class)
+                        && n.end().source_offset() == Some(m.span.end)
+                }) {
+                    self.types.insert(n, (file, i));
+                }
+            }
+            match n.kind() {
+                K::VariableDeclaration | K::Parameter => {
+                    if n.name().is_some_and(|p| matches!(p.kind(), K::ArrayBindingPattern | K::ObjectBindingPattern)) {
+                        self.bindings.push(n);
+                    }
+                    if let Some(value) = n.initializer() {
+                        self.flow(value, n);
+                    }
+                }
+                K::FunctionExpression | K::ArrowFunction => {
+                    if let Some(body) = n.body().filter(|body| body.kind() != K::Block) {
+                        self.flow(body, n);
+                    }
+                }
+                K::IfStatement if n.as_if_statement().then_statement.kind() == K::ReturnStatement => {
+                    self.returns_early.push(n);
+                }
+                K::ReturnStatement => {
+                    if let (Some(value), Some(function)) = (n.expression(), get_containing_function(n)) {
+                        self.flow(value, function);
+                        self.event(value, n, UseRole::Publish, "return");
+                    }
+                }
+                K::ConditionalExpression => {
+                    let c = n.as_conditional_expression();
+                    self.flow(c.when_true, n);
+                    self.flow(c.when_false, n);
+                }
+                K::BinaryExpression => {
+                    let b = n.as_binary_expression();
+                    if tsrs_ast::is_assignment_operator(b.operator_token.kind()) {
+                        self.assignments.push((n, b.left, b.right()));
+                        if let Some((base, key)) = member(b.left) {
+                            self.event(base, n, UseRole::Mutate, key);
+                        } else if b.left.kind() == K::Identifier {
+                            self.flow(b.right(), b.left);
+                        }
+                    } else if matches!(b.operator_token.kind(), K::BarBarToken | K::QuestionQuestionToken | K::AmpersandAmpersandToken) {
+                        self.flow(b.left, n);
+                        self.flow(b.right(), n);
+                    } else {
+                        self.tests.push(n);
+                    }
+                }
+                K::PropertyAccessExpression | K::ElementAccessExpression => {
+                    if let Some((base, key)) = member(n) {
+                        self.event(base, n, UseRole::Read, key);
+                        self.reads.push(n);
+                    }
+                }
+                K::DeleteExpression => {
+                    self.deletes.push(n);
+                    if let Some((base, key)) = n.expression().and_then(member) {
+                        self.event(base, n, UseRole::Mutate, key);
+                    }
+                }
+                K::PostfixUnaryExpression | K::PrefixUnaryExpression => {
+                    let (op, operand) = if n.kind() == K::PostfixUnaryExpression {
+                        let p = n.as_postfix_unary_expression();
+                        (p.operator, p.operand)
+                    } else {
+                        let p = n.as_prefix_unary_expression();
+                        (p.operator, p.operand)
+                    };
+                    if matches!(op, K::PlusPlusToken | K::MinusMinusToken) {
+                        self.updates.push(n);
+                        if let Some((base, key)) = member(operand) {
+                            self.event(base, n, UseRole::Mutate, key);
+                        }
+                    }
+                }
+                K::CallExpression | K::NewExpression => {
+                    let callee = inner(n.expression().unwrap());
+                    let target = self.resolve(callee);
+                    self.calls.push((n, target));
+                    if let Some((base, key)) = member(callee) {
+                        self.event(base, n, UseRole::Invoke, key);
+                        if name(base) == Some("Object")
+                            && key == "assign"
+                            && let Some((&dest, args)) = n.arguments().split_first()
+                        {
+                            for &arg in args {
+                                if arg.kind() == K::ObjectLiteralExpression {
+                                    for &p in arg.as_object_literal_expression().properties.nodes() {
+                                        self.event(dest, n, UseRole::Mutate, p.name().and_then(name).unwrap_or_default());
+                                    }
+                                } else {
+                                    self.event(dest, n, UseRole::Escape, "");
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            n.for_each_child(&mut |child| {
+                self.visit(child);
+                false
+            });
+        }
+
+        fn function(&self, n: Expr) -> Option<Expr> {
+            let mut work = vec![n];
+            let mut seen = HashSet::new();
+            while let Some(expr) = work.pop() {
+                if !seen.insert(expr) {
+                    continue;
+                }
+                if is_function_like_declaration(expr) {
+                    return Some(expr);
+                }
+                work.extend(self.inputs.get(&expr).into_iter().flatten().copied());
+            }
+            None
+        }
+
+        fn properties(&mut self) {
+            let properties: BTreeSet<_> = self
+                .seeds
+                .iter()
+                .filter_map(|&(_, expr)| (expr.kind() == K::PropertyDeclaration).then(|| expr.name().and_then(name)).flatten())
+                .collect();
+            for read in self.reads.clone() {
+                let Some((_, key)) = member(read) else { continue };
+                if !properties.contains(key) {
+                    continue;
+                }
+                if let Some(decl) = read
+                    .name()
+                    .and_then(|n| self.checker.get_symbol_at_location_exported(n))
+                    .and_then(|s| s.value_declaration())
+                    .filter(|n| n.kind() == K::PropertyDeclaration)
+                    && get_source_file_of_node(decl).is_some_and(|s| self.sources.contains_key(&s))
+                {
+                    self.flow(decl, read);
+                    if let Some(parent) = read.parent().filter(|n| n.kind() == K::BinaryExpression) {
+                        let b = parent.as_binary_expression();
+                        if b.left == read && b.operator_token.kind() == K::EqualsToken {
+                            self.flow(b.right(), decl);
+                        }
+                    }
+                }
+            }
+            for binding in std::mem::take(&mut self.bindings) {
+                let pattern = binding.name().unwrap();
+                let mut work = vec![binding];
+                let mut seen = HashSet::new();
+                while let Some(from) = work.pop() {
+                    if !seen.insert(from) {
+                        continue;
+                    }
+                    work.extend(self.inputs.get(&from).into_iter().flatten().copied());
+                    if from.kind() == K::ArrayLiteralExpression && pattern.kind() == K::ArrayBindingPattern {
+                        for (&item, &value) in
+                            pattern.as_binding_pattern().elements.nodes().iter().zip(from.as_array_literal_expression().elements.nodes())
+                        {
+                            if item.kind() == K::BindingElement {
+                                self.flow(value, item);
+                            }
+                        }
+                    }
+                    if from.kind() == K::ObjectLiteralExpression && pattern.kind() == K::ObjectBindingPattern {
+                        for &item in pattern.as_binding_pattern().elements.nodes() {
+                            if item.kind() != K::BindingElement {
+                                continue;
+                            }
+                            let Some(key) = item.as_binding_element().property_name().or_else(|| item.name()).and_then(name) else {
+                                continue;
+                            };
+                            for &field in from.as_object_literal_expression().properties.nodes() {
+                                if field.name().and_then(name) == Some(key) && field.kind() == K::PropertyAssignment {
+                                    self.flow(field.initializer().unwrap(), item);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A lexical overwrite can be conditional on a sibling cell. Intersect the
+        // predicates at all sites of the same overwrite: one unguarded writer is enough
+        // to make the step unconditional. Reads with an intervening operation do not
+        // constrain entry to the step.
+        fn guarded_writes(&mut self, index: &mut MachineIndex) {
+            let mut cells = HashMap::new();
+            for (file, facts) in self.program.files.iter().enumerate() {
+                for (i, machine) in
+                    facts.machines.iter().enumerate().filter(|(_, m)| matches!(m.kind, MachineKind::Module | MachineKind::Closure))
+                {
+                    for (slot, s) in machine.slots.iter().enumerate() {
+                        if s.domain == SlotDomain::Bool {
+                            cells.insert((file, s.span.end), ((file, i), slot));
+                        }
+                    }
+                }
+            }
+            if cells.is_empty() {
+                return;
+            }
+            let mut guards = BTreeMap::new();
+            for (assignment, lhs, rhs) in self.assignments.clone() {
+                if lhs.kind() != K::Identifier {
+                    continue;
+                }
+                let declared = self.resolve(lhs);
+                if declared.kind() != K::VariableDeclaration {
+                    continue;
+                }
+                let at = self.at(declared, UseRole::Read, "");
+                let Some(&(owner, slot)) = cells.get(&(at.file, at.span.end)) else {
+                    continue;
+                };
+                let value = match inner(rhs).kind() {
+                    K::TrueKeyword => 1,
+                    K::FalseKeyword => 0,
+                    _ => {
+                        for value in 0..=1 {
+                            guards.insert((owner, slot, value), None);
+                        }
+                        continue;
+                    }
+                };
+                let guard = direct_guard(assignment).and_then(|(arg, sense)| {
+                    let declared = self.resolve(arg);
+                    if declared.kind() != K::VariableDeclaration {
+                        return None;
+                    }
+                    let at = self.at(declared, UseRole::Read, "");
+                    let &(other, cell) = cells.get(&(at.file, at.span.end))?;
+                    (owner == other && slot != cell).then_some((cell, usize::from(sense)))
+                });
+                guards
+                    .entry((owner, slot, value))
+                    .and_modify(|g| {
+                        if guard != *g {
+                            *g = None
+                        }
+                    })
+                    .or_insert(guard);
+            }
+            for ((owner, slot, value), condition) in guards {
+                if let Some(condition) = condition {
+                    index.families.entry(owner).or_default().guards.insert((slot, value), condition);
+                }
+            }
+        }
+
+        // A forwarding helper does not pool its callers' objects. Bind a returned
+        // parameter (possibly via local aliases) to the argument of this call only.
+        fn forwarding_argument(&self, function: Expr, call: Expr) -> Option<Expr> {
+            let mut value = function;
+            let mut seen = HashSet::new();
+            while seen.insert(value) {
+                if let Some(i) = function.parameters().iter().position(|&p| p == value) {
+                    return argument(call, i);
+                }
+                let [source] = self.inputs.get(&value)?.as_slice() else {
+                    return None;
+                };
+                if !matches!(source.kind(), K::Parameter | K::VariableDeclaration) {
+                    return None;
+                }
+                value = *source;
+            }
+            None
+        }
+
+        fn link(mut self) -> MachineIndex {
+            let mut calls = self.calls.clone();
+            let mut handled = HashSet::new();
+            // An argument to a higher-order function can itself make another call resolvable.
+            // Revisit only unresolved call sites, even when their declarations follow the caller.
+            loop {
+                let previous = calls.len();
+                calls.retain(|&(call, callee)| {
+                    let Some(function) = self.function(callee) else {
+                        return true;
+                    };
+                    if let Some(arg) = self.forwarding_argument(function, call) {
+                        self.flow(arg, call);
+                        if let Some(ty) = function.type_node() {
+                            self.annotated.push((call, ty));
+                        }
+                    } else {
+                        self.flow(function, call);
+                    }
+                    for (&param, &arg) in function.parameters().iter().zip(call.arguments()) {
+                        self.flow(arg, param);
+                        self.event(arg, call, UseRole::Invoke, "argument");
+                    }
+                    handled.insert(call);
+                    false
+                });
+                if previous == calls.len() {
+                    break;
+                }
+            }
+            for (call, callee) in self.calls.clone() {
+                if let Some(&owner) = self.types.get(&callee)
+                    && call.kind() == K::NewExpression
+                {
+                    self.seeds.push((owner, call));
+                }
+                if !handled.contains(&call)
+                    && let Some((receiver, method)) = member(callee)
+                    && matches!(method, "map" | "forEach" | "filter" | "find" | "some" | "every" | "then")
+                    && let Some(arg) = argument(call, 0)
+                {
+                    let cb = self.resolve(arg);
+                    if let Some(function) = self.function(cb)
+                        && let Some(&param) = function.parameters().first()
+                    {
+                        if method == "then" {
+                            self.flow(receiver, param);
+                        } else {
+                            let mut work = vec![self.resolve(receiver)];
+                            let mut visited = HashSet::new();
+                            while let Some(item) = work.pop() {
+                                if !visited.insert(item) {
+                                    continue;
+                                }
+                                if item.kind() == K::ArrayLiteralExpression {
+                                    for &element in item.as_array_literal_expression().elements.nodes() {
+                                        self.flow(element, param);
+                                    }
+                                }
+                                work.extend(self.inputs.get(&item).into_iter().flatten().copied());
+                            }
+                        }
+                    }
+                }
+                for (&ty, &arg) in call.type_arguments().iter().zip(call.arguments()) {
+                    let binding = self.resolve(arg);
+                    self.annotated.push((binding, ty));
+                }
+            }
+            for (binding, ty) in std::mem::take(&mut self.annotated) {
+                self.annotate(binding, ty);
+            }
+            self.properties();
+            let mut index = MachineIndex::default();
+            let declarations: BTreeMap<_, _> = self.types.iter().map(|(&decl, &owner)| (owner, decl)).collect();
+            for (owner, decl) in declarations {
+                let body = match decl.kind() {
+                    K::InterfaceDeclaration => decl,
+                    K::TypeAliasDeclaration => {
+                        let Some(ty) = decl.type_node().filter(|t| t.kind() == K::TypeLiteral) else {
+                            continue;
+                        };
+                        ty
+                    }
+                    _ => continue,
+                };
+                if let Some(name_end) = decl.name().and_then(|n| n.end().source_offset())
+                    && let Some(first) = body.members().first().and_then(|n| n.pos().source_offset())
+                {
+                    index.families.entry(owner).or_default().header = Some((name_end, first));
+                }
+            }
+            let mut seen = HashSet::new();
+            for (owner, root) in self.seeds.clone() {
+                let family = index.families.entry(owner).or_default();
+                let mut pending = vec![(root, true)];
+                while let Some((value, up)) = pending.pop() {
+                    if !seen.insert((owner, value, up)) {
+                        continue;
+                    }
+                    let role = match value.kind() {
+                        K::ObjectLiteralExpression | K::NewExpression => UseRole::Construct,
+                        K::CallExpression => UseRole::Invoke,
+                        K::Parameter => UseRole::Read,
+                        _ => UseRole::PassThrough,
+                    };
+                    let at = self.at(value, role, value.name().and_then(name).unwrap_or_default());
+                    let dead = self.program.liveness[at.file] == Liveness::Dead;
+                    // A call supplying a value of this type needs a known producer. This
+                    // check runs only backwards from a typed site. A consumer reached
+                    // from an argument is free to call other functions and return data.
+                    if up
+                        && !dead
+                        && ((value.kind() == K::CallExpression && !self.inputs.contains_key(&value))
+                            || (is_function_like_declaration(value) && value.body().is_none()))
+                    {
+                        family.uses.insert(self.at(value, UseRole::Escape, ""));
+                    }
+                    if up && value.kind() == K::ObjectLiteralExpression {
+                        let slots = &self.program.files[owner.0].machines[owner.1].slots;
+                        let mut state: Vec<_> =
+                            slots.iter().map(|s| if s.domain == SlotDomain::Nullable { SlotValue::Null } else { SlotValue::Any }).collect();
+                        self.fields(value, slots, &mut state, &mut HashSet::new());
+                        family.states.push((at.file, state));
+                    }
+                    family.uses.insert(at);
+                    if !dead {
+                        for (node, role, field) in self.events.get(&value).into_iter().flatten() {
+                            let at = self.at(*node, *role, field);
+                            if self.program.liveness[at.file] != Liveness::Dead {
+                                family.uses.insert(at);
+                            }
+                        }
+                    }
+                    if up {
+                        pending.extend(self.inputs.get(&value).into_iter().flatten().map(|&v| (v, true)));
+                    }
+                    pending.extend(self.flows.get(&value).into_iter().flatten().map(|&v| (v, false)));
+                }
+            }
+            self.guarded_writes(&mut index);
+            index.lexical(self.program);
+            self.protocols(&mut index);
+            index
+        }
+
+        fn fields(&mut self, value: Expr, slots: &[crate::model::StateSlot], state: &mut [SlotValue], seen: &mut HashSet<Expr>) {
+            if !seen.insert(value) {
+                state.fill(SlotValue::Any);
+                return;
+            }
+            if value.kind() == K::VariableDeclaration
+                && let Some(init) = value.initializer()
+            {
+                let init = self.resolve(init);
+                self.fields(init, slots, state, seen);
+            } else if value.kind() == K::ObjectLiteralExpression {
+                for &field in value.as_object_literal_expression().properties.nodes() {
+                    if field.kind() == K::SpreadAssignment {
+                        let source = self.resolve(field.expression().unwrap());
+                        self.fields(source, slots, state, seen);
+                        continue;
+                    }
+                    let Some(key) = field.name().and_then(name) else {
+                        state.fill(SlotValue::Any);
+                        continue;
+                    };
+                    let Some(i) = slots.iter().position(|s| s.name == key) else { continue };
+                    let arg = match field.kind() {
+                        K::PropertyAssignment => field.initializer().unwrap(),
+                        K::ShorthandPropertyAssignment => field.name().unwrap(),
+                        _ => {
+                            state[i] = SlotValue::Any;
+                            continue;
+                        }
+                    };
+                    let mut arg = inner(arg);
+                    let mut aliases = HashSet::new();
+                    while arg.kind() == K::Identifier && aliases.insert(arg) {
+                        let decl = self.resolve(arg);
+                        if decl.kind() != K::VariableDeclaration {
+                            break;
+                        }
+                        let Some(init) = decl.initializer() else { break };
+                        arg = inner(init);
+                    }
+                    state[i] = match (&slots[i].domain, arg.kind()) {
+                        (SlotDomain::Bool, K::TrueKeyword) => SlotValue::True,
+                        (SlotDomain::Bool, K::FalseKeyword) => SlotValue::False,
+                        (SlotDomain::Literals(values), K::StringLiteral) => {
+                            values.iter().position(|l| l == arg.text()).map_or(SlotValue::Any, |v| SlotValue::Literal(v as u16))
+                        }
+                        (SlotDomain::Nullable, K::NullKeyword | K::VoidExpression) => SlotValue::Null,
+                        (SlotDomain::Nullable, K::Identifier) if arg.text() == "undefined" => SlotValue::Null,
+                        (
+                            SlotDomain::Nullable,
+                            K::Identifier | K::CallExpression | K::PropertyAccessExpression | K::ConditionalExpression,
+                        ) => {
+                            let ty = self.checker.get_type_at_location(arg);
+                            if ty.flags().intersects(TypeFlags::Any | TypeFlags::Unknown | TypeFlags::Void | TypeFlags::Never)
+                                || self.checker.get_non_nullable_type(ty) != ty
+                            {
+                                SlotValue::Any
+                            } else {
+                                SlotValue::Set
+                            }
+                        }
+                        (SlotDomain::Nullable, _) => SlotValue::Set,
+                        _ => SlotValue::Any,
+                    };
+                }
+            } else {
+                state.fill(SlotValue::Any);
+            }
+            seen.remove(&value);
+        }
+    }
+
+    use crate::program::relations::{Machine, Protocol, Transition, guarded_completion};
+
+    fn function_name(n: Expr) -> &'static str {
+        n.name().and_then(name).or_else(|| n.parent()?.name().and_then(name)).unwrap_or("callback")
+    }
+
+    fn enclosing(n: Expr) -> impl Iterator<Item = Expr> {
+        std::iter::successors(n.parent(), |n| n.parent()).take_while(|&n| !is_function_like_declaration(n))
+    }
+
+    fn argument(n: Expr, i: usize) -> Option<Expr> {
+        n.arguments().get(i).copied()
+    }
+
+    impl Graph<'_> {
+        /// Trace a registry base through bindings and functions returning it. A dynamic key stays separate.
+        fn global(&mut self, n: Expr, seen: &mut HashSet<Expr>) -> Option<String> {
+            let n = self.resolve(n);
+            if !seen.insert(n) {
+                return None;
+            }
+            if name(n) == Some("globalThis") {
+                return Some("globalThis".into());
+            }
+            if let Some((base, key)) = member(n)
+                && !key.is_empty()
+            {
+                return Some(format!("{}.{key}", self.global(base, seen)?));
+            }
+            let [from] = self.inputs.get(&n)?.as_slice() else { return None };
+            self.global(*from, seen)
+        }
+
+        // A registry identity includes the resolved key, never the spelling of a caller's local.
+        fn literal_key(&mut self, n: Expr) -> Option<&'static str> {
+            let mut value = self.resolve(n);
+            let mut seen = HashSet::new();
+            while seen.insert(value) {
+                if matches!(value.kind(), K::StringLiteral | K::NoSubstitutionTemplateLiteral | K::NumericLiteral) {
+                    return name(value);
+                }
+                let [source] = self.inputs.get(&value)?.as_slice() else {
+                    return None;
+                };
+                value = *source;
+            }
+            None
+        }
+
+        // Match a collection of continuations, including a drain in a nested success handler.
+        fn waiters(&mut self, aliases: &HashSet<Expr>, uses: &mut BTreeSet<Participant>, conclusions: &mut BTreeSet<String>) {
+            let mut queued = BTreeMap::<_, Vec<_>>::new();
+            let mut drains = BTreeMap::<_, Vec<_>>::new();
+            let candidates: Vec<_> = self
+                .calls
+                .iter()
+                .filter_map(|&(call, target)| {
+                    let (collection, method @ ("push" | "forEach")) = member(target)? else {
+                        return None;
+                    };
+                    let (receiver, field) = member(collection)?;
+                    Some((call, method, receiver, field))
+                })
+                .collect();
+            for (call, method, base, field) in candidates {
+                if field.is_empty() || !aliases.contains(&self.resolve(base)) {
+                    continue;
+                }
+                let Some(arg) = argument(call, 0) else {
+                    continue;
+                };
+                let callee = self.resolve(arg);
+                if method == "push" {
+                    queued.entry(field).or_default().push(call);
+                } else if let Some(callback) = self.function(callee)
+                    && let Some(param) = callback.parameters().first()
+                    && self.calls.iter().any(|&(invoke, callee)| callee == *param && get_containing_function(invoke) == Some(callback))
+                {
+                    drains.entry(field).or_default().push(call);
+                }
+            }
+            for (field, starts) in queued {
+                for start in starts {
+                    let Some(owner) = get_containing_function(start) else {
+                        continue;
+                    };
+                    let mut found = false;
+                    for &drain in drains.get(&field).into_iter().flatten() {
+                        let Some(f) = get_containing_function(drain) else {
+                            continue;
+                        };
+                        let after = |site: Expr| {
+                            get_containing_function(site) == Some(owner) && site.end().source_offset() > start.end().source_offset()
+                        };
+                        if after(drain) || self.calls.iter().any(|&(invoke, target)| target == f && after(invoke)) {
+                            uses.insert(self.at(drain, UseRole::Invoke, &format!("queued callbacks in {field}")));
+                            conclusions.insert(format!("`{field}` has a drain in `{}`", function_name(f)));
+                            found = true;
+                        }
+                    }
+                    if found || !drains.contains_key(field) {
+                        uses.insert(self.at(start, UseRole::Publish, &format!("waiter in {field}")));
+                    }
+                    if !found {
+                        conclusions.insert(format!("no reachable callback drain found for `{field}`"));
+                    }
+                }
+            }
+        }
+
+        fn protocols(&mut self, index: &mut MachineIndex) {
+            let mut keys = BTreeMap::<String, Vec<(Expr, Expr)>>::new();
+            for (expr, left, _) in self.assignments.clone() {
+                if expr.as_binary_expression().operator_token.kind() != K::QuestionQuestionEqualsToken
+                    || left.kind() != K::ElementAccessExpression
+                {
+                    continue;
+                }
+                let access = left.as_element_access_expression();
+                let Some(path) = self.global(access.expression, &mut HashSet::new()) else { continue };
+                let key = self.resolve(access.argument_expression);
+                if let Some(function) = get_containing_function(expr)
+                    && let Some(i) = function.parameters().iter().position(|&p| p == key)
+                {
+                    for (call, target) in self.calls.clone() {
+                        if self.function(target) == Some(function)
+                            && let Some(key) = argument(call, i).and_then(|n| self.literal_key(n))
+                        {
+                            keys.entry(format!("{path}[{key:?}]")).or_default().push((expr, call));
+                        }
+                    }
+                } else if let Some(key) = self.literal_key(key) {
+                    keys.entry(format!("{path}[{key:?}]")).or_default().push((expr, expr));
+                }
+            }
+            for (id, roots) in keys {
+                self.registry(index, id, &roots);
+            }
+            self.pending(index);
+        }
+
+        fn registry(&mut self, index: &mut MachineIndex, owner: String, roots: &[(Expr, Expr)]) {
+            let mut uses = BTreeSet::new();
+            let mut aliases = HashSet::new();
+            let mut work = Vec::new();
+            for &(registry, instance) in roots {
+                uses.insert(self.at(registry, UseRole::Construct, &owner));
+                uses.insert(self.at(instance, UseRole::Publish, &owner));
+                work.push(instance);
+            }
+            let mut functions = HashSet::new();
+            let mut effects = Vec::new();
+            let mut guards = Vec::new();
+            while let Some(value) = work.pop() {
+                if !aliases.insert(value) {
+                    continue;
+                }
+                work.extend(self.flows.get(&value).into_iter().flatten().copied());
+                for (site, role, field) in self.events.get(&value).into_iter().flatten() {
+                    let Some(function) = get_containing_function(*site) else { continue };
+                    functions.insert(function);
+                    if *role == UseRole::Mutate {
+                        effects.push((function, *site, field.clone()));
+                    } else if *role == UseRole::Read && required(*site) {
+                        guards.push((function, *site, field.clone()));
+                    }
+                    uses.insert(self.at(*site, *role, field));
+                }
+            }
+            if effects.is_empty() {
+                return;
+            }
+            let mut phases = Vec::new();
+            for &(call, target) in &self.calls {
+                if functions.contains(&target) {
+                    let edge = self.at(call, UseRole::Invoke, function_name(target));
+                    uses.insert(edge.clone());
+                    phases.push((get_containing_function(call), target, edge, call));
+                }
+            }
+            effects.sort_by_key(|(_, site, _)| site.end().source_offset());
+            guards.sort_by_key(|(_, site, _)| site.end().source_offset());
+            let mut conclusions = BTreeSet::new();
+            self.waiters(&aliases, &mut uses, &mut conclusions);
+            for (reader, guard, field) in guards {
+                let mut writes = effects.iter().filter(|(_, _, f)| *f == field).peekable();
+                let present = writes.peek().is_some();
+                let mut guard_call = false;
+                for (parent, target, edge, call) in &phases {
+                    if *target != reader {
+                        continue;
+                    }
+                    guard_call = true;
+                    let writers: Vec<_> = phases
+                        .iter()
+                        .filter(|(p, fn_, e, other)| {
+                            *p == *parent
+                                && e.file == edge.file
+                                && *fn_ != reader
+                                && same_block(*other, *call)
+                                && writes.clone().any(|(writer, _, _)| writer == fn_)
+                        })
+                        .collect();
+                    let before = writers.iter().any(|(_, _, e, _)| e.span.start < edge.span.start);
+                    let status = if before {
+                        "set before"
+                    } else if !writers.is_empty() && !writes.clone().any(|(writer, _, _)| *writer == reader) {
+                        "set too late for"
+                    } else if !present {
+                        "missing before"
+                    } else if !phases.iter().any(|(_, callee, _, _)| writes.clone().any(|(writer, _, _)| writer == callee)) {
+                        "has no observed setter call and is required by"
+                    } else {
+                        "required by"
+                    };
+                    conclusions.insert(format!("`{field}` {status} `{}`", function_name(reader)));
+                }
+                for (_, _, written) in effects.iter().filter(|(f, site, key)| {
+                    *f == reader && field != *key && site.end().source_offset() > guard.end().source_offset() && same_block(guard, *site)
+                }) {
+                    let mut machine = Machine::new(vec![2, 2]);
+                    machine.start(&[Some(0), Some(0)]);
+                    if present {
+                        machine.step(Transition { enabled: vec![], writes: vec![(0, Some(1))], cut: 1 });
+                    }
+                    machine.step(Transition { enabled: vec![(0, 1)], writes: vec![(1, Some(1))], cut: 2 });
+                    machine.solve();
+                    if present && machine.implies(2, &[(0, 0), (1, 1)]) {
+                        conclusions.insert(format!("publishing `{written}` requires `{field}`"));
+                    } else if !present && !guard_call {
+                        conclusions.insert(format!("no writer for `{field}` before `{written}`"));
+                    }
+                }
+            }
+            // Keep the two arms of a conditional initialization separate. Awaiting a
+            // registry cell and loading by a config member are different observed cuts.
+            for read in self.reads.clone() {
+                let Some((base, field)) = member(read) else {
+                    continue;
+                };
+                if !aliases.contains(&self.resolve(base)) {
+                    continue;
+                }
+                let Some(wait) = enclosing(read).find(|p| p.kind() == K::AwaitExpression) else {
+                    continue;
+                };
+                let Some(branch) = enclosing(wait).find(|p| p.kind() == K::IfStatement) else {
+                    continue;
+                };
+                let Some(test) = branch.expression() else {
+                    continue;
+                };
+                let (condition, negated) =
+                    if test.kind() == K::PrefixUnaryExpression && test.as_prefix_unary_expression().operator == K::ExclamationToken {
+                        (operand(test), true)
+                    } else {
+                        (test, false)
+                    };
+                let Some(predicate) = name(condition) else {
+                    continue;
+                };
+                let then = wait.end().source_offset() <= branch.as_if_statement().then_statement.end().source_offset();
+                let enabled = then != negated;
+                let operation = if let Some(callee) =
+                    wait.expression().filter(|e| e.kind() == K::CallExpression).and_then(|e| e.expression()).and_then(name)
+                {
+                    format!("awaits `{callee}` using `{field}`")
+                } else {
+                    format!("awaits `{field}`")
+                };
+                conclusions.insert(format!("`{predicate} = {enabled}` {operation}"));
+                uses.insert(self.at(wait, UseRole::Read, field));
+            }
+            if conclusions.is_empty() {
+                return;
+            }
+            index.protocols.push(Protocol {
+                at: self.at(roots[0].1, UseRole::Construct, &owner),
+                owner,
+                observations: uses.into_iter().collect(),
+                conclusions: conclusions.into_iter().collect(),
+            });
+        }
+
+        fn same(&mut self, a: Expr, b: Expr) -> bool {
+            if let (Some((object, key)), Some((other, key2))) = (member(a), member(b)) {
+                return key == key2 && !key.is_empty() && self.same(object, other);
+            }
+            if a.kind() == K::StringLiteral && b.kind() == K::StringLiteral {
+                return a.text() == b.text();
+            }
+            self.resolve(a) == self.resolve(b)
+        }
+
+        /// A strict identity test must dominate the deletion and compare this key's own registered value.
+        fn guard(&mut self, site: Expr, receiver: Expr, key: Option<Expr>, token: Expr) -> Option<Expr> {
+            for branch in enclosing(site).filter(|n| n.kind() == K::IfStatement) {
+                let condition = inner(branch.expression()?);
+                if condition.kind() != K::BinaryExpression {
+                    continue;
+                }
+                let test = condition.as_binary_expression();
+                if test.operator_token.kind() != K::EqualsEqualsEqualsToken
+                    || site.end().source_offset() > branch.as_if_statement().then_statement.end().source_offset()
+                {
+                    continue;
+                }
+                for (lookup, value) in [(test.left, test.right()), (test.right(), test.left)] {
+                    if !self.same(token, value) {
+                        continue;
+                    }
+                    if let Some(key) = key {
+                        if lookup.kind() == K::CallExpression
+                            && let Some((map, "get")) = lookup.expression().and_then(member)
+                            && self.same(map, receiver)
+                            && let Some(other) = argument(lookup, 0)
+                            && self.same(other, key)
+                        {
+                            return Some(condition);
+                        }
+                    } else if self.same(receiver, lookup) {
+                        return Some(condition);
+                    }
+                }
+            }
+            None
+        }
+
+        fn pending(&mut self, index: &mut MachineIndex) {
+            for (set, callee) in self.calls.clone() {
+                let Some((map, "set")) = member(callee) else { continue };
+                let (Some(key), Some(token), Some(function)) = (argument(set, 0), argument(set, 1), get_containing_function(set)) else {
+                    continue;
+                };
+                let binding = self.resolve(token);
+                if binding.kind() != K::VariableDeclaration {
+                    continue;
+                }
+                let Some(init) = binding.initializer().map(inner) else { continue };
+                if init.kind() != K::CallExpression || !matches!(init.expression().and_then(member), Some((_, "finally"))) {
+                    continue;
+                }
+                let Some(callback) = argument(init, 0) else { continue };
+                let Some(delete) = self.calls.clone().into_iter().find_map(|(call, target)| {
+                    let (object, "delete") = member(target)? else { return None };
+                    (get_containing_function(call) == Some(callback) && self.same(map, object) && self.same(key, argument(call, 0)?))
+                        .then_some(call)
+                }) else {
+                    continue;
+                };
+                // A prior lookup that returns the existing promise prevents replacement
+                // altogether unless some path can first invalidate the registered token.
+                let mut invalidations = Vec::new();
+                let mut lookups = Vec::new();
+                for (site, method) in self.calls.clone() {
+                    let Some((receiver, op @ ("clear" | "delete" | "get" | "has"))) = member(method) else {
+                        continue;
+                    };
+                    if !self.same(receiver, map) {
+                        continue;
+                    }
+                    match op {
+                        "clear" | "delete" if site != delete => invalidations.push(site),
+                        "get" | "has"
+                            if same_block(site, set)
+                                && site.end().source_offset() < set.end().source_offset()
+                                && argument(site, 0).is_some_and(|k| self.same(k, key)) =>
+                        {
+                            lookups.push(site)
+                        }
+                        _ => {}
+                    }
+                }
+                if invalidations.is_empty()
+                    && self.returns_early.clone().into_iter().any(|branch| {
+                        if !same_block(branch, set) || branch.end().source_offset() >= set.end().source_offset() {
+                            return false;
+                        }
+                        let Some(test) = branch.expression() else {
+                            return false;
+                        };
+                        let test = self.resolve(test);
+                        lookups.iter().any(|&lookup| lookup == test || lookup.parent() == Some(test))
+                    })
+                {
+                    continue;
+                }
+                let guard = self.guard(delete, map, Some(key), token);
+                let mut sites = BTreeSet::new();
+                let owner = name(map).unwrap_or("pending").to_string();
+                sites.insert(self.at(set, UseRole::Publish, &owner));
+                sites.insert(self.at(delete, UseRole::Mutate, &owner));
+                if let Some(g) = guard {
+                    sites.insert(self.at(g, UseRole::Read, "registered identity"));
+                }
+                let mut conclusions = vec![if guarded_completion(guard.is_some(), true) {
+                    "an earlier completion cannot delete its replacement".to_string()
+                } else {
+                    "an earlier completion can delete its replacement".to_string()
+                }];
+                if guarded_completion(guard.is_some(), false) {
+                    conclusions.push("a different key keeps its pending request".into());
+                }
+                let mut relevant = HashSet::from([function]);
+                for &(call, target) in &self.calls {
+                    if get_containing_function(call) == Some(function) && is_function_like_declaration(target) {
+                        relevant.insert(target);
+                    }
+                    if invalidations.contains(&call) {
+                        sites.insert(self.at(call, UseRole::Mutate, "invalidate pending requests"));
+                    }
+                }
+                let registries: Vec<_> = self
+                    .calls
+                    .iter()
+                    .filter(|(call, _)| get_containing_function(*call).is_some_and(|f| relevant.contains(&f)))
+                    .filter_map(|(_, callee)| match member(*callee) {
+                        Some((base, "get" | "has")) => Some(base),
+                        _ => None,
+                    })
+                    .collect();
+                for (call, target) in self.calls.clone() {
+                    if let Some((base, "set")) = member(target)
+                        && registries.iter().any(|&r| self.same(base, r))
+                        && let Some(writer) = get_containing_function(call)
+                    {
+                        relevant.insert(writer);
+                        sites.insert(self.at(call, UseRole::Mutate, name(base).unwrap_or("registry")));
+                    }
+                }
+                for &(call, target) in &self.calls {
+                    if relevant.contains(&target) {
+                        sites.insert(self.at(call, UseRole::Invoke, function_name(target)));
+                    }
+                }
+                for update in self.updates.clone().into_iter().filter(|&n| get_containing_function(n) == Some(function)) {
+                    let operand = operand(update);
+                    if operand.kind() != K::Identifier {
+                        continue;
+                    }
+                    let rev = self.resolve(operand);
+                    let getters: Vec<_> =
+                        self.flows.get(&rev).into_iter().flatten().copied().filter(|&v| is_function_like_declaration(v)).collect();
+                    let clocks: Vec<_> =
+                        self.calls.iter().filter_map(|&(call, target)| getters.contains(&target).then_some(call)).collect();
+                    if clocks.is_empty() {
+                        continue;
+                    }
+                    sites.insert(self.at(update, UseRole::Mutate, operand.text()));
+                    self.acceptance(&clocks, &mut sites, &mut conclusions);
+                }
+                if sites.iter().map(|s| s.file).collect::<BTreeSet<_>>().len() < 2 && guard.is_some() {
+                    continue;
+                }
+                index.protocols.push(Protocol {
+                    at: self.at(set, UseRole::Publish, &owner),
+                    owner,
+                    observations: sites.into_iter().collect(),
+                    conclusions,
+                });
+            }
+        }
+
+        // Prove the comparison reads the revision captured at request time, not
+        // another property compared with the same clock elsewhere in the program.
+        fn compares_revision(&mut self, clocks: &[Expr], field: &str, payload: Expr) -> Option<Expr> {
+            if payload.kind() != K::ObjectLiteralExpression {
+                return None;
+            }
+            for &item in payload.as_object_literal_expression().properties.nodes() {
+                let Some(key) = item.name().and_then(name) else {
+                    continue;
+                };
+                let saved = match item.kind() {
+                    K::PropertyAssignment => item.initializer().unwrap(),
+                    K::ShorthandPropertyAssignment => item.name().unwrap(),
+                    _ => continue,
+                };
+                let saved = self.resolve(saved);
+                if !clocks.iter().any(|&clock| clock.parent() == Some(saved) || clock == saved) {
+                    continue;
+                }
+                for &clock in clocks {
+                    let Some(parent) = clock.parent().filter(|n| n.kind() == K::BinaryExpression) else {
+                        continue;
+                    };
+                    let test = parent.as_binary_expression();
+                    if test.operator_token.kind() != K::EqualsEqualsEqualsToken {
+                        continue;
+                    }
+                    let other = if test.left == clock { test.right() } else { test.left };
+                    let Some((base, read)) = member(other) else {
+                        continue;
+                    };
+                    if read != key {
+                        continue;
+                    }
+                    let mut source = self.resolve(base);
+                    let mut seen = HashSet::new();
+                    while seen.insert(source) {
+                        if member(source).is_some_and(|(_, origin)| origin == field) {
+                            return Some(parent);
+                        }
+                        let Some([next]) = self.inputs.get(&source).map(Vec::as_slice) else {
+                            break;
+                        };
+                        source = *next;
+                    }
+                }
+            }
+            None
+        }
+
+        fn acceptance(&mut self, clocks: &[Expr], sites: &mut BTreeSet<Participant>, conclusions: &mut Vec<String>) {
+            for &clock in clocks {
+                sites.insert(self.at(clock, UseRole::Read, "revision"));
+            }
+            for update in self.updates.clone() {
+                let Some(function) = get_containing_function(update) else { continue };
+                if !clocks.iter().any(|&clock| get_containing_function(clock) == Some(function)) {
+                    continue;
+                }
+                let Some((line, counter)) = member(operand(update)) else { continue };
+                let Some(generation) = update.parent().filter(|p| p.kind() == K::VariableDeclaration) else { continue };
+                let mut writes = Vec::new();
+                for (write, dest, rhs) in self.assignments.clone() {
+                    if let Some((base, field)) = member(dest)
+                        && self.same(line, base)
+                    {
+                        writes.push((write, dest, rhs, field));
+                    }
+                }
+                for &(write, dest, rhs, field) in &writes {
+                    if self.resolve(rhs) == generation {
+                        let check = self.tests.clone().into_iter().find(|&n| {
+                            let b = n.as_binary_expression();
+                            b.operator_token.kind() == K::LessThanEqualsToken
+                                && self.resolve(b.left) == generation
+                                && self.same(b.right(), dest)
+                                && same_block(n, write)
+                                && n.end().source_offset() < write.end().source_offset()
+                                && n.parent().is_some_and(|p| {
+                                    p.kind() == K::IfStatement && p.as_if_statement().then_statement.kind() == K::ReturnStatement
+                                })
+                        });
+                        let Some(&(answer, _, payload, record)) = writes.iter().find(|&&(site, _, value, _)| {
+                            same_block(site, write)
+                                && site.end().source_offset() > write.end().source_offset()
+                                && value.kind() == K::ObjectLiteralExpression
+                        }) else {
+                            continue;
+                        };
+                        let comparison = self.compares_revision(clocks, record, payload);
+                        let (ordered, fresh) = crate::program::relations::answers(check.is_some(), comparison.is_some(), true);
+                        if let Some(n) = check {
+                            sites.insert(self.at(n, UseRole::Read, "accepted generation"));
+                        }
+                        if let Some(n) = comparison {
+                            sites.insert(self.at(n, UseRole::Read, "captured revision"));
+                        }
+                        sites.insert(self.at(update, UseRole::Mutate, counter));
+                        sites.insert(self.at(write, UseRole::Mutate, field));
+                        sites.insert(self.at(answer, UseRole::Publish, record));
+                        conclusions.push(
+                            if ordered {
+                                "an earlier answer cannot overwrite a newer accepted result"
+                            } else {
+                                "an earlier answer can overwrite a newer accepted result"
+                            }
+                            .into(),
+                        );
+                        conclusions.push(
+                            if fresh {
+                                "a fresh hit checks the current revision"
+                            } else {
+                                "a response from an earlier revision can be reused"
+                            }
+                            .into(),
+                        );
+                    }
+                    for delete in self.deletes.clone() {
+                        if !delete.expression().is_some_and(|n| self.same(n, dest)) {
+                            continue;
+                        }
+                        let guard = self.guard(delete, dest, None, rhs);
+                        sites.insert(self.at(write, UseRole::Publish, field));
+                        sites.insert(self.at(delete, UseRole::Mutate, field));
+                        if let Some(n) = guard {
+                            sites.insert(self.at(n, UseRole::Read, "current request"));
+                        }
+                        conclusions.push(
+                            if guarded_completion(guard.is_some(), true) {
+                                "only the current request clears its line"
+                            } else {
+                                "an old completion can clear the current line"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn direct_guard(assignment: Expr) -> Option<(Expr, bool)> {
+        let statement = assignment.parent().filter(|p| p.kind() == K::ExpressionStatement)?;
+        let parent = statement.parent()?;
+        let (branch, positive) = if parent.kind() == K::IfStatement {
+            (parent, parent.as_if_statement().then_statement == statement)
+        } else if parent.kind() == K::Block {
+            let list = parent.statements();
+            let at = list.iter().position(|&s| s == statement)?;
+            if at == 0 {
+                let branch = parent.parent().filter(|p| p.kind() == K::IfStatement)?;
+                (branch, branch.as_if_statement().then_statement == parent)
+            } else {
+                let prev = list[at - 1];
+                if prev.kind() != K::IfStatement
+                    || prev.as_if_statement().then_statement.kind() != K::ReturnStatement
+                    || prev.as_if_statement().else_statement.is_some()
+                {
+                    return None;
+                }
+                (prev, false)
+            }
+        } else {
+            return None;
+        };
+        let condition = inner(branch.expression()?);
+        if condition.kind() == K::PrefixUnaryExpression && condition.as_prefix_unary_expression().operator == K::ExclamationToken {
+            Some((operand(condition), !positive))
+        } else {
+            Some((condition, positive))
+        }
+    }
+
+    fn same_block(left: Expr, right: Expr) -> bool {
+        let block = |n| enclosing(n).find(|p| matches!(p.kind(), K::Block | K::SourceFile | K::CaseClause | K::DefaultClause));
+        block(left).is_some_and(|b| Some(b) == block(right))
+    }
+
+    fn operand(n: Expr) -> Expr {
+        if n.kind() == K::PrefixUnaryExpression { n.as_prefix_unary_expression().operand } else { n.as_postfix_unary_expression().operand }
+    }
+
+    fn required(n: Expr) -> bool {
+        let Some(parent) = n.parent() else {
+            return false;
+        };
+        let call = if parent.kind() == K::BinaryExpression
+            && parent.as_binary_expression().operator_token.kind() == K::EqualsEqualsEqualsToken
+            && parent.as_binary_expression().right().kind() == K::TrueKeyword
+        {
+            parent.parent()
+        } else {
+            Some(parent)
+        };
+        if let Some(call) = call
+            && call.kind() == K::CallExpression
+            && call.expression().and_then(name).is_some_and(|f| f.starts_with("assert") || f == "invariant")
+        {
+            return true;
+        }
+        parent.kind() == K::PrefixUnaryExpression
+            && parent.as_prefix_unary_expression().operator == K::ExclamationToken
+            && parent.parent().is_some_and(|p| {
+                p.kind() == K::IfStatement && matches!(p.as_if_statement().then_statement.kind(), K::ThrowStatement | K::ReturnStatement)
+            })
+    }
+}
+
+#[cfg(test)]
+mod exclusive_types {
+    use super::super::typecheck;
+    use super::participants::diagnostics;
+    use crate::config::{Filters, Policy};
+    use crate::program::relations::MachineIndex;
+    use crate::snapshot::Snapshot;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn strict_assignment_checks_the_generated_type_with_both_optional_property_settings() {
+        let snapshot = Snapshot::from_texts(&[(
+            "state.ts",
+            "interface Task { done?: string; failed?: string; queued?: string }
+            const a: Task = { done:'ok' }; const b: Task = { failed:'no' }; const c: Task = { queued:'later' };",
+        )]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let program = crate::program::analyze(&snapshot, &policy).unwrap().program;
+        let index = MachineIndex::build(&program);
+        let group = &index.groups(&program, (0, 0))[0];
+        let machine = &program.files[0].machines[0];
+        let variants = group.union.iter().map(|cube| group.variant(machine, cube, true)).collect::<Vec<_>>().join(" | ");
+        typecheck::on_checker_thread(|| {
+            for exact in [false, true] {
+                let check = |value: &str| {
+                    let source = format!("type Task = {variants}; const value={value}; const task:Task = value;");
+                    let files = BTreeMap::from([("/state.ts".to_string(), source)]);
+                    diagnostics(&files, exact).into_iter().map(|(_, code, _)| code).collect::<Vec<_>>()
+                };
+                assert_eq!(check("{done:'ok',failed:'bad'}"), [2322]);
+                assert!(check("{queued:'later'}").is_empty());
+                assert_eq!(check("{done:'ok',failed:undefined}"), if exact { vec![2375] } else { Vec::new() });
+            }
+        })
+        .unwrap();
     }
 }

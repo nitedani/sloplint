@@ -117,17 +117,27 @@ fn an_object_type_reports_the_combinations_its_sites_build() {
     assert_eq!(
         messages(&[("package.json", APP), ("src/main.ts", MAIN), ("src/sending.ts", SENDING)]),
         [
-            "type `Sending`: `sent`, `start` and `unsent` reach 4 of their 8 combinations; never `start` is set while `unsent` is set; `sent` is set while `unsent` is set; `sent` is set while `start` is set"
+            "type `Sending`: `sent`, `start` and `unsent` reach 3 of their 8 combinations; never `start` is set while `unsent` is set; `sent` is unset while `start` is unset and `unsent` is unset; `sent` is set while `unsent` is set; `sent` is set while `start` is set"
         ]
     );
 }
 
 #[test]
-fn an_object_type_code_elsewhere_builds_is_open() {
+fn a_private_apps_additional_constructor_joins_but_a_librarys_public_type_stays_open() {
     let main = "import { send, type Sending } from './sending'\n\nconst both: Sending = { sent: 'a', unsent: 'b' }\n\
         const sending = Math.random() > 0.5 ? await send(['a'], 'hi') : both\nexport const said = sending.sent ?? sending.unsent ?? sending.start?.title\n";
     let sending = SENDING.replace("interface Sending", "export interface Sending");
-    assert!(messages(&[("package.json", APP), ("src/main.ts", main), ("src/sending.ts", &sending)]).is_empty());
+    let joined = report(&[("package.json", APP), ("src/main.ts", main), ("src/sending.ts", &sending)]);
+    let message = joined["findings"][0]["message"].as_str().unwrap();
+    assert!(message.contains("reach 4 of their 8"), "{message}");
+    assert!(!message.contains("`sent` is set while `unsent` is set"), "{message}");
+    let union = joined["moves"][0]["text"].as_str().unwrap();
+    assert!(union.contains("sent: string; unsent") || union.contains("sent?: string; unsent: string"), "{union}");
+    for (unknown, declaration) in [("JSON.parse('external')", ""), ("receive()", "declare function receive(): Sending")] {
+        let main = main.replace("{ sent: 'a', unsent: 'b' }", unknown);
+        let main = format!("{main}\n{declaration}\n");
+        assert!(messages(&[("package.json", APP), ("src/main.ts", &main), ("src/sending.ts", &sending)]).is_empty());
+    }
     // A library hands what its entry returns to its users, who may build any combination.
     let library = APP.replace(r#""private": true"#, r#""version": "1.0.0""#);
     let entry = MAIN.replace("\n\nconst", "\n\nexport { send }\nconst");

@@ -1,4 +1,5 @@
 export interface Sending {
+  // ^ impossible-states
   sent?: string
   start?: { prompt: string; title: string }
   unsent?: string

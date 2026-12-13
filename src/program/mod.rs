@@ -12,6 +12,7 @@ mod link;
 pub mod machines;
 pub mod places;
 pub(crate) mod profile;
+pub mod relations;
 mod reuse;
 mod roots;
 pub mod semantics;
