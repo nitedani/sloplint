@@ -2,8 +2,8 @@
 
 pub(crate) mod dom;
 use super::typecheck;
-use crate::model::{FileId, Literal, Nullability, Program, Resolution, TyTag};
-use std::collections::{BTreeMap, HashMap};
+use crate::model::{FileId, Literal, Nullability, Program, RepoPath, Resolution, TyTag};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use tsrs_ast::{Node, SourceFile};
 use tsrs_checker::{CheckMode, Checker, ElementFlags, LiteralValue, ObjectFlags, SignatureKind, Type, TypeFlags};
@@ -57,24 +57,25 @@ use projects::{Answers, Batch, Request, with_projects};
 
 type SharedTypes = BTreeMap<FileId, Arc<crate::model::SpanTypes>>;
 
-/// The same project may be shared only when both consumers use the same
-/// filesystem. The inferred lint config intentionally differs from the Oracle.
+/// Configured `tsconfig.json` projects are always shared between lint and oracle.
+/// Only unconfigured `.ts` files run a separate lint pass with `noUncheckedIndexedAccess`.
 pub fn enrich(program: &mut Program, policy: &crate::config::Policy, previous: Option<&Program>) -> Result<typecheck::Checks, String> {
     let queries = crate::flow::report::oracle_queries(program);
     let mut checks = typecheck::Checks::schedule(program, policy);
-    // Checker answers contain file ordinals. Never interpret them in another index.
-    let old = previous
-        .filter(|old| {
-            typecheck::root(old) == typecheck::root(program) && program.files.iter().map(|f| &f.path).eq(old.files.iter().map(|f| &f.path))
-        })
-        .map(|old| &old.checker);
-    let inferred = !checks.files.is_empty() && typecheck::default_tsconfig(program).is_some();
+    let old = previous.filter(|old| typecheck::root(old) == typecheck::root(program)).map(|old| &old.checker);
+    let unconfigured: BTreeSet<&RepoPath> = typecheck::unconfigured_ts(program).into_iter().collect();
+    let (separate_lint, shared_lint): (Vec<FileId>, Vec<FileId>) = if checks.files.is_empty() || unconfigured.is_empty() {
+        (Vec::new(), checks.files.clone())
+    } else {
+        checks.files.iter().copied().partition(|&f| unconfigured.contains(&program.files[f].path))
+    };
+    let snapshot_files = typecheck::sources(program);
     let mut projects = Projects::default();
-    if inferred {
-        projects.lint = checks.separate(program, old.map(|old| &old.lint))?;
+    if !separate_lint.is_empty() {
+        projects.lint = checks.separate_files(program, separate_lint, Arc::clone(&snapshot_files), old.map(|old| &old.lint))?;
     }
-    let shared = (!inferred && !checks.files.is_empty()).then_some(&mut checks);
-    let (answers, batch) = collect(program, &queries, shared, old.map(|old| &old.oracle))?;
+    let shared = (!shared_lint.is_empty()).then_some((&mut checks, shared_lint));
+    let (answers, batch) = collect(program, &queries, shared, snapshot_files, old.map(|old| &old.oracle))?;
     projects.oracle = batch;
     program.checker = projects;
     for (file, types) in answers {
@@ -90,20 +91,22 @@ pub fn types(program: &Program, queries: &Queries) -> Result<Types, String> {
 
 #[cfg(test)]
 pub fn evidence(program: &Program, queries: &Queries) -> Result<Evidence, String> {
-    let (answers, _) = collect(program, queries, None, None)?;
+    let snapshot_files = typecheck::sources(program);
+    let (answers, _) = collect(program, queries, None, snapshot_files, None)?;
     Ok(answers.into_iter().map(|(f, types)| (f, Arc::unwrap_or_clone(types))).collect())
 }
 
 fn collect(
     program: &Program,
     queries: &Queries,
-    mut checks: Option<&mut typecheck::Checks>,
+    mut shared: Option<(&mut typecheck::Checks, Vec<FileId>)>,
+    snapshot_files: Arc<BTreeMap<String, Arc<str>>>,
     previous: Option<&Batch>,
 ) -> Result<(SharedTypes, Batch), String> {
     let root = typecheck::root(program);
     let mut asked = queries.clone();
     asked.retain(|&file, spans| !spans.is_empty() && SCRIPTS.iter().any(|ext| program.files[file].path.as_str().ends_with(ext)));
-    if asked.is_empty() && checks.is_none() {
+    if asked.is_empty() && shared.is_none() {
         return Ok(Default::default());
     }
     for spans in asked.values_mut() {
@@ -120,8 +123,9 @@ fn collect(
             .flat_map(|(file, facts)| facts.functions.iter().map(move |f| ((file, f.span.end), f.span.start)))
             .collect(),
     };
-    let files_to_check = if let Some(batch) = checks.as_ref() {
-        let mut group = batch.files.clone();
+    let lint_set: Option<BTreeSet<FileId>> = shared.as_ref().map(|(_, lint_files)| lint_files.iter().copied().collect());
+    let files_to_check = if let Some((_, lint_files)) = shared.as_ref() {
+        let mut group = lint_files.clone();
         group.extend(asked.keys().copied());
         group.sort_unstable();
         group.dedup();
@@ -129,23 +133,57 @@ fn collect(
     } else {
         asked.keys().copied().collect()
     };
-    let request = Request { program, files: files_to_check, lint_only: false, checks: checks.as_deref(), queries: &asked };
+    let checks_ref = shared.as_ref().map(|(checks, _)| &**checks);
+    let request = Request {
+        program,
+        files: files_to_check,
+        lint_only: false,
+        checks: checks_ref,
+        lint_files: lint_set.as_ref(),
+        queries: &asked,
+        snapshot_files,
+    };
     let batch = with_projects(request, previous, |tsrs, sources, settings| {
         let mut out = Answers::default();
-        let selectors = Mutex::new(InitialFields::new());
-        let methods = Mutex::new(Implementations::new());
-        if let Some(batch) = checks.as_deref() {
-            out.frames = batch.collect(tsrs, sources)?;
-        }
-        let sources: Vec<_> = sources.iter().copied().filter(|(id, _)| asked.contains_key(id)).collect();
-        if sources.is_empty() {
+        let work: Vec<_> = sources
+            .iter()
+            .copied()
+            .filter(|(id, _)| asked.contains_key(id) || lint_set.as_ref().is_some_and(|set| set.contains(id)))
+            .collect();
+        if work.is_empty() {
             return Ok(out);
         }
-        let list: Vec<_> = sources.iter().map(|&(_, source)| source).collect();
-        let found: Vec<Mutex<BTreeMap<_, _>>> = sources.iter().map(|_| Mutex::default()).collect();
+        let lint_indices: Vec<usize> = work
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (id, _))| lint_set.as_ref().is_some_and(|set| set.contains(id)).then_some(i))
+            .collect();
+        let lint_results = if let Some(checks) = checks_ref
+            && !lint_indices.is_empty()
+        {
+            let lint_sources: Vec<_> = lint_indices.iter().map(|&i| work[i]).collect();
+            Some(checks.check_semantics(tsrs, &lint_sources))
+        } else {
+            None
+        };
+        let mut work_to_lint = vec![None; work.len()];
+        for (lint_pos, &work_idx) in lint_indices.iter().enumerate() {
+            work_to_lint[work_idx] = Some(lint_pos);
+        }
+        let selectors = Mutex::new(InitialFields::new());
+        let methods = Mutex::new(Implementations::new());
+        let list: Vec<_> = work.iter().map(|&(_, source)| source).collect();
+        let found: Vec<Mutex<Option<crate::model::SpanTypes>>> = work.iter().map(|_| Mutex::default()).collect();
         let pooled = tsrs.for_each_checker_group(&Context::default(), &list, |checker, index, source| {
-            let spans = &asked[&sources[index].0];
-            if program.files[sources[index].0].imports.iter().any(|import| import.specifier == "redux") {
+            let file_id = work[index].0;
+            if let Some(lint_pos) = work_to_lint[index]
+                && let (Some(checks), Some(results)) = (checks_ref, lint_results.as_ref())
+            {
+                let mut output = results[lint_pos].lock().unwrap_or_else(|e| e.into_inner());
+                checks.lint_source(tsrs, checker, file_id, source, &mut output);
+            }
+            let Some(spans) = asked.get(&file_id) else { return };
+            if program.files[file_id].imports.iter().any(|import| import.specifier == "redux") {
                 let found = selector_inputs(checker, source, &files);
                 let mut inputs = selectors.lock().unwrap_or_else(|e| e.into_inner());
                 for (id, value) in found {
@@ -203,20 +241,27 @@ fn collect(
                 };
                 answers.insert((start, end), answer);
             }
-            *found[index].lock().unwrap_or_else(|e| e.into_inner()) = answers;
+            *found[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(answers);
         });
         assert!(pooled, "a program tsrs_compiler creates has a checker pool");
-        for (&(file, _), found) in sources.iter().zip(found) {
-            out.types.insert(file, Arc::new(found.into_inner().unwrap_or_else(|e| e.into_inner())));
+        if let Some(results) = lint_results {
+            for output in results {
+                out.frames.extend(output.into_inner().unwrap_or_else(|e| e.into_inner())?);
+            }
+        }
+        for (&(file, _), found) in work.iter().zip(found) {
+            if let Some(answers) = found.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                out.types.insert(file, Arc::new(answers));
+            }
         }
         out.selectors = selectors.into_inner().unwrap_or_else(|e| e.into_inner());
         out.methods = methods.into_inner().unwrap_or_else(|e| e.into_inner());
         Ok(out)
     })?;
-    if let Some(checks) = &mut checks {
+    if let Some((checks, _)) = &mut shared {
         checks.append(&batch);
     }
-    Ok((batch.link(), batch))
+    Ok((batch.link(program), batch))
 }
 
 /// The pool must finish and release the program before its worker arenas are dropped.

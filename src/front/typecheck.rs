@@ -689,18 +689,16 @@ impl Checks {
         Self { files, configs, frames: Vec::new() }
     }
 
-    pub(super) fn rules(&self, files: &[FileId]) -> BTreeMap<FileId, Vec<String>> {
+    pub(super) fn rules_for_file(&self, file: FileId) -> Option<Vec<String>> {
         // options() is a pure function of the rule name.
-        files.iter().filter_map(|f| Some((*f, self.configs.get(f)?.iter().map(|r| r.name.clone()).collect()))).collect()
+        Some(self.configs.get(&file)?.iter().map(|r| r.name.clone()).collect())
     }
 
-    pub(super) fn collect(
+    pub(super) fn check_semantics(
         &self,
         project: &'static tsrs_compiler::Program,
         sources: &[(FileId, tsrs_core::P<tsrs_ast::SourceFile>)],
-    ) -> Result<Vec<Frame>, String> {
-        let configs = &self.configs;
-        let mut frames = Vec::new();
+    ) -> Vec<Mutex<Result<Vec<Frame>, String>>> {
         project.bind_source_files();
         let list: Vec<_> = sources.iter().map(|&(_, source)| source).collect();
         let results: Vec<Mutex<Result<Vec<Frame>, String>>> = sources.iter().map(|_| Mutex::new(Ok(Vec::new()))).collect();
@@ -724,35 +722,57 @@ impl Checks {
             }
         });
         assert!(pooled, "a program tsrs_compiler creates has a checker pool");
+        results
+    }
+
+    pub(super) fn lint_source(
+        &self,
+        project: &'static tsrs_compiler::Program,
+        checker: &mut tsrs_checker::Checker,
+        file_id: FileId,
+        file: tsrs_core::P<tsrs_ast::SourceFile>,
+        output: &mut Result<Vec<Frame>, String>,
+    ) {
+        let diagnostics = output.as_mut().expect("one lint pass per source");
+        if project.options().get_emit_declarations() {
+            for diagnostic in project.get_declaration_diagnostics_with_checker(&Context::default(), checker, file) {
+                let id = format!("TS{}", diagnostic.code());
+                if diagnostic.file() == Some(file) && MISSING_TYPES.contains(&id.as_str()) {
+                    diagnostics.push(Frame {
+                        message: RuleMessage { id, ..Default::default() },
+                        file_path: Some(file.file_name().to_owned()),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        if let Some(configured) = self.configs.get(&file_id) {
+            let mut context = RuleContext {
+                source_file: file,
+                program: project,
+                checker,
+                rule_name: "",
+                options: Options { suppress_program_diagnostics: true, ..Default::default() },
+                diagnostics,
+            };
+            if let Err(error) = lint(configured, &mut context) {
+                *output = Err(error);
+            }
+        }
+    }
+
+    pub(super) fn collect(
+        &self,
+        project: &'static tsrs_compiler::Program,
+        sources: &[(FileId, tsrs_core::P<tsrs_ast::SourceFile>)],
+    ) -> Result<Vec<Frame>, String> {
+        let results = self.check_semantics(project, sources);
+        let list: Vec<_> = sources.iter().map(|&(_, source)| source).collect();
         project.for_each_checker_group(&Context::default(), &list, |checker, index, file| {
             let mut output = results[index].lock().unwrap_or_else(|e| e.into_inner());
-            let diagnostics = output.as_mut().expect("one lint pass per source");
-            if project.options().get_emit_declarations() {
-                for diagnostic in project.get_declaration_diagnostics_with_checker(&Context::default(), checker, file) {
-                    let id = format!("TS{}", diagnostic.code());
-                    if diagnostic.file() == Some(file) && MISSING_TYPES.contains(&id.as_str()) {
-                        diagnostics.push(Frame {
-                            message: RuleMessage { id, ..Default::default() },
-                            file_path: Some(file.file_name().to_owned()),
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-            if let Some(configured) = configs.get(&sources[index].0) {
-                let mut context = RuleContext {
-                    source_file: file,
-                    program: project,
-                    checker,
-                    rule_name: "",
-                    options: Options { suppress_program_diagnostics: true, ..Default::default() },
-                    diagnostics,
-                };
-                if let Err(error) = lint(configured, &mut context) {
-                    *output = Err(error);
-                }
-            }
+            self.lint_source(project, checker, sources[index].0, file, &mut output);
         });
+        let mut frames = Vec::new();
         for output in results {
             frames.extend(output.into_inner().unwrap_or_else(|e| e.into_inner())?);
         }
@@ -763,11 +783,32 @@ impl Checks {
         self.frames.extend(batch.frames().cloned());
     }
 
+    #[cfg(test)]
     pub(super) fn separate(&mut self, program: &Program, previous: Option<&Batch>) -> Result<Batch, String> {
-        if self.files.is_empty() {
+        let snapshot_files = sources(program);
+        self.separate_files(program, self.files.clone(), snapshot_files, previous)
+    }
+
+    pub(super) fn separate_files(
+        &mut self,
+        program: &Program,
+        files: Vec<FileId>,
+        snapshot_files: std::sync::Arc<BTreeMap<String, std::sync::Arc<str>>>,
+        previous: Option<&Batch>,
+    ) -> Result<Batch, String> {
+        if files.is_empty() {
             return Ok(Batch::default());
         }
-        let request = Request { program, files: self.files.clone(), lint_only: true, checks: Some(self), queries: &BTreeMap::new() };
+        let lint_set: BTreeSet<FileId> = files.iter().copied().collect();
+        let request = Request {
+            program,
+            files,
+            lint_only: true,
+            checks: Some(self),
+            lint_files: Some(&lint_set),
+            queries: &BTreeMap::new(),
+            snapshot_files,
+        };
         let batch = with_projects(request, previous, |project, sources, _| {
             let mut answers = Answers::default();
             answers.frames = self.collect(project, sources)?;
@@ -844,9 +885,8 @@ pub(super) fn sources(program: &Program) -> std::sync::Arc<BTreeMap<String, std:
     std::sync::Arc::new(files)
 }
 
-/// A strict root config that lists the TypeScript files no `tsconfig.json` above them governs, so
-/// nothing else on disk joins them; `None` when every file has a config.
-pub(super) fn default_tsconfig(program: &Program) -> Option<String> {
+/// TypeScript files no `tsconfig.json` above them governs.
+pub(super) fn unconfigured_ts(program: &Program) -> Vec<&RepoPath> {
     let configs: Vec<&str> = program
         .snapshot
         .paths()
@@ -854,15 +894,20 @@ pub(super) fn default_tsconfig(program: &Program) -> Option<String> {
         .filter(|p| p.file_name() == "tsconfig.json")
         .map(|p| p.as_str().strip_suffix("tsconfig.json").expect("the file name").trim_end_matches('/'))
         .collect();
-    let files: Vec<&str> = program
+    program
         .snapshot
         .texts()
         .map(|(path, _)| path)
         .filter(|path| {
             [".ts", ".tsx", ".mts", ".cts"].iter().any(|ext| path.as_str().ends_with(ext)) && !configs.iter().any(|dir| path.is_under(dir))
         })
-        .map(RepoPath::as_str)
-        .collect();
+        .collect()
+}
+
+/// A strict root config that lists the TypeScript files no `tsconfig.json` above them governs, so
+/// nothing else on disk joins them; `None` when every file has a config.
+pub(super) fn default_tsconfig(program: &Program) -> Option<String> {
+    let files: Vec<&str> = unconfigured_ts(program).into_iter().map(RepoPath::as_str).collect();
     (!files.is_empty()).then(|| {
         format!(r#"{{"compilerOptions":{DEFAULT_OPTIONS},"files":{}}}"#, serde_json::to_string(&files).expect("strings serialize"))
     })

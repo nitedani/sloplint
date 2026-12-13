@@ -1,7 +1,9 @@
 //! An incremental project owns ordinary values, never a pointer into compiler arenas.
-//! Project selection and compiler reads have different lifetimes. A changed lookup
-//! during selection invalidates the batch. Otherwise each project stands alone.
+//! Each project records its own tsconfig and source reads independently and keys cached
+//! answers by `RepoPath`, remapping `FileId` ordinals when the file list changes.
 use super::*;
+use crate::model::RepoPath;
+use std::collections::BTreeSet;
 use tsrs_lint::protocol::Diagnostic;
 
 #[derive(Default)]
@@ -12,21 +14,22 @@ pub(crate) struct Projects {
 
 #[derive(Default)]
 pub(in crate::front) struct Batch {
-    config: reads::Inputs,
-    projects: BTreeMap<Option<String>, Arc<Saved>>,
+    pub(super) projects: BTreeMap<Option<String>, Arc<Saved>>,
 }
 
-struct Saved {
+pub(in crate::front) struct Saved {
     key: Key,
     inputs: reads::Inputs,
-    answers: Answers,
+    origin_files: Arc<[RepoPath]>,
+    pub(in crate::front) answers: Answers,
 }
 
 #[derive(PartialEq, Eq)]
 struct Key {
-    group: Vec<FileId>,
-    queries: Queries,
-    rules: Option<BTreeMap<FileId, Vec<String>>>,
+    group: Vec<RepoPath>,
+    lint_files: Vec<RepoPath>,
+    queries: BTreeMap<RepoPath, Vec<(u32, u32)>>,
+    rules: Option<BTreeMap<RepoPath, Vec<String>>>,
     aliases: Vec<(String, Option<Vec<String>>)>,
 }
 
@@ -43,7 +46,9 @@ pub(in crate::front) struct Request<'a> {
     pub files: Vec<FileId>,
     pub lint_only: bool,
     pub checks: Option<&'a typecheck::Checks>,
+    pub lint_files: Option<&'a BTreeSet<FileId>>,
     pub queries: &'a Queries,
+    pub snapshot_files: Arc<BTreeMap<String, Arc<str>>>,
 }
 
 #[cfg(feature = "profiling")]
@@ -54,6 +59,23 @@ impl Projects {
     }
 }
 
+fn evidence_needs_remap(ty: &TypeEvidence, remap: &[Option<FileId>]) -> bool {
+    let shifted = |file: FileId| remap.get(file).copied().flatten() != Some(file);
+    ty.declaration.is_some_and(|(f, _)| shifted(f))
+        || ty.callee.is_some_and(|(f, _)| shifted(f))
+        || ty.callee_candidates.iter().any(|&(f, _)| shifted(f))
+        || ty.initial_state.is_some_and(|(f, _)| shifted(f))
+}
+
+fn remap_evidence(ty: &TypeEvidence, remap: &[Option<FileId>]) -> TypeEvidence {
+    let mut out = ty.clone();
+    out.declaration = out.declaration.and_then(|(f, off)| Some((remap.get(f).copied().flatten()?, off)));
+    out.callee = out.callee.and_then(|(f, off)| Some((remap.get(f).copied().flatten()?, off)));
+    out.callee_candidates = out.callee_candidates.iter().filter_map(|&(f, off)| Some((remap.get(f).copied().flatten()?, off))).collect();
+    out.initial_state = out.initial_state.and_then(|(f, span)| Some((remap.get(f).copied().flatten()?, span)));
+    out
+}
+
 impl Batch {
     pub(in crate::front) fn frames(&self) -> impl Iterator<Item = &Diagnostic> {
         self.projects.values().flat_map(|group| &group.answers.frames)
@@ -61,21 +83,57 @@ impl Batch {
 
     /// Merge registrations anew even when the declaration and its use came
     /// from unchanged projects. A third project can contribute an implementation.
-    pub(super) fn link(&self) -> SharedTypes {
+    pub(super) fn link(&self, program: &Program) -> SharedTypes {
         let mut out = SharedTypes::new();
         let mut selectors = InitialFields::new();
         let mut methods = Implementations::new();
+        let mut path_to_id: Option<HashMap<&RepoPath, FileId>> = None;
         for project in self.projects.values() {
             let answers = &project.answers;
-            out.extend(answers.types.iter().map(|(&id, facts)| (id, Arc::clone(facts))));
-            for (&id, &value) in &answers.selectors {
-                let current = selectors.entry(id).or_insert(value);
-                if (value.0, value.1.start) < (current.0, current.1.start) {
-                    *current = value;
+            let same_layout = project.origin_files.len() == program.files.len()
+                && project.origin_files.iter().zip(&program.files).all(|(a, b)| a == &b.path);
+            if same_layout {
+                out.extend(answers.types.iter().map(|(&id, facts)| (id, Arc::clone(facts))));
+                for (&id, &value) in &answers.selectors {
+                    let current = selectors.entry(id).or_insert(value);
+                    if (value.0, value.1.start) < (current.0, current.1.start) {
+                        *current = value;
+                    }
+                }
+                for (&id, bodies) in &answers.methods {
+                    methods.entry(id).or_default().extend(bodies);
+                }
+                continue;
+            }
+            let by_path = path_to_id.get_or_insert_with(|| {
+                program.files.iter().enumerate().map(|(id, facts)| (&facts.path, id)).collect()
+            });
+            let remap: Vec<Option<FileId>> = project.origin_files.iter().map(|path| by_path.get(path).copied()).collect();
+            for (&old_id, facts) in &answers.types {
+                let Some(new_id) = remap.get(old_id).copied().flatten() else { continue };
+                let remapped = if facts.values().any(|ty| evidence_needs_remap(ty, &remap)) {
+                    Arc::new(facts.iter().map(|(&span, ty)| (span, remap_evidence(ty, &remap))).collect())
+                } else {
+                    Arc::clone(facts)
+                };
+                out.insert(new_id, remapped);
+            }
+            for (&(old_k, off), &(old_v, span)) in &answers.selectors {
+                if let (Some(nk), Some(nv)) = (remap.get(old_k).copied().flatten(), remap.get(old_v).copied().flatten()) {
+                    let value = (nv, span);
+                    let current = selectors.entry((nk, off)).or_insert(value);
+                    if (value.0, value.1.start) < (current.0, current.1.start) {
+                        *current = value;
+                    }
                 }
             }
-            for (&id, bodies) in &answers.methods {
-                methods.entry(id).or_default().extend(bodies);
+            for (&(old_k, off), bodies) in &answers.methods {
+                if let Some(nk) = remap.get(old_k).copied().flatten() {
+                    methods
+                        .entry((nk, off))
+                        .or_default()
+                        .extend(bodies.iter().filter_map(|&(f, boff)| Some((remap.get(f).copied().flatten()?, boff))));
+                }
             }
         }
         if selectors.is_empty() && methods.is_empty() {
@@ -103,17 +161,17 @@ pub(in crate::front) fn with_projects(
     previous: Option<&Batch>,
     mut visit: impl FnMut(&'static tsrs_compiler::Program, &[(FileId, P<SourceFile>)], &Arc<Config>) -> Result<Answers, String> + Send,
 ) -> Result<Batch, String> {
-    let Request { program, files: project_files, lint_only: lint, checks, queries } = request;
+    let Request { program, files: project_files, lint_only: lint, checks, lint_files, queries, snapshot_files } = request;
     let root = typecheck::root(program);
     let absolute = |file: FileId| format!("{root}/{}", program.files[file].path);
-    let files = typecheck::sources(program);
+    let origin_files: Arc<[RepoPath]> = program.files.iter().map(|f| f.path.clone()).collect();
     // Inferred index reads keep the element type. A possible miss travels separately.
     let synthetic_tsconfig = lint.then(|| typecheck::default_tsconfig(program)).flatten().map(Arc::<str>::from);
     typecheck::on_checker_thread(|| {
         let region = tsrs_core::arena::Region::new_scratch(1 << 20);
         let _entered = region.enter();
         let installed = program.snapshot.root.as_ref().filter(|_| program.snapshot.rev.is_none()).map(|_| root.clone());
-        let recorder = Arc::new(reads::Recorder::new(SnapshotFs::new(root.clone(), files, synthetic_tsconfig, installed)));
+        let recorder = Arc::new(reads::Recorder::new(SnapshotFs::new(root.clone(), snapshot_files, synthetic_tsconfig, installed)));
         let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::clone(&recorder)));
         let host = ConfigHost::new(Arc::clone(&fs), root.clone());
         let mut configs = Default::default();
@@ -121,16 +179,30 @@ pub(in crate::front) fn with_projects(
         for file in project_files {
             groups.entry(find_tsconfig(&absolute(file), &host, &mut configs)).or_default().push(file);
         }
+        drop(configs);
+        // Discovery reads span every package; each project records its own tsconfig reads on miss.
+        let _ = recorder.take();
 
-        let mut batch = Batch { config: recorder.take(), ..Batch::default() };
-        let previous = previous.filter(|old| recorder.matches(&old.config));
+        let mut batch = Batch::default();
         for (path, group) in groups {
+            let group_paths: Vec<RepoPath> = group.iter().map(|&f| program.files[f].path.clone()).collect();
+            let group_lint: Vec<RepoPath> = lint_files
+                .map(|set| group.iter().filter(|f| set.contains(f)).map(|&f| program.files[f].path.clone()).collect())
+                .unwrap_or_default();
+            let rules = checks.map(|c| {
+                group
+                    .iter()
+                    .filter(|f| lint_files.is_none_or(|set| set.contains(f)))
+                    .filter_map(|&f| Some((program.files[f].path.clone(), c.rules_for_file(f)?)))
+                    .collect()
+            });
             let aliases = aliases(program, &root, &group).into_iter().collect::<Vec<_>>();
             let key = Key {
-                queries: group.iter().filter_map(|f| Some((*f, queries.get(f)?.clone()))).collect(),
-                rules: checks.map(|c| c.rules(&group)),
+                queries: group.iter().filter_map(|&f| Some((program.files[f].path.clone(), queries.get(&f)?.clone()))).collect(),
+                lint_files: group_lint,
+                rules,
                 aliases,
-                group,
+                group: group_paths,
             };
             if let Some(saved) = previous.and_then(|old| old.projects.get(&path))
                 && saved.key == key
@@ -139,17 +211,20 @@ pub(in crate::front) fn with_projects(
                 batch.projects.insert(path, Arc::clone(saved));
                 continue;
             }
-            let group = &key.group;
             let group_region = tsrs_core::arena::Region::new_scratch(1 << 20);
             let _group = group_region.enter();
-            let config = path.as_ref().and_then(|path| {
-                let key = tspath::to_path(path, &root, fs.use_case_sensitive_file_names());
-                configs.remove(&key).flatten()
+            let config = path.as_ref().and_then(|tsconfig| {
+                let (config, diagnostics) = tsrs_tsoptions::get_parsed_command_line_of_config_file(tsconfig, None, None, &host, None);
+                diagnostics
+                    .is_empty()
+                    .then_some(config)
+                    .flatten()
+                    .filter(|config| config.config_file.is_none_or(|file| file.source_file.diagnostics().is_empty()))
             });
             let mut config = config.unwrap_or_else(|| inferred(&root, &*fs, group.iter().copied().map(absolute).collect()));
             // A same-stem file of higher extension priority can hide a requested source.
             let mut roots = config.file_names().to_vec();
-            let known: std::collections::BTreeSet<_> = config.file_names().iter().collect();
+            let known: BTreeSet<_> = config.file_names().iter().collect();
             roots.extend(group.iter().copied().map(absolute).filter(|path| !known.contains(path)));
             if roots.len() != config.file_names().len() {
                 config = config.with_file_names(roots);
@@ -189,7 +264,10 @@ pub(in crate::front) fn with_projects(
             }
             let answers = visit(owner.program, &sources, &settings)?;
             drop(owner);
-            batch.projects.insert(path, Arc::new(Saved { key, answers, inputs: recorder.take() }));
+            batch.projects.insert(
+                path,
+                Arc::new(Saved { key, answers, inputs: recorder.take(), origin_files: Arc::clone(&origin_files) }),
+            );
         }
         Ok(batch)
     })?
