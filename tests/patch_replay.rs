@@ -209,10 +209,15 @@ fn replay_delete_export_checks_the_entire_class() {
         ("src/main.ts", "import { ready } from './client'\nconsole.log(ready())\n"),
         (
             "src/client.ts",
-            "export class Client {\n  // one\n  // two\n  // three\n  // four\n  // five\n  ready() { return true }\n}\nexport function ready() { return new Client().ready() }\n",
+            "export class Client {\n  available = true\n  // one\n  // two\n  // three\n  // four\n  // five\n  ready() { return this.available }\n}\nexport function ready() { return new Client().ready() }\n",
         ),
     ]);
     let aim = r.iter().position(|f| f.finding.rule.name() == "unused-export").unwrap();
+    let file = p.file(&r[aim].finding.path).unwrap();
+    let bare = Patch::from_ops(&p.snapshot, vec![FileOp::Replace(p.files[file].path.clone(), 0..7, "".into())]).unwrap();
+    assert!(r.iter().all(|f| f.finding.rule.name() != "long-comment"));
+    let after = replay(&p.snapshot, &bare);
+    assert!(keys(&after).iter().any(|(key, _, span)| key.starts_with("long-comment:") && span.line == 3));
     let (_, raw) = program::build(&p.snapshot, &policy).unwrap();
     let plan = plan::run(&p, &policy, &r, &targets(), raw);
     assert!(plan.moves.iter().all(|m| !m.clears.contains(&aim)));
@@ -459,4 +464,26 @@ fn replay_move_redirects_a_listed_alias_without_a_dead_facade() {
     assert!(at("src/a.ts").contains("helper"));
     assert!(at("src/b.ts").contains("value as get"), "{patch:#?}");
     assert!(!keys(&after).iter().any(|(k, ..)| k.starts_with("unused-export:") || k.starts_with("unresolved-import:")));
+}
+
+#[test]
+fn replay_renamed_clones_requires_every_literal_and_call_mode() {
+    let a = "export function duration(ms: number): string {\n  const seconds = Math.max(0, Math.floor(ms / 1000))\n  if (seconds < 60) return `${seconds}s`\n  const minutes = Math.floor(seconds / 60)\n  if (minutes < 60) return `${minutes}m ${seconds % 60}s`\n  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`\n}\n";
+    let b = a.replace("duration", "elapsed").replace("seconds", "s").replace("minutes", "m");
+    let main = "import { duration } from './a'\nimport { elapsed } from './b'\nconsole.log(duration(1), elapsed(2))\n";
+    demand(&[APP, ("src/main.ts", main), ("src/a.ts", a), ("src/b.ts", &b)], "duplicate-code");
+    for (first, other) in [
+        (a.to_string(), b.replace("1000", "1001")),
+        (a.to_string(), b.replace("}s", "}ms")),
+        (a.to_string(), b.replace("function", "async function").replace(": string", ": Promise<string>")),
+        (format!("const scale = 1000\n{}", a.replace("1000", "scale")), format!("const scale = 1001\n{}", b.replace("1000", "scale"))),
+    ] {
+        let (p, policy, reports) = analyze(&[APP, ("src/main.ts", main), ("src/a.ts", &first), ("src/b.ts", &other)]);
+        let aim =
+            reports.iter().position(|f| f.finding.rule.name() == "duplicate-code").expect("similarity alone should still find a clone");
+        let targets = targets();
+        let cx = PlanCx { program: &p, policy: &policy, reported: &reports, targets: &targets };
+        let board = Board::new(&p);
+        assert!(plan::GENERATORS.iter().flat_map(|g| g.on(&board, &cx)).filter(|m| m.aims.contains(&aim)).all(|m| m.edits.is_empty()));
+    }
 }

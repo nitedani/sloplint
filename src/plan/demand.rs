@@ -9,6 +9,7 @@ use crate::model::{ArgShape, DeclId, ExportSource, FileId, Function, FunctionId,
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+mod clones;
 mod rewrites;
 mod shapes;
 
@@ -303,8 +304,8 @@ impl<'p> At<'_, 'p> {
         Some(Move { kind: MoveKind::Inline, edits, aims: vec![self.aim], proof: Proof::Demand { sites: sites as u32 }, steps, text: None })
     }
 
-    /// `duplicate-code`: one function in the first member's module that every other member's module
-    /// can import without closing a runtime cycle, and is no root's.
+    /// Prefer an existing export with few additional import edges. A shared
+    /// copy must not draw effectful code into another module or close a cycle.
     fn duplicate_code(&self, board: &Board) -> Option<Move> {
         let program = self.program();
         let members = self.members()?;
@@ -315,8 +316,19 @@ impl<'p> At<'_, 'p> {
             }
         }
         let edges = board.runtime_edges();
-        let home =
-            *modules.iter().find(|m| !program.roots.contains(m) && reach(&edges, **m).iter().all(|r| !modules.contains(r) || r == *m))?;
+        let home = modules
+            .iter()
+            .copied()
+            .filter(|m| !program.roots.contains(m) && reach(&edges, *m).iter().all(|r| !modules.contains(r) || r == m))
+            .min_by_key(|&m| {
+                let exported = members
+                    .iter()
+                    .find(|s| s.0 == m)
+                    .and_then(|s| decl_at(program, m, s.1))
+                    .is_some_and(|d| !program.decl(d).exports.is_empty());
+                let imports = modules.iter().filter(|&&u| u != m && !edges[u].contains(&m)).count();
+                (!clones::inert(program, m), !exported, imports, m)
+            })?;
         let home_path = &program.files[home].path;
         let mut steps = vec![Step {
             text: format!("keep one copy of the {} as a function in {home_path}", members.len()),
