@@ -3,6 +3,7 @@ use super::{Report, blockers, count, esc, footer, identity, json_report, listing
 use crate::finding::Span;
 use crate::model::RepoPath;
 use crate::rules::Lane;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -113,7 +114,11 @@ pub(super) fn render(report: &Report) -> String {
     let mut details = String::new();
     blockers(&mut details, report);
     footer(&mut details, report);
-    let _ = write!(out, r#"<section id="summary"><details><summary>Run details</summary><p>{} files analyzed</p>"#, report.files.analyzed);
+    let _ = write!(
+        out,
+        r#"<section id="summary"><details class="menu"><summary title="Run details" aria-label="Run details"></summary><div class="panel"><h3>Run details</h3><p>{} analyzed</p>"#,
+        count(report.files.analyzed as u32, "file")
+    );
     let c = &report.coverage;
     for (name, n, total) in [
         ("Health", report.targets.health.unwrap_or_default() as u64, if report.targets.health.is_some() { 100 } else { 0 }),
@@ -125,7 +130,7 @@ pub(super) fn render(report: &Report) -> String {
             let _ = write!(out, r#"<label>{name} {n}/{total}<meter min="0" max="{total}" value="{n}"></meter></label>"#);
         }
     }
-    let _ = write!(out, r#"<pre>{}</pre></details></section></aside><main id="results" tabindex="-1">"#, esc(&details));
+    let _ = write!(out, r#"<pre>{}</pre></div></details></section></aside><main id="results" tabindex="-1">"#, esc(&details));
     out.push_str("<section id=\"problems\"><noscript>");
     let list = listing(report);
     let locals = report.top.map(|_| list.listed[..list.local_shown].iter().copied().collect::<BTreeSet<_>>());
@@ -184,6 +189,10 @@ pub(super) fn render(report: &Report) -> String {
         repo = esc(&report.repo),
         identity = esc(&identity(report)),
         style = include_str!("report.css"),
+        // Fontsource variable 5.3.1, Latin subsets. Include the license in every offline copy.
+        license = include_str!("fonts/OFL.txt"),
+        sans = STANDARD.encode(include_bytes!("fonts/geist.woff2")),
+        mono = STANDARD.encode(include_bytes!("fonts/geist-mono.woff2")),
         body = out,
         data = data(report)
     );

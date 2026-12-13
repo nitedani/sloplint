@@ -1099,8 +1099,11 @@ fn html_is_one_self_contained_page_with_every_text_escaped() {
         assert!(html.contains(part), "{part} in {html}");
     }
     assert!(!html.contains("<img"), "a path is text, never markup: {html}");
+    let fonts = "url(data:font/woff2;base64,";
+    assert_eq!(html.matches(fonts).count(), 2);
+    let html_no_fonts = html.replace(fonts, "").replace(include_str!("../src/output/fonts/OFL.txt"), "");
     for external in ["<link", "<script src", "@import", "url(", "http://", "https://"] {
-        assert!(!html.contains(external), "{external}: the page loads nothing from elsewhere");
+        assert!(!html_no_fonts.contains(external), "{external}: the page loads nothing from elsewhere");
     }
     for tag in ["section", "details", "table", "ul", "script", "style"] {
         assert_eq!(html.matches(&format!("<{tag}")).count(), html.matches(&format!("</{tag}>")).count(), "<{tag}> is closed");

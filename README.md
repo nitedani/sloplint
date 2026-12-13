@@ -15,7 +15,10 @@ pnpm dlx slopzero --diff main
 pnpm dlx slopzero --format html > report.html
 ```
 
-Open `report.html` to follow a failing call or review a patch. You choose which edits to apply.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/report-dark.png">
+  <img alt="A Vike report showing the change from map followed by flat to flatMap" src="assets/report-light.png">
+</picture>
 
 ## Pull requests
 

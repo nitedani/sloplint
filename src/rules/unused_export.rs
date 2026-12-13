@@ -33,11 +33,11 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             let name = &export.name;
             let message = match export.source {
                 ExportSource::Local { used_locally: true } => {
-                    format!("no other module imports `{name}`; this module uses it, so drop `export`")
+                    format!("Only this module uses `{name}`")
                 }
-                ExportSource::Local { used_locally: false } => format!("nothing imports or uses `{name}`; delete it"),
+                ExportSource::Local { used_locally: false } => format!("Nothing uses `{name}`"),
                 ExportSource::Reexport { .. } | ExportSource::Namespace { .. } => {
-                    format!("no module imports `{name}` through this re-export; remove it")
+                    format!("No module uses this re-export of `{name}`")
                 }
             };
             out.push(finding(facts.path.clone(), export, message));

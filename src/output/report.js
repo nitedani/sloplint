@@ -61,7 +61,12 @@ const strokes = {
   arrow: 'M4 12H20M14 6L20 12L14 18',
   left: 'M15 6 9 12 15 18',
   right: 'M9 6 15 12 9 18',
-  menu: 'M4 7H20M4 12H20M4 17H20',
+  menu: 'M4 12h1m6.5 0h1m6.5 0h1',
+  info: 'M12 11v5m0-9v.25M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0',
+  filter: 'M3 7h3m4 0h11M3 17h11m4 0h3M10 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M18 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+  unified: 'M4 3h16v18H4zM8 9h8m-8 6h8m-4-3v6',
+  context: 'M4 12h16M8 7l4-4 4 4M8 17l4 4 4-4',
+  file: 'M14 2H5v20h14V7l-5-5v5h5M9 12h6m-6 4h6',
 };
 function icon(name) {
   const svg = byId('symbol').cloneNode(false);
@@ -83,6 +88,7 @@ function named(node, name) {
 const appearances = Array.from(byId('theme').children);
 function appearance(mode) {
   document.documentElement.dataset.theme = mode;
+  byId('appearance').firstElementChild.replaceChildren(icon(mode));
   for (const item of appearances) pressed(item, item.textContent === mode);
 }
 function preferences() {
@@ -99,6 +105,7 @@ function selectTheme(event) {
   if (!(item instanceof HTMLButtonElement)) return;
   const mode = item.textContent;
   appearance(mode);
+  closeMenu(byId('appearance'));
   try {
     localStorage.setItem('slopzero.theme', mode);
   } catch {
@@ -111,7 +118,32 @@ for (const item of appearances) {
   item.onclick = selectTheme;
 }
 byId('search').prepend(icon('search'));
-byId('options').prepend(icon('menu'));
+byId('options').firstElementChild.append(icon('filter'));
+byId('summary').querySelector('summary').append(icon('info'));
+byId('utilities').prepend(byId('summary'));
+
+function closeMenu(menu) {
+  menu.open = false;
+  menu.firstElementChild.focus({preventScroll:true});
+}
+document.addEventListener('click', event => {
+  for (const menu of document.querySelectorAll('.menu[open]')) {
+    if (!menu.contains(event.target) || event.target.closest('a')) menu.open = false;
+  }
+});
+document.addEventListener('focusin',event => {
+  for (const menu of document.querySelectorAll('.menu[open]')) {
+    if (!menu.contains(event.target)) menu.open = false;
+  }
+});
+document.addEventListener('keydown', event => {
+  const menu = document.querySelector('.menu[open]');
+  if (event.key === 'Escape' && menu) closeMenu(menu);
+  if (event.key === '/' && !event.target.matches('input,textarea,select') && !byId('filters').hidden) {
+    event.preventDefault();
+    byId('q').focus();
+  }
+});
 appearance(preferences());
 const identity = byId('identity');
 identity.classList.toggle('long', identity.textContent.length > 10);
@@ -236,7 +268,7 @@ function excerpt(item) {
 
 function locationLine(item) {
   const pos = ':' + item.span.line + ':' + item.span.column;
-  const row = el('div', 'location', el('span', '', pathLabel(item.path), pos));
+  const row = el('div', 'location', icon('file'),el('span', '', pathLabel(item.path), pos));
   if (item.function && item.function !== 'an anonymous function') row.append(el('code', 'function', item.function));
   row.append(copyButton('Copy location',item.path + pos,true));
   return row;
@@ -347,26 +379,69 @@ function evidence(f) {
   return box;
 }
 
+// A preview replaces its own source excerpt only when the patch actually covers that line.
+function coversLine(file,f) {
+  return file.oldPath === f.path && file.path === f.path && file.hunks.some(text => {
+    const start = text.match(hunkAddress);
+    if (!start) return false;
+    let n = Number(start[1]);
+    for (const line of text.split('\n').slice(1)) {
+      if (line.startsWith('-') && n === f.span.line) return true;
+      if (line.startsWith(' ') || line.startsWith('-')) n++;
+    }
+    return false;
+  });
+}
+
 function detail(f) {
   const box = el('div', 'detail');
-  if (f.trace?.length) box.append(trace(f));
-  else {
-    box.append(sourceBlock(f));
-    if (f.traceInput != null) box.append(el('code', 'input', 'Input  ' + clipped(f.traceInput)));
-  }
   const edits = forFinding.get(f.key) ?? [];
-  const move = edits.find(i => included.has(i));
-  if (f.help && move == null) box.append(el('p','help',icon('arrow'),prose(f.help)));
+  const selected = edits.find(i => included.has(i));
+  const id = selected ?? edits[0];
+  const files = patches.get(moves[id]?.patchId);
+  const inline = !f.trace?.length && files?.length === 1 && coversLine(files[0],f);
   const actions = el('div','actions');
+  if (f.trace?.length) box.append(trace(f));
+  else if (!inline) box.append(sourceBlock(f));
+  if (!f.trace?.length && f.traceInput != null) box.append(el('code','input','Input  ' + clipped(f.traceInput)));
   if (edits.length) {
-    const id = move ?? edits[0];
     const group = groups.find(g => g.some(e => e.move === id));
-    const label = prose(clipped(moveTitle(moves[id])));
-    if (move == null) label.prepend('Alternative · ');
-    const review = expand(label,() => moveBody(group.find(e => e.move === id),group,f.help),false);
+    const label = selected == null ? 'Review alternative' : 'Review change';
+    const review = expand(el('span','',label),() => moveBody(group.find(e => e.move === id),group,f,inline),false);
     review.className = 'action';
-    actions.append(review);
-  }
+    review.dataset.move = id;
+    review.tabIndex = -1;
+    if (solo) review.id = 'm-'+id;
+    const mount = review.ontoggle;
+    review.ontoggle = () => {
+      if (review.open) {
+        for (const previous of document.querySelectorAll('.action[open][data-move="'+id+'"]')) {
+          if (previous !== review) previous.open = false;
+        }
+        mount();
+      } else {
+        for (const slot of review.querySelectorAll('.file')) {
+          lazy.unobserve(slot);
+          pending.delete(slot);
+        }
+        review.querySelector('.move')?.remove();
+      }
+      review.firstElementChild.firstChild.textContent = review.open ? 'Close change' : label;
+    };
+    if (inline) {
+      const row = locationLine(f);
+      const source = el('div','source editable',row,review);
+      const line = excerpt(f);
+      review.before(line);
+      const sync = review.ontoggle;
+      review.ontoggle = () => {
+        if (review.open) line.remove();
+        else review.before(line);
+        sync();
+      };
+      box.append(source);
+    } else actions.append(review);
+  } else if (f.help && f.help !== f.message) box.append(el('p','help',prose(f.help)));
   const observations = [...(f.trace ?? []),...(f.evidence?.safe?.trace ?? [])];
   const longInput = f.traceInput?.length > 110 || f.evidence?.safe?.traceInput?.length > 110;
   const values = longInput || observations.some(t => Object.keys(t.changes ?? {}).length > 0 || t.note.length > 110);
@@ -381,7 +456,7 @@ function detail(f) {
 function finding(f, first) {
   const meta = el('div','meta',badge(f.priority),el('code','',f.rule));
   meta.append(named(link('f-' + f.index,icon('link')), 'Link to finding'));
-  const heading = el(first ? 'h2' : 'h3','',prose(headline(f)));
+  const heading = el('h2','',prose(headline(f)));
   const box = el('article','finding',meta);
   if (first) box.append(heading, detail(f));
   else {
@@ -462,18 +537,39 @@ function copyButton(label, bytes, compact = false) {
   return copy;
 }
 
-const wordBoundary = /(\s+|\b)/;
+const tokens = /[\p{L}\p{M}\p{N}_$]+|\s+|./gu;
 const hunkAddress = /^@@ -(\d+)(?:,\d+)? \+(\d+)/;
 function changed(text, other) {
-  if (!other) return text;
-  const words = text.split(wordBoundary);
-  const pair = other.split(wordBoundary);
-  let left = 0;
-  while (left < words.length && words[left] === pair[left]) left++;
-  let right = 0;
-  while (right < Math.min(words.length, pair.length) - left && words.at(-right-1) === pair.at(-right-1)) right++;
-  const end = words.length - right;
-  return el('span', '', words.slice(0,left).join(''), el('mark', '', words.slice(left,end).join('')), words.slice(end).join(''));
+  if (!other || text === other) return text;
+  const words = text.match(tokens) ?? [];
+  const pair = other.match(tokens) ?? [];
+  // Align unique identifiers first, then include matching punctuation around them.
+  // This keeps an unchanged argument plain even when both surrounding calls change.
+  const positions = seq => {
+    const index = new Map();
+    seq.forEach((value,i) => index.set(value,index.has(value) ? -1 : i));
+    return index;
+  };
+  const here = positions(words), there = positions(pair);
+  const out = document.createDocumentFragment();
+  let start = 0, offset = 0;
+  function segment(end, limit) {
+    let a = start, b = offset;
+    while (a < end && b < limit && words[a] === pair[b]) { a++; b++; }
+    let right = end, tail = limit;
+    while (a < right && b < tail && words[right-1] === pair[tail-1]) { right--; tail--; }
+    out.append(words.slice(start,a).join(''));
+    if (right > a) out.append(el('mark','',words.slice(a,right).join('')));
+    out.append(words.slice(right,end+1).join(''));
+    start = end+1;
+    offset = limit+1;
+  }
+  for (const [word,i] of here) {
+    const j = there.get(word);
+    if (i >= start && j >= offset && /[\p{L}\p{N}_$]/u.test(word)) segment(i,j);
+  }
+  segment(words.length,pair.length);
+  return out;
 }
 
 function appendChange(view, unified, removed, added) {
@@ -516,8 +612,13 @@ function hunk(text, unified) {
   for (let i = 0; i < lines.length;) {
     const line = lines[i];
     if (line.startsWith(' ')) {
-      if (unified) view.append(diffLine(a++ + '  ' + b++, 'same', line.slice(1)));
-      else view.append(diffLine(a++, 'same', line.slice(1)), diffLine(b++, 'same', line.slice(1)));
+      view.append(diffLine(a++, 'same', line.slice(1)));
+      if (!unified) {
+        const duplicate = diffLine(b, 'same', line.slice(1));
+        duplicate.setAttribute('aria-hidden','true');
+        view.append(duplicate);
+      }
+      b++;
       i++;
       continue;
     }
@@ -575,14 +676,15 @@ function stats(file) {
   return el('span','stats',el('span','plus','+'+plus),el('span','minus','−'+minus));
 }
 
-function diff(file, single, original) {
-  const title = el('figcaption','tools',pathLabel(fileName(file)));
+function diff(file, single, original, inline, multiple) {
+  const title = el('figcaption','tools',icon('file'),pathLabel(fileName(file)));
   const renamed = file.path && file.path !== file.oldPath;
   const from = file.renamedFrom ?? (renamed && file.oldPath);
   if (from) title.append('From ',pathLabel(from));
   else if (!file.path) title.append('Removed');
   else if (!file.oldPath) title.append('New file');
-  title.append(stats(file),copyButton('Copy file',() => filePatch(original),true));
+  title.append(stats(file));
+  if (multiple) title.append(copyButton('Copy file',() => filePatch(original),true));
   const body = el('div','changes');
   if (!single) body.append(el('div','split labels',el('b','','Before'),el('b','','After')));
   for (const text of file.hunks) {
@@ -591,8 +693,7 @@ function diff(file, single, original) {
     }
     body.append(hunk(text,single));
   }
-  if (file.hunks.length === 1) title.lastChild.setAttribute('aria-description','Copies this hunk and its file header');
-  return el('figure','',title,body);
+  return inline ? body : el('figure','',title,body);
 }
 
 function differentFiles(files,parent) {
@@ -606,14 +707,30 @@ function differentFiles(files,parent) {
   });
 }
 
-function patchView(files, parent = [], original = files) {
+function patchView(files, parent = [], original = files, inline = false) {
   const list = el('div','files');
-  const split = button('Before / After', () => render(false));
-  const unified = button('Unified', () => render(true));
-  const modes = el('div','switch',split,unified);
-  const tools = el('div','tools review',modes,copyButton('Copy full patch',() => original.map(filePatch).join('')));
-  const patch = el('div','patch',tools,list);
+  const split = named(button(icon('diffs'), () => render(false)), 'Before / After');
+  const unified = named(button(icon('unified'), () => render(true)), 'Unified');
+  const modes = el('div','switch',unified,split);
+  modes.setAttribute('role','group');
+  modes.setAttribute(ariaLabel,'Diff layout');
+  const copy = copyButton('Copy full patch',() => original.map(filePatch).join(''),true);
+  copy.append('Copy patch');
+  copy.className = 'copy';
+  const tools = el('div','tools review',modes,copy);
+  const patch = inline ? el('div','patch',list,tools) : el('div','patch',tools,list);
   const sources = new Map(files.map(f => [f.header,f]));
+  if (inline && files[0].hunks.length === 1 && /^ /m.test(files[0].hunks[0])) {
+    const context = named(button(icon('context'),() => {
+      const shown = !patch.classList.toggle('compact');
+      pressed(context,shown);
+      named(context,shown ? 'Hide context' : 'Show context');
+    }),'Show context');
+    pressed(context,false);
+    patch.classList.add('compact');
+    modes.after(context);
+    context.className = 'quiet';
+  }
   let shown = differentFiles(files,parent);
   if (parent.length) {
     const toggle = button('Show full edit', () => {
@@ -626,7 +743,7 @@ function patchView(files, parent = [], original = files) {
     pressed(toggle,false);
     tools.prepend(toggle);
   }
-  let single = matchMedia('(max-width: 720px)').matches;
+  let single = true;
   function render(mode) {
     single = mode;
     pressed(split, !single);
@@ -639,7 +756,7 @@ function patchView(files, parent = [], original = files) {
     if (!shown.length) list.append(el('p','muted','No additional hunks.'));
     for (const file of shown) {
       const slot = el('div','file');
-      const drawFile = () => slot.append(diff(file,mode,sources.get(file.header)));
+      const drawFile = () => slot.append(diff(file,mode,sources.get(file.header),inline,original.length > 1));
       list.append(slot);
       if (shown.length > 6) {
         const lines = file.hunks.reduce((n,h) => n + (h.match(/\n/g)?.length ?? 0),0);
@@ -723,7 +840,7 @@ function stepsFor(item,steps) {
   return box;
 }
 
-function moveBody(entry, group, hint) {
+function moveBody(entry, group, finding, inline = false) {
   const id = entry.move;
   const m = moves[id];
   const files = patches.get(m.patchId);
@@ -733,18 +850,19 @@ function moveBody(entry, group, hint) {
   const ref = named(link('m-'+id,'#'+(id+1)),'Link to move '+(id+1));
   const meta = el('div','meta',ref,status);
   const view = el('div','move',requirements(id));
-  if (!hint) view.prepend(meta);
+  if (!finding) view.prepend(meta);
   if (entry.parent != null && entry.relation !== 'orinstead') {
     const parentId = group[entry.parent].move;
     const label = entry.relation === 'then' ? 'Unlocked by' : 'Before';
     view.append(relation(label,[[nodes.get(parentId)]],''));
   }
   if (files) {
-    view.append(patchView(files,other));
+    view.append(patchView(files,other,files,inline));
   }
+  if (inline && solo && !parent && m.kind === 'replace-chunk' && m.clears.length === 1 && included.has(id)) return view;
   view.append(expand(parent ? 'Different steps' : 'Details', () => {
     const steps = entry.steps ?? m.steps.map(s => s.text);
-    const more = stepsFor(m,steps);
+    const more = stepsFor(files ? {} : m,files && m.kind === 'replace-chunk' ? [] : steps);
     if (parent) more.prepend(el('p','',entry.delta.replace(/(\d+) (more|fewer) (\w+)\(s\)/g,
       (_,n,how,noun) => n+' '+how+' '+noun+(n==='1'?'':'s'))));
     if (!parent) {
@@ -752,10 +870,7 @@ function moveBody(entry, group, hint) {
       if (m.explanation) more.append(el('p','',prose(m.explanation)));
       if (m.postcondition) more.append(el('p','',prose(m.postcondition)));
     }
-    if (hint) {
-      more.prepend(meta);
-      more.append(el('p','',prose(hint)));
-    }
+    if (finding) more.prepend(meta);
     const excluded = plan.endstate.excluded.find(e => e.node === nodes.get(id));
     if (excluded) more.append(el('p','',prose(excluded.reason)));
     return more;
@@ -826,7 +941,6 @@ const sections = [
   ['plan','Refactors',groups,groupView],
   ['diffs','All diffs',combined],
   ['targets','Affected code',targets,target],
-  ['local','Local findings',visible.filter(f => f.lane === 'local'),finding],
   ['clusters','Related findings',scope.shape ? data.clusters : [],cluster],
   ['advice','Suggestions',[...goals.values()],advice],
   ['audit','Closure audit',data.closures,c => el('article','',c.verdict,' ',pathLabel(c.path),el('code','',c.key))]
@@ -851,7 +965,7 @@ function searchEntry(item, section, index) {
   const row = {item, id:section+'-'+index, findings:[]};
   let text;
   if (item.rule) {
-    row.id = (section === 'local' ? 'l-' : 'f-') + item.index;
+    row.id = 'f-' + item.index;
     text = [item.rule,item.message,item.path,item.source,item.traceInput,item.help,JSON.stringify(item.trace),
       JSON.stringify(item.evidence),JSON.stringify(item.witness)];
     row.findings = [item];
@@ -874,11 +988,16 @@ function searchEntry(item, section, index) {
 }
 
 const nav = byId('sections');
-const options = byId('options');
-const related = el('details','secondary',el('summary','','More views'));
+const extra = el('div','panel');
+const related = el('details','secondary menu',named(el('summary','',icon('menu')),'More views'),extra);
 const q = byId('q');
 const priority = byId('priority');
 const rule = byId('rule');
+const lane = byId('lane');
+const fields = [q,priority,rule,lane];
+const onlyMove = groups[0]?.[0]?.move;
+const solo = problems.length === 1 && groups.length === 1 && groups[0].length === 1 &&
+  forFinding.get(problems[0].key)?.includes(onlyMove) && moves[onlyMove].patchId === plan.endstate.patchId;
 
 function catalog() {
   const entries = new Map();
@@ -889,10 +1008,11 @@ function catalog() {
     host.tabIndex = -1;
     host.setAttribute(ariaLabel,title);
     const number = el('span','total',items.length);
-    const tab = link(section,icon(section));
-    tab.append(title,number);
+    const tab = link(section,el('span','',title));
+    if (section !== 'diffs') tab.append(number);
     if (items.length || section === mainSection) {
-      ([mainSection,'plan','diffs'].includes(section) ? nav : related).append(tab);
+      if (section === mainSection || (!solo && ['plan','diffs'].includes(section))) nav.append(tab);
+      else if (!['plan','diffs'].includes(section)) extra.append(tab);
     }
     const rows = items.map((item,i) => searchEntry(item,section,i));
     const view = {section,title,rows,render,host,tab,number};
@@ -906,37 +1026,32 @@ function catalog() {
 }
 const {entries,routes} = catalog();
 
-if (related.childElementCount > 1) nav.append(related);
-if (combined.length) {
-  const jump = link('diffs',icon('diffs'));
-  jump.id = 'all-diffs';
-  jump.append('All diffs');
-  options.after(jump);
-}
-if (groups.length) {
-  const refactors = link('plan','Refactors');
-  refactors.id = 'refactors';
-  options.after(refactors);
-}
+if (extra.childElementCount) nav.append(related);
+nav.hidden = nav.childElementCount === 1;
 const rules = Array.from(new Set(visible.map(f => f.rule))).sort((a,b) => a.localeCompare(b));
 for (const id of rules) rule.append(el('option','',id));
+lane.hidden = new Set(visible.map(f => f.lane)).size < 2;
+priority.hidden = new Set(visible.map(f => f.priority)).size < 2;
+rule.hidden = rules.length < 2;
+byId('options').hidden = lane.hidden && priority.hidden && rule.hidden;
+byId('filters').hidden = visible.length < 2 && groups.length < 2 && combined.length < 2 && targets.length < 2;
+document.querySelector('aside').hidden = nav.hidden && byId('filters').hidden;
+document.body.classList.toggle('focused',problems.length <= 1 && document.querySelector('aside').hidden);
 
 function matching(row, term) {
   if (term && !row.text.includes(term)) return false;
-  if (!priority.value && !rule.value) return true;
-  return (!rule.value && row.item.priority === priority.value) ||
-    row.findings.some(f => (!priority.value || priority.value === f.priority) && (!rule.value || rule.value === f.rule));
+  if (!priority.value && !rule.value && !lane.value) return true;
+  return row.findings.some(f => (!priority.value || priority.value === f.priority) &&
+    (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane));
 }
 
 function emptyState() {
   const files = data.files;
-  const title = data.summary.total ? 'No findings in this view' : files.analyzed ? 'No findings' : 'No files analyzed';
+  const title = files.unparsed || files.skipped.length ? 'Incomplete scan' : data.summary.total ? 'No findings in this view' : files.analyzed ? 'No findings' : 'No files analyzed';
   const box = el('article','',el('h2','',title));
   if (files.analyzed) box.append(el('p','',count(files.analyzed,'file')+' analyzed'));
   if (files.unparsed) box.append(el('p','',count(files.unparsed,'file')+' could not be parsed'));
   if (files.skipped.length) box.append(el('p','',count(files.skipped.length,'file')+' skipped'));
-  if (data.history.state === 'not_git') box.append(el('p','','Git history unavailable.'));
-  if (data.libraries.exports_demanded > data.libraries.exports_summarized) box.append(el('p','','Some dependency implementations were unavailable.'));
   return box;
 }
 
@@ -967,14 +1082,13 @@ const {lazy,pending,defer,mount} = deferredFiles();
 
 function combinedReview(rows) {
   const files = rows.map(r => r.item);
-  const end = plan.endstate;
   const box = el('div','combined');
-  const facts = el('p','muted',count(included.size,'selected move'));
-  if (end.zero_regressions) facts.append(' · No regressions');
-  else facts.append(' · Regressions remain');
-  box.append(facts);
-  if (files.length !== combined.length) box.append(el('p','',count(files.length,'matching file')));
-  box.append(patchView(files,[],combined));
+  const patch = patchView(files,[],combined);
+  const label = files.length === combined.length ? count(files.length,'file') : files.length+' of '+count(combined.length,'file');
+  patch.querySelector('.review').prepend(el('strong','',label));
+  if (files.length !== combined.length) patch.querySelector('.copy').lastChild.textContent = 'Copy full patch';
+  if (!plan.endstate.zero_regressions) box.append(el('p','','Regressions remain'));
+  box.append(patch);
   return box;
 }
 
@@ -991,17 +1105,10 @@ function appendRows(view,from,to,id) {
   return list;
 }
 
-// A direct link mounts just its page. Scrolling on from there keeps every visited row.
-// A jump to a later section can put the previous page button on screen.
-function beforeDestination(node) {
-  const id = location.hash.slice(1);
-  const target = document.getElementById(id);
-  if (!target || target.getBoundingClientRect().top > innerHeight) return false;
-  return Boolean(node.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING);
-}
+// Direct links and history restore only need the matching slice of the selected list.
 const paging = new IntersectionObserver(records => {
   for (const {target,isIntersecting,boundingClientRect} of records) {
-    if (isIntersecting && boundingClientRect.top >= 0 && target.isConnected && !beforeDestination(target)) target.loadMore();
+    if (isIntersecting && boundingClientRect.top >= 0 && target.isConnected) target.loadMore();
   }
 },{rootMargin:'0px 0px 160px'});
 function page(view,first,last,id) {
@@ -1040,31 +1147,31 @@ function page(view,first,last,id) {
 }
 
 function render(view,id,range) {
-  const {section,title,filtered,host} = view;
+  const {section,filtered,host} = view;
   host.replaceChildren();
-  if (section === 'plan') host.append(el('h2','sectionTitle',title));
   if (!view.rows.length) host.append(emptyState());
-  else if (!filtered.length) host.append(el('p','muted','No matches.'),button('Clear filters', reset));
-  else if (section === 'diffs') {
-    const summary = el('span','review-title','All diffs',el('small','',count(filtered.length,'file')));
-    host.append(expand(summary,() => combinedReview(filtered),id === 'diffs'));
-  } else {
+  else if (!filtered.length) host.append(el('p','muted','No matches.'),button('Clear filters',reset));
+  else if (section === 'diffs') host.append(combinedReview(filtered));
+  else {
     const index = filtered.indexOf(routes.get(id)?.row);
     const start = range?.[0] ?? Math.floor(Math.max(0,index)/pageSize)*pageSize;
-    const rows = () => {
-      view.list = el('div','rows');
-      page(view,start,range?.[1] ?? Math.min(start+pageSize,filtered.length),id);
-      return view.list;
-    };
-    if (section === mainSection || section === 'plan' || section === 'advice') host.append(rows());
-    else {
-      const summary = el('span','review-title',title,el('small','',view.number.textContent));
-      const open = id === section || index >= 0 || Boolean(range);
-      const disclosure = expand(summary,rows,open);
-      disclosure.className = 'supplement';
-      host.append(disclosure);
-    }
+    view.list = el('div','rows');
+    page(view,start,range?.[1] ?? Math.min(start+pageSize,filtered.length),id);
+    host.append(view.list);
   }
+}
+
+// Old local and combined-patch links resolve to the original finding when there is
+// only one representation. No second list or hidden review is kept in the DOM.
+function destination() {
+  const id = location.hash.slice(1);
+  if (id.startsWith('l-')) return 'f-'+id.slice(2);
+  if (solo && (id === 'plan' || id === 'diffs')) return 'm-'+onlyMove;
+  return id;
+}
+function viewFor(id) {
+  if (solo && id === 'm-'+onlyMove) return entries.get(mainSection);
+  return routes.get(id)?.view ?? entries.get(id) ?? entries.get(mainSection);
 }
 
 function draw(id,saved) {
@@ -1072,123 +1179,96 @@ function draw(id,saved) {
   pending.clear();
   paging.disconnect();
   const term = q.value.trim().toLowerCase();
-  const active = routes.get(id)?.view ?? entries.get(id);
-  const filtering = [term,priority.value,rule.value].some(Boolean);
+  const active = viewFor(id);
+  document.body.dataset.view = active.section;
+  const filtering = fields.some(field => field.value.trim());
   byId('reset').hidden = !filtering;
+  byId('options').classList.toggle('applied',fields.slice(1).some(field => field.value));
   for (const view of entries.values()) {
-    const {host,section,rows} = view;
+    const {host,section,rows,tab} = view;
     view.filtered = filtering ? rows.filter(row => matching(row,term)) : rows;
     const total = view.filtered.reduce((sum,row) => sum + (Array.isArray(row.item) ? row.item.length : 1),0);
     view.number.textContent = section === 'diffs' ? count(total,'file') : total;
-    view.first = view.last = null;
-    host.hidden = section !== mainSection && view !== active && !view.filtered.length;
-    if (host.hidden) {
-      host.replaceChildren();
-      continue;
-    }
-    render(view,id,saved?.ranges[section]);
+    tab.setAttribute('aria-current',view === active ? 'page' : 'false');
+    host.hidden = view !== active;
+    host.replaceChildren();
   }
-  syncNavigation();
+  if (extra.contains(active.tab)) {
+    related.firstElementChild.replaceChildren(el('span','',active.title),icon('menu'));
+  } else related.firstElementChild.replaceChildren(icon('menu'));
+  render(active,id,saved?.range);
 }
 
 function jump(node) {
+  if (node.matches('.editable .action')) node = node.firstElementChild;
   node.focus({preventScroll:true});
-  node.scrollIntoView({block:'start'});
-  syncNavigation();
-}
-
-function openDisclosure(details) {
-  details.open = true;
-  // Populate synchronously before focusing. Native toggle events run after navigation.
-  details.ontoggle();
+  if (node.matches('section,main') || solo) window.scrollTo(0,0);
+  else node.scrollIntoView({block:'start'});
 }
 
 function reveal(id) {
-  const route = routes.get(id);
-  const view = route?.view ?? entries.get(id);
-  if (!view) return byId('results');
-  const child = view.host.querySelector(':scope > details');
-  if (child) openDisclosure(child);
-  if (!route) return view.host;
+  const view = viewFor(id);
+  if (!routes.has(id)) return view.host;
   if (!document.getElementById(id)) render(view,id);
-  const row = byId(id);
+  const row = document.getElementById(id);
+  if (!row) return view.host;
   const details = row.matches('details') ? row : row.querySelector(':scope > details');
-  if (details) openDisclosure(details);
+  if (details?.ontoggle) {
+    details.open = true;
+    details.ontoggle();
+  }
   return row;
 }
 
 function state() {
-  const ranges = {};
-  for (const {first,last,section} of entries.values()) {
-    if (last != null) ranges[section] = [first,last];
-  }
-  return {q:q.value,priority:priority.value,rule:rule.value,ranges,scroll:window.scrollY,
-    focus:document.activeElement?.closest('main [id],input,select,button[id]')?.id, menu:options.getAttribute(expanded),
-    open:[...document.querySelectorAll('#plan details[id][open]')].map(n => n.id)};
+  const {first,last} = viewFor(destination());
+  return {values:fields.map(field => field.value),range:last == null ? null : [first,last],
+    scroll:window.scrollY,focus:document.activeElement?.closest('main [id], input, select')?.id,
+    open:[...document.querySelectorAll('main details')].filter(n => n.open).map(n => n.id || n.closest('article')?.id).filter(Boolean)};
 }
 
 function navigate(id) {
   history.replaceState(state(),'');
   history.pushState(null,'','#'+id);
+  id = destination();
   const route = routes.get(id);
-  if ((route && !route.view.filtered.includes(route.row)) || entries.get(id)?.host.hidden) {
-    q.value = priority.value = rule.value = '';
-    draw(id);
+  if (route && !route.view.filtered.includes(route.row)) {
+    for (const field of fields) field.value = '';
   }
-  options.setAttribute(expanded,'false');
+  draw(id);
   jump(reveal(id));
 }
 
 function filter() {
-  const id = location.hash.slice(1);
-  if (routes.has(id)) history.pushState(null,'','#'+routes.get(id).view.section);
-  const section = location.hash.slice(1);
-  draw(section);
-  if (!options.offsetHeight) {
-    const active = entries.get(section) ?? entries.get(mainSection);
-    active.host.scrollIntoView({block:'start'});
-  }
+  const active = viewFor(destination());
+  if (routes.has(destination())) history.pushState(null,'','#'+active.section);
+  draw(active.section);
+  window.scrollTo(0,0);
   history.replaceState(state(),'');
-  byId('feedback').textContent = count(entries.get(mainSection).filtered.length,'matching finding');
+  byId('feedback').textContent = active.filtered.length+' results';
 }
 
 function reset() {
-  q.value = priority.value = rule.value = '';
+  for (const field of fields) field.value = '';
   filter();
   q.focus();
 }
 
 function restore() {
   const saved = history.state;
-  const id = location.hash.slice(1);
-  q.value = saved?.q ?? '';
-  priority.value = saved?.priority ?? '';
-  rule.value = saved?.rule ?? '';
-  options.setAttribute(expanded,saved?.menu ?? 'false');
+  const id = destination();
+  fields.forEach((field,i) => { field.value = saved?.values?.[i] ?? ''; });
+  if (location.hash === '#local') lane.value = 'local';
   draw(id,saved);
   const row = reveal(id);
   if (saved) {
-    for (const move of saved.open) reveal(move);
+    for (const open of saved.open) if (routes.has(open)) reveal(open);
     (document.getElementById(saved.focus) ?? row).focus({preventScroll:true});
     window.scrollTo(0,saved.scroll);
   } else if (id) jump(row);
 }
 
-function syncNavigation() {
-  let active;
-  for (const view of entries.values()) {
-    if (!view.host.hidden && (!active || view.host.getBoundingClientRect().top <= 60)) active = view;
-  }
-  const id = location.hash.slice(1);
-  const dest = routes.get(id)?.view ?? entries.get(id);
-  if (dest && window.scrollY + innerHeight >= document.documentElement.scrollHeight-1 && dest.host.getBoundingClientRect().top < innerHeight) {
-    active = dest;
-  }
-  for (const view of entries.values()) view.tab.setAttribute('aria-current',view === active ? 'location' : 'false');
-}
-
-options.onclick = () => options.setAttribute(expanded,String(options.getAttribute(expanded) !== 'true'));
-for (const field of [q,priority,rule]) field.oninput = filter;
+for (const field of fields) field.oninput = filter;
 byId('reset').onclick = reset;
 document.addEventListener('click',event => {
   const anchor = event.target instanceof Element && event.target.closest('a');
@@ -1201,7 +1281,6 @@ document.addEventListener('click',event => {
 window.addEventListener('beforeprint',() => {
   for (const slot of pending.keys()) mount(slot);
 });
-window.addEventListener('scroll',syncNavigation,{passive:true});
 history.scrollRestoration = 'manual';
 window.addEventListener('popstate',restore);
 restore();

@@ -94,8 +94,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
         let Some(hit) = hit(cx, node.id()).filter(|h| h.pass != Pass::Find) else { continue };
         let message = match hit.pass {
-            Pass::FlatMap => "`.map(…).flat()` builds an array only to flatten it; `.flatMap(…)` does both in one pass",
-            _ => "`.filter(…).length` compared with 0 keeps every match to count them; `.some(…)` stops at the first",
+            Pass::FlatMap => "Use `flatMap` to skip the intermediate array",
+            _ => "Use `some` to stop at the first match",
         };
         out.push(cx.finding(&RULE, node.id(), message.to_string()));
     }

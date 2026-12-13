@@ -14,6 +14,7 @@ categories = ["development-tools", "command-line-utilities"]
 profiling = []
 
 [dependencies]
+base64 = "0.23"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 globset = "0.4"
 ignore = "0.4"
