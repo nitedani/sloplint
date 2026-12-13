@@ -222,7 +222,8 @@ pub trait Domain {
     fn widen(&self, old: &Self::Value, new: &Self::Value) -> Self::Value {
         self.join(old, new)
     }
-    fn join_extra(&self, into: &mut Self::Extra, other: &Self::Extra);
+    /// Sparse values and heap facts must use the same loop edge as dense locals.
+    fn join_extra(&self, into: &mut Self::Extra, other: &Self::Extra, widen: bool);
     /// Every op but a call.
     fn transfer(&mut self, cx: &Cx, at: u32, op: &Op, state: &mut State<Self>);
     /// A call whose target is known; an unknown one goes through `apply_unknown`.
@@ -343,8 +344,22 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
                 Some(current) => {
                     #[cfg(feature = "profiling")]
                     crate::program::profile::JOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    visits[index] += 1;
-                    let widen = head && visits[index] > WIDEN_AFTER;
+                    // An empty latch has no last instruction. The traversal order
+                    // still identifies the edge, including exceptional backedges.
+                    let back = head && position[index] <= pos;
+                    if back {
+                        visits[index] = visits[index].saturating_add(1);
+                        #[cfg(feature = "profiling")]
+                        if visits[index] >= 128 && visits[index].is_power_of_two() {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({"stage":"loop","file":cx.facts.path.as_str(),
+                                "function_at":cx.function.span.start,"block":index,"iterations":visits[index],
+                                "domain":std::any::type_name::<D>()})
+                            );
+                        }
+                    }
+                    let widen = back && visits[index] > WIDEN_AFTER;
                     merge(domain, current, &state, widen)
                 }
             };
@@ -376,7 +391,7 @@ fn merge<D: Domain>(domain: &D, current: &mut State<D>, new: &State<D>, widen: b
         }
     }
     let before = current.extra.clone();
-    domain.join_extra(&mut current.extra, &new.extra);
+    domain.join_extra(&mut current.extra, &new.extra, widen);
     changed || current.extra != before
 }
 
@@ -448,7 +463,7 @@ pub mod tests {
         fn join(&self, a: &bool, b: &bool) -> bool {
             *a || *b
         }
-        fn join_extra(&self, _: &mut (), _: &()) {}
+        fn join_extra(&self, _: &mut (), _: &(), _: bool) {}
         fn transfer(&mut self, _: &Cx, _: u32, op: &Op, state: &mut State<Self>) {
             match *op {
                 Op::Copy { to, from } | Op::Assert { to, from, .. } => state.locals[to as usize] = state.locals[from as usize],
@@ -501,5 +516,23 @@ pub mod tests {
         }
         source.push_str("a0 = t; } o.last = a179 }");
         assert_eq!(probe(&source), 1);
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    #[test]
+    fn loop_counters_in_sparse_locals_and_fields_reach_the_later_operation() {
+        for advance in ["if (choose()) i++; else i += 2", "if (choose()) item.n++; else item.n += 2"] {
+            let code = format!(
+                "export function step() {{ let i = 0; const item = {{n: 0}}; while (tick()) {{ {advance} }} const user = null; return [i,item.n,user.name] }}"
+            );
+            let p = super::tests::program(&code);
+            let start = code.find("user.name").unwrap() as u32;
+            assert!(
+                p.flow.findings.iter().any(|f| f.kind == crate::model::FlowKind::NullDerefOnFeasiblePath && f.span.start == start),
+                "{advance}"
+            );
+        }
     }
 }

@@ -662,7 +662,6 @@ struct ValueDomain<'p> {
     info: &'p FileInfo,
     computed: HashSet<u32>,
     live: Vec<BTreeSet<Local>>,
-    back_edges: HashSet<BlockId>,
     initial: Vec<AbsVal>,
     text: &'p str,
     /// Per op, its block.
@@ -754,12 +753,6 @@ impl<'p> ValueDomain<'p> {
                 })
                 .collect(),
             live: live_in(cx, &preds),
-            back_edges: body
-                .order
-                .iter()
-                .filter(|(_, head)| *head)
-                .flat_map(|(b, _)| preds[*b as usize].iter().copied().filter(|p| p >= b))
-                .collect(),
             initial: (0..=body.this()).map(|local| initial(cx, local, info.handlers.contains(&index))).collect(),
             text,
             op_block,
@@ -2371,7 +2364,7 @@ impl Domain for ValueDomain<'_> {
     fn silent(&self) {}
     fn join(&self, _: &(), _: &()) {}
 
-    fn join_extra(&self, into: &mut Extra, other: &Extra) {
+    fn join_extra(&self, into: &mut Extra, other: &Extra, widen: bool) {
         if other.unreachable {
             return;
         }
@@ -2380,7 +2373,6 @@ impl Domain for ValueDomain<'_> {
             return;
         }
         let initial = |l: &Local| self.initial.get(*l as usize).copied().unwrap_or(AbsVal::UNKNOWN);
-        let widen = self.op_block.get(other.last as usize).is_some_and(|b| self.back_edges.contains(b));
         for (l, value) in &mut into.values {
             let old = *value;
             *value = old.join(other.values.get(l).unwrap_or(&initial(l)));
@@ -2406,7 +2398,11 @@ impl Domain for ValueDomain<'_> {
         into.eq.retain(|e| other.eq.contains(e));
         into.fields.retain_mut(|(base, key, value)| {
             let Some(other) = other.field(*base, key) else { return false };
-            *value = value.join(&other);
+            let old = *value;
+            *value = old.join(&other);
+            if widen {
+                value.num = old.num.widen(value.num);
+            }
             true
         });
         into.has.retain(|e| other.has.contains(e));

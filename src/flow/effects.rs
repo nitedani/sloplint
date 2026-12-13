@@ -552,7 +552,7 @@ impl Domain for EffectsDomain {
         a.join(b)
     }
 
-    fn join_extra(&self, into: &mut Extra, other: &Extra) {
+    fn join_extra(&self, into: &mut Extra, other: &Extra, _: bool) {
         into.awaited |= other.awaited;
     }
 

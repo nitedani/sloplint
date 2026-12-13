@@ -934,7 +934,7 @@ impl Domain for Epochs {
     fn entry(&self, _: &Cx, _: Local) {}
     fn silent(&self) {}
     fn join(&self, _: &(), _: &()) {}
-    fn join_extra(&self, into: &mut bool, other: &bool) {
+    fn join_extra(&self, into: &mut bool, other: &bool, _: bool) {
         *into |= *other;
     }
     fn transfer(&mut self, _: &Cx, _: u32, op: &Op, state: &mut State<Self>) {
