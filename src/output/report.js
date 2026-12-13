@@ -364,6 +364,11 @@ function badge(priority) {
 
 function evidence(f) {
   const box = el('div','evidence');
+  for (const other of f.also ?? []) {
+    box.append(el('p','witness',badge(other.priority),' ',el('code','',other.rule),' ',pathLabel(other.path), ':' + other.span.line + ':' + other.span.column));
+    if (other.help && other.help !== f.help) box.append(el('p','',prose(other.help)));
+    for (const w of other.witness) box.append(el('p','witness',pathLabel(w.path), ':' + w.span.line + '  ', prose(w.note)));
+  }
   if (headline(f) !== f.message) box.append(el('p','',prose(f.message)));
   if (f.evidence?.reason) box.append(el('p','',prose(f.evidence.reason)));
   for (const input of [f.traceInput,f.evidence?.safe?.traceInput]) {
@@ -450,7 +455,7 @@ function detail(f) {
   const observations = [...(f.trace ?? []),...(f.evidence?.safe?.trace ?? [])];
   const longInput = f.traceInput?.length > 110 || f.evidence?.safe?.traceInput?.length > 110;
   const values = longInput || observations.some(t => Object.keys(t.changes ?? {}).length > 0 || t.note.length > 110);
-  const related = f.witness.length > 0 || f.links.some(l => l.relation !== 'on');
+  const related = f.also?.length || f.witness.length > 0 || f.links.some(l => l.relation !== 'on');
   if (related || values || f.evidence?.reason || headline(f) !== f.message) {
     actions.append(expand('Evidence', () => evidence(f), false));
   }
@@ -463,6 +468,7 @@ function detail(f) {
 function findingText(f) {
   const at = item => item.path + ':' + item.span.line + ':' + item.span.column;
   const lines = [at(f) + '  ' + f.priority + ' ' + f.rule, f.message];
+  for (const other of f.also ?? []) lines.push(at(other) + '  ' + other.priority + ' ' + other.rule);
   if (f.source) lines.push(f.source.trimStart());
   const trace = (label, steps, input) => {
     if (!steps?.length && input == null) return;
@@ -476,7 +482,9 @@ function findingText(f) {
   const safe = f.evidence?.safe;
   if (safe) trace('Safe case',safe.trace,safe.traceInput);
   if (f.evidence?.reason) lines.push(f.evidence.reason);
-  for (const witness of f.witness) lines.push(at(witness)+'  '+witness.note);
+  for (const item of [f,...(f.also ?? [])]) {
+    for (const witness of item.witness) lines.push(at(witness)+'  '+witness.note);
+  }
   return lines.join('\n');
 }
 
@@ -951,7 +959,28 @@ const targets = data.targets.slice(0,scope.targets);
 const local = new Set(scope.local);
 const targetIds = new Set(targets.map(t => t.id));
 const visible = scope.top == null ? findings : findings.filter(f => local.has(f.index) || targetIds.has(f.target));
-const problems = visible.slice().sort((a,b) => b.impact - a.impact);
+// A type diagnostic can point to the argument while the flow proof points to
+// the call. Share a reading only for the same complete path and outcome.
+const aliases = new Map();
+function readings() {
+  const proofs = new Map();
+  const items = [];
+  for (const f of visible.slice().sort((a,b) => b.impact - a.impact)) {
+    if (f.trace?.length && !forFinding.has(f.key)) {
+      const signature = JSON.stringify([f.path,f.status,f.lane,f.target,f.message,f.traceInput,f.trace,f.evidence]);
+      const prior = proofs.get(signature);
+      if (prior && prior.rule !== f.rule && !prior.also?.some(other => other.rule === f.rule)) {
+        (prior.also ??= []).push(f);
+        aliases.set('f-'+f.index,'f-'+prior.index);
+        continue;
+      }
+      proofs.set(signature,f);
+    }
+    items.push(f);
+  }
+  return items;
+}
+const problems = readings();
 const members = new Map(targets.map(t => [t.id,[]]));
 for (const f of visible) members.get(f.target)?.push(f);
 for (const t of targets) t.members = members.get(t.id);
@@ -996,7 +1025,8 @@ function searchEntry(item, section, index) {
     row.id = 'f-' + item.index;
     text = [item.rule,item.message,item.path,item.source,item.traceInput,item.help,JSON.stringify(item.trace),
       JSON.stringify(item.evidence),JSON.stringify(item.witness)];
-    row.findings = [item];
+    row.findings = [item,...(item.also ?? [])];
+    for (const other of item.also ?? []) text.push(other.rule,other.help,JSON.stringify(other.witness));
   } else if (item.members) {
     row.findings = item.members;
     text = [item.path,item.subject,...item.help,...item.members.map(f => f.rule+' '+f.message)];
@@ -1062,15 +1092,25 @@ lane.hidden = new Set(visible.map(f => f.lane)).size < 2;
 priority.hidden = new Set(visible.map(f => f.priority)).size < 2;
 rule.hidden = rules.length < 2;
 byId('options').hidden = lane.hidden && priority.hidden && rule.hidden;
-byId('filters').hidden = visible.length < 2 && groups.length < 2 && combined.length < 2 && targets.length < 2;
+byId('filters').hidden = problems.length < 2 && groups.length < 2 && combined.length < 2 && targets.length < 2;
 document.querySelector('aside').hidden = nav.hidden && byId('filters').hidden;
 document.body.classList.toggle('focused',problems.length <= 1 && document.querySelector('aside').hidden);
 
 function matching(row, term) {
   if (term && !row.text.includes(term)) return false;
   if (!priority.value && !rule.value && !lane.value) return true;
-  return row.findings.some(f => (!priority.value || priority.value === f.priority) &&
-    (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane));
+  return row.findings.some(inScope);
+}
+
+function inScope(f) {
+  return (!priority.value || priority.value === f.priority) &&
+    (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane);
+}
+
+function selectedReading(row) {
+  if (!row.item.also || inScope(row.item)) return row.item;
+  const selected = row.findings.find(inScope);
+  return {...selected, also:row.findings.filter(f => f !== selected)};
 }
 
 function emptyState() {
@@ -1125,7 +1165,7 @@ function appendRows(view,from,to,id) {
   for (let i=from; i<to; i++) {
     const row = view.filtered[i];
     const arg = view.section === 'plan' ? id : i === 0 && view.section === mainSection;
-    const card = view.render(row.item,arg);
+    const card = view.render(view.section === mainSection ? selectedReading(row) : row.item,arg);
     card.id = row.id;
     card.tabIndex = -1;
     list.append(card);
@@ -1193,10 +1233,10 @@ function render(view,id,range) {
 // only one representation. No second list or hidden review is kept in the DOM.
 let current = location.hash.slice(1);
 function destination() {
-  const id = embedded ? current : location.hash.slice(1);
-  if (id.startsWith('l-')) return 'f-'+id.slice(2);
+  const raw = embedded ? current : location.hash.slice(1);
+  const id = raw.startsWith('l-') ? 'f-'+raw.slice(2) : raw;
   if (solo && (id === 'plan' || id === 'diffs')) return 'm-'+onlyMove;
-  return id;
+  return aliases.get(id) ?? id;
 }
 function viewFor(id) {
   if (solo && id === 'm-'+onlyMove) return entries.get(mainSection);

@@ -104,6 +104,37 @@ def single_change(page, binary, root):
         assert page.locator("main .excerpt").count() == 0
 
 
+def shared_evidence(page, binary, root):
+    (root / "main.ts").write_text("""
+        function dispatch(job: () => void) { job() }
+        async function save() { await fetch('/save') }
+        export function run() { dispatch(save); dispatch(save) }
+    """)
+    path = root / "proof.html"
+    path.write_bytes(subprocess.check_output(
+        [binary, "--format", "html", "--only", "misused-promise,dropped-callback-promise",
+         "--fail-on", "none", "."], cwd=root
+    ))
+    page.goto(path.as_uri())
+    findings = page.evaluate("JSON.parse(document.getElementById('slopzero-data').textContent).findings")
+    assert len(findings) == 4
+    cards = page.locator("#problems article")
+    # Same line, distinct calls. Each call has a single reading with both rule IDs.
+    assert cards.count() == 2, page.locator("main").inner_text()
+    page.evaluate("Object.defineProperty(navigator,'clipboard',{value:{writeText: async t => window.proof = t}})")
+    cards.first.get_by_role("button", name="Copy finding for agent").click()
+    text = page.evaluate("window.proof")
+    assert text.count("misused-promise") == text.count("dropped-callback-promise") == text.count("Failure") == 1
+    secondary = next(f for f in findings if f["rule"] == "dropped-callback-promise")
+    page.goto(path.as_uri() + "#f-" + str(secondary["index"]))
+    page.wait_for_function("document.activeElement?.classList.contains('finding')")
+    page.locator("#options > summary").click()
+    page.locator("#rule").select_option("dropped-callback-promise")
+    page.wait_for_function("document.querySelector('.finding .meta code').textContent === 'dropped-callback-promise'")
+    assert cards.count() == 2
+    assert cards.first.locator(".badge").first.inner_text() == "P2"
+
+
 def embedded_review(page, html):
     # The host owns the address bar. An opaque iframe may deny storage and clipboard access.
     errors = []
@@ -169,6 +200,7 @@ if __name__ == "__main__":
             embedded_review(page, (Path(tmp) / 'report.html').read_text())
             with tempfile.TemporaryDirectory() as single:
                 single_change(page, Path(sys.argv[1]).resolve(), Path(single))
+                shared_evidence(page, Path(sys.argv[1]).resolve(), Path(single))
         finally:
             page.close()
             browser.close()
