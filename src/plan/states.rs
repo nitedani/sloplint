@@ -3,6 +3,7 @@
 
 use super::{Edit, Generator, Move, MoveKind, PlanCx, Proof, Step};
 use crate::finding::Span;
+use crate::front::rewrite::{FileRewriteCx, arch};
 use crate::model::{FileId, MachineKind, Program, StateMachine};
 use crate::program::machines::Group;
 use crate::program::relations::{MachineIndex, Owner, UseRole};
@@ -133,6 +134,7 @@ fn object_rewrite(
 }
 
 fn store_rewrite(
+    file: FileId,
     facts: &crate::model::FileFacts,
     source: &str,
     machine: &StateMachine,
@@ -140,19 +142,26 @@ fn store_rewrite(
     type_name: &str,
     printed: &StateMachine,
 ) -> Option<(Span, String)> {
-    let changes = machine.atomic_store(&facts.path, source, &group.slots, type_name, &render_union(type_name, group, printed, true))?;
-    // The declaration, writes and reads are inseparable. A partial application
-    // would reference a binding that does not exist in that version of the file.
-    let mut span = changes.first()?.0;
-    span.end = changes.last()?.0.end;
-    let mut replacement = source[span.start as usize..span.end as usize].to_owned();
-    for (at, value) in changes.into_iter().rev() {
-        replacement.replace_range((at.start - span.start) as usize..(at.end - span.start) as usize, &value);
+    let union_def = render_union(type_name, group, printed, true);
+    if let Some(changes) = machine.atomic_store(&facts.path, source, &group.slots, type_name, &union_def) {
+        // The declaration, writes and reads are inseparable. A partial application
+        // would reference a binding that does not exist in that version of the file.
+        let mut span = changes.first()?.0;
+        span.end = changes.last()?.0.end;
+        let mut replacement = source[span.start as usize..span.end as usize].to_owned();
+        for (at, value) in changes.into_iter().rev() {
+            replacement.replace_range((at.start - span.start) as usize..(at.end - span.start) as usize, &value);
+        }
+        return Some((span, replacement));
     }
-    Some((span, replacement))
+    let fcx = FileRewriteCx { file, path: &facts.path, text: source, facts };
+    if machine.kind == MachineKind::Class {
+        return arch::class_tagged_state_rewrite(&fcx, machine, &group.slots, type_name, &union_def);
+    }
+    arch::relaxed_store_rewrite(&fcx, machine, &group.slots, type_name, &union_def)
 }
 
-/// Computes the rewrite span and replacement for a standalone `Edit::Unite` without re-running `tsrs`.
+/// Computes the rewrite span and replacement for a standalone `Edit::Unite` without re-running the checker.
 pub(super) fn unite_rewrite(program: &Program, index: &MachineIndex, owner: Owner, group: &Group) -> Option<(FileId, Span, String)> {
     let (file, m) = owner;
     let facts = &program.files[file];
@@ -164,7 +173,7 @@ pub(super) fn unite_rewrite(program: &Program, index: &MachineIndex, owner: Owne
         let obj = object_rewrite(program, index, owner, group, source, &type_name, &printed)?;
         Some((file, obj.span, obj.replacement))
     } else {
-        let (span, replacement) = store_rewrite(facts, source, machine, group, &type_name, &printed)?;
+        let (span, replacement) = store_rewrite(file, facts, source, machine, group, &type_name, &printed)?;
         Some((file, span, replacement))
     }
 }
@@ -212,12 +221,17 @@ pub(super) fn union_move(program: &Program, index: &MachineIndex, owner: Owner, 
             at: None,
         });
     } else {
-        if let Some((span, replacement)) = store_rewrite(facts, source, machine, group, &type_name, &printed)
+        if let Some((span, replacement)) = store_rewrite(file, facts, source, machine, group, &type_name, &printed)
             && MachineIndex::check_edits(program, &files, &[(file, span, replacement.clone())])
         {
             edits.push(Edit::Unite { file, machine: m, slots: group.slots.clone(), variants });
             edits.push(Edit::Rewrite { file, span, text: replacement });
-            steps.push(Step { text: "assign each complete variant together and preserve null at every original read".into(), at: None });
+            let msg = if machine.kind == MachineKind::Class {
+                "replace coupled optional class fields with one discriminated state union and atomic transitions"
+            } else {
+                "assign each complete variant together and preserve null at every original read"
+            };
+            steps.push(Step { text: msg.into(), at: None });
         }
         steps.push(Step { text: format!("proved at observable cuts across {} file(s)", files.len()), at: None });
     }

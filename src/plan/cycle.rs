@@ -3,7 +3,8 @@
 use super::board::ModuleId;
 use super::{Board, Budget, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step, legality};
 use crate::finding::{Finding, Span};
-use crate::model::{DeclId, DeclKind, FileId, FileKind, Program, TopDecl, Use, Uses};
+use crate::front::rewrite::{FileRewriteCx, arch};
+use crate::model::{DeclId, DeclKind, FileId, FileKind, ImportKind, Program, TopDecl, Use, Uses};
 use crate::rules::module_cycle;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -54,8 +55,14 @@ impl BreakCycle {
                 packages.extend(package_cut(board, finding, aim, cx.budget));
             }
         }
-        let searched: Vec<Vec<Move>> =
-            cycles.par_iter().map(|(aim, component)| Search::new(board, component, cx.budget).run(*aim)).collect();
+        let searched: Vec<Vec<Move>> = cycles
+            .par_iter()
+            .map(|(aim, component)| {
+                let mut out = type_only_cycle_demotions(board, component, *aim);
+                out.extend(Search::new(board, component, cx.budget).run(*aim));
+                out
+            })
+            .collect();
         searched.into_iter().flatten().chain(packages).collect()
     }
 }
@@ -189,6 +196,9 @@ struct Search<'b, 'p> {
     near: BTreeMap<ModuleId, Vec<ModuleId>>,
     /// Per declaration of the cycle, the files whose own import names its file and reaches it.
     reexporters: BTreeMap<DeclId, Vec<FileId>>,
+    /// Existing source modules already at or above the `god-module` threshold: moving declarations
+    /// into them would worsen `god-module`, so prefer extracting a clean `Dest::Leaf` instead.
+    god_modules: BTreeSet<ModuleId>,
     /// Lines of each declaration of the cycle: the only ones a move takes.
     lines: BTreeMap<DeclId, u32>,
     seen: BTreeMap<Sig, Node<'p>>,
@@ -209,6 +219,7 @@ impl<'b, 'p> Search<'b, 'p> {
             knot_edges: Vec::new(),
             near: BTreeMap::new(),
             reexporters: BTreeMap::new(),
+            god_modules: god_modules(program),
             lines: BTreeMap::new(),
             seen: BTreeMap::new(),
             searched: 0,
@@ -512,10 +523,33 @@ impl<'b, 'p> Search<'b, 'p> {
         let dests = [Some(Dest::Leaf), into_x.then_some(Dest::Into(x))].into_iter().flatten().chain(near);
         let decls: Vec<DeclId> = closure.iter().copied().collect();
         for to in dests {
+            if matches!(to, Dest::Into(m) if self.would_worsen_god_module(m, &closure)) {
+                continue;
+            }
             if !self.order_blocks(pos, &closure, g, to) {
                 out.insert(Cand::Move { decls: decls.clone(), from: g, to });
             }
         }
+    }
+
+    fn would_worsen_god_module(&self, dest: ModuleId, closure: &BTreeSet<DeclId>) -> bool {
+        if dest >= self.program.files.len() {
+            return false;
+        }
+        if self.god_modules.contains(&dest) {
+            return true;
+        }
+        let facts = &self.program.files[dest];
+        let (lines, literals) = facts.lines;
+        let added_lines: usize = closure.iter().map(|d| self.lines(*d) as usize).sum();
+        let total_lines = lines + added_lines;
+        if total_lines < 600 || literals > total_lines / 2 {
+            return false;
+        }
+        let callables: usize = self.program.geometry.clusters[dest].iter().map(|c| c.size).sum();
+        let added_callables = closure.iter().filter(|d| self.decl(**d).function.is_some()).count();
+        let large_groups = self.program.geometry.clusters[dest].iter().filter(|c| c.size >= 3).count();
+        callables + added_callables >= 25 && (large_groups >= 2 || facts.exports.len() + closure.len() >= 15)
     }
 
     /// The declarations `g` must give up with `takes`: everything in `g` they read as a value.
@@ -812,6 +846,67 @@ impl<'b, 'p> Search<'b, 'p> {
 
 fn plural(count: usize, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+}
+
+/// Source modules that currently satisfy the `god-module` criteria.
+fn god_modules(program: &Program) -> BTreeSet<ModuleId> {
+    let mut out = BTreeSet::new();
+    for (file, (facts, clusters)) in program.files.iter().zip(&program.geometry.clusters).enumerate() {
+        if facts.kind != FileKind::Source {
+            continue;
+        }
+        let callables: usize = clusters.iter().map(|c| c.size).sum();
+        let large_groups = clusters.iter().filter(|c| c.size >= 3).count();
+        let (lines, literals) = facts.lines;
+        if callables >= 25 && (large_groups >= 2 || facts.exports.len() >= 15) && lines >= 600 && literals <= lines / 2 {
+            out.insert(file);
+        }
+    }
+    out
+}
+
+/// Emit `import type` demotion candidates for value imports inside `component` whose bindings are
+/// only read in type positions, breaking runtime cycles with zero code motion.
+fn type_only_cycle_demotions(board: &Board, component: &[ModuleId], aim: usize) -> Vec<Move> {
+    let program = board.program();
+    let inside: BTreeSet<ModuleId> = component.iter().copied().collect();
+    let mut out = Vec::new();
+    for &from in component {
+        if from >= program.files.len() {
+            continue;
+        }
+        let facts = &program.files[from];
+        let Some(text) = program.snapshot.text(&facts.path) else { continue };
+        let verbatim = program.workspace.package_of(&facts.path).is_some_and(|p| p.verbatim);
+        for (idx, import) in facts.imports.iter().enumerate() {
+            if import.kind != ImportKind::Static || import.type_only {
+                continue;
+            }
+            let Some(to) = program.imports.target(from, idx) else { continue };
+            if to == from || !inside.contains(&to) {
+                continue;
+            }
+            let (type_only_names, all_type_only) = match &import.uses {
+                Uses::Names(names) if !names.is_empty() => {
+                    let only: Vec<String> = names.iter().filter(|n| !n.value).map(|n| n.name.clone()).collect();
+                    let all = only.len() == names.len();
+                    (only, all)
+                }
+                Uses::All { type_only: true } => (Vec::new(), true),
+                _ => continue,
+            };
+            if !all_type_only && !(verbatim && !type_only_names.is_empty()) {
+                continue;
+            }
+            let fcx = FileRewriteCx { file: from, path: &facts.path, text: text.as_ref(), facts };
+            if let Some(cand) = arch::demote_import_type(&fcx, import.span, &type_only_names, all_type_only, "demote-cycle-import-type")
+                && let Some(mv) = super::semantic_move(program, MoveKind::BreakCycle, vec![aim], cand)
+            {
+                out.push(mv);
+            }
+        }
+    }
+    out
 }
 
 /// The fewest import statements whose removal leaves the finding's packages acyclic: an exact
@@ -1295,5 +1390,32 @@ mod tests {
         fas_unlim.branch(&mut Vec::new(), 0);
         assert!(!fas_unlim.interrupted);
         assert_eq!(fas_unlim.best, Some((1, vec![(1, 0)])));
+    }
+
+    #[test]
+    fn a_cycle_with_a_god_module_extracts_a_shared_leaf_instead_of_growing_it() {
+        let mut god = String::from("import { helper } from './spoke'\n\nexport function entry() {\n  return helper() + g0()\n}\n");
+        for i in 0..30 {
+            god.push_str(&format!("\nexport function g{i}() {{\n"));
+            for j in 0..20 {
+                god.push_str(&format!("  const v{j} = {i} + {j}\n"));
+            }
+            god.push_str("  return v19\n}\n");
+        }
+        let spoke = "import { g0 } from './god'\n\nexport function helper() {\n  return g0() + 1\n}\n\
+                     export function runSpoke() {\n  return helper()\n}\n";
+        let files = [("src/god.ts", god.as_str()), ("src/spoke.ts", spoke)];
+        let (program, _, _) = analyzed(&files);
+        let god_id = program.file(&crate::model::RepoPath::new("src/god.ts")).unwrap();
+        assert!(god_modules(&program).contains(&god_id), "fixture must trigger god-module threshold");
+        let moves = moves(&files);
+        assert!(!moves.is_empty(), "expected a break-cycle cut");
+        // No move may move declarations INTO `src/god.ts`.
+        let moves_into_god = |m: &Move| m.edits.iter().any(|e| matches!(e, Edit::Move { to, .. } if *to == god_id));
+        assert!(!moves.iter().any(moves_into_god), "must not move declarations into existing god-module: {moves:#?}");
+        assert!(
+            moves.iter().any(|m| m.edits.iter().any(|e| matches!(e, Edit::Move { to, .. } if *to >= program.files.len()))),
+            "expected shared leaf extraction: {moves:#?}"
+        );
     }
 }

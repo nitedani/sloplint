@@ -4,6 +4,7 @@
 use super::board::ModuleId;
 use super::{Board, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step};
 use crate::finding::{Finding, Span};
+use crate::front::rewrite::{FileRewriteCx, arch};
 use crate::model::{ArgShape, DeclId, ExportSource, FileId, Function, FunctionId, ImportKind, Program, Resolution};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -19,6 +20,7 @@ impl Generator for Demand {
         let program = cx.program;
         let mut moves = Vec::new();
         let mut dead = BTreeMap::new();
+        let mut edges_cache: Option<Vec<Vec<ModuleId>>> = None;
         for (aim, reported) in cx.reported.iter().enumerate() {
             let finding = &reported.finding;
             let Some(file) = program.file(&finding.path) else { continue };
@@ -34,6 +36,10 @@ impl Generator for Demand {
                 "phantom-option-member" | "write-only-field" => Some(at.unused_member()),
                 "unnecessary-export-hop" => at.export_hop(),
                 "duplicate-union" | "duplicate-type-shape" => at.duplicate_type(),
+                "duplicate-code" => {
+                    let edges = edges_cache.get_or_insert_with(|| Board::new(program).runtime_edges());
+                    at.duplicate_code_anti_unify(edges)
+                }
                 _ => None,
             });
         }
@@ -63,7 +69,7 @@ impl Demand {
                 continue;
             }
             let rule = finding.rule.name();
-            if !matches!(rule, "pure-forwarder" | "forwarding-chain" | "duplicate-code") {
+            if !matches!(rule, "pure-forwarder" | "forwarding-chain" | "duplicate-code" | "sibling-adapter-clone") {
                 continue;
             }
             let Some(file) = program.file(&finding.path) else { continue };
@@ -82,6 +88,14 @@ impl Demand {
                     } else {
                         let edges = runtime_edges.get_or_insert_with(|| board.runtime_edges());
                         at.duplicate_code(edges)
+                    }
+                }
+                "sibling-adapter-clone" => {
+                    if line.is_some_and(|l| !at.duplicate_code_interacts(l)) {
+                        None
+                    } else {
+                        let edges = runtime_edges.get_or_insert_with(|| board.runtime_edges());
+                        at.sibling_adapter_clone(edges)
                     }
                 }
                 _ => None,
@@ -402,6 +416,112 @@ impl<'p> At<'_, 'p> {
                 .map(|(file, span, _)| Step { text: format!("call it at {}", place(program, *file, *span)), at: Some((*file, *span)) }),
         );
         Some(self.extract(members.len(), steps, self.merge(home, &members).unwrap_or_default()))
+    }
+
+    /// When exact `merge` returns `None` on `duplicate-code`, fall back to AST anti-unification
+    /// (lifting 1–3 differing pure sub-expressions into typed parameters).
+    fn duplicate_code_anti_unify(&self, edges: &[Vec<ModuleId>]) -> Option<Move> {
+        let program = self.program();
+        let members = self.members()?;
+        let mut modules: Vec<ModuleId> = Vec::new();
+        for (file, _, _) in &members {
+            if !modules.contains(file) {
+                modules.push(*file);
+            }
+        }
+        let home = modules
+            .iter()
+            .copied()
+            .filter(|m| !program.roots.contains(m) && reach(edges, *m).iter().all(|r| !modules.contains(r) || r == m))
+            .min_by_key(|&m| {
+                let exported = members
+                    .iter()
+                    .find(|s| s.0 == m)
+                    .and_then(|s| decl_at(program, m, s.1))
+                    .is_some_and(|d| !program.decl(d).exports.is_empty());
+                let imports = modules.iter().filter(|&&u| u != m && !edges[u].contains(&m)).count();
+                (!clones::inert(program, m), !exported, imports, m)
+            })?;
+        if self.merge(home, &members).is_some() {
+            return None;
+        }
+        self.anti_unify(home, &members, "anti-unify-duplicate-code")
+    }
+
+    /// AST anti-unification fallback when clone sites differ in 1–3 pure sub-expressions.
+    fn anti_unify(&self, home: FileId, members: &[(FileId, Span, Option<String>)], strategy: &'static str) -> Option<Move> {
+        let program = self.program();
+        let home_idx = members.iter().position(|(f, _, _)| *f == home)?;
+        let home_path = &program.files[home].path;
+        let mut sites = Vec::with_capacity(members.len());
+        for &(file, span, _) in members {
+            let facts = &program.files[file];
+            let text = program.snapshot.text(&facts.path)?;
+            let import_spec_to_home = (file != home).then(|| {
+                let style = facts.imports.iter().find(|i| i.specifier.starts_with('.')).map_or(".js", |i| i.specifier.as_str());
+                super::patch::imports::relative(&facts.path, home_path, style)
+            });
+            sites.push(arch::CloneSite {
+                cx: FileRewriteCx { file, path: &facts.path, text: text.as_ref(), facts },
+                span,
+                import_spec_to_home,
+            });
+        }
+        let cand = arch::anti_unify_clones(home_idx, &sites, strategy)?;
+        super::semantic_move(program, MoveKind::Extract, vec![self.aim], cand)
+    }
+
+    /// `sibling-adapter-clone`: pair similar functions across sibling adapter files and apply
+    /// exact merge or AST anti-unification into an acyclic non-root home module.
+    fn sibling_adapter_clone(&self, edges: &[Vec<ModuleId>]) -> Option<Move> {
+        let program = self.program();
+        let mut pairs: Vec<(FileId, FileId)> = Vec::new();
+        for w in &self.finding.witness {
+            // Note format: "`left_path` ↔ `right_path`: N% similar"
+            let mut parts = w.note.split('`');
+            let _ = parts.next();
+            let left_str = parts.next()?;
+            let _ = parts.next();
+            let right_str = parts.next()?;
+            let left = program.file(&crate::model::RepoPath::new(left_str))?;
+            let right = program.file(&crate::model::RepoPath::new(right_str))?;
+            let pkg = |f: FileId| program.workspace.package_of(&program.files[f].path).map(|p| &p.dir);
+            if pkg(left) == pkg(right) {
+                pairs.push((left, right));
+            }
+        }
+        for (left, right) in pairs {
+            let modules = [left, right];
+            let Some(home) = modules
+                .iter()
+                .copied()
+                .find(|m| !program.roots.contains(m) && reach(edges, *m).iter().all(|r| !modules.contains(r) || r == m))
+            else {
+                continue;
+            };
+            let (lf, rf) = (&program.files[left], &program.files[right]);
+            for f_left in &lf.functions {
+                if !f_left.top_level || f_left.elements.len() < 2 {
+                    continue;
+                }
+                let Some(name) = f_left.name.as_deref() else { continue };
+                let Some(f_right) = rf.functions.iter().find(|f| f.top_level && f.name.as_deref() == Some(name)) else {
+                    continue;
+                };
+                let members = vec![(left, f_left.span, None), (right, f_right.span, None)];
+                if let Some(edits) = self.merge(home, &members) {
+                    let steps = vec![Step {
+                        text: format!("factor shared `{name}` from {} and {} into {}", lf.path, rf.path, program.files[home].path),
+                        at: Some((home, f_left.span)),
+                    }];
+                    return Some(self.extract(2, steps, edits));
+                }
+                if let Some(mv) = self.anti_unify(home, &members, "anti-unify-sibling-adapter") {
+                    return Some(mv);
+                }
+            }
+        }
+        None
     }
 
     /// `duplicate-union`, `duplicate-type-shape`: one type, kept where the first member not in a root
