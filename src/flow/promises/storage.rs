@@ -124,8 +124,11 @@ pub(super) fn consumption(cx: &Cx, at: u32, receiver: Local) -> Option<Consumpti
                         for (p, _) in args.iter().enumerate().filter(|(_, a)| same(a.value)) {
                             if args[..=p].iter().any(|a| a.spread) {
                                 open = true;
-                            } else if let Some(to) = target(&f, i) {
-                                pending.push((to, p as Local, kind));
+                            } else if let Some(to) = target(&f, i)
+                                && let Some(callee) = Cx::new(cx.program, cx.summaries, to)
+                                && let Some(param) = super::Binding::Argument(to, p as Local).local(&callee)
+                            {
+                                pending.push((to, param, kind));
                             } else if !(kind == Value::Callback
                                 && p == 1
                                 && method(&f, i).is_some_and(|(v, n)| n == "set" && allocation(&f, v) == Some(origin)))

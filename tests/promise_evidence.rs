@@ -157,6 +157,20 @@ fn long_alias_chains_preserve_the_same_registration_and_rejection() {
 }
 
 #[test]
+fn an_argument_in_a_rest_array_is_not_a_callee_local() {
+    let source = "function audit(...args: unknown[]) {}
+export async function register(key: object) {
+  const handlers = new WeakMap<object, () => void>()
+  handlers.set(key, async () => { throw Error('rejected') })
+  audit('slot',key,Date.now(),handlers)
+  const job = handlers.get(key)
+  if(job) await job()
+}";
+    check(&[("main.ts", source)], &[4], &[]);
+    check(&[("main.ts", &source.replace("await job()", "job()"))], &[4], &[4]);
+}
+
+#[test]
 fn stored_callbacks_follow_the_published_map_and_every_reader() {
     let source = "import { publish } from './storage'
 export function install(owner: object) {
