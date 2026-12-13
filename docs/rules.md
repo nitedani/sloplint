@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 406 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 414 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,16 +8,16 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 115 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 118 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
-| async | 29 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 24 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
-| architecture | 43 | `module-cycle`, `unused-export`, `layer-inversion` |
+| architecture | 44 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 8 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
 | contracts | 32 | `flag-parameter`, `optionality-regression`, `speculative-option` |
-| readability | 38 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
+| readability | 41 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
 | integrity | 17 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
 
@@ -29,6 +29,14 @@ What one file's syntax, scopes and control flow show.
 |---|---|---|---|---|
 | `array-callback-return` | P1 | local | correctness | A `.filter`, `.find`, `.some`, `.every`, `.reduce`, `.flatMap` or `.sort` callback with a block body where a path, or a bare `return`, gives no value; a callback with no `return` at all is `map-without-return` |
 | `async-promise-executor` | P1 | local | async | `new Promise(async (resolve) => …)`: a throw inside the executor becomes an unhandled rejection and the promise never settles |
+| `async-read-before-await` | P1 | local | async | A property of an object read into a local before an `await` that receives that same object, and only used after the `await` |
+| `date-utc-two-digit-year` | P2 | local | correctness | `Date.UTC(year, ...)` with a non-constant or two-digit year silently maps years 0-99 into 1900-1999 |
+| `defensive-optional-chain-after-assert` | P3 | local | readability | Optional chaining `x?.` on a binding already narrowed non-null by `assert(x)` in the same block |
+| `edge-top-level-node-import` | P1 | local | architecture | A top-level static `node:*` builtin import in an edge/worker-targeted package crashes non-Node runtimes at module load |
+| `node-engine-unsupported-api` | P1 | local | correctness | A runtime API newer than the package's declared `engines.node` minimum version crashes on supported Node releases |
+| `repeated-branch-subexpression` | P4 | local | readability | The same non-trivial call expression repeated verbatim across every branch of an `if`/`else` |
+| `spread-concat-then-iterate` | P3 | local | readability | `[...a, ...b].filter/some/find/every/forEach(...)` allocates a throwaway concatenated array copy just to iterate |
+| `url-credential-leak-in-log` | P1 | local | correctness | A connection URL or DSN interpolated directly into an Error message or log call without redacting credentials |
 | `catch-falls-through` | P1 | local | errors | `let x; try { x = f() } catch { log() }` then `x.y`: the `catch` neither leaves nor sets `x`, and the read after it does not check it |
 | `command-injection` | P1 | local | correctness | `exec` or `execSync` from `child_process` given a command built with a template or `+`, or `spawn` and `execFile` the same with `shell: true`; tests aside |
 | `constant-binary-expression` | P1 | local | correctness | `x === {}`, `!a === null`, `typeof x === 'strng'`, `a + b ?? 0`, `null ?? x`, `on \|\| true`, `x && false`: an outcome that never depends on the other operand |

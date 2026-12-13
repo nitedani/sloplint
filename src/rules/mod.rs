@@ -43,6 +43,7 @@ mod internal_mock;
 mod layer_inversion;
 mod leaky_seam;
 pub mod lexicon;
+mod mined;
 mod misplaced_export;
 mod missing_abort_propagation;
 pub mod module_cycle;
@@ -317,6 +318,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::pack_bindings::ASSIGNMENT_IN_CONDITION,
     &asymmetric_clone_edit::RULE,
     &front::local::async_promise_executor::RULE,
+    &front::local::mined_rules::ASYNC_READ_BEFORE_AWAIT,
     &front::typecheck::ASYNC_WITHOUT_AWAIT,
     &front::local::await_in_loop::RULE,
     &front::local::pack_react::AWAIT_INSIDE_PROMISE_COMBINATOR,
@@ -356,12 +358,14 @@ pub static RULES: &[&Rule] = &[
     &front::local::control_flow_as_table::RULE,
     &front::local::pack_react::CONTROLLED_INPUT_WITHOUT_HANDLER,
     &data_clump::RULE,
+    &front::local::mined_rules::DATE_UTC_TWO_DIGIT_YEAR,
     &dead_default::RULE,
     &flow_value::DEAD_OVERWRITE_BEFORE_READ,
     &front::local::pack_bindings::DEBUGGER_STATEMENT,
     &front::local::deep_nesting::RULE,
     &default_changed::RULE,
     &front::local::defensive_fallback_chain::RULE,
+    &front::local::mined_rules::DEFENSIVE_OPTIONAL_CHAIN_AFTER_ASSERT,
     &flow_protocol::DELAYED_REJECTION,
     &deleted_assertion::RULE,
     &deleted_invariant::RULE,
@@ -389,6 +393,7 @@ pub static RULES: &[&Rule] = &[
     &duplicate_type_shape::RULE,
     &duplicate_union::RULE,
     &front::local::early_let_mutation::RULE,
+    &mined::EDGE_TOP_LEVEL_NODE_IMPORT,
     &effect_cascade::RULE,
     &front::local::effect_fetch_setstate::RULE,
     &front::local::else_after_exit::RULE,
@@ -499,6 +504,7 @@ pub static RULES: &[&Rule] = &[
     &near_duplicate::RULE,
     &near_duplicate_type::RULE,
     &front::local::nested_ternary::RULE,
+    &mined::NODE_ENGINE_UNSUPPORTED_API,
     &flow_regex::NON_GLOBAL_REGEX_IN_ALL_METHOD,
     &front::typecheck::NON_INSTANCE_ASSIGNMENT,
     &front::local::pack_modules::NON_NULL_ASSERTED_CHAIN_OR_COALESCE,
@@ -543,6 +549,7 @@ pub static RULES: &[&Rule] = &[
     &flow_protocol::REENTRANT_ACQUIRE,
     &front::typecheck::REJECT_NON_ERROR,
     &flow_react::RENDER_PHASE_IMPURITY_OR_REF_ACCESS,
+    &front::local::mined_rules::REPEATED_BRANCH_SUBEXPRESSION,
     &front::local::repeated_condition::RULE,
     &repeated_dispatch::RULE,
     &front::local::repeated_literal::RULE,
@@ -573,6 +580,7 @@ pub static RULES: &[&Rule] = &[
     &softened_failure::RULE,
     &front::local::pack_bindings::SPARSE_ARRAY_HOLE,
     &speculative_option::RULE,
+    &front::local::mined_rules::SPREAD_CONCAT_THEN_ITERATE,
     &stacked_retry::RULE,
     &front::local::stale_check_after_await::RULE,
     &stale_comment_reference::RULE,
@@ -691,6 +699,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::unvalidated_parse::RULE,
     &flow_taint::UNVALIDATED_POSTMESSAGE_ORIGIN,
     &flow_taint::URL_AUTHORITY_INJECTION,
+    &front::local::mined_rules::URL_CREDENTIAL_LEAK_IN_LOG,
     &flow_protocol::USE_AFTER_CLOSE,
     &front::typecheck::USELESS_DEFAULT_ASSIGNMENT,
     &front::local::vague_error_message::RULE,

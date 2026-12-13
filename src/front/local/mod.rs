@@ -60,6 +60,7 @@ pub mod low_cohesion_class;
 pub mod low_cohesion_module;
 pub mod map_without_return;
 pub mod micro_helper_fragmentation;
+pub mod mined_rules;
 pub mod mirrored_expectation;
 pub mod missing_jsx_key;
 pub mod mixed_positional_options;
