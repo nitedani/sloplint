@@ -7,15 +7,22 @@ use super::{
 };
 use crate::impact::{self, CauseSet, Effects, Score};
 use crate::model::{DeclId, FileId};
+use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+/// Maximum multi-ply positions explored when a time budget is active.
+const MAX_MULTI_PLY_POSITIONS: u32 = 256;
 
 /// A Board and its runtime cycles, computed once.
 #[derive(Clone)]
 pub struct Position<'p> {
     pub board: Board<'p>,
-    pub(super) impacts: std::sync::Arc<Vec<u64>>,
-    by_file: std::sync::Arc<Vec<Vec<usize>>>,
+    pub(super) impacts: Arc<Vec<u64>>,
+    by_file: Arc<Vec<Vec<usize>>>,
+    baseline_rechecks: Arc<Vec<OnceLock<Option<Verdict>>>>,
     /// The Board's `components`.
     pub cycles: Vec<Vec<ModuleId>>,
 }
@@ -23,7 +30,7 @@ pub struct Position<'p> {
 impl<'p> Position<'p> {
     pub fn new(board: Board<'p>) -> Self {
         let cycles = board.components();
-        Position { board, cycles, impacts: Default::default(), by_file: Default::default() }
+        Position { board, cycles, impacts: Default::default(), by_file: Default::default(), baseline_rechecks: Default::default() }
     }
 
     pub(super) fn with_impacts(mut self, cx: &PlanCx, impacts: Vec<u64>) -> Self {
@@ -33,8 +40,9 @@ impl<'p> Position<'p> {
                 files[f].push(i);
             }
         }
-        self.by_file = std::sync::Arc::new(files);
-        self.impacts = std::sync::Arc::new(impacts);
+        self.by_file = Arc::new(files);
+        self.impacts = Arc::new(impacts);
+        self.baseline_rechecks = Arc::new((0..cx.reported.len()).map(|_| OnceLock::new()).collect());
         self
     }
 
@@ -46,7 +54,13 @@ impl<'p> Position<'p> {
         }
         let syntax_only = mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. }));
         let cycles = if syntax_only { self.cycles.clone() } else { board.components() };
-        Position { impacts: self.impacts.clone(), by_file: self.by_file.clone(), board, cycles }
+        Position {
+            impacts: self.impacts.clone(),
+            by_file: self.by_file.clone(),
+            baseline_rechecks: Default::default(),
+            board,
+            cycles,
+        }
     }
 
     /// Modules inside a runtime cycle.
@@ -131,7 +145,11 @@ pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx
             clears.insert(i);
             continue;
         }
-        match (recheck::recheck(&before.board, &r.finding, cx.policy), recheck::recheck(&after.board, &r.finding, cx.policy)) {
+        let before_verdict = match before.baseline_rechecks.get(i).filter(|_| before.baseline_rechecks.len() == cx.reported.len()) {
+            Some(cell) => *cell.get_or_init(|| recheck::recheck(&before.board, &r.finding, cx.policy)),
+            None => recheck::recheck(&before.board, &r.finding, cx.policy),
+        };
+        match (before_verdict, recheck::recheck(&after.board, &r.finding, cx.policy)) {
             (Some(was), Some(Verdict::Cleared)) if was != Verdict::Cleared => {
                 clears.insert(i);
             }
@@ -347,15 +365,22 @@ pub fn search<'p>(
     let targets = cx.targets.list.len();
     let mut plan = Plan { best: vec![None; targets], blocked: vec![None; targets], ..Plan::default() };
     let cluster_of = cluster_index(&clusters);
-    let seeds: Vec<Move> = generators.iter().flat_map(|g| g.seeds(cx)).collect();
-    let fresh: Vec<Move> = generators.iter().flat_map(|g| g.on(&start.board, cx)).collect();
+    let (seeds, fresh) = rayon::join(
+        || generators.par_iter().flat_map_iter(|g| g.seeds(cx)).collect::<Vec<Move>>(),
+        || generators.par_iter().flat_map_iter(|g| g.on(&start.board, cx)).collect::<Vec<Move>>(),
+    );
     let mut seen: BTreeSet<Vec<Edit>> = BTreeSet::new();
     let mut rejected: Vec<(usize, Blunder, &Move)> = Vec::new();
     let mut first: Vec<Node> = Vec::new();
     let mut enablers = Vec::new();
-    let offered = seeds.iter().enumerate().map(|(i, m)| (Some(i), m)).chain(fresh.iter().map(|m| (None, m)));
-    for (i, (seed, candidate)) in offered.enumerate() {
-        if candidate.edits.is_empty() {
+    let offered: Vec<(Option<usize>, &Move)> =
+        seeds.iter().enumerate().map(|(i, m)| (Some(i), m)).chain(fresh.iter().map(|m| (None, m))).collect();
+    let played: Vec<Option<Result<Node, Blunder>>> = offered
+        .par_iter()
+        .map(|&(_, candidate)| (!candidate.edits.is_empty()).then(|| play(&start, &start, &[], candidate, cx, &links)))
+        .collect();
+    for (i, ((seed, candidate), result)) in offered.into_iter().zip(played).enumerate() {
+        let Some(result) = result else {
             let mut item = advice(candidate, Unproven::NoEdits);
             if let Some(f) = candidate.aims.first().map(|&i| &cx.reported[i].finding) {
                 let reason = match f.rule.name() {
@@ -374,9 +399,9 @@ pub fn search<'p>(
             }
             plan.advice.push(item);
             continue;
-        }
+        };
         plan.stats.positions += 1;
-        match play(&start, &start, &[], candidate, cx, &links) {
+        match result {
             Ok(node) if !node.steps[0].gains() => {
                 plan.advice.push(advice(candidate, Unproven::NoGain));
                 if !candidate.aims.is_empty() && seen.insert(node.key.clone()) {
@@ -415,16 +440,31 @@ pub fn search<'p>(
     }
     plan.stats.blunders = rejected.into_iter().map(|(i, blunder, _)| (i, blunder)).collect();
 
+    // Reserve at least half of any remaining budget for verification.
+    let limited = cx.budget.is_limited();
+    let multi_ply_deadline = cx.budget.left().and_then(|left| Instant::now().checked_add(left / 2));
+    let mut multi_ply_positions: u32 = 0;
+    let stop_multi_ply = |positions: u32| {
+        cx.budget.expired()
+            || multi_ply_deadline.is_some_and(|d| Instant::now() >= d)
+            || (limited && positions >= MAX_MULTI_PLY_POSITIONS)
+    };
+
     survivors.extend(enablers);
     let mut plies: Vec<Vec<Node>> = vec![survivors];
+    let mut capped = false;
     while plies.last().is_some_and(|p| !p.is_empty()) {
         let mut next: Vec<Node> = Vec::new();
         for node in plies.last().into_iter().flatten() {
             if node.key.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. })) {
                 continue;
             }
+            if stop_multi_ply(multi_ply_positions) {
+                capped = true;
+                break;
+            }
             let line = Continuation::new(node, &cluster_of);
-            let fresh: Vec<Move> = generators.iter().flat_map(|g| g.on_line(&node.position.board, cx, &line)).collect();
+            let fresh: Vec<Move> = generators.par_iter().flat_map_iter(|g| g.on_line(&node.position.board, cx, &line)).collect();
             let unplayed = seeds.iter().enumerate().filter(|(i, _)| !node.seeds.contains(i)).map(|(i, m)| (Some(i), m));
             for (seed, candidate) in unplayed.chain(fresh.iter().map(|m| (None, m))) {
                 if candidate.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. })) && !candidate.aims.is_empty() {
@@ -445,7 +485,12 @@ pub fn search<'p>(
                 if seen.contains(&key) {
                     continue;
                 }
+                if stop_multi_ply(multi_ply_positions) {
+                    capped = true;
+                    break;
+                }
                 plan.stats.positions += 1;
+                multi_ply_positions += 1;
                 if let Ok(child) = play(&start, &node.position, &node.moves, candidate, cx, &links)
                     && seen.insert(key)
                 {
@@ -453,9 +498,16 @@ pub fn search<'p>(
                     next.push(Node { steps: [node.steps.clone(), child.steps].concat(), seeds, ..child });
                 }
             }
+            if capped {
+                break;
+            }
         }
         next.sort_by(|a, b| order(a, b, cx));
         plies.push(next);
+        if capped {
+            plan.stats.capped = true;
+            break;
+        }
     }
     let mut lines: Vec<Node> =
         plies.into_iter().flatten().filter(|n| n.total.gains() && n.steps.last().is_some_and(Outcome::gains)).collect();
@@ -501,13 +553,19 @@ pub fn search<'p>(
     (plan, start)
 }
 
+fn step_eval<'p>(at: &Position<'p>, mv: &Move, cx: &PlanCx, links: &[Link]) -> (Position<'p>, Outcome, Option<Blunder>) {
+    let position = at.after(mv);
+    let out = outcome(at, &position, &[mv], cx, links);
+    let blunder = blunder::check(at, &position, mv, &out, cx);
+    (position, out, blunder)
+}
+
 /// `mv` played on `at`: the position it leaves and its outcome there, or the blunder it is there.
 pub fn step<'p>(at: &Position<'p>, mv: &Move, cx: &PlanCx, links: &[Link]) -> Result<(Position<'p>, Outcome), Blunder> {
-    let position = at.after(mv);
-    let outcome = outcome(at, &position, &[mv], cx, links);
-    match blunder::check(at, &position, mv, &outcome, cx) {
+    let (position, out, blunder) = step_eval(at, mv, cx, links);
+    match blunder {
         Some(blunder) => Err(blunder),
-        None => Ok((position, outcome)),
+        None => Ok((position, out)),
     }
 }
 
@@ -547,13 +605,10 @@ fn play<'p>(
     cx: &PlanCx,
     links: &[Link],
 ) -> Result<Node<'p>, Blunder> {
-    let (position, step) = match step(at, candidate, cx, links) {
-        Err(Blunder::OnlyMoves) if !candidate.aims.is_empty() => {
-            let position = at.after(candidate);
-            let projected = outcome(at, &position, &[candidate], cx, links);
-            (position, projected)
-        }
-        other => other?,
+    let (position, step) = match step_eval(at, candidate, cx, links) {
+        (position, out, None) => (position, out),
+        (position, out, Some(Blunder::OnlyMoves)) if !candidate.aims.is_empty() => (position, out),
+        (_, _, Some(blunder)) => return Err(blunder),
     };
     let mut moves = prior.to_vec();
     moves.push(candidate.clone());
