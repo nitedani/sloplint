@@ -10,6 +10,7 @@ use crate::impact::{CauseSet, Model};
 use crate::model::{DeclId, Program, RepoPath};
 use crate::rules::pr_oversized::{MAX_FILES, MAX_LINES, changed_lines};
 use crate::{diff, targets};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -303,6 +304,7 @@ fn blast_radius(m: &CandidateMeta) -> usize {
 
 fn pack_next_batch(
     remaining: &mut Vec<usize>,
+    proposals: &[Scored],
     metas: &[CandidateMeta],
     dag: &dag::RefactorDag,
     patches: &[Patch],
@@ -313,9 +315,13 @@ fn pack_next_batch(
         return Vec::new();
     }
     let ordered: Vec<usize> = if fast_lane {
-        let mut by_cost: Vec<(usize, usize)> = remaining.iter().enumerate().map(|(pos, &id)| (blast_radius(&metas[id]), pos)).collect();
+        let mut by_cost: Vec<(std::cmp::Reverse<u64>, usize, usize)> = remaining
+            .iter()
+            .enumerate()
+            .map(|(pos, &id)| (std::cmp::Reverse(search::score(&proposals[id].payoff).band), blast_radius(&metas[id]), pos))
+            .collect();
         by_cost.sort_unstable();
-        by_cost.into_iter().map(|(_, pos)| remaining[pos]).collect()
+        by_cost.into_iter().map(|(_, _, pos)| remaining[pos]).collect()
     } else {
         std::mem::take(remaining)
     };
@@ -567,7 +573,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 } else {
                                     st.target_batch
                                 };
-                                pack_next_batch(&mut st.remaining, metas_ref, dag_ref, patches_ref, fast_lane, lane_cap)
+                                pack_next_batch(&mut st.remaining, proposals_ref, metas_ref, dag_ref, patches_ref, fast_lane, lane_cap)
                             } else if st.in_flight > 0 {
                                 st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                                 continue;
@@ -792,16 +798,18 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     plan.lines.clear();
 
     // Phase 3: Final composed endstate selection + spare-time `discover` rounds.
+    const MAX_DISCOVER_ROUNDS: u32 = 3;
     let mut tried = BTreeSet::new();
     let mut after_first = false;
     let mut rounds: u32 = 1;
     let mut discovered_added: u32 = 0;
     loop {
-        let will_discover = !plan.moves.is_empty() && trials.escrow.admits_refinement(plan.moves.len(), true);
+        let will_discover =
+            !plan.moves.is_empty() && rounds < MAX_DISCOVER_ROUNDS && trials.escrow.admits_refinement(plan.moves.len(), true);
         let Some(checked) = choose(plan, cx, &mut trials, start, after_first, will_discover, &final_batches) else {
             break;
         };
-        if !trials.escrow.admits_refinement(plan.moves.len(), true) {
+        if rounds >= MAX_DISCOVER_ROUNDS || !trials.escrow.admits_refinement(plan.moves.len(), true) {
             break;
         }
         rounds += 1;
@@ -1185,14 +1193,19 @@ fn discover(
     let empty_targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
     let next = PlanCx { program: after, policy: cx.policy, reported: &reported, targets: &empty_targets, budget: cx.budget };
     let board = Board::new(after);
+    struct Candidate {
+        mv: Move,
+        aims: Vec<usize>,
+        patch: Patch,
+        reads: BTreeSet<RepoPath>,
+        total: Option<(Patch, Revision)>,
+    }
+    let mut candidates = Vec::new();
     for g in super::GENERATORS {
         if !trials.escrow.admits_refinement(plan.moves.len(), true) {
             break;
         }
-        for mut mv in g.seeds(&next).into_iter().chain(g.on(&board, &next)) {
-            if !trials.escrow.admits_refinement(plan.moves.len(), true) {
-                return plan.moves.len() != count;
-            }
+        for mv in g.seeds(&next).into_iter().chain(g.on(&board, &next)) {
             let aims: Vec<_> = mv.aims.iter().filter_map(|&i| keys.get(&reported[i].finding.key()).copied()).collect();
             if aims.is_empty() || mv.edits.is_empty() || aims.iter().all(|i| checked.closed.contains_key(&cx.reported[*i].finding.key())) {
                 continue;
@@ -1225,90 +1238,143 @@ fn discover(
             if !reads.iter().any(changed) && plan.advice.iter().any(|a| a.aims == aims && a.edits == mv.edits) {
                 continue;
             }
-            let clears: Vec<_> = if let Some(judge) = &follow_up {
-                let started = Instant::now();
-                let judged = judge.judge(&patch);
-                trials.escrow.record_judge(started.elapsed());
-                let Ok(candidate) = judged else { continue };
-                if !candidate.regressions.is_empty() {
-                    continue;
-                }
-                aims.into_iter().filter(|&i| candidate.closed.contains_key(&cx.reported[i].finding.key())).collect()
+            let total = if follow_up.is_some() {
+                None
             } else {
                 let Ok(snapshot) = patch.apply(&after.snapshot) else { continue };
-                let Ok(total) = Patch::between_lazy(&cx.program.snapshot, &snapshot) else { continue };
-                let Ok(candidate) = trials.observe(&total) else { continue };
-                if !checked.closed.iter().all(|(k, n)| candidate.closed.get(k) >= Some(n)) {
-                    continue;
-                }
-                aims.into_iter()
-                    .filter(|&i| {
-                        let key = cx.reported[i].finding.key();
-                        candidate.closed.get(&key) > checked.closed.get(&key)
-                    })
-                    .collect()
+                let Ok(total_patch) = Patch::between_lazy(&cx.program.snapshot, &snapshot) else { continue };
+                let rev: Revision = total_patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                Some((total_patch, rev))
             };
-            if clears.is_empty() {
-                continue;
-            }
-            mv.aims = clears.clone();
-            for step in &mut mv.steps {
-                step.at = step.at.and_then(|(f, s)| Some((cx.program.file(&after.files[f].path)?, s)));
-            }
-            // The old file indices remain the coordinates for legacy output.
-            // New files and removals are represented by their file operations.
-            mv.edits = patch
-                .files
-                .iter()
-                .filter_map(|f| {
-                    let file = cx.program.file(&f.path)?;
-                    let before = f.before.as_deref()?;
-                    Some(Edit::Rewrite { file, span: super::syntax::span(before, 0..before.len()), text: f.after.as_deref()?.into() })
-                })
-                .collect();
-            let id = plan.moves.len();
-            let mut scored =
-                Scored { mv, clears, payoff: Default::default(), touches: vec![], carries: vec![], explanation: String::new() };
-            describe(&mut scored, &patch, cx, base_model, base_impacts);
-            let mut requirements = prerequisites(plan, cx, trials, &patch, &reads, &scored.clears);
-            if requirements.is_empty() {
-                continue;
-            }
-            if requirements[0].is_empty() {
-                requirements.clear();
-            }
-            let requires: Vec<_> = requirements.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
-            for other in 0..id {
-                if !requires.contains(&other) && intersect(&patch, &plan.patches[other]) {
-                    plan.dag.nodes[other].conflicts.push(id);
-                }
-            }
-            let conflicts = (0..id).filter(|&n| plan.dag.nodes[n].conflicts.contains(&id)).collect();
-            let mut footprint = dag::Footprint::default();
-            footprint.files.extend(patch.files.iter().filter_map(|f| cx.program.file(&f.path)));
-            footprint.reads.extend(reads.iter().filter_map(|f| cx.program.file(f)));
-            if requires.is_empty() {
-                plan.dag.roots.push(id);
-            }
-            for &i in &requires {
-                plan.dag.nodes[i].unlocks.push(id);
-            }
-            // Only offer this newly discovered proposal as a potential repair for conflicts
-            // whose files overlap it, keeping unrelated conflict groups decoupled.
-            let patch_paths: BTreeSet<&RepoPath> = patch.files.iter().map(|f| &f.path).collect();
-            for f in &mut plan.dag.forbidden {
-                let overlaps = f
-                    .all
-                    .iter()
-                    .any(|&other| plan.patches.get(other).is_some_and(|p| p.files.iter().any(|pf| patch_paths.contains(&pf.path))));
-                if overlaps {
-                    f.absent.push(id);
-                }
-            }
-            plan.dag.nodes.push(dag::DagNode { id, move_index: id, requirements, conflicts, footprint, requires, ..Default::default() });
-            plan.moves.push(scored);
-            plan.patches.push(patch);
+            candidates.push(Candidate { mv, aims, patch, reads, total });
         }
+    }
+
+    // Evaluate distinct discovery candidates in parallel across available cores instead of
+    // blocking the main thread sequentially.
+    struct JudgedCandidate {
+        elapsed: Option<Duration>,
+        cache_entry: Option<(Revision, Result<Observation, Blocker>)>,
+        clears: Vec<usize>,
+    }
+    let judge_ref = &trials.judge;
+    let base_cycles = trials.cycles;
+    let seen_ref = &trials.seen;
+    let judged: Vec<JudgedCandidate> = candidates
+        .par_iter()
+        .map(|cand| {
+            if cx.budget.expired() {
+                return JudgedCandidate { elapsed: None, cache_entry: None, clears: Vec::new() };
+            }
+            if let Some(judge) = &follow_up {
+                let started = Instant::now();
+                let res = judge.judge(&cand.patch);
+                let elapsed = started.elapsed();
+                let clears = match res {
+                    Ok(candidate) if candidate.regressions.is_empty() => {
+                        cand.aims.iter().copied().filter(|&i| candidate.closed.contains_key(&cx.reported[i].finding.key())).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                JudgedCandidate { elapsed: Some(elapsed), cache_entry: None, clears }
+            } else {
+                let (total_patch, rev) = cand.total.as_ref().unwrap();
+                let (elapsed, obs_res) = if let Some(cached) = seen_ref.get(rev) {
+                    (None, cached.clone())
+                } else {
+                    let started = Instant::now();
+                    let res = judge_ref.judge(total_patch).and_then(|c| {
+                        if let Some((_, why)) = c.regressions.first() {
+                            return Err(Blocker::Regression(why.clone()));
+                        }
+                        let cycles = cyclic_files(&c.program);
+                        Ok(Observation { closed: c.closed, cycles: cycles - base_cycles })
+                    });
+                    (Some(started.elapsed()), res)
+                };
+                let clears = match &obs_res {
+                    Ok(candidate) if checked.closed.iter().all(|(k, n)| candidate.closed.get(k) >= Some(n)) => cand
+                        .aims
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            let key = cx.reported[i].finding.key();
+                            candidate.closed.get(&key) > checked.closed.get(&key)
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let cache_entry = elapsed.map(|_| (rev.clone(), obs_res));
+                JudgedCandidate { elapsed, cache_entry, clears }
+            }
+        })
+        .collect();
+
+    for (cand, JudgedCandidate { elapsed, cache_entry, clears }) in candidates.into_iter().zip(judged) {
+        if let Some(d) = elapsed {
+            trials.escrow.record_judge(d);
+        }
+        if let Some((rev, res)) = cache_entry {
+            trials.seen.insert(rev, res);
+        }
+        if clears.is_empty() {
+            continue;
+        }
+        let Candidate { mut mv, patch, reads, .. } = cand;
+        mv.aims = clears.clone();
+        for step in &mut mv.steps {
+            step.at = step.at.and_then(|(f, s)| Some((cx.program.file(&after.files[f].path)?, s)));
+        }
+        // The old file indices remain the coordinates for legacy output.
+        // New files and removals are represented by their file operations.
+        mv.edits = patch
+            .files
+            .iter()
+            .filter_map(|f| {
+                let file = cx.program.file(&f.path)?;
+                let before = f.before.as_deref()?;
+                Some(Edit::Rewrite { file, span: super::syntax::span(before, 0..before.len()), text: f.after.as_deref()?.into() })
+            })
+            .collect();
+        let id = plan.moves.len();
+        let mut scored = Scored { mv, clears, payoff: Default::default(), touches: vec![], carries: vec![], explanation: String::new() };
+        describe(&mut scored, &patch, cx, base_model, base_impacts);
+        let mut requirements = prerequisites(plan, cx, trials, &patch, &reads, &scored.clears);
+        if requirements.is_empty() {
+            continue;
+        }
+        if requirements[0].is_empty() {
+            requirements.clear();
+        }
+        let requires: Vec<_> = requirements.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
+        for other in 0..id {
+            if !requires.contains(&other) && intersect(&patch, &plan.patches[other]) {
+                plan.dag.nodes[other].conflicts.push(id);
+            }
+        }
+        let conflicts = (0..id).filter(|&n| plan.dag.nodes[n].conflicts.contains(&id)).collect();
+        let mut footprint = dag::Footprint::default();
+        footprint.files.extend(patch.files.iter().filter_map(|f| cx.program.file(&f.path)));
+        footprint.reads.extend(reads.iter().filter_map(|f| cx.program.file(f)));
+        if requires.is_empty() {
+            plan.dag.roots.push(id);
+        }
+        for &i in &requires {
+            plan.dag.nodes[i].unlocks.push(id);
+        }
+        // Only offer this newly discovered proposal as a potential repair for conflicts
+        // whose files overlap it, keeping unrelated conflict groups decoupled.
+        let patch_paths: BTreeSet<&RepoPath> = patch.files.iter().map(|f| &f.path).collect();
+        for f in &mut plan.dag.forbidden {
+            let overlaps =
+                f.all.iter().any(|&other| plan.patches.get(other).is_some_and(|p| p.files.iter().any(|pf| patch_paths.contains(&pf.path))));
+            if overlaps {
+                f.absent.push(id);
+            }
+        }
+        plan.dag.nodes.push(dag::DagNode { id, move_index: id, requirements, conflicts, footprint, requires, ..Default::default() });
+        plan.moves.push(scored);
+        plan.patches.push(patch);
     }
     plan.moves.len() != count
 }

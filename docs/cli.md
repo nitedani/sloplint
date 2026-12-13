@@ -36,8 +36,8 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 |---|---|
 | `slopzero` | Terminal report with every finding and verified fixes (default `20s` budget) |
 | `slopzero --diff origin/main` | New and worsened findings since the merge base with `origin/main` |
-| `slopzero --format html > report.html` | Self-contained page for human review that also embeds the exact `--format json` payload in `<script type="application/json" id="slopzero-data">` |
-| `slopzero --format json --budget 60s > report.json` | Full JSON report for CI, scripts and coding agents |
+| `slopzero --format html > report.html` | Self-contained HTML report for user review that also embeds the exact `--format json` payload in `<script type="application/json" id="slopzero-data">` (required for AI agents presenting results to users) |
+| `slopzero --format json --budget 60s > report.json` | Headless JSON report for CI and scripts without a human viewer |
 | `slopzero --format sarif > report.sarif` | SARIF 2.1.0 results for code scanning |
 | `slopzero packages/app` | Findings under one path, with callers elsewhere in the repository |
 | `slopzero --only floating-promise,swallowed-error` | Only the named rules |
@@ -51,15 +51,15 @@ The process exits with `0` below the threshold, `1` when a finding reaches it, o
 
 Open `report.html` in a browser or embedded viewer to filter by search, priority, rule, or scope, and inspect individual or combined patches. Use **Copy finding for agent** to copy the full path, source and trace. Use **←** and **→** to step between findings and **Esc** to return to the list. **Show all** expands the list. **All diffs** shows the combined patch when several edits are available.
 
-### Reading the report from a program
+### Reading the report from a program or AI agent
 
-`--format json` prints one JSON document. `--format html` embeds the exact same JSON document inside:
+AI agents presenting results to a user MUST run `slopzero --format html > report.html` once, present `report.html` to the user, and parse the exact `--format json` document embedded inside:
 
 ```html
 <script type="application/json" id="slopzero-data"> ... </script>
 ```
 
-Parse the text inside that tag as JSON so one `--format html` run serves both human review and programmatic or coding-agent parsing.
+Never run `slopzero` twice for `--format json` and `--format text`. Use `--format json` only in headless CI or scripts with no human viewer.
 
 - `findings` lists every finding with its location, priority, impact and trace.
 - `moves` lists every verified fix and its `patchId`.

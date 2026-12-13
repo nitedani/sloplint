@@ -177,6 +177,13 @@ def embedded_review(page, binary, root):
     for width in (320, 360, 390, 728, 1440):
         page.set_viewport_size({"width":width, "height":680})
         fit_frame(page, frame)
+        assert frame.locator("#sections").evaluate("""nav => {
+            for (const a of nav.querySelectorAll('a')) {
+                const kids = [...a.children].map(c => c.getBoundingClientRect());
+                if (kids.length === 2 && kids[1].width > 0 && kids[0].right > kids[1].left + 0.5) return false;
+            }
+            return true;
+        }"""), f"embedded nav tab label overlaps count at width {width}"
         assert frame.locator(".issue").count() == 5
         assert not frame.locator("main article, main .patch").count()
         assert frame.locator(".position").inner_text() == "1–5 / 7"

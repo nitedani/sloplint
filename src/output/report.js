@@ -951,7 +951,8 @@ function readings() {
   const aliases = new Map();
   const proofs = new Map();
   const items = [];
-  for (const f of visible.slice().sort((a,b) => b.impact - a.impact)) {
+  const priorityRank = {P1:0,P2:1,P3:2,P4:3};
+  for (const f of visible.slice().sort((a,b) => (priorityRank[a.priority] ?? 9) - (priorityRank[b.priority] ?? 9) || b.impact - a.impact)) {
     if (f.trace?.length && !forFinding.has(f.key)) {
       const signature = JSON.stringify([f.path,f.status,f.lane,f.target,f.message,f.traceInput,f.trace,f.evidence]);
       const prior = proofs.get(signature);

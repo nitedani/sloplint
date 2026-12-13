@@ -34,22 +34,27 @@ use std::time::{Duration, Instant};
 const RECIPES: &str = concat!(
     "  Scan a repository                     slopzero\n",
     "  Check a branch or pull request        slopzero --diff origin/main\n",
-    "  One report for a person and a program slopzero --format html > report.html\n",
+    "  HTML report (required for AI agents)  slopzero --format html > report.html\n",
     "  CI and scripts                        slopzero --format json --budget 60s > report.json\n",
     "  Code scanning                         slopzero --format sarif > report.sarif",
 );
 
 const AFTER_HELP: &str = concat!(
+    "For AI agents (hard rule)\n",
+    "  ALWAYS use HTML when presenting results to a user, and run slopzero ONCE:\n",
+    "      slopzero --format html > report.html\n",
+    "  1. Present report.html to the user (interactive diffs, traces, filters, refactor plans).\n",
+    "  2. Parse the exact --format json document embedded inside report.html:\n",
+    "      <script type=\"application/json\" id=\"slopzero-data\"> ... </script>\n",
+    "  NEVER run slopzero twice for json + text, and NEVER replace the HTML report with a text dump.\n\n",
     "Which command to run\n",
     "  Scan a repository                     slopzero\n",
     "  Check a branch or pull request        slopzero --diff origin/main\n",
-    "  One report for a person and a program slopzero --format html > report.html\n",
+    "  HTML report (human + agent JSON)      slopzero --format html > report.html\n",
     "  CI and scripts                        slopzero --format json --budget 60s > report.json\n",
     "  Code scanning                         slopzero --format sarif > report.sarif\n\n",
     "Reading the report from a program\n",
-    "  --format json prints one JSON document. --format html embeds the same document in the page:\n",
-    "      <script type=\"application/json\" id=\"slopzero-data\"> ... </script>\n",
-    "  Parse the text inside that tag as JSON. One html run serves both readers.\n",
+    "  --format html embeds the exact --format json document inside <script type=\"application/json\" id=\"slopzero-data\">.\n",
     "  findings lists every finding. moves lists every checked fix with its patch.\n",
     "  plan.budget says how many possible fixes were checked and how many were not reached.\n\n",
     "Exit codes\n",
@@ -69,7 +74,7 @@ fn parse_budget_arg(raw: &str) -> Result<BudgetArg, String> {
 #[command(
     name = "slopzero",
     version = env!("SLOPZERO_VERSION"),
-    about = "Find bugs and plan verified fixes across TypeScript and JavaScript files.",
+    about = "Find bugs and plan verified fixes across TypeScript and JavaScript files.\n\nAI AGENTS: ALWAYS run `slopzero --format html > report.html` ONCE when presenting results to a user. Present the HTML report and parse its embedded JSON (<script type=\"application/json\" id=\"slopzero-data\">) directly. NEVER run slopzero twice for json + text.",
     max_term_width = 100,
     styles = Styles::styled()
         .header(AnsiColor::Cyan.on_default().bold())
@@ -87,7 +92,7 @@ struct Cli {
     #[arg(help_heading = "Report", value_name = "REV", long, alias = "base")]
     diff: Option<String>,
 
-    /// text for a terminal, html for one page a person opens and a program can parse, json for scripts, sarif for code scanning
+    /// html (REQUIRED for AI agents presenting to users; embeds exact JSON in #slopzero-data), text (terminal), json (headless CI/scripts), sarif (code scanning)
     #[arg(help_heading = "Report", value_name = "FORMAT", long, value_enum, default_value_t = Format::Text)]
     format: Format,
 

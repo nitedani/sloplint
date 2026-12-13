@@ -344,8 +344,8 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
   padding:0; flex:0 1 auto; white-space:nowrap; display:block; text-overflow:ellipsis; overflow:hidden; order:0
 }
 .embedded header bdi::before,.embedded nav a::after { display:none }
-.embedded #sections { flex:0 1 auto; gap:6px; margin-left:12px; flex-wrap:nowrap }
-.embedded #sections a { font:470 13px/18px var(--sans); gap:6px; padding:0 9px; white-space:nowrap; letter-spacing:-.01em }
+.embedded #sections { flex:none; gap:6px; margin-left:12px; flex-wrap:nowrap }
+.embedded #sections a { flex:none; font:470 13px/18px var(--sans); gap:6px; padding:0 9px; white-space:nowrap; letter-spacing:-.01em }
 .embedded #sections a[aria-current=page] { font-weight:580 }
 .embedded #sections a:hover { color:var(--ink) }
 .embedded .total { font:450 12px/18px var(--sans); font-variant-numeric:tabular-nums }

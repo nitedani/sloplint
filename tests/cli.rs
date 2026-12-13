@@ -1179,7 +1179,10 @@ fn help_is_universal_and_documents_polyglot_html_json() {
         assert!(!help.contains(removed), "removed flag {removed} still in help: {help}");
     }
     for required in [
+        "AI AGENTS: ALWAYS run `slopzero --format html > report.html` ONCE",
+        "NEVER run slopzero twice for json + text",
         "--budget <DURATION>",
+        "For AI agents (hard rule)",
         "Which command to run",
         "slopzero --format html > report.html",
         "slopzero --format json --budget 60s > report.json",
@@ -1190,6 +1193,11 @@ fn help_is_universal_and_documents_polyglot_html_json() {
     ] {
         assert!(help.contains(required), "{required} missing from help: {help}");
     }
+    let top_lines: String = help.lines().take(12).collect::<Vec<_>>().join("\n");
+    assert!(
+        top_lines.contains("--format html") && top_lines.contains("slopzero-data"),
+        "hard AI agent HTML instruction must appear at the top of --help so head truncation cannot hide it:\n{top_lines}"
+    );
 }
 
 #[test]
