@@ -39,6 +39,11 @@ pub trait Generator: Sync {
     fn on(&self, _board: &Board, _cx: &PlanCx) -> Vec<Move> {
         Vec::new()
     }
+
+    /// As `on`, with the information used to discard commuting continuations.
+    fn on_line(&self, board: &Board, cx: &PlanCx, _line: &search::Continuation) -> Vec<Move> {
+        self.on(board, cx)
+    }
 }
 
 /// What every solver reads besides the Board.

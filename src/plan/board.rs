@@ -148,15 +148,16 @@ impl<'p> Board<'p> {
         text.get(span.start as usize..span.end as usize).map_or(1, |body| body.bytes().filter(|b| *b == b'\n').count() as u32 + 1)
     }
 
+    fn present(&self, module: ModuleId) -> impl Iterator<Item = DeclId> + '_ {
+        let own = if module < self.program.files.len() { self.declared_in(module) } else { 0..0 };
+        let stayed = own.filter(|d| !self.moved.contains_key(d));
+        let arrived = self.moved.iter().filter(move |(_, to)| **to == module).map(|(d, _)| *d);
+        stayed.chain(arrived).filter(|d| !self.deleted.contains(d))
+    }
+
     /// The declarations that live in `module` and are not deleted, in order.
     pub fn members(&self, module: ModuleId) -> Vec<DeclId> {
-        let own = match module < self.program.files.len() {
-            true => self.declared_in(module),
-            false => 0..0,
-        };
-        let stayed = own.filter(|d| !self.moved.contains_key(d));
-        let arrived = self.moved.iter().filter(|(_, to)| **to == module).map(|(d, _)| *d);
-        let mut members: Vec<DeclId> = stayed.chain(arrived).filter(|d| !self.deleted.contains(d)).collect();
+        let mut members: Vec<_> = self.present(module).collect();
         members.sort_unstable();
         members
     }
@@ -219,8 +220,14 @@ impl<'p> Board<'p> {
 
     /// The heads of `module`, read from its uses.
     fn read_heads(&self, module: ModuleId) -> Vec<ModuleId> {
-        let mut heads: Vec<ModuleId> =
-            self.uses(module).into_iter().filter_map(|(user, file, u)| self.loads(user, file, module, u)).collect();
+        let symbols = &self.program.symbols;
+        let mut heads = Vec::new();
+        for d in self.present(module) {
+            heads.extend(symbols.uses[d].iter().filter_map(|u| self.loads(Some(d), symbols.decls[d].0, module, u)));
+        }
+        if let Some(uses) = symbols.file_uses.get(module) {
+            heads.extend(uses.iter().filter_map(|u| self.loads(None, module, module, u)));
+        }
         heads.sort_unstable();
         heads.dedup();
         heads
@@ -267,14 +274,19 @@ impl<'p> Board<'p> {
 
     /// Whether `module` reaches itself by one or more runtime imports.
     pub fn in_cycle(&self, module: ModuleId) -> bool {
-        let mut seen = BTreeSet::new();
+        let mut seen = vec![false; self.modules];
         let mut stack = self.heads(module);
         while let Some(next) = stack.pop() {
             if next == module {
                 return true;
             }
-            if seen.insert(next) {
-                stack.extend(self.heads(next));
+            if std::mem::replace(&mut seen[next], true) {
+                continue;
+            }
+            if let Some(heads) = self.start.heads.get(next).filter(|_| !self.touched.contains(&next)) {
+                stack.extend_from_slice(heads);
+            } else {
+                stack.extend(self.read_heads(next));
             }
         }
         false

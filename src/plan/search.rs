@@ -416,7 +416,8 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
             if node.key.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. })) {
                 continue;
             }
-            let fresh: Vec<Move> = generators.iter().flat_map(|g| g.on(&node.position.board, cx)).collect();
+            let line = Continuation::new(node, &cluster_of);
+            let fresh: Vec<Move> = generators.iter().flat_map(|g| g.on_line(&node.position.board, cx, &line)).collect();
             let unplayed = seeds.iter().enumerate().filter(|(i, _)| !node.seeds.contains(i)).map(|(i, m)| (Some(i), m));
             for (seed, candidate) in unplayed.chain(fresh.iter().map(|m| (None, m))) {
                 if candidate.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. })) && !candidate.aims.is_empty() {
@@ -428,7 +429,7 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
                 if !candidate.aims.is_empty() && candidate.aims.iter().all(|i| node.total.clears.contains(i)) {
                     continue;
                 }
-                if candidate.edits.is_empty() || !interacts(&node.position.board, &node.moves, candidate, &cluster_of) {
+                if candidate.edits.is_empty() || !line.interacts(&node.position.board, candidate) {
                     continue;
                 }
                 let mut key = node.key.clone();
@@ -630,13 +631,32 @@ pub(super) fn cluster_index(clusters: &[Cluster]) -> BTreeMap<usize, Vec<usize>>
     of
 }
 
-/// Moves interact when their edits share a module or their aims share a cluster.
-fn interacts(board: &Board, line: &[Move], candidate: &Move, cluster_of: &BTreeMap<usize, Vec<usize>>) -> bool {
-    let line: Vec<&Move> = line.iter().collect();
-    let clusters = |moves: &[&Move]| -> BTreeSet<usize> {
-        moves.iter().flat_map(|m| &m.aims).filter_map(|i| cluster_of.get(i)).flatten().copied().collect()
-    };
-    !edited_modules(board, &[candidate]).is_disjoint(&edited_modules(board, &line)) || !clusters(&[candidate]).is_disjoint(&clusters(&line))
+/// Compute the line's interaction frame once, before expanding a position.
+/// Generators may rule out whole families only when every possible member
+/// would fail the same interaction test as an already generated candidate.
+pub struct Continuation<'a> {
+    pub modules: BTreeSet<ModuleId>,
+    pub solved: &'a [usize],
+    pub cycles: &'a [Vec<ModuleId>],
+    cluster_of: &'a BTreeMap<usize, Vec<usize>>,
+    clusters: BTreeSet<usize>,
+}
+
+impl<'a> Continuation<'a> {
+    fn new(node: &'a Node, cluster_of: &'a BTreeMap<usize, Vec<usize>>) -> Self {
+        let moves = node.moves.iter().collect::<Vec<_>>();
+        let modules = edited_modules(&node.position.board, &moves);
+        let clusters = moves.iter().flat_map(|m| &m.aims).filter_map(|i| cluster_of.get(i)).flatten().copied().collect();
+        Self { modules, solved: &node.total.clears, cycles: &node.position.cycles, cluster_of, clusters }
+    }
+
+    pub fn related(&self, aim: usize) -> bool {
+        self.cluster_of.get(&aim).is_some_and(|ids| ids.iter().any(|id| self.clusters.contains(id)))
+    }
+
+    fn interacts(&self, board: &Board, candidate: &Move) -> bool {
+        candidate.aims.iter().any(|&i| self.related(i)) || !edited_modules(board, &[candidate]).is_disjoint(&self.modules)
+    }
 }
 
 fn scored(mv: &Move, step: &Outcome) -> Scored {

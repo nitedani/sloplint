@@ -237,3 +237,33 @@ fn closure_a_zero_credit_provider_only_appears_with_its_consumer() {
     moves[0].payoff.cost.files_edited = 100;
     assert_eq!(endstate::select(&d, &moves), [0, 1, 2]);
 }
+
+#[test]
+fn closure_interaction_filter_matches_full_generator_expansion() {
+    struct Full;
+    impl plan::Generator for Full {
+        fn on(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+            plan::GENERATORS.iter().flat_map(|g| g.on(board, cx)).collect()
+        }
+        fn seeds(&self, cx: &PlanCx) -> Vec<Move> {
+            plan::GENERATORS.iter().flat_map(|g| g.seeds(cx)).collect()
+        }
+    }
+    let snap = snapshot::Snapshot::from_texts(&[
+        ("src/a.ts", "import { b } from './b'\nexport const left = 1\nexport function a() { return b() }\n"),
+        ("src/b.ts", "import { left } from './a'\nexport function b() { return left }\n"),
+        ("src/c.ts", "import { d } from './d'\nexport const right = 2\nexport function c() { return d() }\n"),
+        ("src/d.ts", "import { right } from './c'\nexport function d() { return right }\n"),
+    ]);
+    let policy = config::Policy::load(&snap, &config::Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+    let a = program::analyze(&snap, &policy).unwrap();
+    let reported = diff::full_scan(&a.program, a.findings, &policy);
+    let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
+    let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets };
+    let search = |generators: &[&dyn plan::Generator]| {
+        let p = search::search(Board::new(&a.program), &cx, generators, vec![], vec![]);
+        assert!(p.moves.len() >= 2);
+        (p.stats.positions, p.moves.into_iter().map(|m| m.mv.edits).collect::<Vec<_>>(), p.endstate.included)
+    };
+    assert_eq!(search(plan::GENERATORS), search(&[&Full]));
+}

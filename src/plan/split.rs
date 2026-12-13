@@ -19,6 +19,16 @@ const NONE: usize = usize::MAX;
 
 impl Generator for SplitModule {
     fn on(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+        self.generate(board, cx, None)
+    }
+
+    fn on_line(&self, board: &Board, cx: &PlanCx, line: &super::search::Continuation) -> Vec<Move> {
+        self.generate(board, cx, Some(line))
+    }
+}
+
+impl SplitModule {
+    fn generate(&self, board: &Board, cx: &PlanCx, line: Option<&super::search::Continuation>) -> Vec<Move> {
         let program = board.program();
         let mut aims: BTreeMap<ModuleId, Vec<usize>> = BTreeMap::new();
         let mut cycle_aims: BTreeMap<ModuleId, Vec<usize>> = BTreeMap::new();
@@ -31,7 +41,13 @@ impl Generator for SplitModule {
                 _ => {}
             }
         }
-        let components = board.components();
+        let initial;
+        let components = if let Some(line) = line {
+            line.cycles
+        } else {
+            initial = board.components();
+            &initial
+        };
         let cyclic = components.iter().flatten().filter(|m| **m < program.files.len());
         let modules: BTreeSet<ModuleId> = aims.keys().chain(cyclic).copied().collect();
         if modules.is_empty() {
@@ -41,6 +57,15 @@ impl Generator for SplitModule {
         let mut moves = Vec::new();
         for module in modules {
             let component = components.iter().find(|c| c.contains(&module)).map_or(&[][..], Vec::as_slice);
+            // Every part other than the retained one is a fresh module.
+            // A split can therefore only interact at its source or by aim.
+            if let Some(line) = line {
+                let mut possible =
+                    aims.get(&module).into_iter().flatten().chain(component.iter().filter_map(|m| cycle_aims.get(m)).flatten());
+                if !line.modules.contains(&module) && !possible.any(|&i| line.related(i)) {
+                    continue;
+                }
+            }
             for split in splits(board, module, component, &reexported) {
                 let mut move_aims = aims.get(&module).cloned().unwrap_or_default();
                 if !component.is_empty() {

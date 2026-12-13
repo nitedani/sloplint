@@ -12,15 +12,41 @@ pub struct BreakCycle;
 
 impl Generator for BreakCycle {
     fn on(&self, board: &Board, cx: &PlanCx) -> Vec<Move> {
+        self.generate(board, cx, None)
+    }
+
+    fn on_line(&self, board: &Board, cx: &PlanCx, line: &super::search::Continuation) -> Vec<Move> {
+        self.generate(board, cx, Some(line))
+    }
+}
+
+impl BreakCycle {
+    fn generate(&self, board: &Board, cx: &PlanCx, line: Option<&super::search::Continuation>) -> Vec<Move> {
         let program = cx.program;
-        let components = board.components();
+        let initial;
+        let components = if let Some(line) = line {
+            line.cycles
+        } else {
+            initial = board.components();
+            &initial
+        };
         let mut cycles = Vec::new();
         let mut packages = Vec::new();
         for (aim, reported) in cx.reported.iter().enumerate() {
             let finding = &reported.finding;
+            if line.is_some_and(|l| l.solved.contains(&aim)) {
+                continue;
+            }
             if finding.rule.name() == module_cycle::RULE.id {
                 let first = components.iter().find(|c| c[0] < program.files.len() && program.files[c[0]].path == finding.path);
-                cycles.extend(first.map(|component| (aim, component)));
+                // A cut edits the cycle, a freshly allocated leaf, or a
+                // neighboring destination loaded directly from the cycle.
+                let related = |c: &&Vec<ModuleId>| {
+                    line.is_none_or(|l| {
+                        l.related(aim) || c.iter().any(|m| l.modules.contains(m) || board.heads(*m).iter().any(|to| l.modules.contains(to)))
+                    })
+                };
+                cycles.extend(first.filter(related).map(|component| (aim, component)));
             } else if finding.rule.name() == "package-cycle" {
                 packages.extend(package_cut(board, finding, aim));
             }
