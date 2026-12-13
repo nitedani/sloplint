@@ -151,7 +151,14 @@ impl Patch {
         Ok(changes)
     }
 
+    #[allow(dead_code, reason = "called by patch replay, closure and output tests")]
     pub fn from_ops(base: &Snapshot, ops: Vec<FileOp>) -> Result<Self, Blocker> {
+        let mut patch = Self::from_ops_lazy(base, ops)?;
+        patch.ensure_unified();
+        Ok(patch)
+    }
+
+    pub(super) fn from_ops_lazy(base: &Snapshot, ops: Vec<FileOp>) -> Result<Self, Blocker> {
         let mut patch = Self { ops, ..Self::default() };
         for op in &patch.ops {
             if let FileOp::Replace(p, ..) | FileOp::Remove(p) | FileOp::Rename(p, _) = op {
@@ -161,13 +168,27 @@ impl Patch {
         }
         for (path, after) in patch.changes(base)? {
             let before = base.text(&path).cloned();
-            let unified = unified(&path, before.as_deref(), after.as_deref());
-            patch.files.push(FileChange { path, before, after, unified });
+            patch.files.push(FileChange { path, before, after, unified: String::new() });
         }
         Ok(patch)
     }
 
+    pub fn ensure_unified(&mut self) {
+        for file in &mut self.files {
+            if file.unified.is_empty() {
+                file.unified = unified(&file.path, file.before.as_deref(), file.after.as_deref());
+            }
+        }
+    }
+
+    #[allow(dead_code, reason = "called by patch replay and recheck tests")]
     pub fn between(base: &Snapshot, head: &Snapshot) -> Result<Self, Blocker> {
+        let mut patch = Self::between_lazy(base, head)?;
+        patch.ensure_unified();
+        Ok(patch)
+    }
+
+    pub(super) fn between_lazy(base: &Snapshot, head: &Snapshot) -> Result<Self, Blocker> {
         let mut ops = Vec::new();
         let mut removed = BTreeMap::<Arc<str>, Vec<RepoPath>>::new();
         for (p, before) in base.texts() {
@@ -184,7 +205,7 @@ impl Patch {
             });
         }
         ops.extend(removed.into_values().flatten().map(FileOp::Remove));
-        Self::from_ops(base, ops)
+        Self::from_ops_lazy(base, ops)
     }
 }
 
@@ -313,7 +334,7 @@ impl<'p> Compiler<'p> {
                 }
             }
         }
-        let mut patch = Patch::from_ops(&self.base.snapshot, self.ops)?;
+        let mut patch = Patch::from_ops_lazy(&self.base.snapshot, self.ops)?;
         for (d, m) in self.homes {
             patch.mapping.insert(d, self.paths.get(&m).unwrap_or_else(|| &self.base.files[m].path).clone());
         }
@@ -406,7 +427,14 @@ pub(super) fn forward(base: &Program, head: DeclId, end: DeclId, callers: &BTree
     Some(edits)
 }
 
+#[allow(dead_code, reason = "called by demand, closure and patch replay tests")]
 pub fn materialize(base: &Program, edits: &[Edit]) -> Result<Patch, Blocker> {
+    let mut patch = materialize_lazy(base, edits)?;
+    patch.ensure_unified();
+    Ok(patch)
+}
+
+pub(super) fn materialize_lazy(base: &Program, edits: &[Edit]) -> Result<Patch, Blocker> {
     let mut cx = compiler(base);
     cx.relocate(edits)?;
     for edit in edits {
@@ -447,7 +475,7 @@ pub fn materialize(base: &Program, edits: &[Edit]) -> Result<Patch, Blocker> {
     let mut ops = patch.ops;
     ops.retain(|op| !matches!(op,FileOp::Replace(path,..) if empty.contains(path)));
     ops.extend(empty.into_iter().map(FileOp::Remove));
-    let mut result = Patch::from_ops(&base.snapshot, ops)?;
+    let mut result = Patch::from_ops_lazy(&base.snapshot, ops)?;
     result.mapping = patch.mapping;
     Ok(result)
 }

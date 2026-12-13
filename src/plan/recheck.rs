@@ -449,47 +449,59 @@ impl<'a> Judge<'a> {
                 }
             }
         }
-        for (f, facts) in head.files.iter().enumerate() {
-            let old = self.base.file(&facts.path);
-            let missing = |p: &Program, i: FileId| {
-                let mut missing = BTreeMap::new();
-                for (j, import) in p.files[i].imports.iter().enumerate() {
-                    if matches!(p.resolutions[i][j], Resolution::Unresolved) {
-                        *missing.entry(import.specifier.clone()).or_insert(0usize) += 1;
-                    } else if let crate::model::Uses::Names(names) = &import.uses
-                        && p.imports.target(i, j).is_some()
-                    {
-                        for name in names {
-                            if super::demand::declared(p, i, j, &name.name).is_none() {
-                                *missing.entry(format!("{} from {}", name.name, import.specifier)).or_insert(0) += 1;
-                            }
+        let changed_paths: BTreeSet<&crate::model::RepoPath> = patch.files.iter().map(|f| &f.path).collect();
+        for change in &patch.files {
+            if change.after.is_some()
+                && let Some(old_id) = self.base.file(&change.path)
+                && self.base.roots.contains(&old_id)
+                && let Some(new_id) = head.file(&change.path)
+            {
+                let public =
+                    |facts: &crate::model::FileFacts| facts.exports.iter().map(|e| (e.name.clone(), e.type_only)).collect::<BTreeSet<_>>();
+                if public(&head.files[new_id]) != public(&self.base.files[old_id]) {
+                    return Err(Blocker::Open(format!("changes entry point exports of {}", change.path)));
+                }
+            }
+        }
+        let check_files = affected_importers(self.base, &head, &changed_paths);
+        let missing = |p: &Program, i: FileId| {
+            let mut missing = BTreeMap::new();
+            for (j, import) in p.files[i].imports.iter().enumerate() {
+                if matches!(p.resolutions[i][j], Resolution::Unresolved) {
+                    *missing.entry(import.specifier.clone()).or_insert(0usize) += 1;
+                } else if let crate::model::Uses::Names(names) = &import.uses
+                    && p.imports.target(i, j).is_some()
+                {
+                    for name in names {
+                        if super::demand::declared(p, i, j, &name.name).is_none() {
+                            *missing.entry(format!("{} from {}", name.name, import.specifier)).or_insert(0) += 1;
                         }
                     }
                 }
-                missing
-            };
+            }
+            missing
+        };
+        for f in check_files {
+            let facts = &head.files[f];
+            let old = self.base.file(&facts.path);
             let prior = old.map(|i| missing(self.base, i)).unwrap_or_default();
             for (name, count) in missing(&head, f) {
                 if count > prior.get(&name).copied().unwrap_or_default() {
                     regressions.push((facts.path.clone(), format!("new unresolved import {name} in {}", facts.path)));
                 }
             }
-            if let Some(i) = old
-                && self.base.roots.contains(&i)
-            {
-                let public =
-                    |facts: &crate::model::FileFacts| facts.exports.iter().map(|e| (e.name.clone(), e.type_only)).collect::<BTreeSet<_>>();
-                if public(facts) != public(&self.base.files[i]) {
-                    return Err(Blocker::Open(format!("changes entry point exports of {}", facts.path)));
-                }
-            }
         }
         let current = counts(&raw);
-        let findings = gate::gate(&head, raw.clone(), self.policy);
-        raw.extend(diff::delta(&head, self.base));
+        let places = crate::correspondence::Correspondence::between(self.base, &head);
+        for rule in crate::rules::RULES {
+            if let Run::Delta(run) = rule.run {
+                run(&places, &mut raw);
+            }
+        }
+        let gated = gate::gate(&head, raw, self.policy);
+        let (delta, findings): (Vec<Finding>, Vec<Finding>) = gated.into_iter().partition(|f| matches!(f.rule.rule().run, Run::Delta(_)));
         let changed = |p: &crate::model::RepoPath| self.base.snapshot.text(p) != snapshot.text(p);
-        let (reported, closures) =
-            diff::against(&head, gate::gate(&head, raw, self.policy), self.base, &self.visible, self.policy, changed);
+        let (reported, closures) = judge_against(&head, &findings, delta, &places, &self.visible, self.policy, changed);
         for r in reported.into_iter().filter(|r| r.status != Status::Inherited) {
             let f = r.finding;
             let reason = format!("{:?} {} at {}:{}", r.status, f.rule.name(), f.path, f.span.line);
@@ -514,6 +526,147 @@ impl<'a> Judge<'a> {
         profile.mark("verify");
         Ok(Checked { program: head, raw: current, findings, closed, regressions })
     }
+}
+
+/// Files whose `missing()` import diagnostics can differ between `base` and `head`: changed files,
+/// their importers, and importers of any barrel chain re-exporting from them.
+fn affected_importers(base: &Program, head: &Program, changed: &BTreeSet<&crate::model::RepoPath>) -> Vec<FileId> {
+    if changed.iter().any(|p| base.file(p).is_none() && head.file(p).is_none()) {
+        return (0..head.files.len()).collect();
+    }
+    let changed_base: Vec<FileId> = changed.iter().filter_map(|p| base.file(p)).collect();
+    let changed_head: Vec<FileId> = changed.iter().filter_map(|p| head.file(p)).collect();
+    let dirty_base = propagate_reexports(base, &changed_base);
+    let dirty_head = propagate_reexports(head, &changed_head);
+    let mut affected = BTreeSet::new();
+    for (bf, edges) in base.imports.edges.iter().enumerate() {
+        if (dirty_base[bf] || edges.iter().any(|e| e.is_some_and(|(to, _)| dirty_base[to])))
+            && let Some(hf) = head.file(&base.files[bf].path)
+        {
+            affected.insert(hf);
+        }
+    }
+    for (hf, edges) in head.imports.edges.iter().enumerate() {
+        if dirty_head[hf] || edges.iter().any(|e| e.is_some_and(|(to, _)| dirty_head[to])) {
+            affected.insert(hf);
+        }
+    }
+    affected.extend(changed_head);
+    affected.into_iter().collect()
+}
+
+fn propagate_reexports(program: &Program, initial: &[FileId]) -> Vec<bool> {
+    let mut dirty = vec![false; program.files.len()];
+    let mut stack = Vec::new();
+    for &f in initial {
+        if !std::mem::replace(&mut dirty[f], true) {
+            stack.push(f);
+        }
+    }
+    if stack.is_empty() {
+        return dirty;
+    }
+    let mut reexporters: BTreeMap<FileId, Vec<FileId>> = BTreeMap::new();
+    for (from, facts) in program.files.iter().enumerate() {
+        for (j, imp) in facts.imports.iter().enumerate() {
+            if imp.kind == ImportKind::ReExport
+                && let Some(to) = program.imports.target(from, j)
+            {
+                reexporters.entry(to).or_default().push(from);
+            }
+        }
+    }
+    while let Some(target) = stack.pop() {
+        if let Some(parents) = reexporters.get(&target) {
+            for &parent in parents {
+                if !std::mem::replace(&mut dirty[parent], true) {
+                    stack.push(parent);
+                }
+            }
+        }
+    }
+    dirty
+}
+
+/// Same subtraction as `diff::against`, reusing an already-computed `Correspondence` and emitting
+/// only non-inherited findings needed by `Judge`.
+fn judge_against(
+    program: &Program,
+    findings: &[Finding],
+    delta: Vec<Finding>,
+    places: &crate::correspondence::Correspondence,
+    originals: &[Finding],
+    policy: &Policy,
+    changed: impl Fn(&crate::model::RepoPath) -> bool,
+) -> (Vec<diff::Reported>, Vec<closure::Closure>) {
+    let priority = |f: &Finding| policy.priority(f.rule, &f.path, program.profile(&f.path));
+    let make_reported = |finding: Finding, status: Status, base_measure: u32| diff::Reported {
+        priority: priority(&finding).expect("the gate keeps only findings of active rules"),
+        finding,
+        status,
+        base_measure,
+    };
+    let mut base_keys: BTreeMap<Key, Vec<&Finding>> = BTreeMap::new();
+    for f in originals {
+        base_keys.entry(f.key()).or_default().push(f);
+    }
+    let mut head_keys: BTreeMap<Key, Vec<&Finding>> = BTreeMap::new();
+    for f in findings {
+        head_keys.entry(f.key()).or_default().push(f);
+    }
+    type Share<'f> = (u32, &'f Finding);
+    let mut reported = Vec::new();
+    let mut vanished: BTreeMap<(crate::finding::RuleId, Option<u64>), Vec<Share<'_>>> = BTreeMap::new();
+    for (key, mut instances) in head_keys {
+        let olds = base_keys.remove(&key).unwrap_or_default();
+        let base_count = olds.len() as u32;
+        let base_measure: u32 = olds.iter().map(|f| f.measure).sum();
+        let head_count = instances.len() as u32;
+        let head_measure: u32 = instances.iter().map(|f| f.measure).sum();
+        if base_count > head_count {
+            let gone = vanished.entry((instances[0].rule, instances[0].subject())).or_default();
+            gone.extend(olds[head_count as usize..].iter().map(|f| (base_measure / base_count, *f)));
+        }
+        let excess = match head_measure > base_measure {
+            false => 0,
+            true if head_count > base_count => head_count - base_count,
+            true => 1,
+        };
+        if excess > 0 {
+            let status = if base_count == 0 { Status::New } else { Status::Worsened };
+            instances.sort_by(|a, b| (!changed(&a.path), &a.path, a.span).cmp(&(!changed(&b.path), &b.path, b.span)));
+            for finding in instances.into_iter().take(excess as usize) {
+                reported.push(make_reported(finding.clone(), status, base_measure));
+            }
+        }
+    }
+    for olds in base_keys.into_values() {
+        let measure = olds.iter().map(|f| f.measure).sum::<u32>() / olds.len() as u32;
+        vanished.entry((olds[0].rule, olds[0].subject())).or_default().extend(olds.iter().map(|f| (measure, *f)));
+    }
+    reported.sort_by(|a, b| (&a.finding.path, a.finding.span).cmp(&(&b.finding.path, b.finding.span)));
+    for r in reported.iter_mut().filter(|r| r.status == Status::New) {
+        let Some(gone) = vanished.get_mut(&(r.finding.rule, r.finding.subject())) else { continue };
+        if let Some(i) = gone.iter().position(|(measure, old)| *measure >= r.finding.measure && places.corresponds(old, &r.finding)) {
+            gone.swap_remove(i);
+            r.status = Status::Inherited;
+        }
+    }
+    let closed: Vec<&Finding> = vanished.into_values().flatten().map(|(_, f)| f).collect();
+    let audit = closure::audit(places, &closed);
+    for r in reported.iter_mut().filter(|r| r.status != Status::Inherited) {
+        if let Some(rewitness) = r.finding.rule.rule().rewitness {
+            rewitness(places, &mut r.finding);
+        }
+    }
+    for reopened in audit.reopened {
+        if let Some(prio) = priority(&reopened.finding) {
+            let closure::Reopened { finding, status, base_measure } = reopened;
+            reported.push(diff::Reported { finding, priority: prio, status, base_measure });
+        }
+    }
+    reported.extend(delta.into_iter().map(|finding| make_reported(finding, Status::New, 0)));
+    (reported, audit.closures)
 }
 
 #[cfg(test)]

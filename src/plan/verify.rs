@@ -1,6 +1,6 @@
 //! Judge proposals and the selected combination on fresh, linked revisions. Never invoke the planner from a build.
 
-use super::patch::{Blocker, FileOp, Patch, materialize};
+use super::patch::{Blocker, FileOp, Patch, materialize_lazy};
 use super::recheck::{self, Checked, Judge};
 use super::search::{self, Position};
 use super::{Board, Edit, Move, Plan, PlanCx, Scored, Unproven, dag, endstate};
@@ -58,13 +58,13 @@ pub(super) fn together(base: &Program, patches: &[Patch], ids: &[usize]) -> Resu
             return Err(Blocker::Source(file.path.clone()));
         }
         let ops = ready.iter().flat_map(|&id| patches[id].ops.iter().cloned()).collect();
-        let delta = Patch::from_ops(&snapshot, ops)?;
+        let delta = Patch::from_ops_lazy(&snapshot, ops)?;
         if first && later.is_empty() {
             break delta;
         }
         snapshot = delta.apply(&snapshot)?;
         if later.is_empty() {
-            break Patch::between(&base.snapshot, &snapshot)?;
+            break Patch::between_lazy(&base.snapshot, &snapshot)?;
         }
         pending = later;
         first = false;
@@ -107,6 +107,15 @@ struct Trials<'a> {
     seen: BTreeMap<Revision, Result<Observation, Blocker>>,
 }
 
+fn cyclic_files(program: &Program) -> i32 {
+    let edges = &program.runtime_edges;
+    crate::rules::module_cycle::components(edges, |e| e.to)
+        .into_iter()
+        .filter(|c| c.len() > 1 || edges[c[0]].iter().any(|e| e.to == c[0]))
+        .map(|c| c.len() as i32)
+        .sum()
+}
+
 impl Trials<'_> {
     fn check(&mut self, patch: &Patch, need_program: bool) -> Result<(Observation, Option<Checked>), Blocker> {
         let revision: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
@@ -119,7 +128,7 @@ impl Trials<'_> {
             if let Some((_, why)) = checked.regressions.first() {
                 return Err(Blocker::Regression(why.clone()));
             }
-            let cycles = Board::new(&checked.program).components().iter().map(Vec::len).sum::<usize>() as i32;
+            let cycles = cyclic_files(&checked.program);
             let evidence = Observation { closed: checked.closed.clone(), cycles: cycles - self.cycles };
             Ok((evidence, need_program.then_some(checked)))
         });
@@ -158,7 +167,18 @@ impl Observation {
 fn describe(mv: &mut Scored, patch: &Patch, cx: &PlanCx, model: &Model, impacts: &[u64]) {
     let cost = &mut mv.payoff.cost;
     cost.files_edited = patch.files.len() as u32;
-    cost.lines_moved = patch.files.iter().map(|f| f.unified.lines().skip(2).filter(|s| s.starts_with(['+', '-'])).count() as u32).sum();
+    cost.lines_moved = patch
+        .files
+        .iter()
+        .map(|f| {
+            if f.unified.is_empty() {
+                crate::rules::pr_oversized::changed_lines(f.before.as_deref().unwrap_or_default(), f.after.as_deref().unwrap_or_default())
+                    as u32
+            } else {
+                f.unified.lines().skip(2).filter(|s| s.starts_with(['+', '-'])).count() as u32
+            }
+        })
+        .sum();
     let mut cleared = [0; 4];
     for &i in &mv.clears {
         cleared[cx.reported[i].priority as usize] += 1;
@@ -193,7 +213,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let mut patches = Vec::new();
     let mut origin = Vec::new();
     for (old, m) in std::mem::take(&mut plan.moves).into_iter().enumerate() {
-        let patch = match materialize(cx.program, &m.mv.edits) {
+        let patch = match materialize_lazy(cx.program, &m.mv.edits) {
             Ok(p) => p,
             Err(e) => {
                 reject(plan, &m.mv, e);
@@ -207,7 +227,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let index: BTreeMap<_, _> = origin.iter().enumerate().map(|(i, &old)| (old, i)).collect();
     let mut failed = BTreeMap::new();
     let mut cleared = BTreeMap::new();
-    let before = start.cyclic_files() as i32;
+    let before = cyclic_files(cx.program);
     let mut trials = Trials { judge, review: false, cycles: before, seen: BTreeMap::from([(Vec::new(), Ok(Observation::default()))]) };
     let mut cache = BTreeMap::from([(Vec::new(), Ok(Observation::default()))]);
     let mut assess = |mut ids: Vec<usize>| {
@@ -352,6 +372,10 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             a.reason = format!("covered by move {}", index + 1);
         }
     }
+    for patch in &mut plan.patches {
+        patch.ensure_unified();
+    }
+    plan.endstate.patch.ensure_unified();
 }
 
 /// A stuck preimage depends only on its connected writers. Follow each
@@ -541,7 +565,7 @@ fn prerequisites(
         let Ok(head) = patch.apply(&base) else {
             return false;
         };
-        let Ok(combined) = Patch::between(&cx.program.snapshot, &head) else {
+        let Ok(combined) = Patch::between_lazy(&cx.program.snapshot, &head) else {
             return false;
         };
         let Ok(after) = trials.observe(&combined) else {
@@ -594,7 +618,7 @@ fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked
             if aims.is_empty() || mv.edits.is_empty() || aims.iter().all(|i| checked.closed.contains_key(&cx.reported[*i].finding.key())) {
                 continue;
             }
-            let Ok(patch) = materialize(after, &mv.edits) else { continue };
+            let Ok(patch) = materialize_lazy(after, &mv.edits) else { continue };
             if plan.patches.iter().any(|p| {
                 p.files.len() == patch.files.len()
                     && p.files.iter().zip(&patch.files).all(|(a, b)| a.path == b.path && a.before == b.before && a.after == b.after)
@@ -630,7 +654,7 @@ fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked
                 aims.into_iter().filter(|&i| candidate.closed.contains_key(&cx.reported[i].finding.key())).collect()
             } else {
                 let Ok(snapshot) = patch.apply(&after.snapshot) else { continue };
-                let Ok(total) = Patch::between(&cx.program.snapshot, &snapshot) else { continue };
+                let Ok(total) = Patch::between_lazy(&cx.program.snapshot, &snapshot) else { continue };
                 let Ok(candidate) = trials.observe(&total) else { continue };
                 if !checked.closed.iter().all(|(k, n)| candidate.closed.get(k) >= Some(n)) {
                     continue;
