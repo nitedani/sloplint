@@ -1,398 +1,654 @@
-//! The `node_modules` code the program calls, read on demand and summarized by the same lowering and
-//! fixed point as the program's own functions, into `Program::library`. Library files never join
-//! `Program::files`, so no rule reads them and no finding points into them; a call into a library
-//! only reads its summary, which can make the caller's facts more precise and nothing else (I6).
-//! Every bound is a count, applied in the order of (package, path), so what is read and what is cut
-//! are the same on every run and every thread count (I5).
+//! Follow runtime edges from user observations. Only the summary graph sees installed bodies.
+//! The two hosts share parsing, but never a resolution or module instance.
 
-use super::calls;
-use super::link::Linker;
-use super::summaries;
+use super::{boundaries, calls, link, summaries};
 use crate::config::Policy;
-use crate::front::library::{self, Disk};
+use crate::flow::platform;
+use crate::front::library::{self, Disk, Edge, Module, Runtime};
 use crate::model::{
-    Callee, Demand, Evolution, ExportSource, FileFacts, FileId, FlowResults, Frontier, Geometry, LibrarySummaries, Liveness, Program,
-    RepoPath, Resolution, SymbolGraph, Trust,
+    ArgShape, Callee, Demand, Effects, Evolution, ExportSource, FileId, FlowResults, Frontier, Geometry, LibrarySummaries, Liveness,
+    MutationKind, Op, Origin, Program, RepoPath, Resolution, Slot, Summary, SymbolGraph, Trust, Uses,
 };
 use crate::workspace::Workspace;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use xxhash_rust::xxh3::xxh3_64;
 
-/// Re-export hops from a demanded specifier to the declaration.
-const MAX_HOPS: u8 = 6;
-/// Calls below a demanded export whose callees are read; deeper ones are unknown.
-const MAX_DEPTH: u8 = 3;
-/// A larger file is not read.
-const MAX_FILE_BYTES: u64 = 512 * 1024;
-const MAX_FILES_PER_PACKAGE: usize = 40;
-const MAX_FILES: usize = 600;
-const MAX_BYTES: u64 = 24 * 1024 * 1024;
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Operation {
+    Load,
+    Read,
+    Call,
+    Construct,
+}
 
-/// An export the program calls: import `import` of `file`, name `name`.
-type Wanted = (FileId, usize, String);
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct DemandKey {
+    pub importer: RepoPath,
+    pub specifier: String,
+    pub edge_kind: Edge,
+    pub conditions: Runtime,
+    pub export_path: Vec<String>,
+    pub operation: Operation,
+    pub argument_shape: Vec<String>,
+    pub capture_class: Vec<(usize, usize)>,
+}
 
-/// Reads, lowers and summarizes the library code the program calls. Without a `node_modules` at the
-/// scan root, only counts what the program asks for.
+#[derive(Default, Debug)]
+pub struct Stats {
+    pub requested: usize,
+    pub resolved: usize,
+    pub parsed: usize,
+    pub reached: usize,
+    pub partially_answered: usize,
+    pub exact: usize,
+    pub open: usize,
+    pub builtin_model: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Completeness {
+    pub throws: bool,
+    pub writes: bool,
+    pub result: bool,
+    pub callbacks: bool,
+}
+
+impl Completeness {
+    fn of(summary: &Summary) -> Self {
+        let closed = summary.trust == Trust::Exact && !summary.effects.has(Effects::UNKNOWN);
+        Self {
+            throws: closed || summary.throws.may(),
+            writes: closed || summary.params.iter().any(|p| p.mutates.kind != MutationKind::None),
+            result: summary.trust == Trust::Exact && !matches!(summary.ret.origin, Origin::Mixed | Origin::Unknown),
+            callbacks: closed || summary.params.iter().any(|p| p.invoked.now || p.invoked.later),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Report {
+    pub stats: Stats,
+    pub answers: BTreeMap<DemandKey, Completeness>,
+    pub library: LibrarySummaries,
+    pub boundaries: BTreeMap<Runtime, Arc<boundaries::Index>>,
+}
+
+type Entry = (FileId, usize, String);
+
 pub fn load(program: &Program, policy: &Policy) -> LibrarySummaries {
-    let wanted = demand(program);
-    let package = |(file, import, _): &Wanted| match &program.resolutions[*file][*import] {
-        Resolution::External(package) => package.as_str(),
-        _ => unreachable!("only external imports are demanded"),
-    };
-    let specifier = |(file, import, _): &Wanted| program.files[*file].imports[*import].specifier.as_str();
-    let mut library = LibrarySummaries {
-        packages_demanded: wanted.iter().map(package).collect::<BTreeSet<_>>().len() as u32,
-        demanded: wanted.iter().map(|w| (specifier(w), w.2.as_str())).collect::<BTreeSet<_>>().len() as u32,
-        ..LibrarySummaries::default()
-    };
-    let Some(root) = program.snapshot.root.as_deref().filter(|root| root.join("node_modules").is_dir()) else { return library };
-    let disk = Disk::new();
-    let mut loader = Loader::new(root, &disk, policy);
-    let mut entry_of: BTreeMap<&Wanted, PathBuf> = BTreeMap::new();
-    for w in &wanted {
-        let importer = root.join(program.files[w.0].path.as_str());
-        if let Some(entry) = loader.resolve(importer.parent().unwrap_or(root), specifier(w)) {
-            loader.want(&entry, &w.2, 0, 0);
-            entry_of.insert(w, entry);
-        }
-    }
-    loader.run();
-    let Loader { files, reached, read, truncated, .. } = loader;
-    let lib = summarize(program, &disk, files, &reached);
-    let first_function = program.calls.functions.len();
-    let mut summaries = summaries::compute(&lib);
-    // Library files and functions are numbered after the program's, so a library fact never names a
-    // file or function of the program.
-    for summary in &mut summaries {
-        summary.forwards_to = summary.forwards_to.map(|f| f + first_function);
-        for fact in &mut summary.outer {
-            fact.file += program.files.len();
-        }
-    }
-    let first: Vec<usize> = lib.files.iter().scan(0, |next, f| Some(std::mem::replace(next, *next + f.functions.len()))).collect();
-    let mut exact = BTreeSet::new();
-    for (w, entry) in &entry_of {
-        let Some(file) = lib.files.binary_search_by(|f| f.path.cmp(&repo_path(root, entry))).ok() else { continue };
-        let Some((declaring, index)) = trace(&lib, file, &w.2, 0) else { continue };
-        let id = first[declaring] + index;
-        library.entries.entry((w.0, w.1)).or_default().insert(w.2.clone(), id);
-        if summaries[id].trust == Trust::Exact {
-            exact.insert((package(w), specifier(w), w.2.as_str()));
-        }
-    }
-    library.summarized = exact.iter().map(|(_, s, n)| (s, n)).collect::<BTreeSet<_>>().len() as u32;
-    library.packages_summarized = exact.iter().map(|(p, ..)| p).collect::<BTreeSet<_>>().len() as u32;
-    library.files_loaded = read;
-    library.truncated = truncated;
-    library.functions = lib.calls.functions;
-    library.summaries = summaries;
-    library.files = lib.files;
-    library
+    program.installed(policy).library
 }
 
-/// Every export of a package some function of the program calls: a named or default import, or a
-/// member of a namespace import. Type-only imports are never called.
-fn demand(program: &Program) -> BTreeSet<Wanted> {
-    let mut wanted = BTreeSet::new();
+impl Program {
+    /// Include unresolved requests in coverage, even on a snapshot without an install.
+    pub fn installed(&self, policy: &Policy) -> Report {
+        let mut report = Report::default();
+        let demands = demand(self);
+        let mut disk = Disk::default();
+        let mut cache = Cache::default();
+        let mut entries = BTreeMap::<Entry, BTreeSet<usize>>::new();
+        let mut observed = BTreeMap::<Entry, BTreeSet<Runtime>>::new();
+        let mut graphs = Vec::new();
+        let mut paths = BTreeSet::new();
+        let mut requested = BTreeSet::new();
+        let mut packages = BTreeSet::new();
+        let mut answered = BTreeSet::new();
+        let mut installed = BTreeSet::new();
+        for host in [Runtime::Node, Runtime::Browser] {
+            let mut queue = BTreeSet::new();
+            let mut roots = BTreeMap::new();
+            let mut graph = Graph::default();
+            for (key, indices) in demands.iter().filter(|(k, _)| k.conditions == host) {
+                let name = key.export_path.join(".");
+                let (file, import) = indices[0];
+                let resolution = &self.resolutions[file][import];
+                if matches!(resolution, Resolution::Builtin) || platform::import(resolution, &key.specifier, &name).is_some() {
+                    if platform::import(resolution, &key.specifier, &name).is_some() {
+                        report.stats.builtin_model += 1;
+                        if let Resolution::External(_) = resolution
+                            && let Some(path) = self
+                                .snapshot
+                                .root
+                                .as_ref()
+                                .and_then(|root| disk.resolve(&root.join(key.importer.as_str()), &key.specifier, host, key.edge_kind))
+                        {
+                            for &(file, import) in indices {
+                                graph.links.insert((self.files[file].path.clone(), import), path.clone());
+                            }
+                        }
+                    } else {
+                        report.stats.open += 1;
+                    }
+                    continue;
+                }
+                let path = self
+                    .snapshot
+                    .root
+                    .as_ref()
+                    .and_then(|root| disk.resolve(&root.join(key.importer.as_str()), &key.specifier, host, key.edge_kind));
+                if key.edge_kind == Edge::Type {
+                    report.stats.resolved += usize::from(path.is_some());
+                    report.stats.exact += usize::from(path.is_some());
+                    report.stats.open += usize::from(path.is_none());
+                    continue;
+                }
+                let package = match resolution {
+                    Resolution::External(p) => p.as_str(),
+                    _ => key.specifier.as_str(),
+                };
+                let identity = path.clone().unwrap_or_else(|| PathBuf::from(package));
+                if !name.is_empty() {
+                    requested.insert((identity.clone(), key.specifier.clone(), name.clone()));
+                    packages.insert((package, disk.manifests.get(&identity).unwrap_or(&identity).clone()));
+                }
+                let Some(path) = path else {
+                    report.stats.open += 1;
+                    continue;
+                };
+                report.stats.resolved += 1;
+                queue.insert((path.clone(), name.clone()));
+                for &(file, import) in indices {
+                    graph.links.insert((self.files[file].path.clone(), import), path.clone());
+                }
+                roots.insert(key, (path, package));
+            }
+            if roots.is_empty() {
+                if demands.keys().any(|key| key.conditions == host) {
+                    let versions = graph.versions(&disk);
+                    let index = Arc::new(if versions.is_empty() {
+                        boundaries::Index::infer(self)
+                    } else {
+                        boundaries::Index::installed(self, &versions)
+                    });
+                    report.boundaries.insert(host, index);
+                }
+                continue;
+            }
+            let root = self.snapshot.root.as_deref().unwrap();
+            graph.follow(root, host, &mut disk, &mut cache, policy, queue);
+            paths.extend(graph.files.keys().cloned());
+            graphs.push((host, graph, roots));
+        }
+        if graphs.len() == 2 && graphs[0].1.links == graphs[1].1.links && graphs[0].1.reached == graphs[1].1.reached {
+            let (_, _, other) = graphs.pop().unwrap();
+            graphs[0].2.extend(other);
+        }
+        for (host, graph, roots) in graphs {
+            let root = self.snapshot.root.as_deref().unwrap();
+            let mut joined = graph.program(self, &disk);
+            let contracts = boundaries::Index::installed(&joined, &graph.versions(&disk));
+            contracts.connect(&mut joined);
+            let mut solved = summaries::compute(&joined);
+            contracts.transfer(&joined, &mut solved);
+            let mut ids = BTreeMap::new();
+            let mut files = BTreeMap::new();
+            for (f, facts) in joined.files.iter().enumerate() {
+                if self.file(&facts.path).is_some() {
+                    continue;
+                }
+                let lib = report.library.files.len() + files.len();
+                files.insert(f, lib);
+                for (i, id) in joined.functions_of(f).enumerate() {
+                    ids.insert(id, report.library.functions.len());
+                    report.library.functions.push((lib, i));
+                }
+            }
+            let projected = Arc::new(contracts.project(self, &joined, &ids));
+            report.boundaries.insert(host, projected.clone());
+            for (key, (path, package)) in roots {
+                report.boundaries.entry(key.conditions).or_insert_with(|| projected.clone());
+                let name = key.export_path.join(".");
+                let Some(file) = joined.file(&repo_path(root, &path)) else {
+                    report.stats.open += 1;
+                    continue;
+                };
+                if name.is_empty() {
+                    report.stats.exact += 1;
+                    continue;
+                }
+                let Some(target) = trace(&joined, file, &name) else {
+                    report.stats.open += 1;
+                    continue;
+                };
+                let Some(&id) = ids.get(&target) else {
+                    report.stats.open += 1;
+                    continue;
+                };
+                let summary = &solved[target];
+                let completeness = Completeness::of(summary);
+                report.answers.insert(key.clone(), completeness);
+                if summary.trust == Trust::Exact {
+                    answered.insert((path.clone(), key.specifier.clone(), name.clone()));
+                    installed.insert((package, disk.manifests.get(&path).unwrap_or(&path).clone()));
+                }
+                if summary.trust == Trust::Exact && !summary.effects.has(Effects::UNKNOWN) {
+                    report.stats.exact += 1;
+                } else if completeness != Completeness::default() {
+                    report.stats.partially_answered += 1;
+                } else {
+                    report.stats.open += 1;
+                }
+                for &(file, import) in &demands[key] {
+                    observed.entry((file, import, name.clone())).or_default().insert(key.conditions);
+                    entries.entry((file, import, name.clone())).or_default().insert(id);
+                }
+            }
+            for &id in ids.keys() {
+                let mut summary = std::mem::take(&mut solved[id]);
+                summary.forwards_to = summary.forwards_to.and_then(|to| ids.get(&to).map(|id| self.calls.functions.len() + id));
+                for fact in &mut summary.outer {
+                    fact.file =
+                        files.get(&fact.file).map_or_else(|| self.file(&joined.files[fact.file].path).unwrap(), |f| self.files.len() + f);
+                }
+                report.library.summaries.push(summary);
+            }
+            for (file, facts) in joined.files.into_iter().enumerate() {
+                if files.contains_key(&file) {
+                    report.library.files.push(facts);
+                }
+            }
+        }
+        let lib = &mut report.library;
+        for ((file, import, name), targets) in entries {
+            let mut targets = targets.into_iter();
+            let Some(first) = targets.next() else { continue };
+            let same = targets.all(|i| {
+                let (f, ix) = lib.functions[i];
+                let (g, jx) = lib.functions[first];
+                ix == jx && lib.files[f].path == lib.files[g].path && lib.summaries[i] == lib.summaries[first]
+            });
+            // The unqualified projection is safe only when every applicable host proved it.
+            if same && observed[&(file, import, name.clone())].len() == Runtime::of(self.files[file].path.as_str()).len() {
+                lib.entries.entry((file, import)).or_default().insert(name, first);
+            }
+        }
+        lib.demanded = requested.len() as u32;
+        lib.summarized = answered.len() as u32;
+        lib.packages_demanded = packages.len() as u32;
+        lib.packages_summarized = installed.len() as u32;
+        lib.files_loaded = paths.len() as u32;
+        report.stats.requested = demands.len();
+        report.stats.parsed = cache.blobs.values().flatten().filter(|(_, m)| m.is_some()).count();
+        report.stats.reached = lib.files.iter().flat_map(|f| f.flows.iter().flatten()).count();
+        report
+    }
+}
+
+fn demand(program: &Program) -> BTreeMap<DemandKey, Vec<(FileId, usize)>> {
+    let mut demands = BTreeMap::<DemandKey, Vec<_>>::new();
     for (file, facts) in program.files.iter().enumerate() {
-        for call in facts.functions.iter().flat_map(|f| &f.calls) {
-            if let Callee::Import { import, name } = &call.callee
-                && matches!(program.resolutions[file][*import], Resolution::External(_))
-                && !facts.imports[*import].type_only
+        let mut add = |i: usize, name: &str, operation: Operation, shape: Vec<String>, captures: Vec<(usize, usize)>| {
+            let import = &facts.imports[i];
+            let Some(edge_kind) = Edge::of(import) else { return };
+            if !matches!(program.resolutions[file][i], Resolution::External(_) | Resolution::Builtin) && !import.specifier.starts_with('#')
             {
-                wanted.insert((file, *import, name.clone()));
-            }
-        }
-    }
-    wanted
-}
-
-/// The declaration export `name` of library file `file` leads to, as (file, index into its
-/// functions), through at most `MAX_HOPS` re-exports; `None` when it leads to no function, to several,
-/// or out of what was read.
-fn trace(lib: &Program, file: FileId, name: &str, hops: u8) -> Option<(FileId, usize)> {
-    if hops > MAX_HOPS {
-        return None;
-    }
-    let facts = &lib.files[file];
-    let target = |import: usize| match &lib.resolutions[file][import] {
-        Resolution::File(path) => lib.files.binary_search_by(|f| f.path.cmp(path)).ok(),
-        _ => None,
-    };
-    let exports: Vec<_> = facts.exports.iter().filter(|e| e.name == name).collect();
-    let found: Vec<Option<(FileId, usize)>> = match exports.as_slice() {
-        [] if name == "default" => return None,
-        [] => facts.stars.iter().map(|star| target(*star).and_then(|t| trace(lib, t, name, hops + 1))).filter(Option::is_some).collect(),
-        [export] => vec![match &export.source {
-            ExportSource::Local { .. } => facts.functions.iter().position(|f| f.exported_as.iter().any(|e| e == name)).map(|i| (file, i)),
-            ExportSource::Reexport { import, name } => target(*import).and_then(|t| trace(lib, t, name, hops + 1)),
-            ExportSource::Namespace { .. } => None,
-        }],
-        _ => return None,
-    };
-    match found.as_slice() {
-        [one] => *one,
-        _ => None,
-    }
-}
-
-/// The library files read, as a program of their own, summarized: what each demanded export does.
-fn summarize(
-    program: &Program,
-    disk: &Disk,
-    files: BTreeMap<PathBuf, Option<FileFacts>>,
-    reached: &BTreeMap<PathBuf, BTreeMap<usize, u8>>,
-) -> Program {
-    let mut read: Vec<(PathBuf, FileFacts)> = files.into_iter().filter_map(|(path, facts)| Some((path, facts?))).collect();
-    read.sort_by(|a, b| a.1.path.cmp(&b.1.path));
-    let paths: BTreeMap<PathBuf, RepoPath> = read.iter().map(|(path, facts)| (path.clone(), facts.path.clone())).collect();
-    let mut resolutions = Vec::with_capacity(read.len());
-    let mut lib_files = Vec::with_capacity(read.len());
-    for (path, mut facts) in read {
-        let dir = path.parent().unwrap_or(&path);
-        resolutions.push(
-            facts
-                .imports
-                .iter()
-                .map(|import| match disk.resolve(dir, &import.specifier).and_then(|t| paths.get(&t)) {
-                    Some(target) => Resolution::File(target.clone()),
-                    None => Resolution::External(import.specifier.clone()),
-                })
-                .collect::<Vec<_>>(),
-        );
-        // A function no demanded export reaches within the call depth is not interpreted: unknown.
-        let reached = reached.get(&path);
-        for (index, flow) in facts.flows.iter_mut().enumerate() {
-            if !reached.is_some_and(|r| r.contains_key(&index)) {
-                *flow = None;
-            }
-        }
-        lib_files.push(facts);
-    }
-    let count = lib_files.len();
-    let imports = super::link::imports(&lib_files, &resolutions, vec![Vec::new(); count], |_| false);
-    let linker = Linker::new(&lib_files, &imports);
-    let calls = calls::graph(&lib_files, &linker);
-    Program {
-        workspace: Workspace::discover(&program.snapshot),
-        files: lib_files,
-        local: Vec::new(),
-        checker: Default::default(),
-        machines: Default::default(),
-        resolutions,
-        imports,
-        roots: BTreeSet::new(),
-        referrers: BTreeMap::new(),
-        liveness: vec![Liveness::Unknown; count],
-        templated: vec![false; count],
-        runtime_edges: vec![Vec::new(); count],
-        calls,
-        implementers: BTreeMap::new(),
-        clones: Vec::new(),
-        receiver_types: vec![Vec::new(); count],
-        layers: Vec::new(),
-        snapshot: program.snapshot.clone(),
-        docs: Vec::new(),
-        evolution: Evolution::default(),
-        geometry: Geometry::default(),
-        frontier: Frontier::default(),
-        demand: Demand::default(),
-        symbols: SymbolGraph::default(),
-        summaries: Vec::new(),
-        library: LibrarySummaries::default(),
-        flow: FlowResults::default(),
-    }
-}
-
-/// A library file's path as the program names files: relative to the scan root when inside it.
-fn repo_path(root: &Path, path: &Path) -> RepoPath {
-    let path = path.strip_prefix(root).unwrap_or(path);
-    RepoPath::new(path.to_string_lossy().replace('\\', "/"))
-}
-
-/// The package a file of `node_modules` belongs to: the name after the last `node_modules/`.
-fn package_of(path: &Path) -> Option<String> {
-    let text = path.to_string_lossy().replace('\\', "/");
-    let (_, rest) = text.rsplit_once("/node_modules/")?;
-    let mut parts = rest.split('/');
-    let first = parts.next()?;
-    match first.starts_with('@') {
-        true => Some(format!("{first}/{}", parts.next()?)),
-        false => Some(first.to_string()),
-    }
-}
-
-/// Reads library files round by round: each round reads, in (package, path) order and within the
-/// bounds, the files the previous rounds' exports and calls lead to.
-struct Loader<'d> {
-    root: &'d Path,
-    disk: &'d Disk,
-    policy: &'d Policy,
-    /// Every file asked for, by canonical path: its facts, or `None` when it was not read or did not parse.
-    files: BTreeMap<PathBuf, Option<FileFacts>>,
-    /// Per file, the export names asked of it, each with the least call depth and re-export hops.
-    wanted: BTreeMap<PathBuf, BTreeMap<String, (u8, u8)>>,
-    /// Per file, the functions a demanded export reaches, each with the least call depth.
-    reached: BTreeMap<PathBuf, BTreeMap<usize, u8>>,
-    /// Files whose wanted names changed since they were last followed.
-    dirty: BTreeSet<PathBuf>,
-    per_package: BTreeMap<String, usize>,
-    bytes: u64,
-    read: u32,
-    truncated: bool,
-    resolved: BTreeMap<(PathBuf, String), Option<PathBuf>>,
-}
-
-impl<'d> Loader<'d> {
-    fn new(root: &'d Path, disk: &'d Disk, policy: &'d Policy) -> Self {
-        Loader {
-            root,
-            disk,
-            policy,
-            files: BTreeMap::new(),
-            wanted: BTreeMap::new(),
-            reached: BTreeMap::new(),
-            dirty: BTreeSet::new(),
-            per_package: BTreeMap::new(),
-            bytes: 0,
-            read: 0,
-            truncated: false,
-            resolved: BTreeMap::new(),
-        }
-    }
-
-    /// The `node_modules` file `specifier` names from `dir`.
-    fn resolve(&mut self, dir: &Path, specifier: &str) -> Option<PathBuf> {
-        let disk = self.disk;
-        let key = (dir.to_path_buf(), specifier.to_string());
-        self.resolved.entry(key).or_insert_with(|| disk.resolve(dir, specifier).filter(|p| package_of(p).is_some())).clone()
-    }
-
-    fn want(&mut self, path: &Path, name: &str, depth: u8, hops: u8) {
-        let names = self.wanted.entry(path.to_path_buf()).or_default();
-        let (d, h) = names.get(name).copied().unwrap_or((u8::MAX, u8::MAX));
-        if depth < d || hops < h {
-            names.insert(name.to_string(), (depth.min(d), hops.min(h)));
-            self.dirty.insert(path.to_path_buf());
-        }
-    }
-
-    fn run(&mut self) {
-        loop {
-            let mut unread: Vec<PathBuf> = self.wanted.keys().filter(|p| !self.files.contains_key(*p)).cloned().collect();
-            if unread.is_empty() && self.dirty.is_empty() {
                 return;
             }
-            unread.sort_by_cached_key(|p| (package_of(p), p.clone()));
-            let admitted: Vec<PathBuf> = unread.into_iter().filter(|p| self.admit(p)).collect();
-            let parsed: Vec<Option<FileFacts>> = admitted.par_iter().map(|path| read(self.root, path, self.policy)).collect();
-            self.dirty.extend(admitted.iter().cloned());
-            self.files.extend(admitted.into_iter().zip(parsed));
-            while let Some(path) = self.dirty.pop_first() {
-                self.follow(&path);
+            for &conditions in Runtime::of(facts.path.as_str()) {
+                let key = DemandKey {
+                    importer: facts.path.clone(),
+                    specifier: import.specifier.clone(),
+                    edge_kind,
+                    conditions,
+                    export_path: if name.is_empty() { vec![] } else { vec![name.into()] },
+                    operation: operation.clone(),
+                    argument_shape: shape.clone(),
+                    capture_class: captures.clone(),
+                };
+                let indices = demands.entry(key).or_default();
+                if !indices.contains(&(file, i)) {
+                    indices.push((file, i));
+                }
             }
-        }
-    }
-
-    /// Whether `path` fits the bounds; one that does not is recorded as not read.
-    fn admit(&mut self, path: &Path) -> bool {
-        let package = package_of(path).unwrap_or_default();
-        let size = std::fs::metadata(path).map_or(u64::MAX, |m| m.len());
-        let fits = (self.read as usize) < MAX_FILES
-            && self.per_package.get(&package).copied().unwrap_or(0) < MAX_FILES_PER_PACKAGE
-            && self.bytes.saturating_add(size) <= MAX_BYTES;
-        let admitted = fits && size <= MAX_FILE_BYTES;
-        self.truncated |= !fits;
-        if admitted {
-            *self.per_package.entry(package).or_default() += 1;
-            self.bytes += size;
-            self.read += 1;
-        } else {
-            self.files.insert(path.to_path_buf(), None);
-        }
-        admitted
-    }
-
-    /// Asks for what the wanted names of `path` lead to: the targets of its re-exports, and the
-    /// functions its exports call, within the bounds.
-    fn follow(&mut self, path: &Path) {
-        if !matches!(self.files.get(path), Some(Some(_))) {
-            return;
-        }
-        let Some(Some(facts)) = self.files.remove(path) else { unreachable!("checked above") };
-        let dir = path.parent().unwrap_or(self.root).to_path_buf();
-        let names = self.wanted.get(path).cloned().unwrap_or_default();
-        for (name, (depth, hops)) in names {
-            let exports: Vec<_> = facts.exports.iter().filter(|e| e.name == name).collect();
-            if exports.is_empty() && name != "default" && hops < MAX_HOPS {
-                for star in &facts.stars {
-                    if let Some(target) = self.resolve(&dir, &facts.imports[*star].specifier) {
-                        self.want(&target, &name, depth, hops + 1);
+        };
+        let mut called = BTreeSet::new();
+        for (index, f) in facts.functions.iter().enumerate() {
+            for c in &f.calls {
+                if let Callee::Import { import, name } = &c.callee {
+                    let shape = c
+                        .shapes
+                        .iter()
+                        .map(|arg| match arg {
+                            ArgShape::Undefined => "undefined".into(),
+                            ArgShape::Literal(l) => l.clone(),
+                            ArgShape::Object { keys, open } => format!("{keys:?}{open}"),
+                            ArgShape::Other => "_".into(),
+                        })
+                        .collect();
+                    let captures = facts
+                        .functions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, g)| g.parent == Some(index) && c.span.contains(g.span))
+                        .map(|(i, _)| (file, i))
+                        .collect();
+                    add(*import, name, Operation::Call, shape, captures);
+                    called.insert((*import, name.clone()));
+                }
+            }
+            if let Some(body) = facts.flows.get(index).and_then(Option::as_ref) {
+                for op in &body.ops {
+                    if let Op::Call { new: true, callee: crate::model::CalleeRef::Value(to), .. } = op
+                        && let Some(Op::LoadOuter { slot: Slot::Import { import, name }, .. }) =
+                            body.ops.iter().find(|op| op.defines() == Some(*to))
+                    {
+                        add(*import, &facts.atoms[*name as usize], Operation::Construct, vec![], vec![]);
                     }
                 }
             }
-            for export in exports {
-                match &export.source {
-                    ExportSource::Local { .. } => {
-                        let declared = facts.functions.iter().enumerate().filter(|(_, f)| f.exported_as.contains(&name));
-                        for (index, _) in declared.collect::<Vec<_>>() {
-                            self.reach(path, &dir, &facts, index, depth);
-                        }
-                    }
-                    ExportSource::Reexport { import, name } if hops < MAX_HOPS => {
-                        if let Some(target) = self.resolve(&dir, &facts.imports[*import].specifier) {
-                            self.want(&target, name, depth, hops + 1);
-                        }
-                    }
-                    ExportSource::Reexport { .. } | ExportSource::Namespace { .. } => {}
-                }
-            }
         }
-        self.files.insert(path.to_path_buf(), Some(facts));
-    }
-
-    /// Marks function `index` of `path` reached at `depth`, with the functions written inside it, and
-    /// what they call one level deeper.
-    fn reach(&mut self, path: &Path, dir: &Path, facts: &FileFacts, index: usize, depth: u8) {
-        let mut stack = vec![(index, depth)];
-        while let Some((index, depth)) = stack.pop() {
-            let reached = self.reached.entry(path.to_path_buf()).or_default();
-            if reached.get(&index).is_some_and(|d| *d <= depth) {
+        for (i, import) in facts.imports.iter().enumerate() {
+            if import.type_only {
+                add(i, "", Operation::Read, vec![], vec![]);
                 continue;
             }
-            reached.insert(index, depth);
-            let inner = facts.functions.iter().enumerate().filter(|(_, f)| f.parent == Some(index));
-            stack.extend(inner.map(|(i, _)| (i, depth)));
-            if depth >= MAX_DEPTH {
-                continue;
-            }
-            let function = &facts.functions[index];
-            for call in &function.calls {
-                match &call.callee {
-                    Callee::Local(callee) => stack.push((*callee, depth + 1)),
-                    Callee::This(method) => {
-                        let class = &function.class;
-                        let methods = facts.functions.iter().enumerate();
-                        let same = methods.filter(|(_, f)| class.is_some() && f.class == *class && f.name.as_ref() == Some(method));
-                        stack.extend(same.map(|(i, _)| (i, depth + 1)));
+            let mut read = false;
+            if let Uses::Names(names) = &import.uses {
+                for n in names.iter().filter(|n| n.value) {
+                    if !called.contains(&(i, n.name.clone())) {
+                        add(i, &n.name, Operation::Read, vec![], vec![]);
                     }
-                    Callee::Import { import, name } => {
-                        if let Some(target) = self.resolve(dir, &facts.imports[*import].specifier) {
-                            self.want(&target, name, depth + 1, 0);
-                        }
-                    }
-                    Callee::Method { .. } | Callee::Unknown => {}
+                    read = true;
+                }
+                if !read && !names.is_empty() {
+                    continue;
                 }
             }
+            if !read {
+                let name = if matches!(import.uses, Uses::All { type_only: false }) { "*" } else { "" };
+                add(i, name, Operation::Load, vec![], vec![]);
+            }
+        }
+        for e in &facts.exports {
+            if let ExportSource::Reexport { import, name } = &e.source
+                && !e.type_only
+            {
+                add(*import, name, Operation::Read, vec![], vec![]);
+            }
+        }
+    }
+    demands
+}
+
+/// Content equality is checked on a hash hit. Path, resolution and singleton state stay per installation.
+type Blob = (Arc<str>, Option<Arc<Module>>);
+
+#[derive(Default)]
+struct Cache {
+    files: BTreeMap<PathBuf, Option<Arc<Module>>>,
+    blobs: BTreeMap<(u64, String), Vec<Blob>>,
+}
+
+impl Cache {
+    fn read(&mut self, root: &Path, policy: &Policy, paths: BTreeSet<PathBuf>) {
+        let texts: Vec<_> = paths
+            .into_par_iter()
+            .filter(|path| !self.files.contains_key(path))
+            .map(|path| {
+                let text = std::fs::read_to_string(&path).ok().map(Arc::<str>::from);
+                (path, text)
+            })
+            .collect();
+        let mut work = Vec::new();
+        let mut copies = Vec::new();
+        for (path, text) in texts {
+            let Some(text) = text else {
+                self.files.insert(path, None);
+                continue;
+            };
+            let key = (xxh3_64(text.as_bytes()), path.extension().unwrap_or_default().to_string_lossy().into_owned());
+            let bucket = self.blobs.entry(key.clone()).or_default();
+            let at = bucket.iter().position(|(bytes, _)| *bytes == text).unwrap_or_else(|| {
+                let at = bucket.len();
+                bucket.push((text.clone(), None));
+                work.push((key.clone(), at, repo_path(root, &path), text));
+                at
+            });
+            copies.push((path, key, at));
+        }
+        let done: Vec<_> =
+            work.into_par_iter().map(|(key, at, path, text)| (key, at, library::facts(&path, &text, policy).map(Arc::new))).collect();
+        for (key, at, parsed) in done {
+            self.blobs.get_mut(&key).unwrap()[at].1 = parsed;
+        }
+        for (path, key, at) in copies {
+            self.files.insert(path, self.blobs[&key][at].1.clone());
         }
     }
 }
 
-/// One admitted file's facts: `None` when it cannot be read or does not parse.
-fn read(root: &Path, path: &Path, policy: &Policy) -> Option<FileFacts> {
-    let text = std::fs::read_to_string(path).ok()?;
-    library::facts(&repo_path(root, path), &text, policy)
+#[derive(Default)]
+struct Graph {
+    files: BTreeMap<PathBuf, Arc<Module>>,
+    links: BTreeMap<(RepoPath, usize), PathBuf>,
+    reached: BTreeMap<PathBuf, BTreeSet<usize>>,
+}
+
+impl Graph {
+    fn versions(&self, disk: &Disk) -> BTreeMap<(RepoPath, usize), String> {
+        self.links.iter().filter_map(|(edge, path)| Some((edge.clone(), disk.versions.get(path)?.clone()))).collect()
+    }
+
+    fn follow(
+        &mut self,
+        root: &Path,
+        host: Runtime,
+        disk: &mut Disk,
+        cache: &mut Cache,
+        policy: &Policy,
+        mut queue: BTreeSet<(PathBuf, String)>,
+    ) {
+        let mut seen = BTreeSet::new();
+        while !queue.is_empty() {
+            cache.read(root, policy, queue.iter().map(|(p, _)| p.clone()).collect());
+            for (path, name) in std::mem::take(&mut queue) {
+                if !seen.insert((path.clone(), name.clone())) {
+                    continue;
+                }
+                let Some(module) = &cache.files[&path] else { continue };
+                let facts = &module.facts;
+                let here = repo_path(root, &path);
+                let mut stack = Vec::new();
+                let mut request = |import: usize, name: &str| {
+                    let source = &facts.imports[import];
+                    let Some(edge) = Edge::of(source) else { return };
+                    if edge == Edge::Type {
+                        return;
+                    }
+                    if let Some(target) = disk.resolve(&path, &source.specifier, host, edge) {
+                        self.links.insert((here.clone(), import), target.clone());
+                        queue.insert((target, name.to_owned()));
+                    }
+                };
+                if self.files.insert(path.clone(), module.clone()).is_none() {
+                    for &i in module.loads.get(&None).into_iter().flatten() {
+                        request(i, "");
+                    }
+                    for (i, name) in &module.eager {
+                        request(*i, name);
+                    }
+                    stack.extend(module.initializers.iter().copied());
+                }
+                let mut explicit = false;
+                for export in facts.exports.iter().filter(|e| !e.type_only && (name == "*" || e.name == name)) {
+                    explicit = true;
+                    match &export.source {
+                        ExportSource::Local { .. } => stack.extend(module.exported.get(&export.name).into_iter().flatten().copied()),
+                        ExportSource::Reexport { import, name } => request(*import, name),
+                        ExportSource::Namespace { import } => request(*import, "*"),
+                    }
+                }
+                if (!explicit || name == "*") && !matches!(name.as_str(), "" | "default") {
+                    for &i in &facts.stars {
+                        request(i, &name);
+                    }
+                }
+                let reached = self.reached.entry(path.clone()).or_default();
+                while let Some(index) = stack.pop() {
+                    if !reached.insert(index) {
+                        continue;
+                    }
+                    for &i in module.loads.get(&Some(index)).into_iter().flatten() {
+                        match &facts.imports[i].uses {
+                            Uses::Names(names) => {
+                                for n in names.iter().filter(|n| n.value) {
+                                    request(i, &n.name);
+                                }
+                            }
+                            _ => request(i, "*"),
+                        }
+                    }
+                    let f = &facts.functions[index];
+                    for call in &f.calls {
+                        match &call.callee {
+                            Callee::Local(j) => stack.push(*j),
+                            Callee::Import { import, name } => request(*import, name),
+                            Callee::This(name) => stack.extend(
+                                facts
+                                    .functions
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, g)| g.class == f.class && g.name.as_ref() == Some(name))
+                                    .map(|(i, _)| i),
+                            ),
+                            _ => {}
+                        }
+                    }
+                    if let Some(body) = facts.flows[index].as_ref() {
+                        for op in &body.ops {
+                            match op {
+                                Op::Closure { function, .. } if !module.factories.contains(function) => stack.push(*function),
+                                Op::LoadOuter { slot: Slot::Import { import, name }, .. } => request(*import, &facts.atoms[*name as usize]),
+                                Op::LoadOuter { slot: Slot::Module(name), .. } => {
+                                    let name = &facts.atoms[*name as usize];
+                                    stack.extend(module.top_level.get(name).into_iter().flatten().copied());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn program(&self, program: &Program, disk: &Disk) -> Program {
+        let root = program.snapshot.root.as_deref().unwrap();
+        let mut lib_files = Vec::new();
+        for (path, module) in &self.files {
+            let path_in_repo = repo_path(root, path);
+            if program.file(&path_in_repo).is_some() {
+                continue;
+            }
+            let mut facts = module.facts.clone();
+            facts.path = path_in_repo;
+            for (index, flow) in facts.flows.iter_mut().enumerate() {
+                if !self.reached[path].contains(&index) {
+                    *flow = None;
+                }
+            }
+            lib_files.push(facts);
+        }
+        // Callback bodies live in their original file. Only this temporary graph joins the two namespaces.
+        lib_files.extend(program.files.iter().cloned());
+        lib_files.sort_by(|a, b| a.path.cmp(&b.path));
+        let resolutions: Vec<Vec<_>> = lib_files
+            .iter()
+            .map(|facts| {
+                let user = program.file(&facts.path);
+                facts
+                    .imports
+                    .iter()
+                    .enumerate()
+                    .map(|(i, import)| {
+                        if let Some(target) = self.links.get(&(facts.path.clone(), i))
+                            && self.files.contains_key(target)
+                        {
+                            return Resolution::File(repo_path(root, target));
+                        }
+                        if let Some(file) = user {
+                            return program.resolutions[file][i].clone();
+                        }
+                        if import.specifier.starts_with("node:") || disk.builtins.contains(&import.specifier) {
+                            return Resolution::Builtin;
+                        }
+                        Resolution::External(import.specifier.clone())
+                    })
+                    .collect()
+            })
+            .collect();
+        let count = lib_files.len();
+        let imports = link::imports(&lib_files, &resolutions, vec![Vec::new(); count], |_| false);
+        let calls = calls::graph(&lib_files, &link::Linker::new(&lib_files, &imports));
+        Program {
+            workspace: Workspace::discover(&program.snapshot),
+            files: lib_files,
+            local: Vec::new(),
+            checker: Default::default(),
+            machines: Default::default(),
+            resolutions,
+            imports,
+            roots: BTreeSet::new(),
+            referrers: BTreeMap::new(),
+            liveness: vec![Liveness::Unknown; count],
+            templated: vec![false; count],
+            runtime_edges: vec![Vec::new(); count],
+            calls,
+            implementers: BTreeMap::new(),
+            clones: Vec::new(),
+            receiver_types: vec![Vec::new(); count],
+            layers: Vec::new(),
+            snapshot: program.snapshot.clone(),
+            docs: Vec::new(),
+            evolution: Evolution::default(),
+            geometry: Geometry::default(),
+            frontier: Frontier::default(),
+            demand: Demand::default(),
+            symbols: SymbolGraph::default(),
+            summaries: Vec::new(),
+            library: LibrarySummaries::default(),
+            flow: FlowResults::default(),
+        }
+    }
+}
+
+/// Resolve star diamonds by declaration identity. Two paths to the same binding are unambiguous.
+fn trace(program: &Program, file: FileId, name: &str) -> Option<usize> {
+    let mut visiting = vec![(file, name)];
+    let mut seen = BTreeSet::new();
+    let mut found = BTreeSet::new();
+    while let Some((file, name)) = visiting.pop() {
+        if !seen.insert((file, name)) {
+            continue;
+        }
+        let facts = &program.files[file];
+        let target = |i: usize| program.imports.edges[file][i].map(|(f, _)| f);
+        let mut explicit = false;
+        for export in facts.exports.iter().filter(|e| !e.type_only && e.name == name) {
+            explicit = true;
+            match &export.source {
+                ExportSource::Local { .. } => {
+                    found.extend(program.functions_of(file).filter(|id| program.function(*id).exported_as.iter().any(|e| e == name)));
+                }
+                ExportSource::Reexport { import, name } => visiting.push((target(*import)?, name.as_str())),
+                ExportSource::Namespace { .. } => return None,
+            }
+        }
+        if !explicit && name != "default" {
+            for i in &facts.stars {
+                if let Some(next) = target(*i) {
+                    visiting.push((next, name));
+                }
+            }
+        }
+    }
+    (found.len() == 1).then(|| found.pop_first().unwrap())
+}
+
+fn repo_path(root: &Path, path: &Path) -> RepoPath {
+    RepoPath::new(path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/"))
 }
 
 #[cfg(test)]
@@ -422,5 +678,35 @@ mod tests {
     fn a_library_summary_reaches_its_callers() {
         assert_eq!(set_it(false), MutationKind::None);
         assert_eq!(set_it(true), MutationKind::Writes);
+    }
+    #[test]
+    fn installed_wrappers_preserve_host_evidence_and_independent_effects() {
+        use crate::front::library::Runtime;
+        use crate::program::boundaries::Operation;
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("node_modules/bridge");
+        fs::create_dir_all(&package).unwrap();
+        let react = root.path().join("node_modules/react");
+        fs::create_dir_all(&react).unwrap();
+        fs::write(react.join("package.json"), r#"{"version":"19.2.1","main":"index.js"}"#).unwrap();
+        fs::write(react.join("index.js"), "export function useState(x){return internals.H.useState(x)}").unwrap();
+        fs::write(package.join("index.js"),"import { useState as cell } from 'react'; export function slot(){return cell(0)} export function useConfig(){return 1} export function check(x){if(!x)throw Error();return unknown(x)}").unwrap();
+        let app = "import {slot,useConfig,check} from 'bridge'; export function render(){slot();useConfig();check(1)}";
+        let mut snapshot = Snapshot::from_texts(&[("app.server.ts", app)]);
+        snapshot.root = Some(root.path().to_path_buf());
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let program = crate::program::analyze(&snapshot, &policy).unwrap().program;
+        let report = program.installed(&policy);
+        let index = &report.boundaries[&Runtime::Node];
+        let body = program.files[0].flows[0].as_ref().unwrap();
+        let slots: Vec<_> =
+            (0..body.ops.len()).flat_map(|at| index.at((0, at))).filter(|b| b.operation == Operation::OccupyOrderedSlot).collect();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].origin.0.as_str(), "node_modules/bridge/index.js");
+        let answer = report.answers.iter().find(|(k, _)| k.export_path == ["check"]).unwrap().1;
+        assert!(answer.throws && !answer.result);
+        assert_eq!(report.stats.partially_answered, 1);
+        assert_eq!(slots[0].version.as_deref(), Some("19.2.1"));
+        assert_eq!(report.stats.parsed, 2);
     }
 }

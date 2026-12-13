@@ -1,5 +1,6 @@
 //! Builds one snapshot's program and runs every rule that reads one snapshot on it. Knows nothing of diffs.
 
+pub mod boundaries;
 pub mod calls;
 pub mod clones;
 mod demand;

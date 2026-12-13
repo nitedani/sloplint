@@ -1,5 +1,4 @@
-//! Module resolution over a snapshot. It never reads the disk, so base and head resolve by the
-//! same code, and it needs no `node_modules`.
+//! Resolve workspace sources in the snapshot and installed implementations on their own file system.
 
 use crate::model::{RepoPath, Resolution};
 use crate::snapshot::Snapshot;
@@ -11,10 +10,115 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Package conditions travel down the whole import chain. A CJS edge changes the loader, not the host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Runtime {
+    Node,
+    Browser,
+}
+
+impl Runtime {
+    pub fn of(path: &str) -> &'static [Self] {
+        let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+        if stem.ends_with(".client") || stem.ends_with("-client") || stem.ends_with(".browser") {
+            &[Self::Browser]
+        } else if stem.ends_with(".server") || stem.ends_with("-server") || stem.ends_with(".node") {
+            &[Self::Node]
+        } else {
+            &[Self::Node, Self::Browser]
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Edge {
+    Import,
+    Require,
+    Dynamic,
+    SideEffect,
+    Type,
+}
+
+impl Edge {
+    pub fn of(import: &crate::model::Import) -> Option<Self> {
+        use crate::model::{ImportKind, Uses};
+        Some(match import.kind {
+            ImportKind::Mock => return None,
+            _ if import.type_only || matches!(import.uses, Uses::All { type_only: true }) => Self::Type,
+            ImportKind::Require => Self::Require,
+            ImportKind::Dynamic => Self::Dynamic,
+            ImportKind::Static if matches!(import.uses, Uses::Nothing) => Self::SideEffect,
+            ImportKind::Static | ImportKind::ReExport => Self::Import,
+        })
+    }
+}
+
+/// Keep resolver caches separate for mutually exclusive sets of package conditions.
+#[derive(Default)]
+pub struct Disk {
+    resolvers: BTreeMap<(Runtime, Edge), oxc_resolver::Resolver>,
+    pub versions: BTreeMap<PathBuf, String>,
+    pub manifests: BTreeMap<PathBuf, PathBuf>,
+    pub builtins: BTreeSet<String>,
+}
+
+impl Disk {
+    pub fn resolve(&mut self, importer: &Path, specifier: &str, runtime: Runtime, edge: Edge) -> Option<PathBuf> {
+        let resolver = self.resolvers.entry((runtime, edge)).or_insert_with(|| {
+            let browser = runtime == Runtime::Browser;
+            let host = if browser { "browser" } else { "node" };
+            let (conditions, fields, extensions) = match edge {
+                Edge::Require => (vec![host, "require"], vec!["main"], vec![".js", ".cjs", ".cts", ".ts", ".json"]),
+                Edge::Type => (vec![host, "types", "import"], vec!["types", "typings"], vec![".d.ts", ".d.mts", ".d.cts"]),
+                _ => (vec![host, "import"], vec!["module", "main"], vec![".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".tsx", ".json"]),
+            };
+            let strings = |values: Vec<&str>| values.into_iter().map(String::from).collect();
+            let mut main_fields: Vec<_> = strings(fields);
+            if browser && edge != Edge::Type {
+                main_fields.insert(0, "browser".into());
+            }
+            oxc_resolver::Resolver::new(ResolveOptions {
+                condition_names: strings(conditions),
+                main_fields,
+                alias_fields: if browser { vec![vec!["browser".into()]] } else { Vec::new() },
+                extensions: strings(extensions),
+                builtin_modules: true,
+                ..ResolveOptions::default()
+            })
+        });
+        let resolution = match resolver.resolve(importer.parent()?, specifier) {
+            Ok(r) => r,
+            Err(ResolveError::Builtin { .. }) => {
+                self.builtins.insert(specifier.into());
+                return None;
+            }
+            Err(_) => return None,
+        };
+        if let Some(package) = resolution.package_json() {
+            let path = resolution.path().to_path_buf();
+            self.manifests.insert(path.clone(), package.realpath().to_path_buf());
+            if let Some(version) = package.version() {
+                self.versions.insert(path, version.into());
+            }
+        }
+        let path = resolution.into_path_buf();
+        let declaration = path.file_stem()?.to_str()?.ends_with(".d");
+        let code = matches!(path.extension()?.to_str()?, "js" | "cjs" | "mjs" | "jsx" | "ts" | "tsx" | "mts" | "cts");
+        (code && declaration == (edge == Edge::Type)).then_some(path)
+    }
+}
+
 const BUILT_DIRS: &[&str] = &["dist", "build", "lib", "out"];
 const BUILT_EXTENSIONS: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".jsx"];
 const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"];
-const CONDITIONS: &[&str] = &["types", "import", "default", "require"];
+fn conditions(runtime: Runtime, edge: Edge) -> [&'static str; 3] {
+    let host = if runtime == Runtime::Browser { "browser" } else { "node" };
+    match edge {
+        Edge::Require => [host, "require", "default"],
+        Edge::Type => ["types", "import", "default"],
+        _ => [host, "import", "default"],
+    }
+}
 const LOCAL_PROTOCOLS: &[&str] = &["workspace:", "link:", "file:", "portal:"];
 
 /// The snapshot as a file system rooted at `/`: every path exists, manifests can be read, and a
@@ -121,7 +225,7 @@ pub enum Entry {
 }
 
 pub struct Resolver {
-    oxc: ResolverGeneric<SnapshotFs>,
+    resolvers: BTreeMap<(Runtime, Edge), ResolverGeneric<SnapshotFs>>,
     files: Arc<Files>,
     /// Every package, sorted by directory.
     packages: Vec<Package>,
@@ -141,25 +245,42 @@ impl Resolver {
                 alias(".cjs", &[".cts", ".cjs"]),
             ],
             extensions: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"].map(String::from).to_vec(),
-            condition_names: ["types", "import", "require", "node", "default"].map(String::from).to_vec(),
-            main_fields: ["types", "module", "main"].map(String::from).to_vec(),
+
             builtin_modules: true,
             symlinks: false,
             ..ResolveOptions::default()
         };
         let members = workspace.packages.iter().filter(|p| p.member).filter_map(|p| Some((p.name.clone()?, p.clone()))).collect();
-        Resolver {
-            oxc: ResolverGeneric::new_with_file_system(SnapshotFs(files.clone()), options),
-            files,
-            packages: workspace.packages.clone(),
-            members,
+        let mut resolvers = BTreeMap::new();
+        for host in [Runtime::Node, Runtime::Browser] {
+            for edge in [Edge::Import, Edge::Require, Edge::Type] {
+                let mut options = options.clone();
+                options.condition_names = conditions(host, edge).map(String::from).to_vec();
+                options.main_fields = match edge {
+                    Edge::Type => vec!["types".into(), "typings".into()],
+                    Edge::Require => vec!["main".into()],
+                    _ => vec!["module".into(), "main".into()],
+                };
+                resolvers.insert((host, edge), ResolverGeneric::new_with_file_system(SnapshotFs(files.clone()), options));
+            }
         }
+        Resolver { resolvers, files, packages: workspace.packages.clone(), members }
     }
 
     /// Node built-ins, then TypeScript's own resolution (relative, tsconfig `paths`, package
     /// `imports`), then workspace packages by name through their manifest, then other packages.
     pub fn resolve(&self, from: &RepoPath, specifier: &str) -> Resolution {
-        match self.oxc.resolve_file(format!("/{from}"), specifier) {
+        let host = Runtime::of(from.as_str())[0];
+        let edge = if from.as_str().ends_with(".cts") || from.as_str().ends_with(".cjs") { Edge::Require } else { Edge::Import };
+        self.resolve_edge(from, specifier, host, edge)
+    }
+
+    pub fn resolve_edge(&self, from: &RepoPath, specifier: &str, host: Runtime, edge: Edge) -> Resolution {
+        let edge = match edge {
+            Edge::Dynamic | Edge::SideEffect => Edge::Import,
+            other => other,
+        };
+        match self.resolvers[&(host, edge)].resolve_file(format!("/{from}"), specifier) {
             Ok(found) => return self.classify(found.path()),
             Err(ResolveError::Builtin { .. }) => return Resolution::Builtin,
             Err(_) => {}
@@ -173,7 +294,7 @@ impl Resolver {
         let Some((name, subpath)) = package_name(specifier) else { return Resolution::Unresolved };
         match self.members.get(name) {
             Some(package) if self.links(from, name, package) => {
-                self.entry(package, &subpath).map_or(Resolution::Unresolved, Resolution::File)
+                self.entry(package, &subpath, host, edge).map_or(Resolution::Unresolved, Resolution::File)
             }
             _ => Resolution::External(name.to_string()),
         }
@@ -239,12 +360,17 @@ impl Resolver {
     }
 
     /// The source file behind a workspace package's entry for `subpath` (`.` or `./button`).
-    fn entry(&self, package: &Package, subpath: &str) -> Option<RepoPath> {
+    fn entry(&self, package: &Package, subpath: &str, host: Runtime, edge: Edge) -> Option<RepoPath> {
         let exports = &package.manifest["exports"];
         let targets = if !exports.is_null() {
-            export_targets(exports, subpath)
+            export_targets(exports, subpath, &conditions(host, edge))
         } else if subpath == "." {
-            let fields = ["types", "typings", "module", "main"].iter().filter_map(|f| package.manifest[*f].as_str());
+            let fields: &[&str] = match edge {
+                Edge::Type => &["types", "typings"],
+                Edge::Require => &["main"],
+                _ => &["module", "main", "types", "typings"],
+            };
+            let fields = fields.iter().filter_map(|f| package.manifest[*f].as_str());
             fields.map(String::from).chain(["index".to_string()]).collect()
         } else {
             vec![subpath.to_string()]
@@ -327,14 +453,14 @@ fn package_name(specifier: &str) -> Option<(&str, String)> {
 }
 
 /// Every target `exports` gives for `subpath`, in condition order; a `*` pattern is expanded.
-fn export_targets(exports: &Value, subpath: &str) -> Vec<String> {
+fn export_targets(exports: &Value, subpath: &str, conditions: &[&str]) -> Vec<String> {
     let map = match exports {
         Value::Object(map) if map.keys().any(|k| k.starts_with('.')) => map,
-        _ if subpath == "." => return condition_targets(exports),
+        _ if subpath == "." => return condition_targets(exports, conditions),
         _ => return Vec::new(),
     };
     if let Some(value) = map.get(subpath) {
-        return condition_targets(value);
+        return condition_targets(value, conditions);
     }
     let best = map
         .iter()
@@ -344,7 +470,7 @@ fn export_targets(exports: &Value, subpath: &str) -> Vec<String> {
             Some((prefix.len(), star, value))
         })
         .max_by_key(|(len, ..)| *len);
-    best.map_or_else(Vec::new, |(_, star, value)| condition_targets(value).into_iter().map(|t| t.replace('*', star)).collect())
+    best.map_or_else(Vec::new, |(_, star, value)| condition_targets(value, conditions).into_iter().map(|t| t.replace('*', star)).collect())
 }
 
 /// Every string in a manifest field, in document order.
@@ -357,14 +483,21 @@ fn strings(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn condition_targets(value: &Value) -> Vec<String> {
+fn condition_targets(value: &Value, conditions: &[&str]) -> Vec<String> {
     match value {
         Value::String(s) => vec![s.clone()],
-        Value::Array(items) => items.iter().flat_map(condition_targets).collect(),
+        Value::Array(items) => items.iter().flat_map(|item| condition_targets(item, conditions)).collect(),
+        // The condition set is unordered. The manifest chooses the first eligible branch.
         Value::Object(map) => {
-            let preferred = CONDITIONS.iter().filter_map(|c| map.get(*c));
-            let rest = map.iter().filter(|(k, _)| !CONDITIONS.contains(&k.as_str())).map(|(_, v)| v);
-            preferred.chain(rest).flat_map(condition_targets).collect()
+            for (key, item) in map {
+                if conditions.contains(&key.as_str()) {
+                    let targets = condition_targets(item, conditions);
+                    if item.is_null() || !targets.is_empty() {
+                        return targets;
+                    }
+                }
+            }
+            Vec::new()
         }
         _ => Vec::new(),
     }
@@ -385,6 +518,27 @@ mod tests {
 
     fn resolve(r: &Resolver, from: &str, specifier: &str) -> Resolution {
         r.resolve(&RepoPath::new(from), specifier)
+    }
+
+    #[test]
+    fn manifest_order_selects_each_loader_before_the_default() {
+        let r = resolver(&[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("app.ts", ""),
+            (
+                "packages/dual/package.json",
+                r#"{"name":"dual","exports":{"import":{"browser":"./web.js","default":"./esm.js"},"require":"./cjs.js","node":"./unused.js"}}"#,
+            ),
+            ("packages/dual/web.ts", ""),
+            ("packages/dual/esm.ts", ""),
+            ("packages/dual/cjs.ts", ""),
+            ("packages/dual/unused.ts", ""),
+        ]);
+        for (host, edge, name) in
+            [(Runtime::Browser, Edge::Import, "web"), (Runtime::Node, Edge::Dynamic, "esm"), (Runtime::Node, Edge::Require, "cjs")]
+        {
+            assert_eq!(r.resolve_edge(&RepoPath::new("app.ts"), "dual", host, edge), file(&format!("packages/dual/{name}.ts")));
+        }
     }
 
     #[test]
