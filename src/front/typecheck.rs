@@ -5,7 +5,7 @@
 
 pub use super::extract::exposed_types;
 use super::local::LineIndex;
-use super::oracle::projects::{Answers, Batch, Request, with_projects};
+use super::oracle::projects::{Answers, Batch, Request, Saved, with_projects};
 use super::{fingerprint, narrowing};
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR, RuleId, TraceStep, Witness};
@@ -13,14 +13,16 @@ use crate::flow::promises::{self, Consumption, Rejection};
 use crate::markdown;
 use crate::model::{Effects, ExportSource, FileId, FileKind, Program, RepoPath, Resolution, Trust};
 use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
+use crate::snapshot::Snapshot;
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, BinaryOperator, CallExpression, Expression, Statement};
 use oxc_parser::Parser;
 use oxc_semantic::{AstNode, NodeId, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tsrs_compiler::Context;
 use tsrs_core::json::{JsonMap, Value};
 use tsrs_lint::engine::Options;
@@ -658,7 +660,7 @@ static NEED_EVERY_TYPE: [&Rule; 16] = [
 pub struct Checks {
     pub(super) files: Vec<FileId>,
     configs: BTreeMap<FileId, Vec<ConfiguredRule>>,
-    frames: Vec<Frame>,
+    saved: Vec<Arc<Saved>>,
 }
 
 impl Checks {
@@ -686,7 +688,7 @@ impl Checks {
         if configs.is_empty() {
             files.clear();
         }
-        Self { files, configs, frames: Vec::new() }
+        Self { files, configs, saved: Vec::new() }
     }
 
     pub(super) fn rules_for_file(&self, file: FileId) -> Option<Vec<String>> {
@@ -780,7 +782,7 @@ impl Checks {
     }
 
     pub(super) fn append(&mut self, batch: &Batch) {
-        self.frames.extend(batch.frames().cloned());
+        self.saved.extend(batch.saved().cloned());
     }
 
     #[cfg(test)]
@@ -793,7 +795,7 @@ impl Checks {
         &mut self,
         program: &Program,
         files: Vec<FileId>,
-        snapshot_files: std::sync::Arc<BTreeMap<String, std::sync::Arc<str>>>,
+        snapshot_files: Arc<BTreeMap<String, Arc<str>>>,
         previous: Option<&Batch>,
     ) -> Result<Batch, String> {
         if files.is_empty() {
@@ -822,7 +824,7 @@ impl Checks {
         if self.files.is_empty() {
             return Ok(vec![]);
         }
-        findings(program, &root(program), self.frames)
+        findings(program, &root(program), self.saved)
     }
 }
 
@@ -940,116 +942,262 @@ pub(super) fn on_checker_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Res
 /// every type may hold `null`: none of its findings there are trusted.
 const NO_STRICT_NULL_CHECKS: &str = "noStrictNullCheck";
 
-/// Rule diagnostics as findings; the checker's own messages about the code's types are left to `tsc`.
-fn findings(program: &Program, root: &str, out: Vec<Frame>) -> Result<Vec<Finding>, String> {
+/// Pre-filtered diagnostic cache for one `Saved` project so cached files without cross-file rules
+/// skip Oxc re-parsing on incremental rebuilds.
+pub(super) struct PreparedFrames {
+    missing: Vec<RepoPath>,
+    files: BTreeMap<RepoPath, PreparedFile>,
+}
+
+enum PreparedFile {
+    Ready(Vec<(&'static Rule, Finding)>),
+    NeedsProgram(Vec<(&'static Rule, usize)>),
+}
+
+enum FileWork<'a> {
+    Cached(&'a [(&'static Rule, Finding)], usize),
+    Recompute(Vec<(&'static Rule, &'a Frame)>),
+}
+
+fn needs_program(rule: &'static Rule, frame: &Frame) -> bool {
+    std::ptr::eq(rule, &FILTER_FIRST)
+        || std::ptr::eq(rule, &UNNECESSARY_CONDITION)
+        || std::ptr::eq(rule, &DEPRECATED_USE)
+        || std::ptr::eq(rule, &FLOATING_PROMISE)
+        || (std::ptr::eq(rule, &MISUSED_PROMISE) && frame.message.id == "voidReturnArgument")
+}
+
+fn local_filter_drop(rule: &'static Rule, frame: &Frame, semantic: &Semantic, node: Option<NodeId>, range: Range) -> bool {
+    (std::ptr::eq(rule, &INCONSISTENT_RETURN) && node.is_some_and(|n| returns_checked_elsewhere(semantic, n, &frame.message.id)))
+        || (std::ptr::eq(rule, &ASYNC_WITHOUT_AWAIT) && node.is_some_and(|n| async_in_context(semantic, n)))
+        || (std::ptr::eq(rule, &MIXED_PLUS_OPERANDS) && node.is_some_and(|n| never_runs(semantic, n)))
+        || (std::ptr::eq(rule, &REJECT_NON_ERROR) && outermost_call(semantic, range).is_some_and(|c| rejects_caught(semantic, c)))
+        || (std::ptr::eq(rule, &MISUSED_SPREAD) && node.is_some_and(|n| excluded_by_includes(semantic, n)))
+}
+
+fn build_finding(
+    rule: &'static Rule,
+    path: &RepoPath,
+    lines: &LineIndex,
+    semantic: &Semantic,
+    node: Option<NodeId>,
+    frame: &Frame,
+    (message, trace): (String, Vec<TraceStep>),
+) -> Finding {
+    let range = frame.range.unwrap_or(Range { pos: 0, end: 0 });
+    let (anchor, content) = match node {
+        Some(node) => (fingerprint::anchor(semantic, node), fingerprint::content(semantic, node)),
+        None => (MODULE_ANCHOR.to_string(), 0),
+    };
+    Finding {
+        rule: RuleId::of(rule),
+        path: path.clone(),
+        span: lines.span(range.pos, range.end),
+        anchor,
+        content,
+        measure: 1,
+        message,
+        witness: frame
+            .labeled_ranges
+            .iter()
+            .map(|l| Witness { path: path.clone(), span: lines.span(l.range.pos, l.range.end), note: l.label.clone() })
+            .collect(),
+        evidence: Default::default(),
+        trace,
+    }
+}
+
+fn prepare_saved(frames: &[Frame], snapshot: &Snapshot, root: &str) -> PreparedFrames {
     let mut missing = BTreeSet::new();
-    let mut by_file: BTreeMap<RepoPath, Vec<(&'static Rule, Frame)>> = BTreeMap::new();
-    for frame in out {
+    let mut by_file: BTreeMap<RepoPath, Vec<(&'static Rule, usize)>> = BTreeMap::new();
+    for (index, frame) in frames.iter().enumerate() {
         let Some(path) = frame.file_path.as_deref().and_then(|p| p.strip_prefix(root)?.strip_prefix('/')) else { continue };
         match frame.rule.as_deref().and_then(slopzero_rule) {
-            Some(rule) => by_file.entry(RepoPath::new(path)).or_default().push((rule, frame)),
+            Some(rule) => by_file.entry(RepoPath::new(path)).or_default().push((rule, index)),
             None if MISSING_TYPES.contains(&frame.message.id.as_str()) => _ = missing.insert(RepoPath::new(path)),
             None => {}
         }
     }
-    let partial = partially_typed(program, &missing);
-    let mut findings = Vec::new();
-    for (path, mut frames) in by_file {
-        let blind: Vec<&Rule> =
-            frames.iter().filter(|(_, frame)| frame.message.id == NO_STRICT_NULL_CHECKS).map(|(rule, _)| *rule).collect();
-        frames.retain(|(rule, _)| !blind.iter().any(|r| std::ptr::eq(*r, *rule)));
-        let file = program.file(&path);
-        if file.is_some_and(|file| partial[file]) {
-            frames.retain(|(rule, _)| !NEED_EVERY_TYPE.iter().any(|r| std::ptr::eq(*r, *rule)));
-        }
-        if SourceType::from_path(path.as_str()).is_ok_and(|t| t.is_javascript()) {
-            frames.retain(|(rule, _)| !NEED_ANNOTATIONS.iter().any(|r| std::ptr::eq(*r, *rule)));
-        }
-        let Some(text) = program.snapshot.text(&path) else { continue };
-        let allocator = Allocator::default();
-        let source_type = SourceType::from_path(path.as_str()).unwrap_or_default();
-        let parsed = Parser::new(&allocator, text, source_type).parse();
-        let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
-        let lines = LineIndex::new(text);
-        for (rule, frame) in frames {
-            let range = frame.range.unwrap_or(Range { pos: 0, end: 0 });
-            if std::ptr::eq(rule, &FILTER_FIRST)
-                && !file.is_some_and(|file| {
-                    program.files[file].rewrites.get(&(range.pos, range.end)).is_some_and(|pass| {
-                        pass.usage == crate::model::ArrayUse::Find && crate::flow::arrays::equivalent(program, file, pass)
-                    })
+    let entries: Vec<_> = by_file.into_iter().collect();
+    let files: BTreeMap<RepoPath, PreparedFile> = entries
+        .into_par_iter()
+        .map(|(path, indices)| {
+            let mut active = indices.clone();
+            let blind: Vec<&Rule> =
+                active.iter().filter(|(_, i)| frames[*i].message.id == NO_STRICT_NULL_CHECKS).map(|(rule, _)| *rule).collect();
+            active.retain(|(rule, _)| !blind.iter().any(|r| std::ptr::eq(*r, *rule)));
+            if SourceType::from_path(path.as_str()).is_ok_and(|t| t.is_javascript()) {
+                active.retain(|(rule, _)| !NEED_ANNOTATIONS.iter().any(|r| std::ptr::eq(*r, *rule)));
+            }
+            if active.is_empty() {
+                return (path, PreparedFile::Ready(Vec::new()));
+            }
+            if active.iter().any(|&(rule, i)| needs_program(rule, &frames[i])) {
+                return (path, PreparedFile::NeedsProgram(indices));
+            }
+            let Some(text) = snapshot.text(&path) else {
+                return (path, PreparedFile::Ready(Vec::new()));
+            };
+            let allocator = Allocator::default();
+            let source_type = SourceType::from_path(path.as_str()).unwrap_or_default();
+            let parsed = Parser::new(&allocator, text, source_type).parse();
+            let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+            let lines = LineIndex::new(text);
+            let mut out = Vec::with_capacity(active.len());
+            for (rule, i) in active {
+                let frame = &frames[i];
+                let range = frame.range.unwrap_or(Range { pos: 0, end: 0 });
+                let node = innermost(&semantic, range);
+                if local_filter_drop(rule, frame, &semantic, node, range) {
+                    continue;
+                }
+                let finding = build_finding(rule, &path, &lines, &semantic, node, frame, (frame.message.description.clone(), Vec::new()));
+                out.push((rule, finding));
+            }
+            (path, PreparedFile::Ready(out))
+        })
+        .collect();
+    PreparedFrames { missing: missing.into_iter().collect(), files }
+}
+
+fn collect_raw_frames<'a>(frames: &'a [Frame], root: &str, target: &RepoPath) -> Vec<(&'static Rule, &'a Frame)> {
+    frames
+        .iter()
+        .filter_map(|frame| {
+            let path = frame.file_path.as_deref().and_then(|p| p.strip_prefix(root)?.strip_prefix('/'))?;
+            if path != target.as_str() {
+                return None;
+            }
+            Some((slopzero_rule(frame.rule.as_deref()?)?, frame))
+        })
+        .collect()
+}
+
+fn filter_file(program: &Program, partial: &[bool], path: RepoPath, mut frames: Vec<(&'static Rule, &Frame)>) -> Vec<Finding> {
+    let blind: Vec<&Rule> =
+        frames.iter().filter(|(_, frame)| frame.message.id == NO_STRICT_NULL_CHECKS).map(|(rule, _)| *rule).collect();
+    frames.retain(|(rule, _)| !blind.iter().any(|r| std::ptr::eq(*r, *rule)));
+    let file = program.file(&path);
+    if file.is_some_and(|file| partial[file]) {
+        frames.retain(|(rule, _)| !NEED_EVERY_TYPE.iter().any(|r| std::ptr::eq(*r, *rule)));
+    }
+    if SourceType::from_path(path.as_str()).is_ok_and(|t| t.is_javascript()) {
+        frames.retain(|(rule, _)| !NEED_ANNOTATIONS.iter().any(|r| std::ptr::eq(*r, *rule)));
+    }
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    let Some(text) = program.snapshot.text(&path) else { return Vec::new() };
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(path.as_str()).unwrap_or_default();
+    let parsed = Parser::new(&allocator, text, source_type).parse();
+    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+    let lines = LineIndex::new(text);
+    let mut findings = Vec::with_capacity(frames.len());
+    for (rule, frame) in frames {
+        let range = frame.range.unwrap_or(Range { pos: 0, end: 0 });
+        if std::ptr::eq(rule, &FILTER_FIRST)
+            && !file.is_some_and(|file| {
+                program.files[file].rewrites.get(&(range.pos, range.end)).is_some_and(|pass| {
+                    pass.usage == crate::model::ArrayUse::Find && crate::flow::arrays::equivalent(program, file, pass)
                 })
-            {
-                continue;
+            })
+        {
+            continue;
+        }
+        let node = innermost(&semantic, range);
+        if std::ptr::eq(rule, &UNNECESSARY_CONDITION)
+            && node.is_some_and(|n| file.is_none_or(|file| narrowing::blind_spot(program, file, &semantic, n, &frame.message.id)))
+        {
+            continue;
+        }
+        if std::ptr::eq(rule, &DEPRECATED_USE) && node.is_some_and(|n| own_reexport(program, &path, &semantic, n)) {
+            continue;
+        }
+        if std::ptr::eq(rule, &FLOATING_PROMISE)
+            && outermost_call(&semantic, range).is_some_and(|c| returns_argument(c) || handled_by_callee(program, &path, &lines, c))
+        {
+            continue;
+        }
+        let callback = if std::ptr::eq(rule, &MISUSED_PROMISE) && frame.message.id == "voidReturnArgument" {
+            node.and_then(|n| callback_result(program, &path, &lines, &semantic, n, range))
+        } else {
+            None
+        };
+        if matches!(callback, Some(CallbackResult::Safe)) {
+            continue;
+        }
+        if local_filter_drop(rule, frame, &semantic, node, range) {
+            continue;
+        }
+        let (message, trace) = if let Some(CallbackResult::Discarded(proof)) = callback {
+            proof
+        } else if std::ptr::eq(rule, &FLOATING_PROMISE) {
+            (floating_message(&semantic, range, &frame.message.id), Vec::new())
+        } else {
+            (frame.message.description.clone(), Vec::new())
+        };
+        findings.push(build_finding(rule, &path, &lines, &semantic, node, frame, (message, trace)));
+    }
+    findings
+}
+
+/// Rule diagnostics as findings; the checker's own messages about the code's types are left to `tsc`.
+fn findings(program: &Program, root: &str, saved: Vec<Arc<Saved>>) -> Result<Vec<Finding>, String> {
+    for project in &saved {
+        project.prepared.get_or_init(|| prepare_saved(&project.answers.frames, &program.snapshot, root));
+    }
+    let mut missing = BTreeSet::new();
+    let mut by_file: BTreeMap<RepoPath, FileWork<'_>> = BTreeMap::new();
+    for (project_idx, project) in saved.iter().enumerate() {
+        let prepared = project.prepared.get().expect("initialized above");
+        missing.extend(prepared.missing.iter().cloned());
+        for (path, entry) in &prepared.files {
+            match by_file.entry(path.clone()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let work = match entry {
+                        PreparedFile::Ready(items) => FileWork::Cached(items, project_idx),
+                        PreparedFile::NeedsProgram(indices) => {
+                            let frames = indices.iter().map(|&(rule, i)| (rule, &project.answers.frames[i])).collect();
+                            FileWork::Recompute(frames)
+                        }
+                    };
+                    slot.insert(work);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let extra = collect_raw_frames(&project.answers.frames, root, path);
+                    match slot.get_mut() {
+                        FileWork::Recompute(frames) => frames.extend(extra),
+                        FileWork::Cached(_, first_idx) => {
+                            let mut combined = collect_raw_frames(&saved[*first_idx].answers.frames, root, path);
+                            combined.extend(extra);
+                            *slot.get_mut() = FileWork::Recompute(combined);
+                        }
+                    }
+                }
             }
-            let node = innermost(&semantic, range);
-            if std::ptr::eq(rule, &UNNECESSARY_CONDITION)
-                && node.is_some_and(|n| file.is_none_or(|file| narrowing::blind_spot(program, file, &semantic, n, &frame.message.id)))
-            {
-                continue;
-            }
-            if std::ptr::eq(rule, &INCONSISTENT_RETURN) && node.is_some_and(|n| returns_checked_elsewhere(&semantic, n, &frame.message.id))
-            {
-                continue;
-            }
-            if std::ptr::eq(rule, &ASYNC_WITHOUT_AWAIT) && node.is_some_and(|n| async_in_context(&semantic, n)) {
-                continue;
-            }
-            if std::ptr::eq(rule, &DEPRECATED_USE) && node.is_some_and(|n| own_reexport(program, &path, &semantic, n)) {
-                continue;
-            }
-            if std::ptr::eq(rule, &MIXED_PLUS_OPERANDS) && node.is_some_and(|n| never_runs(&semantic, n)) {
-                continue;
-            }
-            if std::ptr::eq(rule, &FLOATING_PROMISE)
-                && outermost_call(&semantic, range).is_some_and(|c| returns_argument(c) || handled_by_callee(program, &path, &lines, c))
-            {
-                continue;
-            }
-            let callback = if std::ptr::eq(rule, &MISUSED_PROMISE) && frame.message.id == "voidReturnArgument" {
-                node.and_then(|n| callback_result(program, &path, &lines, &semantic, n, range))
-            } else {
-                None
-            };
-            if matches!(callback, Some(CallbackResult::Safe)) {
-                continue;
-            }
-            if std::ptr::eq(rule, &REJECT_NON_ERROR) && outermost_call(&semantic, range).is_some_and(|c| rejects_caught(&semantic, c)) {
-                continue;
-            }
-            if std::ptr::eq(rule, &MISUSED_SPREAD) && node.is_some_and(|n| excluded_by_includes(&semantic, n)) {
-                continue;
-            }
-            let (message, trace) = if let Some(CallbackResult::Discarded(proof)) = callback {
-                proof
-            } else if std::ptr::eq(rule, &FLOATING_PROMISE) {
-                (floating_message(&semantic, range, &frame.message.id), Vec::new())
-            } else {
-                (frame.message.description, Vec::new())
-            };
-            let (anchor, content) = match node {
-                Some(node) => (fingerprint::anchor(&semantic, node), fingerprint::content(&semantic, node)),
-                None => (MODULE_ANCHOR.to_string(), 0),
-            };
-            findings.push(Finding {
-                rule: RuleId::of(rule),
-                path: path.clone(),
-                span: lines.span(range.pos, range.end),
-                anchor,
-                content,
-                measure: 1,
-                message,
-                witness: frame
-                    .labeled_ranges
-                    .into_iter()
-                    .map(|l| Witness { path: path.clone(), span: lines.span(l.range.pos, l.range.end), note: l.label })
-                    .collect(),
-                evidence: Default::default(),
-                trace,
-            });
         }
     }
-    Ok(findings)
+    let partial = partially_typed(program, &missing);
+    let entries: Vec<_> = by_file.into_iter().collect();
+    let per_file: Vec<Vec<Finding>> = entries
+        .into_par_iter()
+        .map(|(path, work)| match work {
+            FileWork::Cached(items, _) => {
+                if program.snapshot.text(&path).is_none() {
+                    return Vec::new();
+                }
+                let is_partial = program.file(&path).is_some_and(|file| partial[file]);
+                items
+                    .iter()
+                    .filter(|(rule, _)| !is_partial || !NEED_EVERY_TYPE.iter().any(|r| std::ptr::eq(*r, *rule)))
+                    .map(|(_, finding)| finding.clone())
+                    .collect()
+            }
+            FileWork::Recompute(frames) => filter_file(program, &partial, path, frames),
+        })
+        .collect();
+    Ok(per_file.into_iter().flatten().collect())
 }
 
 /// Why a promise nobody handles is a bug, naming the call that makes it when the call is short.

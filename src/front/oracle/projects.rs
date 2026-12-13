@@ -22,6 +22,7 @@ pub(in crate::front) struct Saved {
     inputs: reads::Inputs,
     origin_files: Arc<[RepoPath]>,
     pub(in crate::front) answers: Answers,
+    pub(in crate::front) prepared: std::sync::OnceLock<typecheck::PreparedFrames>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -77,8 +78,8 @@ fn remap_evidence(ty: &TypeEvidence, remap: &[Option<FileId>]) -> TypeEvidence {
 }
 
 impl Batch {
-    pub(in crate::front) fn frames(&self) -> impl Iterator<Item = &Diagnostic> {
-        self.projects.values().flat_map(|group| &group.answers.frames)
+    pub(in crate::front) fn saved(&self) -> impl Iterator<Item = &Arc<Saved>> {
+        self.projects.values()
     }
 
     /// Merge registrations anew even when the declaration and its use came
@@ -266,7 +267,13 @@ pub(in crate::front) fn with_projects(
             drop(owner);
             batch.projects.insert(
                 path,
-                Arc::new(Saved { key, answers, inputs: recorder.take(), origin_files: Arc::clone(&origin_files) }),
+                Arc::new(Saved {
+                    key,
+                    answers,
+                    inputs: recorder.take(),
+                    origin_files: Arc::clone(&origin_files),
+                    prepared: std::sync::OnceLock::new(),
+                }),
             );
         }
         Ok(batch)
