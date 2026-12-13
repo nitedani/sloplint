@@ -335,3 +335,19 @@ fn a_linked_host_passes_the_environment_of_a_callback_in_an_object() {
     let ignored = "export function host(io: any) { return 1 }";
     assert_eq!(rules(&scan(&[("main.ts", main), ("host.ts", ignored)], NULL)), [NULL]);
 }
+
+#[test]
+fn a_wrapped_callback_can_still_write_the_original_cell() {
+    let run = |register: &str| {
+        let source = format!(
+            "function wrap(save: any) {{ return () => save({{name:'ok'}}) }}
+             function run() {{ let user: any; const wrapped = wrap((v:any) => {{user = v}}); {register}; return user.name }}
+             run()"
+        );
+        scan(&[("main.ts", &source)], NULL)
+    };
+    assert!(rules(&run("wrapped()")).is_empty());
+    assert!(rules(&run("host({wrapped})")).is_empty());
+    assert_eq!(rules(&run("void wrapped")), [NULL]);
+    assert_eq!(rules(&run("host(() => typeof wrapped)")), [NULL]);
+}

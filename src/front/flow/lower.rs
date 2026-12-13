@@ -1760,8 +1760,17 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
     /// A call of a parameter or a variable that holds a function value: the value is what is known.
     fn is_value_call(&self, symbol: Option<SymbolId>) -> bool {
         let Some(symbol) = symbol else { return false };
-        let Some(local) = self.own(symbol) else { return false };
-        local < Local::from(self.params()) || !matches!(self.locals[local as usize].tag, TyTag::Function)
+        if let Some(local) = self.own(symbol) {
+            return local < Local::from(self.params()) || !matches!(self.locals[local as usize].tag, TyTag::Function);
+        }
+        // A callback captured by a wrapper is still called through the value that
+        // LoadOuter just produced. The static call site alone cannot identify it.
+        let scoping = self.cx.semantic.scoping();
+        let declaration = scoping.symbol_declaration(symbol);
+        let Some(owner) = self.file.owners.of(declaration) else { return false };
+        let Some(&local) = self.file.vars[owner].get(&symbol) else { return false };
+        (local as usize) < self.file.functions[owner].params.len()
+            || declared_tag(self.cx.semantic.nodes().kind(declaration), scoping.symbol_flags(symbol).is_const_variable()) != TyTag::Function
     }
 
     fn short_circuit(&mut self, value: Local, short: BlockId, span: Span) {

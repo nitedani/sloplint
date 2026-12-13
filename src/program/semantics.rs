@@ -974,22 +974,31 @@ impl Solver<'_> {
     /// An opaque observer can run a callback before it returns or on a later turn.
     /// A mutation through a captured reference is also visible through its aliases.
     fn escape(&self, state: &mut State, site: Site, id: FunctionId, enclosing: Option<Site>) {
-        let summary = &self.summaries[id];
+        let mut pending = vec![(id, enclosing)];
+        let mut seen = BTreeSet::new();
         let mut roots = BTreeSet::new();
-        for fact in &summary.outer {
-            let writes = fact.access != crate::model::Access::Read;
-            if !writes && !summary.effects.has(Effects::UNKNOWN) {
+        while let Some((id, enclosing)) = pending.pop() {
+            if !seen.insert((id, enclosing)) {
                 continue;
             }
-            let Some(place) = Place::binding(self.program, fact.file, &fact.slot, enclosing) else { continue };
-            let value = match &place {
-                Place(Root::Closure(owner, _), Selector::Captured(local)) if site.body == Body::Function(*owner) => state.get(*local),
-                _ => state.heap.read(&place),
-            };
-            roots.extend(object(&value));
-            if writes {
-                state.deferred.insert(place.clone());
-                state.invalidate(place, site);
+            let summary = &self.summaries[id];
+            for fact in &summary.outer {
+                let writes = fact.access != crate::model::Access::Read;
+                let Some(place) = Place::binding(self.program, fact.file, &fact.slot, enclosing) else { continue };
+                let value = match &place {
+                    Place(Root::Closure(owner, _), Selector::Captured(local)) if site.body == Body::Function(*owner) => state.get(*local),
+                    _ => state.heap.read(&place),
+                };
+                if writes || summary.effects.has(Effects::UNKNOWN) {
+                    if let Value::Function(next, env) = value {
+                        pending.push((next, env));
+                    }
+                    roots.extend(object(&value));
+                }
+                if writes {
+                    state.deferred.insert(place.clone());
+                    state.invalidate(place, site);
+                }
             }
         }
         if !roots.is_empty() {
@@ -1093,20 +1102,29 @@ impl Solver<'_> {
         heap.0.extend(state.heap.reachable(roots).0);
         // A callback passed as an object property needs the same cells as a bare callback.
         let mut roots = BTreeSet::new();
-        let callbacks = call
-            .args
-            .iter()
-            .chain(heap.0.values().map(|v| &v.value))
-            .filter_map(|value| match value {
-                Value::Function(id, _) if self.needs.environments.contains_key(id) => Some(*id),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
-        for cells in std::iter::once(call.id).chain(callbacks).filter_map(|id| self.needs.environments.get(&id)) {
+        let mut callbacks = Vec::new();
+        let mut seen = BTreeSet::new();
+        let enqueue = |pending: &mut Vec<_>, value: &Value| {
+            if let Value::Function(id, _) = value
+                && self.needs.environments.contains_key(id)
+            {
+                pending.push(*id);
+            }
+        };
+        for value in call.args.iter().chain(heap.0.values().map(|v| &v.value)) {
+            enqueue(&mut callbacks, value);
+        }
+        callbacks.push(call.id);
+        while let Some(id) = callbacks.pop() {
+            let Some(cells) = self.needs.environments.get(&id) else { continue };
+            if !seen.insert(id) {
+                continue;
+            }
             if let Body::Function(caller) = site.body {
                 for &(_, i) in cells.range((caller, 0)..=(caller, Local::MAX)) {
                     let value = state.get(i);
                     let place = Place(Root::Closure(caller, parent.entry), Selector::Captured(i));
+                    enqueue(&mut callbacks, &value);
                     roots.extend(object(&value));
                     heap.write(place, Version { value, definition: site, phase });
                 }
@@ -1115,6 +1133,7 @@ impl Solver<'_> {
                 if let Place(Root::Closure(owner, _), Selector::Captured(local)) = place
                     && cells.contains(&(*owner, *local))
                 {
+                    enqueue(&mut callbacks, &version.value);
                     roots.extend(object(&version.value));
                     heap.0.entry(place.clone()).or_insert_with(|| version.clone());
                 }
