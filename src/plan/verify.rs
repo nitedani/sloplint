@@ -95,13 +95,40 @@ struct Observation {
     cycles: i32,
 }
 
-fn observe(judge: &Judge, patch: &Patch, before: i32) -> Result<Observation, Blocker> {
-    let checked = judge.judge(patch)?;
-    if let Some((_, why)) = checked.regressions.first() {
-        return Err(Blocker::Regression(why.clone()));
+type Revision = Vec<(RepoPath, Option<std::sync::Arc<str>>)>;
+
+/// Alternative derivations, withdrawals and finality probes often produce
+/// identical overlays. The judge and baseline are fixed for the entire run.
+/// Share only the immutable file bytes and the verdict, never a Program.
+struct Trials<'a> {
+    judge: Judge<'a>,
+    cycles: i32,
+    seen: BTreeMap<Revision, Result<Observation, Blocker>>,
+}
+
+impl Trials<'_> {
+    fn check(&mut self, patch: &Patch, need_program: bool) -> Result<(Observation, Option<Checked>), Blocker> {
+        let revision: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+        if let Some(result) = self.seen.get(&revision)
+            && (!need_program || result.is_err())
+        {
+            return result.clone().map(|obs| (obs, None));
+        }
+        let result = self.judge.judge(patch).and_then(|checked| {
+            if let Some((_, why)) = checked.regressions.first() {
+                return Err(Blocker::Regression(why.clone()));
+            }
+            let cycles = Board::new(&checked.program).components().iter().map(Vec::len).sum::<usize>() as i32;
+            let evidence = Observation { closed: checked.closed.clone(), cycles: cycles - self.cycles };
+            Ok((evidence, need_program.then_some(checked)))
+        });
+        self.seen.insert(revision, result.as_ref().map(|(e, _)| e.clone()).map_err(Clone::clone));
+        result
     }
-    let cycles = Board::new(&checked.program).components().iter().map(Vec::len).sum::<usize>() as i32;
-    Ok(Observation { closed: checked.closed, cycles: cycles - before })
+
+    fn observe(&mut self, patch: &Patch) -> Result<Observation, Blocker> {
+        self.check(patch, false).map(|(obs, _)| obs)
+    }
 }
 
 impl Observation {
@@ -167,11 +194,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let mut patches = Vec::new();
     let mut origin = Vec::new();
     for (old, m) in std::mem::take(&mut plan.moves).into_iter().enumerate() {
-        let patch = materialize(cx.program, &m.mv.edits).and_then(|patch| {
-            local_check(cx.program, cx, &patch)?;
-            Ok(patch)
-        });
-        let patch = match patch {
+        let patch = match materialize(cx.program, &m.mv.edits) {
             Ok(p) => p,
             Err(e) => {
                 reject(plan, &m.mv, e);
@@ -186,6 +209,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let mut failed = BTreeMap::new();
     let mut cleared = BTreeMap::new();
     let before = Board::new(cx.program).components().iter().map(Vec::len).sum::<usize>() as i32;
+    let mut trials = Trials { judge, cycles: before, seen: BTreeMap::from([(Vec::new(), Ok(Observation::default()))]) };
     let mut cache = BTreeMap::from([(Vec::new(), Ok(Observation::default()))]);
     let mut assess = |mut ids: Vec<usize>| {
         ids.sort_unstable();
@@ -193,9 +217,9 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             .entry(ids.clone())
             .or_insert_with(|| {
                 if let [id] = ids[..] {
-                    observe(&judge, &patches[id], before)
+                    trials.observe(&patches[id])
                 } else {
-                    together(cx.program, &patches, &ids).and_then(|p| observe(&judge, &p, before))
+                    together(cx.program, &patches, &ids).and_then(|p| trials.observe(&p))
                 }
             })
             .clone()
@@ -290,7 +314,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     available.sort_by(|a, b| search::compare(&a.0.payoff, &b.0.payoff).then_with(|| a.0.mv.edits.cmp(&b.0.mv.edits)));
     let order: Vec<_> = available.iter().map(|a| a.2).collect();
     (plan.moves, plan.patches) = available.into_iter().map(|(m, p, _)| (m, p)).unzip();
-    let start = Position::new(Board::new(cx.program)).with_impacts(cx, impacts);
+    let start = Position::new(Board::new(cx.program)).with_impacts(cx, impacts.clone());
     let mut dag = plan.dag.project(&order);
     for (i, a) in plan.patches.iter().enumerate() {
         for (j, b) in plan.patches.iter().enumerate().skip(i + 1) {
@@ -303,21 +327,24 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     plan.dag = dag;
     plan.best.fill(None);
     plan.lines.clear();
-    for (id, m) in plan.moves.iter().enumerate() {
-        for t in search::targets_of(&m.mv, cx) {
-            plan.best[t].get_or_insert(id);
-        }
-    }
     let mut tried = BTreeSet::new();
     let mut after_first = false;
     loop {
-        let Some(checked) = choose(plan, cx, &judge, &start, after_first) else {
+        let Some(checked) = choose(plan, cx, &mut trials, &start, after_first) else {
             break;
         };
-        if !discover(plan, cx, &judge, &checked, &mut tried) {
+        if !discover(plan, cx, &mut trials, &checked, &mut tried) {
             break;
         }
         after_first = true;
+    }
+    let rank = crate::impact::rank(plan, &impacts);
+    let mut by_score: Vec<_> = (0..plan.moves.len()).collect();
+    by_score.sort_by_cached_key(|&id| std::cmp::Reverse(rank.score(plan, id)));
+    for id in by_score {
+        for t in search::targets_of(&plan.moves[id].mv, cx) {
+            plan.best[t].get_or_insert(id);
+        }
     }
     for &id in &plan.endstate.included {
         plan.lines.push(super::Line { moves: vec![id], payoff: plan.moves[id].payoff.clone(), beats_next_on: None });
@@ -386,7 +413,7 @@ fn local_conflict(plan: &Plan, cx: &PlanCx, ids: &[usize], failure: &Blocker) ->
     Some((dag::Conflict { all, absent }, minimal))
 }
 
-fn choose(plan: &mut Plan, cx: &PlanCx, judge: &Judge, start: &Position, after_first: bool) -> Option<Checked> {
+fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, after_first: bool) -> Option<Checked> {
     let mut exclusions = std::mem::take(&mut plan.endstate.excluded_for_regression);
     let checked = loop {
         let mut end = if after_first {
@@ -406,26 +433,24 @@ fn choose(plan: &mut Plan, cx: &PlanCx, judge: &Judge, start: &Position, after_f
             plan.endstate = end;
             break None;
         }
-        let check = |ids: &[usize]| -> Result<_, Blocker> {
+        let mut check = |ids: &[usize], need_program| -> Result<_, Blocker> {
             let patch = together(cx.program, &plan.patches, ids)?;
-            let checked = judge.judge(&patch)?;
-            if let Some((_, why)) = checked.regressions.first() {
-                return Err(Blocker::Regression(why.clone()));
-            }
+            let (evidence, checked) = trials.check(&patch, need_program)?;
             let claims: BTreeSet<_> = ids.iter().flat_map(|&id| plan.moves[id].clears.iter().copied()).collect();
-            let mut closed = checked.closed.clone();
+            let mut closed = evidence.closed;
             for i in claims {
                 let Some(count) = closed.get_mut(&cx.reported[i].finding.key()).filter(|n| **n > 0) else {
                     return Err(Blocker::NoBenefit);
                 };
                 *count -= 1;
             }
-            Ok((checked, patch))
+            Ok((checked, patch, evidence.cycles))
         };
-        match check(ids) {
-            Ok((checked, patch)) => {
+        match check(ids, true) {
+            Ok((checked, patch, cycle_delta)) => {
+                let checked = checked.expect("selected revision requested its linked program");
                 end.findings_cured = checked.closed.values().sum();
-                end.cyclic_files_after = Board::new(&checked.program).components().iter().map(Vec::len).sum();
+                end.cyclic_files_after = (end.cyclic_files_before as i32 + cycle_delta) as usize;
                 end.patch = patch;
                 end.verified_zero_regressions = true;
                 plan.endstate = end;
@@ -440,7 +465,7 @@ fn choose(plan: &mut Plan, cx: &PlanCx, judge: &Judge, start: &Position, after_f
                     plan.dag.forbidden.push(exact);
                     continue;
                 }
-                let failing = dag::isolate(ids.clone(), |trial| check(trial).is_err_and(|e| e == failure));
+                let failing = dag::isolate(ids.clone(), |trial| check(trial, false).is_err_and(|e| e == failure));
                 for &id in &failing {
                     exclusions.push((id, why.clone()));
                 }
@@ -463,7 +488,14 @@ fn choose(plan: &mut Plan, cx: &PlanCx, judge: &Judge, start: &Position, after_f
 /// A recipe discovered on a later revision may read many changed files.
 /// Replay subsets of the providers instead of ordering all readers behind
 /// every writer. Fixed preimages cheaply reject irrelevant combinations.
-fn prerequisites(plan: &Plan, cx: &PlanCx, judge: &Judge, patch: &Patch, reads: &BTreeSet<RepoPath>, aims: &[usize]) -> Vec<Vec<usize>> {
+fn prerequisites(
+    plan: &Plan,
+    cx: &PlanCx,
+    trials: &mut Trials,
+    patch: &Patch,
+    reads: &BTreeSet<RepoPath>,
+    aims: &[usize],
+) -> Vec<Vec<usize>> {
     let mut providers = BTreeSet::new();
     for &id in &plan.endstate.included {
         if plan.patches[id].files.iter().any(|f| reads.contains(&f.path)) {
@@ -504,12 +536,12 @@ fn prerequisites(plan: &Plan, cx: &PlanCx, judge: &Judge, patch: &Patch, reads: 
         let Ok(combined) = Patch::between(&cx.program.snapshot, &head) else {
             return false;
         };
-        let Ok(after) = observe(judge, &combined, 0) else {
+        let Ok(after) = trials.observe(&combined) else {
             return false;
         };
         let mut closed = after.closed;
         if !term.is_empty() {
-            let Ok(before) = observe(judge, &prefix, 0) else {
+            let Ok(before) = trials.observe(&prefix) else {
                 return false;
             };
             for (k, n) in before.closed {
@@ -533,7 +565,7 @@ type Attempt = (Vec<usize>, BTreeMap<RepoPath, u128>, Vec<Edit>);
 
 /// Generate on the committed candidate revision. Re-open selection with all
 /// alternatives whenever an additional observed cause can be cured.
-fn discover(plan: &mut Plan, cx: &PlanCx, judge: &Judge, checked: &Checked, tried: &mut BTreeSet<Attempt>) -> bool {
+fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked, tried: &mut BTreeSet<Attempt>) -> bool {
     let count = plan.moves.len();
     let keys: BTreeMap<Key, usize> = cx.reported.iter().enumerate().map(|(i, f)| (f.finding.key(), i)).collect();
 
@@ -554,8 +586,7 @@ fn discover(plan: &mut Plan, cx: &PlanCx, judge: &Judge, checked: &Checked, trie
             if plan.patches.iter().any(|p| {
                 p.files.len() == patch.files.len()
                     && p.files.iter().zip(&patch.files).all(|(a, b)| a.path == b.path && a.before == b.before && a.after == b.after)
-            }) || local_check(after, &next, &patch).is_err()
-                || !tried.insert((aims.clone(), patch.preimage.clone(), mv.edits.clone()))
+            }) || !tried.insert((aims.clone(), patch.preimage.clone(), mv.edits.clone()))
             {
                 continue;
             }
@@ -581,8 +612,8 @@ fn discover(plan: &mut Plan, cx: &PlanCx, judge: &Judge, checked: &Checked, trie
             }
             let Ok(snapshot) = patch.apply(&after.snapshot) else { continue };
             let Ok(total) = Patch::between(&cx.program.snapshot, &snapshot) else { continue };
-            let Ok(candidate) = judge.judge(&total) else { continue };
-            if !candidate.regressions.is_empty() || !checked.closed.iter().all(|(k, n)| candidate.closed.get(k) >= Some(n)) {
+            let Ok(candidate) = trials.observe(&total) else { continue };
+            if !checked.closed.iter().all(|(k, n)| candidate.closed.get(k) >= Some(n)) {
                 continue;
             }
             let clears: Vec<_> = aims
@@ -616,7 +647,7 @@ fn discover(plan: &mut Plan, cx: &PlanCx, judge: &Judge, checked: &Checked, trie
                 Scored { mv, clears, payoff: Default::default(), touches: vec![], carries: vec![], explanation: String::new() };
             let model = Model::new(cx.program);
             describe(&mut scored, &patch, cx, &model, &cx.reported.iter().map(|f| model.impact(f)).collect::<Vec<_>>());
-            let mut requirements = prerequisites(plan, cx, judge, &patch, &reads, &scored.clears);
+            let mut requirements = prerequisites(plan, cx, trials, &patch, &reads, &scored.clears);
             if requirements.is_empty() {
                 continue;
             }
@@ -645,9 +676,6 @@ fn discover(plan: &mut Plan, cx: &PlanCx, judge: &Judge, checked: &Checked, trie
                 f.absent.push(id);
             }
             plan.dag.nodes.push(dag::DagNode { id, move_index: id, requirements, conflicts, footprint, requires, ..Default::default() });
-            for t in search::targets_of(&scored.mv, cx) {
-                plan.best[t].get_or_insert(id);
-            }
             plan.moves.push(scored);
             plan.patches.push(patch);
         }

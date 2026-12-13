@@ -418,8 +418,13 @@ impl<'a> Judge<'a> {
             if change.after.is_none() && self.base.file(&change.path).is_some_and(|i| self.base.roots.contains(&i)) {
                 return Err(Blocker::Open(format!("removes entry point {}", change.path)));
             }
-            if change.after.is_some() && head.file(&change.path).is_none() {
-                return Err(Blocker::Source(change.path.clone()));
+            if change.after.is_some() {
+                let Some(i) = head.file(&change.path) else {
+                    return Err(Blocker::Source(change.path.clone()));
+                };
+                if !head.files[i].parsed {
+                    return Err(Blocker::Regression(format!("cannot parse {}", change.path)));
+                }
             }
         }
         for (f, facts) in head.files.iter().enumerate() {
@@ -493,6 +498,18 @@ mod tests {
     use crate::model::{DeclId, FileId, MachineKind, Program, RepoPath, StateMachine};
     use crate::plan::{Board, Edit};
     use crate::snapshot::Snapshot;
+
+    #[test]
+    fn proof_rejects_malformed_edits_even_when_only_unused_export_is_enabled() {
+        use crate::plan::patch::{Blocker, FileOp, Patch};
+        let snapshot = Snapshot::from_texts(&[("a.ts", "export const x = 1")]);
+        let policy =
+            Policy::load(&snapshot, &Filters { strict: false, only: &["unused-export".into()], ignore: &[], allow: None }).unwrap();
+        let (program, raw) = crate::program::build(&snapshot, &policy).unwrap();
+        let judge = super::Judge::at(&program, &policy, raw);
+        let patch = Patch::from_ops(&snapshot, vec![FileOp::Replace(RepoPath::new("a.ts"), 0..18, "const = )".into())]).unwrap();
+        assert!(matches!(judge.judge(&patch), Err(Blocker::Regression(why)) if why.contains("parse")));
+    }
 
     /// The program of `files` and its findings of `rule`.
     fn analyze(files: &[(&str, &str)], rule: &str) -> (Program, Vec<Finding>) {
