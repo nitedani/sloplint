@@ -503,7 +503,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         not_reached: BTreeSet::new(),
         verified_batches: Vec::new(),
     };
-    let workers = rayon::current_num_threads().clamp(1, 6);
+    let max_workers = rayon::current_num_threads().clamp(1, 4);
     let mut remaining = standalone_queue;
     let mut bisect_queue: VecDeque<Vec<usize>> = VecDeque::new();
     let mut target_batch: usize = if cx.budget.expired() || cx.budget.left().is_some_and(|l| l < std::time::Duration::from_secs(3)) {
@@ -513,14 +513,34 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     };
     let mut first_wave = true;
     while !bisect_queue.is_empty() || !remaining.is_empty() {
-        let admitted = first_wave || batch_state.trials.escrow.admits_trial(batch_state.verified.len(), !batch_state.verified.is_empty());
+        // Choose wave width dynamically from remaining time so a single wave never overruns the budget.
+        let wave_workers = if !cx.budget.is_limited() {
+            max_workers
+        } else if first_wave {
+            if cx.budget.left().is_some_and(|l| l >= std::time::Duration::from_secs(25)) {
+                max_workers
+            } else if cx.budget.left().is_some_and(|l| l >= std::time::Duration::from_secs(8)) {
+                2.min(max_workers)
+            } else {
+                1
+            }
+        } else {
+            let mut w = max_workers;
+            while w > 1 && !batch_state.trials.escrow.admits_wave(w, batch_state.verified.len(), !batch_state.verified.is_empty()) {
+                w -= 1;
+            }
+            w
+        };
+        let admitted =
+            first_wave || batch_state.trials.escrow.admits_wave(wave_workers, batch_state.verified.len(), !batch_state.verified.is_empty());
         if !admitted {
             // Rescue guarantee: if Wave 1's batches all failed leaving zero verified fixes,
-            // run one single parallel wave of individual top-ROI moves so clean fixes commit.
-            if batch_state.verified.is_empty() && batch_state.trials.escrow.judge_runs() <= workers as u32 {
+            // run at most 2 individual top-ROI moves in parallel so clean fixes still commit.
+            let rescue_cap = 2.min(max_workers);
+            if batch_state.verified.is_empty() && batch_state.trials.escrow.judge_runs() <= max_workers as u32 {
                 let mut rescue = Vec::new();
                 let mut pool: Vec<usize> = bisect_queue.drain(..).flatten().chain(remaining.drain(..)).collect();
-                for id in pool.drain(..pool.len().min(workers)) {
+                for id in pool.drain(..pool.len().min(rescue_cap)) {
                     rescue.push(vec![id]);
                 }
                 batch_state.not_reached.extend(pool);
@@ -533,15 +553,15 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             }
             break;
         }
-        let mut wave: Vec<Vec<usize>> = Vec::with_capacity(workers);
-        while wave.len() < workers
+        let mut wave: Vec<Vec<usize>> = Vec::with_capacity(wave_workers);
+        while wave.len() < wave_workers
             && let Some(half) = bisect_queue.pop_front()
         {
             wave.push(half);
         }
         // Pack remaining standalone moves into disjoint batches, preferring same package prefix
         // so each batch dirties fewer tsconfig projects and solves faster.
-        while wave.len() < workers && !remaining.is_empty() {
+        while wave.len() < wave_workers && !remaining.is_empty() {
             let mut batch = Vec::new();
             let mut next_remaining = Vec::new();
             let mut batch_files = 0usize;

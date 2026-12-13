@@ -107,17 +107,32 @@ impl Escrow {
     }
 
     /// Record a wave of `runs` parallel `Judge::judge` calls that completed in `wall` time.
+    /// `ema_judge` tracks the single-trial cost (`wall / runs`) so `endstate_escrow` reserves
+    /// one closing check rather than a full multi-worker wave.
     pub fn record_wave(&mut self, wall: Duration, runs: u32) {
         let prev = self.judge_runs;
         self.judge_runs = self.judge_runs.saturating_add(runs);
+        let per_trial = wall / runs.max(1);
         if prev == 0 {
-            self.ema_judge = wall;
+            self.ema_judge = per_trial;
         } else {
             let prev_ns = self.ema_judge.as_nanos();
-            let cur_ns = wall.as_nanos();
+            let cur_ns = per_trial.as_nanos();
             let next_ns = (prev_ns * 3 + cur_ns) / 4;
             self.ema_judge = Duration::from_nanos(next_ns.min(u64::MAX as u128) as u64);
         }
+    }
+
+    /// Whether a wave of `wave_size` parallel trials plus closing escrow fits before the deadline.
+    pub fn admits_wave(&self, wave_size: usize, verified_count: usize, needs_compose: bool) -> bool {
+        if !self.budget.is_limited() || self.judge_runs == 0 {
+            return true;
+        }
+        // `tsrs` checker turns serialize across concurrent trials, so reserve `wave_size * ema_judge`
+        // (capped to actual remaining trials) plus one closing endstate check.
+        let wave_cost = self.ema_judge.saturating_mul(wave_size.max(1) as u32);
+        let needed = wave_cost.saturating_add(self.endstate_escrow(verified_count, needs_compose));
+        self.budget.admits(needed)
     }
 
     /// Time reserved for final composed endstate verification (when >= 2 verified moves need
