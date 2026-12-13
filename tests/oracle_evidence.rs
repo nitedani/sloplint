@@ -843,3 +843,18 @@ fn the_listening_callback_belongs_to_one_server() {
         assert_eq!(probe(&source.replace(before, after)).len(), 1, "{after}");
     }
 }
+
+#[test]
+fn the_witness_for_a_captured_code_point_is_in_the_capture_language() {
+    let source = r#"export function read(text:string){return text.replace(/\\([0-9a-fA-F]{1,6}) ?|\\(.)/g, (_,hex:string|undefined,ch:string)=>hex?String.fromCodePoint(parseInt(hex,16)):ch)}"#;
+    let rule = "numeric-contract-violation";
+    let fs = findings(rule, &[("six.ts", source), ("five.ts", &source.replace("{1,6}", "{1,5}"))]);
+    assert_eq!(fs.len(), 1, "{fs:#?}");
+    assert_eq!(fs[0]["path"], "six.ts");
+    assert!(fs[0]["message"].as_str().unwrap().contains("16777215"), "{fs:#?}");
+    let unguarded =
+        source.replace("{1,6}", "{1,5}").replace("hex?String", "String").replace(")):ch", "))").replace("string|undefined", "string");
+    let fs = findings(rule, &[("unguarded.ts", &unguarded)]);
+    assert_eq!(fs.len(), 1, "{fs:#?}");
+    assert!(fs[0]["message"].as_str().unwrap().contains("NaN"), "{fs:#?}");
+}

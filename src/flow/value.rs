@@ -1071,7 +1071,17 @@ impl<'p> ValueDomain<'p> {
                             v.num
                         }
                     }
-                    (_, Some(v)) if v.is_text() => Num::parsed(at, int),
+                    (_, Some(v)) if v.is_text() => {
+                        let capture = if let Parser::Integer(radix) = parser
+                            && !v.presence.may_be_undefined()
+                            && !v.presence.may_be_null()
+                        {
+                            representation::captured_integer(cx, args[0].value, radix, at)
+                        } else {
+                            None
+                        };
+                        capture.unwrap_or_else(|| Num::parsed(at, int))
+                    }
                     (_, Some(v)) if parser == Parser::Number && v.tag == TyTag::Null => Num::constant(0.0, at),
                     (_, Some(v)) if v.tag == TyTag::Undefined => Num::constant(f64::NAN, at),
                     (None, None) if parser == Parser::Number => Num::constant(0.0, at),
@@ -1110,7 +1120,7 @@ impl<'p> ValueDomain<'p> {
                 let bound = a.exact().or(b.exact());
                 let other = if a.exact().is_some() { b } else { a };
                 let num = match bound {
-                    Some(c) if other.known => Num { lo: other.lo.max(c), hi: other.hi.max(c), low_at: NONE, ..other },
+                    Some(c) if other.known => Num { lo: other.lo.max(c), hi: other.hi.max(c), low_at: NONE, high_at: NONE, ..other },
                     _ => Num { nan: a.nan.min(b.nan), ..Num::UNKNOWN },
                 };
                 AbsVal { num, ..AbsVal::new(TyTag::Number, OTHER) }

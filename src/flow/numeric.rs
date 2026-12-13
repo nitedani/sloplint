@@ -19,21 +19,24 @@ pub struct Num {
     pub nan: u32,
     /// The op whose value is the low end: `xs.length` in `xs.length - 1`.
     pub low_at: u32,
+    /// An actual upper-end witness. A theoretical count limit has none.
+    pub high_at: u32,
 }
 
 impl Num {
-    pub const UNKNOWN: Num = Num { lo: f64::NEG_INFINITY, hi: f64::INFINITY, int: false, known: false, nan: NONE, low_at: NONE };
+    pub const UNKNOWN: Num =
+        Num { lo: f64::NEG_INFINITY, hi: f64::INFINITY, int: false, known: false, nan: NONE, low_at: NONE, high_at: NONE };
 
     pub fn constant(value: f64, at: u32) -> Num {
         if value.is_nan() {
             return Num { nan: at, ..Num::UNKNOWN };
         }
-        Num { lo: value, hi: value, int: value.fract() == 0.0, known: true, nan: NONE, low_at: at }
+        Num { lo: value, hi: value, int: value.fract() == 0.0, known: true, nan: NONE, low_at: at, high_at: NONE }
     }
 
     /// `xs.length`, `s.length`, `map.size`: a count, `0` when empty.
     pub fn count(at: u32) -> Num {
-        Num { lo: 0.0, hi: f64::from(u32::MAX), int: true, known: true, nan: NONE, low_at: at }
+        Num { lo: 0.0, hi: f64::from(u32::MAX), int: true, known: true, nan: NONE, low_at: at, high_at: NONE }
     }
 
     /// `Number(text)` or `parseInt(text)` of text that is not a number literal: `NaN` on `'x'`.
@@ -55,6 +58,15 @@ impl Num {
             known,
             nan: self.nan.min(b.nan),
             low_at: if known { low_at } else { NONE },
+            high_at: if !known {
+                NONE
+            } else if self.hi == b.hi {
+                self.high_at.min(b.high_at)
+            } else if self.hi > b.hi {
+                self.high_at
+            } else {
+                b.high_at
+            },
         }
     }
 
@@ -67,6 +79,7 @@ impl Num {
         Num {
             lo: if joined.lo < self.lo { f64::NEG_INFINITY } else { joined.lo },
             hi: if joined.hi > self.hi { f64::INFINITY } else { joined.hi },
+            high_at: if joined.hi > self.hi { NONE } else { joined.high_at },
             ..joined
         }
     }
@@ -90,14 +103,14 @@ impl Num {
         if lo.is_nan() || hi.is_nan() {
             return Num { nan, ..Num::UNKNOWN };
         }
-        Num { lo, hi, int: self.int && b.int, known: true, nan, low_at }
+        Num { lo, hi, int: self.int && b.int, known: true, nan, low_at, high_at: NONE }
     }
 
     pub fn negate(self) -> Num {
         if !self.known {
             return Num { nan: self.nan, ..Num::UNKNOWN };
         }
-        Num { lo: -self.hi, hi: -self.lo, low_at: NONE, ..self }
+        Num { lo: -self.hi, hi: -self.lo, low_at: self.high_at, high_at: NONE, ..self }
     }
 
     /// `Math.floor`, `Math.trunc`, `x | 0`: an integer; `| 0` also turns `NaN` into `0`.
@@ -126,7 +139,7 @@ impl Num {
             Cmp::Ge => (self.lo.max(bound), self.hi),
         };
         let low_at = if lo == self.lo { self.low_at } else { NONE };
-        Num { lo, hi, nan, low_at, ..self }
+        Num { lo, hi, nan, low_at, high_at: if hi == self.hi { self.high_at } else { NONE }, ..self }
     }
 
     /// The edge where `value === bound` holds (`holds`) or fails.
@@ -141,6 +154,7 @@ impl Num {
         }
         if self.known && self.int && self.hi == bound {
             out.hi -= 1.0;
+            out.high_at = NONE;
         }
         out
     }
@@ -222,6 +236,9 @@ pub fn constructor_contract(name: &str) -> Option<Contract> {
 pub fn violation(contract: Contract, value: Num) -> Option<(u32, String)> {
     if contract.nan && value.nan != NONE {
         return Some((value.nan, "NaN".to_string()));
+    }
+    if value.known && value.high_at != NONE && value.hi > contract.range.max {
+        return Some((value.high_at, format_number(value.hi)));
     }
     if !value.known || value.low_at == NONE {
         return None;

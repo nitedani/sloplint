@@ -174,6 +174,73 @@ pub struct Validation {
     pub digits: bool,
 }
 
+/// In a replacement callback, argument 1 is the first parenthesized capture.
+/// A participating, bounded run of radix digits cannot produce NaN. Its largest
+/// spelling is a concrete witness, unlike an arbitrary upper interval bound.
+pub fn captured_integer(cx: &super::interp::Cx, input: crate::model::Local, radix: u32, at: u32) -> Option<super::numeric::Num> {
+    use crate::model::{AllocKind, CalleeRef, Test};
+    if input != 1 || input >= cx.body.this() || !cx.function.inline || cx.body.ops.iter().any(|op| op.defines() == Some(input)) {
+        return None;
+    }
+    let (_, index) = cx.program.calls.functions[cx.id];
+    let parent = cx.function.parent?;
+    let outer = cx.facts.flows.get(parent)?.as_ref()?;
+    let dest = outer.ops.iter().find_map(|op| match op {
+        Op::Closure { function, to } if *function == index => Some(*to),
+        _ => None,
+    })?;
+    let regex = outer.ops.iter().enumerate().find_map(|(i, op)| {
+        let Op::Call { callee: CalleeRef::Site(site), args, .. } = op else { return None };
+        let [pattern, callback] = args.as_slice() else { return None };
+        let span = outer.spans[i];
+        if callback.value != dest
+            || callback.spread
+            || pattern.spread
+            || !matches!(cx.facts.functions[parent].calls[*site as usize].name.as_str(), "replace" | "replaceAll")
+            || !cx.facts.oracle_types.get(&(span.start, span.end))?.bundled
+        {
+            return None;
+        }
+        outer.ops[..i].iter().find_map(|def| match def {
+            Op::Alloc { kind: AllocKind::Regex(id), to } if *to == pattern.value => Some(&cx.facts.regexes[*id as usize]),
+            _ => None,
+        })
+    })?;
+    let (prefix, rest) = regex.pattern.split_once('(')?;
+    if !matches!(prefix, "" | "^" | r"\\") {
+        return None;
+    }
+    let (class, rest) = rest.split_once('{')?;
+    let (bounds, suffix) = rest.split_once("})")?;
+    // A different alternative can leave the capture undefined even when a
+    // callback annotation claims it's a string. Demand the participating edge.
+    if (suffix.contains('|') || suffix.starts_with(['?', '*', '{']))
+        && !cx.body.blocks.iter().any(|block| {
+            let Term::Branch { on, ref test, then, otherwise } = block.term else { return false };
+            let edge = match test {
+                Test::Truthy => then,
+                Test::Nullish | Test::Undefined => otherwise,
+                _ => return false,
+            };
+            on == input && cx.body.blocks[edge as usize].ops.contains(&at)
+        })
+    {
+        return None;
+    }
+    let (min, max) = bounds.split_once(',').unwrap_or((bounds, bounds));
+    let min = min.parse::<u32>().ok()?;
+    let max = max.parse::<u32>().ok()?;
+    if min == 0 || max < min {
+        return None;
+    }
+    match (radix, class) {
+        (10, r"\d" | "[0-9]") | (16, "[0-9a-fA-F]" | "[0-9A-Fa-f]" | "[0-9a-f]" | "[0-9A-F]") => {}
+        _ => return None,
+    }
+    let max = f64::from(radix).powi(max.try_into().ok()?) - 1.0;
+    Some(super::numeric::Num { lo: 0.0, hi: max, int: true, known: true, low_at: at, high_at: at, ..super::numeric::Num::UNKNOWN })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
