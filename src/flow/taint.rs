@@ -13,6 +13,8 @@
 //! `exec` resolve to nothing in the call graph), and sources and escapers are exactly such calls,
 //! so this engine walks the lowered body with its own transfer for every op.
 
+mod text_use;
+
 use super::context::{self, Html, Part, Url};
 use super::interp::Cx;
 use super::regex::{Growth, Regex};
@@ -871,7 +873,7 @@ impl<'p> Walk<'p, '_> {
                 state[*to as usize] = v;
             }
             Op::Concat { to, parts } => {
-                let v = self.concat(at, state, parts);
+                let v = self.concat(at, *to, state, parts);
                 state[*to as usize] = v;
             }
             Op::Spread { to, from, .. } => {
@@ -1129,7 +1131,7 @@ impl<'p> Walk<'p, '_> {
         }
     }
 
-    fn concat(&mut self, at: u32, state: &[Val], pieces: &[Piece]) -> Val {
+    fn concat(&mut self, at: u32, to: Local, state: &[Val], pieces: &[Piece]) -> Val {
         let mut v = Val { must: must::CONST | must::STR, ..Val::SILENT };
         let holes: Vec<Val> = pieces.iter().filter_map(|p| if let Piece::Hole(h) = p { Some(state[*h as usize]) } else { None }).collect();
         let parts: Vec<Part> = pieces.iter().map(|p| if let Piece::Text(t) = p { Part::Text(self.atom(*t)) } else { Part::Hole }).collect();
@@ -1185,8 +1187,12 @@ impl<'p> Walk<'p, '_> {
         if has_placeholder(&text) {
             v.may |= may::PLACEHOLDER;
         }
-        let contexts =
-            context::html(&parts).or_else(|| if holes.iter().any(|h| h.may & may::JSON != 0) { context::attributes(&parts) } else { None });
+        let contexts = context::html(&parts).or_else(|| {
+            if !self.reporting || !holes.iter().any(|h| h.may & may::JSON != 0) {
+                return None;
+            }
+            context::attributes(&parts).filter(|_| !text_use::only_text(self.cx, to))
+        });
         for (hole, html) in holes.iter().zip(contexts.into_iter().flatten()) {
             if html != Html::Data && html != Html::Tag && html != Html::Raw {
                 self.sink(at, Sink::Markup(html), *hole);

@@ -56,6 +56,54 @@ export function paragraph(t: string): string {
 }
 
 #[test]
+fn an_attribute_fragment_follows_every_use_of_the_report() {
+    let source = "import { emit } from './output'
+export function report(name: string, value: string) {
+  const pair = name + '=' + JSON.stringify(value)
+  emit(pair)
+}
+";
+    for (destination, expected) in [
+        ("navigator.clipboard.writeText(text)", false),
+        ("console.info(text)", false),
+        ("document.body.innerHTML = '<div ' + text + '>'", true),
+        ("console.info(text); document.body.innerHTML = '<div ' + text + '>'", true),
+        ("unknown(text)", true),
+        ("const navigator = { clipboard: { writeText: unknown } }; navigator.clipboard.writeText(text)", true),
+        ("console.log('ready'); unknown(text)", true),
+        ("const console = { info: unknown }; console.info(text)", true),
+    ] {
+        let output = format!("export function emit(text: string) {{ {destination} }}");
+        let result = report(&[("src/report.ts", source), ("src/output.ts", &output)]);
+        let want = if expected { at("src/report.ts", &[3]) } else { vec![] };
+        assert_eq!(lines(&result, "unescaped-template-context"), want, "{destination}");
+    }
+}
+
+#[test]
+fn a_mapped_fragment_keeps_its_context_through_join_and_return() {
+    for (destination, expected) in [
+        ("navigator.clipboard.writeText(line)", false),
+        ("document.body.innerHTML = '<p ' + line + '>'", true),
+        ("console.log(line); document.body.innerHTML = line", true),
+    ] {
+        let source = format!(
+            "function format(data: Record<string, string>) {{
+  return Object.entries(data).map(([k, v]) => k + '=' + JSON.stringify(v)).join(' ')
+}}
+export function show(data: Record<string, string>) {{
+  const line = format(data)
+  {destination}
+}}
+"
+        );
+        let result = report(&[("src/report.ts", &source)]);
+        let want = if expected { at("src/report.ts", &[2]) } else { vec![] };
+        assert_eq!(lines(&result, "unescaped-template-context"), want, "{destination}");
+    }
+}
+
+#[test]
 fn a_name_is_no_source() {
     // The same body twice: with parameters named like a request, and as a route handler.
     let body = "  await fetch(`https://${req.query.host}/status`)
