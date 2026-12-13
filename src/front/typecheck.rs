@@ -145,7 +145,8 @@ type_rule!(
     Async,
     Local,
     "A promise that is neither awaited, returned, voided nor caught",
-    "await it, return it, or handle its rejection with `.catch`"
+    "await it, return it, or handle its rejection with `.catch`",
+    shadows: &["ignored-pure-return"]
 );
 
 type_rule!(
@@ -968,8 +969,8 @@ fn returns_argument(call: &CallExpression) -> bool {
         if m.object.is_specific_id("Object") && RETURNS_ARGUMENT.contains(&m.property.name.as_str()))
 }
 
-/// A call to a sync function of this program whose summary handles a promise it is passed, or hands
-/// back what it was given: `markHandled(promise)`. An async function's promise is its own.
+/// A call to a sync function of this program that handles a promise it is passed and hands back what
+/// it was given: `markHandled(promise)`. A promise it makes itself, or an async function's, is its own.
 fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call: &CallExpression) -> bool {
     let span = lines.span(call.span.start, call.span.end);
     let Some(caller) = program.function_at(path, span) else { return false };
@@ -977,7 +978,7 @@ fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call
     let Some(index) = calls.iter().position(|c| c.span.start == span.start && c.span.end == span.end) else { return false };
     let Some(callee) = program.calls.targets[caller][index] else { return false };
     let summary = &program.summaries[callee];
-    let handled = summary.effects.any(Effects::HANDLES_PROMISE.with(Effects::RETURNS_ARG));
+    let handled = summary.effects.has(Effects::HANDLES_PROMISE.with(Effects::RETURNS_ARG));
     summary.trust == Trust::Exact && !program.function(callee).is_async && handled
 }
 

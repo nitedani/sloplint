@@ -8,7 +8,7 @@
 
 use super::words;
 use crate::finding::{Finding, Span, TraceStep};
-use crate::model::{Callee, FileFacts, FileId, FileKind, Function, MutationKind, Program};
+use crate::model::{Callee, FileFacts, FileId, FileKind, Function, MutationKind, Origin, Program};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
@@ -34,6 +34,9 @@ const MUTATING_VERBS: &[&str] = &[
     "apply",
     "assign",
     "attach",
+    "augment",
+    "bind",
+    "capture",
     "change",
     "clear",
     "close",
@@ -45,16 +48,21 @@ const MUTATING_VERBS: &[&str] = &[
     "delete",
     "dispose",
     "drain",
+    "drop",
     "enhance",
+    "ensure",
+    "extend",
     "fill",
     "flush",
     "forget",
     "freeze",
     "handle",
+    "hydrate",
     "init",
     "inject",
     "insert",
     "install",
+    "instrument",
     "mark",
     "merge",
     "mutate",
@@ -77,8 +85,12 @@ const MUTATING_VERBS: &[&str] = &[
     "update",
     "visit",
     "walk",
+    "wrap",
     "write",
 ];
+
+/// First words of a name that says the function returns a new value.
+const COPY_VERBS: &[&str] = &["clone", "copy", "to", "with"];
 
 /// Last words of a parameter that exists to be written: a hook's context, a visited set, an output.
 const WRITABLE_PARAMETERS: &[&str] = &["acc", "cache", "context", "ctx", "memo", "out", "seen", "target", "visited"];
@@ -95,12 +107,20 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
         // `objectAssign`, `objectReplace`: a helper named after the `Object` method it wraps.
         let named = words(name);
         let verb = named.iter().find(|word| *word != "object");
-        if verb.is_some_and(|verb| MUTATING_VERBS.contains(&verb.as_str())) {
+        // `getOrCreate`, `findOrInsert`: a lookup that fills in what it misses.
+        let fills = named.windows(2).any(|w| w[0] == "or" && (w[1] == "create" || MUTATING_VERBS.contains(&w[1].as_str())));
+        if fills || verb.is_some_and(|verb| MUTATING_VERBS.contains(&verb.as_str())) {
             continue;
         }
         let text = program.snapshot.text(&facts.path).map_or("", |t| &t[..]);
         let public = public(facts, function);
-        for (i, fact) in program.summaries[id].params.iter().enumerate() {
+        let summary = &program.summaries[id];
+        for (i, fact) in summary.params.iter().enumerate() {
+            // Changing a parameter and returning it is the function's contract, unless its name
+            // promises a new value the way `Array.prototype.with` and `toSorted` do.
+            if summary.ret.origin == Origin::Param(i as u8) && !verb.is_some_and(|verb| COPY_VERBS.contains(&verb.as_str())) {
+                continue;
+            }
             let mutation = &fact.mutates;
             // A React ref's `ref.current = …` is what a ref is for.
             let Some(span) = mutation.span.filter(|_| mutation.kind != MutationKind::None && mutation.path != ["current"]) else {

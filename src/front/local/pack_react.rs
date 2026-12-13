@@ -3,6 +3,7 @@
 use super::{Cx, callee_name, key_name};
 use crate::finding::Finding;
 use crate::front::react::Hooks;
+use crate::model::FileKind;
 use crate::rules::{Rule, pack_rule};
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
@@ -176,12 +177,15 @@ pub fn walk<'a>(cx: &Cx<'_, 'a>, out: &mut Vec<Finding>) {
                 finally_value(cx, call, out);
                 file.broken_call(cx, node.id(), call, out);
             }
-            AstKind::ObjectExpression(object) => thenable_object(cx, object, out),
+            // A test builds a thenable on purpose, to prove it is rejected.
+            AstKind::ObjectExpression(object) if cx.kind == FileKind::Source => thenable_object(cx, object, out),
             AstKind::Class(class) => {
-                thenable_class(cx, class, out);
+                if cx.kind == FileKind::Source {
+                    thenable_class(cx, class, out);
+                }
                 file.legacy_class(cx, class, out);
             }
-            AstKind::ExportDeclaration(export) => thenable_export(cx, export, out),
+            AstKind::ExportDeclaration(export) if cx.kind == FileKind::Source => thenable_export(cx, export, out),
             AstKind::JSXElement(element) => {
                 file.element(cx, node.id(), element, out);
                 void_children(cx, element, out);

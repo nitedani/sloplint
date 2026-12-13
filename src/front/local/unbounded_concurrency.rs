@@ -3,7 +3,7 @@
 
 use crate::finding::Finding;
 use crate::flow::interp;
-use crate::model::{AllocKind, Call, CalleeRef, Effects, FileKind, FunctionId, Op, Program};
+use crate::model::{AllocKind, BlockId, Call, CalleeRef, Effects, FileKind, FlowBody, FunctionId, Local, Op, Program};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
@@ -52,7 +52,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             }
             let Some(map) = args.first().and_then(|a| def(a.value)).filter(|m| name(*m).is_some_and(|c| c.name == "map")) else { continue };
             let Op::Call { this: Some(items), args: mapped, .. } = &cx.body.ops[map] else { continue };
-            let literal = def(*items).is_some_and(|d| matches!(cx.body.ops[d], Op::Alloc { kind: AllocKind::Array, .. }));
+            let literal = fixed_size(&cx, *items, 0);
             let receiver = name(map).and_then(|c| text.get(c.span.start as usize..c.span.end as usize)).and_then(|t| t.rsplit_once(".map"));
             if literal || receiver.is_some_and(|(items, _)| bounded(items)) {
                 continue;
@@ -87,6 +87,59 @@ fn io(program: &Program, callback: FunctionId) -> Option<String> {
     let named = calls(callback).find(|(c, _)| opens(c));
     let (call, _) = named.or_else(|| calls(callback).find(|(_, t)| t.is_some_and(helper)))?;
     Some(call.name.clone())
+}
+
+/// `items` holds a number of elements its code fixes: array literals, spreads of such, and pushes
+/// that run at most once each, outside any loop.
+fn fixed_size(cx: &interp::Cx, items: Local, depth: u8) -> bool {
+    let body = cx.body;
+    if depth > 4 || body.locals[items as usize].captured {
+        return false;
+    }
+    let mut defined = false;
+    for (at, op) in body.ops.iter().enumerate() {
+        if op.defines() == Some(items) {
+            defined = true;
+            let fixed = match op {
+                Op::Alloc { kind: AllocKind::Array, .. } => true,
+                Op::Spread { from, shallow: false, .. } | Op::Copy { from, .. } => fixed_size(cx, *from, depth + 1),
+                _ => false,
+            };
+            if !fixed {
+                return false;
+            }
+        }
+        let Op::Call { this, args, callee, .. } = op else { continue };
+        if args.iter().any(|a| a.value == items) {
+            return false;
+        }
+        let name = match callee {
+            CalleeRef::Site(site) => cx.function.calls.get(*site as usize).map(|c| c.name.as_str()),
+            CalleeRef::Member { key } => Some(cx.atom(*key)),
+            _ => None,
+        };
+        if *this == Some(items) && matches!(name, Some("push" | "unshift" | "splice")) && in_loop(body, at as u32) {
+            return false;
+        }
+    }
+    defined
+}
+
+/// The op at `at` can run again without the function being called again.
+fn in_loop(body: &FlowBody, at: u32) -> bool {
+    let Some(start) = body.blocks.iter().position(|b| b.ops.contains(&at)) else { return true };
+    let start = start as BlockId;
+    let mut seen = vec![false; body.blocks.len()];
+    let mut stack: Vec<BlockId> = body.successors(start).collect();
+    while let Some(block) = stack.pop() {
+        if block == start {
+            return true;
+        }
+        if !std::mem::replace(&mut seen[block as usize], true) {
+            stack.extend(body.successors(block));
+        }
+    }
+    false
 }
 
 fn bounded(text: &str) -> bool {

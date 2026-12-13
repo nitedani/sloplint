@@ -4,7 +4,7 @@
 
 use crate::finding::{Finding, Span};
 use crate::flow::interp::{self, Target};
-use crate::model::{CalleeRef, Const, FileFacts, Function, FunctionId, Op, Program, Term, Test, Trust};
+use crate::model::{CalleeRef, Const, FileFacts, Function, FunctionId, Op, Program, PromiseFact, Term, Test, Trust, TyTag};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
@@ -69,8 +69,12 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
             let message = match interp::resolve(&cx, at as u32) {
                 Target::Function { id: target, summary } => {
                     let changes = summary.trust != Trust::Exact || !summary.effects.is_pure() || summary.throws.may();
+                    // A dropped promise is `floating-promise`'s, whether or not the function is `async`.
+                    let promise = summary.ret.promise != PromiseFact::NotAPromise
+                        || summary.ret.tag == TyTag::Promise
+                        || cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|t| t.tag == TyTag::Promise);
                     let Some((func, has_value)) = callee_info(program, target) else { continue };
-                    if changes || func.is_async || !has_value {
+                    if changes || promise || func.is_async || !has_value {
                         continue;
                     }
                     format!("`{}(…)` only computes a value and changes nothing; this statement throws the result away", func.label())

@@ -878,6 +878,8 @@ fn report_duplicates<'k>(
     out: &mut Vec<Finding>,
 ) {
     let mut seen: Vec<(String, bool, Member, bool, NodeId)> = Vec::new();
+    // Per key: the first definition overwritten, how many times it is defined again, and the last one.
+    let mut repeated: Vec<(String, bool, NodeId, usize, NodeId)> = Vec::new();
     for (id, key, member, is_static) in members {
         let Some((key, computed)) = constant_key(key) else { continue };
         let clash = seen
@@ -886,11 +888,23 @@ fn report_duplicates<'k>(
         if let Some((_, _, _, earlier_computed, earlier)) = clash
             && (!checked || computed || *earlier_computed)
         {
-            let line = cx.span(cx.semantic.nodes().kind(*earlier).span().start, 0).line;
-            let message = format!("`{key}` is defined again here, so the definition on line {line} is overwritten");
-            out.push(cx.finding(&DUPLICATE_OBJECT_OR_CLASS_MEMBER, id, message));
+            match repeated.iter_mut().find(|(k, s, ..)| *k == key && *s == is_static) {
+                Some((.., count, last)) => (*count, *last) = (*count + 1, id),
+                None => repeated.push((key.clone(), is_static, *earlier, 1, id)),
+            }
         }
         seen.push((key, is_static, member, computed, id));
+    }
+    for (key, _, first, again, last) in repeated {
+        let line = cx.span(cx.semantic.nodes().kind(first).span().start, 0).line;
+        let message = match again {
+            1 => format!("`{key}` is defined again here, so the definition on line {line} is overwritten"),
+            n => format!(
+                "`{key}` is defined {} times, so only this last one counts and the {n} before it, from line {line}, are overwritten",
+                n + 1
+            ),
+        };
+        out.push(cx.finding(&DUPLICATE_OBJECT_OR_CLASS_MEMBER, last, message));
     }
 }
 

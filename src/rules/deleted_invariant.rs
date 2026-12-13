@@ -2,7 +2,8 @@
 //! `throw` in its place: a contract quietly dropped during a cleanup.
 //!
 //! A check still holds when it moved into a function of the same package that the function calls,
-//! or when the parameter it tested now has a declared type that guarantees it.
+//! when the parameter it tested now has a declared type that guarantees it, when the function no
+//! longer reads the value it tested, or when it became an early `return` or `throw` on that test.
 
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::correspondence::Correspondence;
@@ -27,6 +28,11 @@ pub static RULE: Rule = Rule {
 
 /// Declared types that guarantee nothing about a value.
 const UNTYPED: &[&str] = &["unknown", "any", "object", "Object", "{}"];
+
+/// Globals a condition reads that say nothing about which value it checks.
+const GLOBALS: &[&str] = &["Object", "Array", "Number", "String", "Boolean", "JSON", "Math", "Reflect", "Symbol", "globalThis"];
+const KEYWORDS: &[&str] =
+    &["null", "undefined", "true", "false", "typeof", "instanceof", "in", "new", "void", "this", "await", "of", "delete"];
 
 /// The checks a function runs, by itself or through what it calls.
 #[derive(Default)]
@@ -72,10 +78,15 @@ fn run(places: &Correspondence, out: &mut Vec<Finding>) {
             }
         }
         let text = base.snapshot.text(base_path).map_or("", |t| &t[..]);
+        let body = head.snapshot.text(path).map_or("", |t| &t[function.span.start as usize..function.span.end as usize]);
         let typed = narrowed(&before.params, &function.params);
-        let (typed, mut removed): (Vec<_>, Vec<_>) =
-            removed.into_iter().partition(|a| typed.iter().any(|name| mentions(&text[a.span.start as usize..a.span.end as usize], name)));
-        let lost = loss.saturating_sub(typed.len()).min(removed.len());
+        // Still in place: guaranteed by a parameter's type, over a value the function no longer
+        // reads, or turned into an early exit.
+        let (excused, mut removed): (Vec<_>, Vec<_>) = removed.into_iter().partition(|a| {
+            let call = &text[a.span.start as usize..a.span.end as usize];
+            typed.iter().any(|name| mentions(call, name)) || gone(condition(call), body) || guarded(condition(call), body)
+        });
+        let lost = loss.saturating_sub(excused.len()).min(removed.len());
         if lost == 0 {
             continue;
         }
@@ -147,4 +158,134 @@ fn mentions(text: &str, name: &str) -> bool {
     let before = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '.';
     let after = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     text.match_indices(name).any(|(i, _)| !text[..i].ends_with(before) && !text[i + name.len()..].starts_with(after))
+}
+
+/// The first argument of the call `text`, trimmed.
+fn condition(text: &str) -> &str {
+    let Some(open) = text.find('(') else { return "" };
+    let inner = text[open + 1..].strip_suffix(')').unwrap_or(&text[open + 1..]);
+    let (mut depth, mut quote) = (0i32, None);
+    for (i, c) in inner.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth -= 1,
+            (None, ',') if depth == 0 => return inner[..i].trim(),
+            _ => {}
+        }
+    }
+    inner.trim()
+}
+
+/// The identifiers `text` reads outside comments and string literals: `(name, read through a property)`.
+fn identifiers(text: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    let (mut skip_to, mut quote, mut start, mut member): (usize, Option<char>, Option<usize>, bool) = (0, None, None, false);
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        if i < skip_to {
+            continue;
+        }
+        let word = c.is_alphanumeric() || c == '_' || c == '$';
+        if let Some(from) = start.filter(|_| !word) {
+            let name = &text[from..i];
+            if !name.starts_with(|c: char| c.is_ascii_digit()) && !KEYWORDS.contains(&name) {
+                out.push((name, member));
+            }
+            start = None;
+        }
+        let rest = &text[i..];
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '/') if rest.starts_with("//") => skip_to = rest.find('\n').map_or(text.len(), |n| i + n),
+            (None, '/') if rest.starts_with("/*") => skip_to = rest.find("*/").map_or(text.len(), |n| i + n + 2),
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, _) if word && start.is_none() => {
+                member = text[..i].trim_end().ends_with('.');
+                start = Some(i);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The values a condition tests: the variables it reads, not their properties, the functions it
+/// calls or globals.
+fn subjects(condition: &str) -> Vec<&str> {
+    let called = |name: &str| condition[name.as_ptr() as usize - condition.as_ptr() as usize + name.len()..].trim_start().starts_with('(');
+    let read = identifiers(condition).into_iter().filter(|(name, member)| !member && !GLOBALS.contains(name) && !called(name));
+    read.map(|(name, _)| name).collect()
+}
+
+/// `condition` with each of its subjects written `_`: the predicate it applies, whatever it applies it to.
+fn predicate(condition: &str) -> String {
+    let mut out = String::new();
+    let mut last = 0;
+    for name in subjects(condition) {
+        let at = name.as_ptr() as usize - condition.as_ptr() as usize;
+        out.push_str(&condition[last..at]);
+        out.push('_');
+        last = at + name.len();
+    }
+    out.push_str(&condition[last..]);
+    squash(&out)
+}
+
+fn squash(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// No value `condition` tested is read in `body` any more, by itself or as a property.
+fn gone(condition: &str, body: &str) -> bool {
+    let subjects = subjects(condition);
+    let read = identifiers(body);
+    !subjects.is_empty() && !subjects.iter().any(|s| read.iter().any(|(name, _)| name == s))
+}
+
+/// `body` exits early on `condition`: `assert(p(x))` became `if (!p(x)) return`, or on the
+/// same predicate applied to a value under another name.
+fn guarded(condition: &str, body: &str) -> bool {
+    let condition = condition.strip_prefix('!').unwrap_or(condition);
+    let subjects = subjects(condition);
+    let applied = predicate(condition);
+    exits(body).iter().any(|test| {
+        let read = identifiers(test);
+        let tested = subjects.iter().all(|s| read.iter().any(|(name, _)| name == s));
+        let specific = !subjects.is_empty() || applied.contains('(');
+        specific && squash(test).contains(&squash(condition))
+            || !subjects.is_empty() && tested
+            || applied.contains('(') && predicate(test).contains(&applied)
+    })
+}
+
+/// The tests of the `if (…) return` and `if (…) throw` statements in `body`.
+fn exits(body: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (at, _) in body.match_indices("if") {
+        let boundary = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '.';
+        let rest = body[at + 2..].trim_start();
+        if body[..at].ends_with(boundary) || !rest.starts_with('(') {
+            continue;
+        }
+        let open = body.len() - rest.len();
+        let mut depth = 0;
+        let Some(close) = body[open..].char_indices().find_map(|(i, c)| {
+            depth += match c {
+                '(' => 1,
+                ')' => -1,
+                _ => 0,
+            };
+            (depth == 0).then_some(open + i)
+        }) else {
+            continue;
+        };
+        let then = body[close + 1..].trim_start().trim_start_matches('{').trim_start();
+        if then.starts_with("return") || then.starts_with("throw") {
+            out.push(&body[open + 1..close]);
+        }
+    }
+    out
 }
