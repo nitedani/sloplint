@@ -20,6 +20,7 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: node scripts/prepare-npm.mjs --check-sync
+      - run: python3 -B -m unittest discover -s .github/review
       - run: cargo build --release
       - name: Self-lint
         run: ./target/release/slopzero .
