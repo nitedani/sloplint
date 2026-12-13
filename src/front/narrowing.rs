@@ -1,147 +1,211 @@
-//! Where an `unnecessary-condition` verdict is the type checker's blind spot rather than the code's.
-//!
-//! TypeScript keeps a property's or a reassigned variable's narrowing across the calls, awaits and
-//! callbacks that may change it (`if (this.ended) return` after `this.send()`), and its lib declares
-//! globals that some runtimes lack (`navigator.clipboard`, `globalThis.localStorage`).
+//! Recheck a narrowed condition against the location and writes visible to the flow interpreter.
 
 use crate::finding::Span;
 use crate::flow::interp::{Cx, Target, resolve};
 use crate::flow::query::clobbered_between;
-use crate::model::{FileId, Key, Program};
+use crate::model::{Effects, FileId, Key, Local, Op, Program, Slot, Term};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Expression, IdentifierReference, MemberExpression};
+use oxc_ast::ast::{Expression, IdentifierReference, MethodDefinitionKind};
 use oxc_semantic::{NodeId, Semantic};
+use oxc_span::GetSpan;
 
-/// The verdicts TypeScript reaches by narrowing.
 const NARROWED: &[&str] = &["alwaysTruthy", "alwaysFalsy", "never", "comparisonBetweenLiteralTypes", "noOverlapBooleanExpression"];
 
-/// The narrowed verdicts whose guarded code never runs. The others on a property read are mostly a
-/// deliberate last case of a union or a check of data a cast vouches for: those stay distrusted.
-const DEAD: &[&str] = &["alwaysFalsy", "never"];
-
-/// Whether the verdict `id` about the condition at `node` of `file` rests on narrowing that a call,
-/// a write or a suspension may have undone, or on a global some runtime may lack.
 pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: NodeId, id: &str) -> bool {
     let narrowed = NARROWED.contains(&id);
-    let undone = |m: (&str, oxc_span::Span)| !DEAD.contains(&id) || undone(program, file, semantic, m);
-    let misjudged = |e: &Expression| {
-        let e = e.get_inner_expression();
-        on_global(semantic, e)
-            || narrowed
-                && (member_object(e).is_some() && member(e).is_none_or(undone)
-                    || matches!(e, Expression::Identifier(r) if reassigned(semantic, r)))
-    };
-    let read = match semantic.nodes().kind(node) {
-        AstKind::BinaryExpression(binary) => return misjudged(&binary.left) || misjudged(&binary.right),
-        AstKind::UnaryExpression(unary) => return misjudged(&unary.argument),
-        AstKind::CallExpression(call) if call.optional => return misjudged(&call.callee),
-        AstKind::IdentifierReference(reference) => return global(semantic, reference) || narrowed && reassigned(semantic, reference),
-        AstKind::StaticMemberExpression(member) => {
-            Read::Static(member.object.get_inner_expression(), member.property.name.as_str(), member.span)
+    let variable = |r: &IdentifierReference| {
+        let scoping = semantic.scoping();
+        let Some(symbol) = r.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else {
+            return portable(r);
+        };
+        if !narrowed || !scoping.get_resolved_references(symbol).any(|r| r.is_write()) {
+            return false;
         }
-        AstKind::ComputedMemberExpression(member) => Read::Other(&member.object),
-        AstKind::PrivateFieldExpression(member) => Read::Other(&member.object),
+        let declaration = semantic.nodes().kind(scoping.symbol_declaration(symbol)).span();
+        let Some(cx) = context(program, file, r.span) else { return true };
+        let Some(local) = cx.body.locals.iter().position(|l| l.span.start == declaration.start && l.span.end == declaration.end) else {
+            return true;
+        };
+        let last_test = cx
+            .body
+            .blocks
+            .iter()
+            .filter_map(|b| match b.term {
+                Term::Branch { on, .. } if on == local as Local && b.span.end <= r.span.start => Some(b.span.end),
+                _ => None,
+            })
+            .max();
+        let from = last_test.unwrap_or(declaration.end);
+        if last_test.is_some()
+            && scoping.get_resolved_references(symbol).any(|reference| {
+                let at = semantic.nodes().kind(reference.node_id()).span();
+                reference.is_write() && from <= at.start && at.end <= r.span.start
+            })
+        {
+            return true;
+        }
+        cx.body.locals[local].captured
+            && cx.body.spans.iter().enumerate().any(|(i, at)| {
+                from <= at.start
+                    && at.end <= r.span.start
+                    && match cx.body.ops[i] {
+                        Op::Await { .. } | Op::Yield { .. } => true,
+                        Op::Call { .. } => effects(&cx, i as u32).is_none_or(|e| e.any(Effects::WRITES_SLOT.with(Effects::UNKNOWN))),
+                        _ => false,
+                    }
+            })
+    };
+    let member =
+        |object: &Expression, read| on_portable_global(semantic, object) || narrowed && unstable_member(program, file, semantic, read);
+    let subject = |e: &Expression| {
+        let e = e.get_inner_expression();
+        match e {
+            Expression::Identifier(r) => variable(r),
+            _ => object_of(e).is_some_and(|object| member(object, e.span())),
+        }
+    };
+    let read = semantic.nodes().kind(node);
+    let object = match read {
+        AstKind::BinaryExpression(binary) => return subject(&binary.left) || subject(&binary.right),
+        AstKind::UnaryExpression(unary) => return subject(&unary.argument),
+        AstKind::CallExpression(call) if call.optional => return subject(&call.callee),
+        AstKind::IdentifierReference(reference) => return variable(reference),
+        AstKind::StaticMemberExpression(m) => &m.object,
+        AstKind::ComputedMemberExpression(m) => &m.object,
+        AstKind::PrivateFieldExpression(m) => &m.object,
         _ => return false,
     };
-    let object = match read {
-        Read::Static(object, _, _) | Read::Other(object) => object,
-    };
-    // `a?.b` is reported at the whole read; its subject is `a`.
-    if id == "neverOptionalChain" {
-        return misjudged(object);
-    }
-    on_global(semantic, object)
-        || narrowed
-            && match read {
-                Read::Static(_, name, span) => undone((name, span)),
-                Read::Other(_) => true,
-            }
+    if id == "neverOptionalChain" { subject(object) } else { member(object, read.span()) }
 }
 
-/// The member read a verdict is about.
-enum Read<'e, 'a> {
-    /// `object.name`, at its span.
-    Static(&'e Expression<'a>, &'e str, oxc_span::Span),
-    /// A computed or private read, whose key the flow body does not name: always distrusted.
-    Other(&'e Expression<'a>),
+fn context(program: &Program, file: FileId, read: oxc_span::Span) -> Option<Cx<'_>> {
+    let span = Span { start: read.start, end: read.end, line: 0, column: 0 };
+    let id = program.function_at(&program.files[file].path, span)?;
+    Cx::new(program, &program.summaries, id)
 }
 
-/// A static property read `object.name`, through `?.` too: its name and span.
-fn member<'e>(e: &'e Expression) -> Option<(&'e str, oxc_span::Span)> {
-    let e = match e {
-        Expression::ChainExpression(chain) => chain.expression.as_member_expression()?,
-        e => e.as_member_expression()?,
-    };
-    match e {
-        MemberExpression::StaticMemberExpression(m) => Some((m.property.name.as_str(), m.span)),
-        _ => None,
-    }
-}
-
-/// Whether, in the function around the read of `name` at `read`, a call, a write or a suspension
-/// may change that property between the first earlier test of the same read and this one. Without
-/// such a test, or a lowered body to ask, the narrowing is distrusted.
-fn undone(program: &Program, file: FileId, semantic: &Semantic, (name, read): (&str, oxc_span::Span)) -> bool {
-    let facts = &program.files[file];
-    let text = &semantic.source_text()[read.start as usize..read.end as usize];
-    let Some((index, function)) = facts
-        .functions
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.span.start <= read.start && read.end <= f.span.end)
-        .min_by_key(|(_, f)| f.span.end - f.span.start)
-    else {
-        return true;
-    };
-    let test = semantic.nodes().iter().find_map(|n| match n.kind() {
-        AstKind::StaticMemberExpression(m)
-            if function.span.start <= m.span.start
-                && m.span.end <= read.start
-                && &semantic.source_text()[m.span.start as usize..m.span.end as usize] == text =>
-        {
-            Some(m.span)
-        }
-        _ => None,
-    });
-    let Some(test) = test else { return true };
-    let Some(key) = facts.atoms.iter().position(|a| a == name) else { return true };
-    let first = program.calls.functions.partition_point(|(f, _)| *f < file);
-    let Some(cx) = Cx::new(program, &program.summaries, first + index) else { return true };
-    let span = |s: oxc_span::Span| Span { start: s.start, end: s.end, line: 0, column: 0 };
-    clobbered_between(cx.body, span(test), span(read), &Key::Static(key as u32), |at| match resolve(&cx, at) {
+fn effects(cx: &Cx, at: u32) -> Option<Effects> {
+    match resolve(cx, at) {
         Target::Function { summary, .. } => Some(summary.effects),
         Target::Platform(row) => Some(row.effects),
         Target::Unknown => None,
+    }
+}
+
+/// A receiver is a binding or slot followed by a path of stable keys.
+#[derive(PartialEq)]
+enum Root {
+    Local(Local),
+    Outer(Slot),
+}
+
+fn location(cx: &Cx, mut base: Local) -> (Root, Vec<Key>) {
+    let mut path = vec![];
+    while cx.body.locals[base as usize].name.is_none() {
+        let Some(at) = cx.defs[base as usize] else { break };
+        match &cx.body.ops[at as usize] {
+            Op::LoadOuter { slot, .. } => return (Root::Outer(slot.clone()), path),
+            Op::Load { base: receiver, key, .. } => {
+                path.push(key.clone());
+                base = *receiver;
+            }
+            _ => break,
+        }
+    }
+    (Root::Local(base), path)
+}
+
+fn unstable_member(program: &Program, file: FileId, semantic: &Semantic, read: oxc_span::Span) -> bool {
+    let Some(cx) = context(program, file, read) else { return true };
+    let body = cx.body;
+    let Some((at, base, key)) = body.ops.iter().enumerate().find_map(|(i, op)| match op {
+        Op::Load { base, key, .. } if body.spans[i].start == read.start && body.spans[i].end == read.end => Some((i, *base, key)),
+        _ => None,
+    }) else {
+        return true;
+    };
+    let receiver = location(&cx, base);
+    let Some(first) = body
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match op {
+            Op::Load { to, base, key: earlier }
+                if body.spans[i].end <= read.start
+                    && earlier == key
+                    && location(&cx, *base) == receiver
+                    && body.blocks.iter().any(|b| {
+                        matches!(b.term,Term::Branch {on,..} if on == *to)
+                            || b.span.contains(body.spans[i]) && matches!(b.term, Term::Branch { .. })
+                    }) =>
+            {
+                Some(body.spans[i])
+            }
+            _ => None,
+        })
+        .max_by_key(|span| span.end)
+    else {
+        return true;
+    };
+    let last = body.spans[at];
+    if clobbered_between(body, first, last, key, |at| effects(&cx, at)) {
+        return true;
+    }
+    // A computed key, any parent of a nested member, and a setter can change the location too.
+    body.ops.iter().enumerate().any(|(i,op)| {
+        let span = body.spans[i];
+        if span.start < first.end || span.end > read.start { return false; }
+        if let Some(to) = op.defines() {
+            return key == &Key::Dynamic(to) || receiver.0 == Root::Local(to) || receiver.1.contains(&Key::Dynamic(to));
+        }
+        match op {
+            Op::Store { key: written,.. } | Op::Delete { key: written,.. } => {
+                receiver.1.contains(written) || matches!(written, Key::Static(k) if semantic.nodes().iter().any(|n| {
+                    matches!(n.kind(), AstKind::MethodDefinition(m) if m.kind == MethodDefinitionKind::Set && m.key.static_name().as_ref().and_then(|n| n.as_str()) == Some(cx.atom(*k)))
+                }))
+            }
+            Op::StoreOuter { slot,.. } => receiver.0 == Root::Outer(slot.clone()),
+            _ => false,
+        }
     })
 }
 
-/// A variable written after its declaration, by an assignment or an update.
-fn reassigned(semantic: &Semantic, reference: &IdentifierReference) -> bool {
-    let scoping = semantic.scoping();
-    let symbol = reference.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id());
-    symbol.is_some_and(|symbol| scoping.get_resolved_references(symbol).any(|r| r.is_write()))
+/// Host objects differ across runtimes. ECMAScript intrinsics are present in every selected realm.
+fn portable(r: &IdentifierReference) -> bool {
+    !matches!(
+        r.name.as_str(),
+        "undefined"
+            | "NaN"
+            | "Infinity"
+            | "Object"
+            | "Array"
+            | "String"
+            | "Boolean"
+            | "Number"
+            | "Math"
+            | "JSON"
+            | "Date"
+            | "RegExp"
+            | "Function"
+            | "Error"
+            | "Promise"
+            | "Map"
+            | "Set"
+            | "Symbol"
+    )
 }
 
-/// A name nothing in the file declares, such as `window` or `navigator`; `undefined` is a value.
-fn global(semantic: &Semantic, reference: &IdentifierReference) -> bool {
-    let scoping = semantic.scoping();
-    let unresolved = reference.reference_id.get().is_none_or(|r| scoping.get_reference(r).symbol_id().is_none());
-    unresolved && !matches!(reference.name.as_str(), "undefined" | "NaN" | "Infinity")
-}
-
-/// The object of a property read, through `?.` too.
-fn member_object<'e, 'a>(e: &'e Expression<'a>) -> Option<&'e Expression<'a>> {
+fn object_of<'e, 'a>(e: &'e Expression<'a>) -> Option<&'e Expression<'a>> {
     match e {
         Expression::ChainExpression(chain) => chain.expression.as_member_expression().map(|m| m.object()),
         e => e.as_member_expression().map(|m| m.object()),
     }
 }
 
-/// A name or property chain that starts at a global.
-fn on_global(semantic: &Semantic, e: &Expression) -> bool {
+fn on_portable_global(semantic: &Semantic, e: &Expression) -> bool {
     let mut e = e.get_inner_expression();
-    while let Some(object) = member_object(e) {
+    while let Some(object) = object_of(e) {
         e = object.get_inner_expression();
     }
-    matches!(e, Expression::Identifier(r) if global(semantic, r))
+    matches!(e, Expression::Identifier(r) if portable(r) && r.reference_id.get().is_none_or(|id| semantic.scoping().get_reference(id).symbol_id().is_none()))
 }

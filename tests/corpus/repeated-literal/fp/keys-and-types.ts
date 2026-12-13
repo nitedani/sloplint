@@ -14,5 +14,6 @@ interface Upload {
 export function advance(upload: Upload) {
   if (upload.status === 'first-attach') return { status: 'first-attach' }
   const next: Upload = { status: upload.status === 'first-attach' ? 'attached' : 'first-attach' }
+  // ^ unnecessary-condition
   return upload.status === 'first-attach' ? next : upload
 }
