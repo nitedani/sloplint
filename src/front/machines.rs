@@ -63,7 +63,7 @@ enum Written<'a> {
 }
 
 /// A write a node makes: the slot and the value.
-type Op = (u16, SlotValue);
+type Op = (usize, SlotValue);
 
 /// The writes of one path since its last batch ended, one per slot, by slot.
 type State = Vec<Op>;
@@ -781,7 +781,7 @@ fn value(cx: &Cx, written: Written, domain: &SlotDomain) -> SlotValue {
         },
         SlotDomain::Literals(literals) => {
             let literal = string_value(e.get_inner_expression());
-            literal.and_then(|l| literals.iter().position(|x| *x == l)).map_or(SlotValue::Any, |i| SlotValue::Literal(i as u16))
+            literal.and_then(|l| literals.iter().position(|x| *x == l)).map_or(SlotValue::Any, SlotValue::Literal)
         }
         SlotDomain::Nullable => presence(cx, e, &mut BTreeSet::new()),
     }
@@ -930,14 +930,14 @@ fn build<'a>(
     constructor: Option<NodeId>,
 ) -> Option<StateMachine> {
     let kept: Vec<(Draft, SlotDomain)> = drafts.into_iter().filter_map(|d| domain(cx, &d).map(|domain| (d, domain))).collect();
-    if kept.len() < 2 || kept.len() > usize::from(u16::MAX) {
+    if kept.len() < 2 {
         return None;
     }
     let nodes = cx.semantic.nodes();
     let mut ops: BTreeMap<NodeId, Vec<Op>> = BTreeMap::new();
     for (slot, (draft, domain)) in kept.iter().enumerate() {
         for &(node, w) in &draft.writes {
-            ops.entry(node).or_default().push((slot as u16, value(cx, w, domain)));
+            ops.entry(node).or_default().push((slot, value(cx, w, domain)));
         }
     }
     let initial: Vec<Vec<SlotValue>> = kept.iter().map(|(d, domain)| d.start.iter().map(|&w| value(cx, w, domain)).collect()).collect();
@@ -969,14 +969,14 @@ fn build<'a>(
             for end in &ends {
                 let mut state: Vec<_> = initial.iter().map(|values| values.first().copied().unwrap_or(SlotValue::Any)).collect();
                 for &(s, v) in end {
-                    state[s as usize] = v;
+                    state[s] = v;
                 }
                 constructed.push(state);
             }
             for (slot, values) in start.iter_mut().enumerate() {
                 values.clear();
                 for end in &ends {
-                    match end.iter().find(|op| usize::from(op.0) == slot) {
+                    match end.iter().find(|op| op.0 == slot) {
                         Some(op) => values.push(op.1),
                         None => values.extend(&initial[slot]),
                     }
@@ -1654,7 +1654,7 @@ mod tests {
 
     /// Each batch as `slot=value` pairs, sorted.
     fn batches(machine: &StateMachine) -> Vec<String> {
-        let write = |&(slot, value): &(u16, crate::model::SlotValue)| format!("{}={value:?}", machine.slots[usize::from(slot)].name);
+        let write = |&(slot, value): &(usize, crate::model::SlotValue)| format!("{}={value:?}", machine.slots[slot].name);
         let mut out: Vec<String> = machine.batches.iter().map(|b| b.writes.iter().map(write).collect::<Vec<_>>().join(" ")).collect();
         out.sort();
         out
@@ -1699,7 +1699,7 @@ impl StateMachine {
         &self,
         path: &crate::model::RepoPath,
         source: &str,
-        slots: &[u16],
+        slots: &[usize],
         ty: &str,
         definition: &str,
     ) -> Option<Vec<(crate::finding::Span, String)>> {
@@ -1731,7 +1731,7 @@ impl StateMachine {
                 .is_some_and(|s| matches!(nodes.kind(semantic.scoping().symbol_declaration(s)), AstKind::FormalParameter(_)))
         };
         for &slot in slots {
-            let slot = &self.slots[usize::from(slot)];
+            let slot = &self.slots[slot];
             let (id, d) = nodes.iter().find_map(|node| match node.kind() {
                 AstKind::VariableDeclarator(d) if d.span.start == slot.span.start => Some((node.id(), d)),
                 _ => None,
@@ -2868,7 +2868,7 @@ mod participants {
                         (SlotDomain::Bool, K::TrueKeyword) => SlotValue::True,
                         (SlotDomain::Bool, K::FalseKeyword) => SlotValue::False,
                         (SlotDomain::Literals(values), K::StringLiteral) => {
-                            values.iter().position(|l| l == arg.text()).map_or(SlotValue::Any, |v| SlotValue::Literal(v as u16))
+                            values.iter().position(|l| l == arg.text()).map_or(SlotValue::Any, SlotValue::Literal)
                         }
                         (SlotDomain::Nullable, K::NullKeyword | K::VoidExpression) => SlotValue::Null,
                         (SlotDomain::Nullable, K::Identifier) if arg.text() == "undefined" => SlotValue::Null,

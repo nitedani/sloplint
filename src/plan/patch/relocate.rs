@@ -416,7 +416,7 @@ fn comments(text: &str, mut start: usize) -> usize {
 }
 
 impl Compiler<'_> {
-    pub(super) fn unite(&mut self, file: FileId, index: usize, slots: &[u16]) -> Result<(), Blocker> {
+    pub(super) fn unite(&mut self, file: FileId, index: usize, slots: &[usize]) -> Result<(), Blocker> {
         let p = self.base;
         let owner = (file, index);
         let machine = &p.files[file].machines[index];

@@ -433,7 +433,7 @@ fn payoff_text(p: &Payoff) -> String {
         n if n < 0 => parts.push(format!("{} file(s) leave a cycle", -n)),
         n => parts.push(format!("{n} file(s) join a cycle")),
     }
-    if p.states_cut > 0 {
+    if !p.states_cut.is_zero() {
         parts.push(format!("{} impossible state(s) cut", p.states_cut));
     }
     if p.carried > 0 {
@@ -456,8 +456,9 @@ fn payoff_summary(p: &Payoff) -> String {
         let direction = if p.cyclic_files < 0 { "out of" } else { "into" };
         parts.push(format!("{} {direction} a cycle", count(p.cyclic_files.unsigned_abs(), "file")));
     }
-    if p.states_cut > 0 {
-        parts.push(format!("{} removed", count(p.states_cut, "impossible state")));
+    if !p.states_cut.is_zero() {
+        let plural = if p.states_cut.as_u64() == Some(1) { "" } else { "s" };
+        parts.push(format!("{} impossible state{plural} removed", p.states_cut));
     }
     if p.carried > 0 {
         parts.push(format!("{} carried", count(p.carried, "finding")));

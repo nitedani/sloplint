@@ -258,7 +258,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 failed.remove(&j);
                 cleared.insert(j, Vec::new());
                 proposals[j].payoff.cyclic_files = 0;
-                proposals[j].payoff.states_cut = 0;
+                proposals[j].payoff.states_cut = Default::default();
                 needed.push(j);
             }
         }
@@ -395,7 +395,7 @@ fn choose(plan: &mut Plan, cx: &PlanCx, judge: &Judge, start: &Position, after_f
             endstate::EndState {
                 included: plan.dag.waves.concat(),
                 cyclic_files_before: start.cyclic_files() as usize,
-                states_cut: selected.iter().map(|&id| plan.moves[id].payoff.states_cut).sum(),
+                states_cut: selected.iter().map(|&id| plan.moves[id].payoff.states_cut.clone()).sum(),
                 ..Default::default()
             }
         } else {

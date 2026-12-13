@@ -62,7 +62,7 @@ pub(super) fn union_move(program: &Program, index: &MachineIndex, owner: Owner, 
     let machine = &facts.machines[m];
     let names = group.names(machine);
     let type_name = union_name(machine);
-    let first = &machine.slots[usize::from(group.slots[0])];
+    let first = &machine.slots[group.slots[0]];
     let mut steps = vec![Step {
         text: format!("replace {names} with one value of type `{type_name}`: {} of {} combinations", group.reachable, group.raw),
         at: Some((file, first.span)),
@@ -70,9 +70,9 @@ pub(super) fn union_move(program: &Program, index: &MachineIndex, owner: Owner, 
     if let Some(never) = group.never(machine) {
         steps.push(Step { text: format!("never: {never}"), at: None });
     }
-    let raw = group.raw.as_u64()?;
-    let reachable = group.reachable.as_u64()?;
-    let variants = u16::try_from(group.union.len()).ok()?;
+    let raw = group.raw.clone();
+    let reachable = group.reachable.clone();
+    let variants = group.union.len();
     let mut edits = vec![Edit::Unite { file, machine: m, slots: group.slots.clone(), variants }];
     let source = program.snapshot.text(&facts.path)?;
     let mut printed = machine.clone();
@@ -106,7 +106,7 @@ pub(super) fn union_move(program: &Program, index: &MachineIndex, owner: Owner, 
         let generic = decl.get(start..body)?.trim().trim_end_matches('=').trim_end();
         let mut common = decl[body..=decl.rfind('}')?].to_string();
         for &i in group.slots.iter().rev() {
-            let slot = &machine.slots[usize::from(i)];
+            let slot = &machine.slots[i];
             let base = machine.span.start as usize + body;
             common.replace_range(slot.span.start as usize - base..slot.span.end as usize - base, "");
         }
@@ -221,7 +221,11 @@ mod tests {
                 "type Sending =\n  | { unsent: string; sent?: never; start?: never }\n  | { start: { prompt: string; title: string }; sent?: never; unsent?: never }\n  | { sent: string; start?: never; unsent?: never }"
             )
         );
-        assert!(matches!(moves[0].proof, Proof::States { raw: 8, reachable: 3, variants: 3 }), "{:?}", moves[0].proof);
+        assert!(
+            matches!(&moves[0].proof, Proof::States { raw, reachable, variants: 3 } if raw.as_u64()==Some(8) && reachable.as_u64()==Some(3)),
+            "{:?}",
+            moves[0].proof
+        );
         assert_eq!(moves[0].aims, [0]);
     }
 }

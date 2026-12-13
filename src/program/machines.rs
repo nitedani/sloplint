@@ -22,7 +22,7 @@ fn list(items: impl Iterator<Item = String>) -> String {
 
 #[derive(Debug)]
 pub struct Group {
-    pub slots: Vec<u16>,
+    pub slots: Vec<usize>,
     pub raw: Count,
     pub reachable: Count,
     pub excluded: Count,
@@ -33,7 +33,7 @@ pub struct Group {
 impl From<Invariant> for Group {
     fn from(proof: Invariant) -> Self {
         Self {
-            slots: proof.cells.into_iter().map(|i| u16::try_from(i).expect("a state slot index")).collect(),
+            slots: proof.cells,
             raw: proof.raw,
             reachable: proof.reachable,
             excluded: proof.excluded,
@@ -50,7 +50,7 @@ impl Group {
 
     /// The slots' names: "`a`, `b` and `c`".
     pub fn names(&self, machine: &StateMachine) -> String {
-        list(self.slots.iter().map(|&s| format!("`{}`", machine.slots[usize::from(s)].name)))
+        list(self.slots.iter().map(|&s| format!("`{}`", machine.slots[s].name)))
     }
 
     pub fn never(&self, machine: &StateMachine) -> Option<String> {
@@ -61,7 +61,7 @@ impl Group {
         let mut parts = Vec::new();
         for (i, value) in cube.iter().enumerate() {
             let Some(value) = value else { continue };
-            let slot = &machine.slots[usize::from(self.slots[i])];
+            let slot = &machine.slots[self.slots[i]];
             parts.push(match (&slot.domain, value) {
                 (SlotDomain::Bool, 1) => format!("`{}`", slot.name),
                 (SlotDomain::Bool, _) => format!("not `{}`", slot.name),
@@ -82,7 +82,7 @@ impl Group {
         let mut fields = Vec::new();
         let mut absent = Vec::new();
         for (i, value) in cube.iter().enumerate() {
-            let slot = &machine.slots[usize::from(self.slots[i])];
+            let slot = &machine.slots[self.slots[i]];
             let field = match (&slot.domain, value) {
                 (SlotDomain::Literals(literals), Some(v)) => {
                     format!("{}: '{}'", slot.name, literals[*v].replace('\\', "\\\\").replace('\'', "\\'"))
@@ -109,7 +109,7 @@ fn index(value: SlotValue) -> Option<usize> {
     match value {
         SlotValue::False | SlotValue::Null => Some(0),
         SlotValue::True | SlotValue::Set => Some(1),
-        SlotValue::Literal(i) => Some(usize::from(i)),
+        SlotValue::Literal(i) => Some(i),
         SlotValue::Any => None,
     }
 }
@@ -301,7 +301,7 @@ impl StateMachine {
             machine.start(&site.iter().copied().map(index).collect::<Vec<_>>());
         }
         for (i, batch) in self.batches.iter().enumerate() {
-            let writes: Vec<_> = batch.writes.iter().map(|&(s, v)| (usize::from(s), index(v))).collect();
+            let writes: Vec<_> = batch.writes.iter().map(|&(s, v)| (s, index(v))).collect();
             let enabled = writes
                 .iter()
                 .filter_map(|&(slot, value)| {
@@ -341,7 +341,7 @@ mod tests {
     }
 
     /// `loading`, `error` and `data` of a fetch: started, then succeeded or failed.
-    fn fetching(batches: &[&[(u16, SlotValue)]]) -> StateMachine {
+    fn fetching(batches: &[&[(usize, SlotValue)]]) -> StateMachine {
         StateMachine {
             kind: MachineKind::Component,
             name: "panel".to_string(),
@@ -358,7 +358,7 @@ mod tests {
         }
     }
 
-    const FETCH: [&[(u16, SlotValue)]; 3] = [&[(0, True), (1, Null), (2, Null)], &[(0, False), (2, Set)], &[(0, False), (1, Set)]];
+    const FETCH: [&[(usize, SlotValue)]; 3] = [&[(0, True), (1, Null), (2, Null)], &[(0, False), (2, Set)], &[(0, False), (1, Set)]];
 
     #[test]
     fn factoring_reaches_a_fixed_point() {
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn an_open_slot_joins_no_group() {
         let groups = fetching(&FETCH).solve(&[false, true, false], &[]);
-        let slots: Vec<&[u16]> = groups.iter().map(|g| g.slots.as_slice()).collect();
+        let slots: Vec<&[usize]> = groups.iter().map(|g| g.slots.as_slice()).collect();
         assert_eq!(slots, [&[0, 2][..]]);
         assert_eq!(groups[0].reachable.as_u64().unwrap(), 3);
     }
@@ -389,7 +389,7 @@ mod tests {
     fn slots_no_batch_writes_together_are_solved_apart() {
         // 3 + 20 slots: past the slot limit as one machine, two million states as one product.
         let mut machine = fetching(&FETCH);
-        for i in 0..20u16 {
+        for i in 0..20usize {
             machine.slots.push(slot(&format!("flag{i}"), SlotDomain::Bool, False, "boolean"));
             machine.batches.push(Batch { writes: vec![(3 + i, True)] });
         }
@@ -475,7 +475,7 @@ mod tests {
         let (file, machine) = sending(&program);
         let groups = machine.groups(&program, file);
         // `sent` is mutated in `src/main.ts`, so it must stay open and never join a union group.
-        let sent = machine.slots.iter().position(|s| s.name == "sent").unwrap() as u16;
+        let sent = machine.slots.iter().position(|s| s.name == "sent").unwrap();
         assert!(groups.iter().all(|g| !g.slots.contains(&sent)), "{groups:?}");
     }
 

@@ -400,7 +400,7 @@ pub enum SlotValue {
     Null,
     Set,
     /// Index into the domain's literals.
-    Literal(u16),
+    Literal(usize),
     /// Any value of the domain.
     Any,
 }
@@ -409,7 +409,7 @@ pub enum SlotValue {
 #[derive(Clone, Debug)]
 pub struct Batch {
     /// Index into the machine's `slots`, and the value written.
-    pub writes: Vec<(u16, SlotValue)>,
+    pub writes: Vec<(usize, SlotValue)>,
 }
 
 #[derive(Clone, Debug)]
@@ -480,7 +480,7 @@ impl Built {
             (SlotDomain::Bool, Built::True) => SlotValue::True,
             (SlotDomain::Bool, Built::False) => SlotValue::False,
             (SlotDomain::Literals(literals), Built::Text(text)) => {
-                literals.iter().position(|l| l == text).map_or(SlotValue::Any, |i| SlotValue::Literal(i as u16))
+                literals.iter().position(|l| l == text).map_or(SlotValue::Any, SlotValue::Literal)
             }
             _ => SlotValue::Any,
         }

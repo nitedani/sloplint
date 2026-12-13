@@ -33,7 +33,7 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 if !group.constrained() || excluded < UNREACHED {
                     continue;
                 }
-                let slots: Vec<_> = group.slots.iter().map(|&s| &machine.slots[usize::from(s)]).collect();
+                let slots: Vec<_> = group.slots.iter().map(|&s| &machine.slots[s]).collect();
                 let names = group.names(machine);
                 let never = group.never(machine).map_or_else(String::new, |never| format!("; never {never}"));
                 let message = format!(

@@ -146,6 +146,31 @@ fn two_constructors_with_twenty_four_correlated_flags() {
 }
 
 #[test]
+fn the_board_keeps_the_exact_count_above_machine_word_and_browser_precision() {
+    let dir = app();
+    let row = |ty: &str| (0..65).rev().map(|i| format!("b{i}: {ty}")).collect::<Vec<_>>().join(", ");
+    write(
+        dir.path(),
+        "main.ts",
+        &format!(
+            "type Flags = {{ {} }}; const on: Flags = {{ {} }}; const off: Flags = {{ {} }}; console.log(off,on);",
+            row("boolean"),
+            row("true"),
+            row("false")
+        ),
+    );
+    let r = report(dir.path());
+    assert!(finding(&r, "Flags")["message"].as_str().unwrap().contains("2 of their 36893488147419103232"));
+    assert_eq!(rewrite(&r).matches("  | ").count(), 2);
+    let mv = &r["moves"][0];
+    assert_eq!(mv["proof"]["raw"], "36893488147419103232");
+    assert_eq!(mv["proof"]["reachable"], 2);
+    assert_eq!(mv["payoff"]["states_cut"], "36893488147419103230");
+    assert_eq!(r["plan"]["endstate"]["states_cut"], "36893488147419103230");
+    assert!(r["plan"]["endstate"]["patchId"].is_string());
+}
+
+#[test]
 fn twelve_variants_factor_shared_payload_and_forbid_all_siblings() {
     let dir = app();
     let fields: String = (0..12).map(|i| format!("k{i}?: number; ")).collect();

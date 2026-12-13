@@ -122,14 +122,14 @@ pub enum Proof {
         exhaustive: bool,
     },
     Split {
-        parts: u16,
+        parts: usize,
         largest_lines: u32,
-        crossing_names: u16,
+        crossing_names: usize,
     },
     States {
-        raw: u64,
-        reachable: u64,
-        variants: u16,
+        raw: crate::program::relations::Count,
+        reachable: crate::program::relations::Count,
+        variants: usize,
     },
     /// Sites counted by the Demand pass.
     Demand {
@@ -149,7 +149,7 @@ pub struct Payoff {
     /// Change in files inside a runtime cycle.
     pub cyclic_files: i32,
     /// Raw minus reachable states, summed over united groups.
-    pub states_cut: u64,
+    pub states_cut: crate::program::relations::Count,
     pub carried: u32,
     pub touched: u32,
     pub cost: Cost,
@@ -157,8 +157,8 @@ pub struct Payoff {
 
 #[derive(Clone, Debug, Default)]
 pub struct Cost {
-    pub inverted: u16,
-    pub newly_exported: u16,
+    pub inverted: u32,
+    pub newly_exported: u32,
     pub callers: u32,
     pub files_edited: u32,
     pub decls_moved: u32,

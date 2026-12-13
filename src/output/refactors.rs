@@ -113,9 +113,13 @@ pub fn delta(ours: &Payoff, theirs: &Payoff) -> String {
     };
     more_fewer(cleared(ours) - cleared(theirs), "finding(s) cleared");
     more_fewer(i64::from(theirs.cyclic_files) - i64::from(ours.cyclic_files), "file(s) out of a cycle");
-    more_fewer(ours.states_cut as i64 - theirs.states_cut as i64, "impossible state(s) cut");
     more_fewer(i64::from(ours.cost.files_edited) - i64::from(theirs.cost.files_edited), "file(s) edited");
     more_fewer(i64::from(ours.cost.lines_moved) - i64::from(theirs.cost.lines_moved), "line(s) moved");
+    if ours.states_cut > theirs.states_cut {
+        parts.push(format!("{} more impossible state(s) cut", ours.states_cut.difference(&theirs.states_cut)));
+    } else if ours.states_cut < theirs.states_cut {
+        parts.push(format!("{} fewer impossible state(s) cut", theirs.states_cut.difference(&ours.states_cut)));
+    }
     match parts.is_empty() {
         true => "the same effect by other edits".to_string(),
         false => parts.join(", "),
@@ -138,7 +142,7 @@ pub fn endstate_line(report: &Report) -> Option<String> {
         parts.push(format!("files in a cycle {} → {}", end.cyclic_files_before, end.cyclic_files_after));
     }
     parts.push(format!("cures {} finding(s)", end.findings_cured));
-    if end.states_cut > 0 {
+    if !end.states_cut.is_zero() {
         parts.push(format!("cuts {} impossible state(s)", end.states_cut));
     }
     parts.push(match end.verified_zero_regressions {

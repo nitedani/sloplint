@@ -417,7 +417,7 @@ pub fn materialize(base: &Program, edits: &[Edit]) -> Result<Patch, Blocker> {
                 let machine_facts = &base.files[*file].machines[*machine];
                 let atomic = edits.iter().any(|e| {
                     matches!(e,Edit::Rewrite{file:f,span,..}
-                    if f==file && slots.iter().all(|i|span.contains(machine_facts.slots[usize::from(*i)].span)))
+                    if f==file && slots.iter().all(|i|span.contains(machine_facts.slots[*i].span)))
                 });
                 if !atomic {
                     cx.unite(*file, *machine, slots)?;

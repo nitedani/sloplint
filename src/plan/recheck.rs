@@ -688,7 +688,7 @@ mod tests {
             coarse: false,
         };
         program.files[0].machines.push(machine);
-        let unite = |slots: Vec<u16>| Edit::Unite { file: 0, machine: 0, slots, variants: 2 };
+        let unite = |slots: Vec<usize>| Edit::Unite { file: 0, machine: 0, slots, variants: 2 };
         assert_eq!(after(&program, finding, vec![unite(vec![0, 1])]), Some(Verdict::Stays(9)));
         assert_eq!(after(&program, finding, vec![unite(vec![0, 1, 2])]), Some(Verdict::Cleared));
         let elsewhere = Edit::Unite { file: 0, machine: 1, slots: vec![0, 1, 2], variants: 2 };

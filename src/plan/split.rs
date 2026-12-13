@@ -821,9 +821,9 @@ impl Split {
             steps.push(Step { text, at: None });
         }
         let proof = Proof::Split {
-            parts: cut.parts.len() as u16,
+            parts: cut.parts.len(),
             largest_lines: cut.lines.iter().copied().max().unwrap_or(0),
-            crossing_names: cut.crossing.len() as u16,
+            crossing_names: cut.crossing.len(),
         };
         Move { kind: MoveKind::SplitModule, edits: self.edits, aims, proof, steps, text: None }
     }

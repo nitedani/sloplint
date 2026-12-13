@@ -170,12 +170,19 @@ fn every_list_is_sorted_by_one_currency_and_keeps_every_item() {
     let clusters: Vec<u64> = report["clusters"].as_array().unwrap().iter().map(|c| c["score"].as_u64().unwrap()).collect();
     assert!(clusters.windows(2).all(|w| w[0] >= w[1]), "{clusters:?}");
     let moves = report["moves"].as_array().unwrap();
-    let roots: Vec<u64> = report["plan"]["groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|g| moves[g[0]["move"].as_u64().unwrap() as usize]["roi"].as_u64().unwrap())
-        .collect();
+    let score = |index: usize| {
+        let row = &moves[index]["score"];
+        let score = impact::Score {
+            band: row["band"].as_u64().unwrap(),
+            value: row["value"].as_u64().unwrap(),
+            expense: row["expense"].as_u64().unwrap(),
+            source: row["source"].as_str().unwrap().to_owned(),
+        };
+        assert_eq!(moves[index]["roi"], score.value / score.expense);
+        (score, std::cmp::Reverse(index))
+    };
+    let roots: Vec<_> =
+        report["plan"]["groups"].as_array().unwrap().iter().map(|g| score(g[0]["move"].as_u64().unwrap() as usize)).collect();
     assert!(roots.windows(2).all(|w| w[0] >= w[1]), "{roots:?}");
     for m in moves {
         let cured: u64 = m["clears"].as_array().unwrap().iter().map(|k| impact_of(k.as_str().unwrap())).sum();

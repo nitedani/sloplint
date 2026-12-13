@@ -46,10 +46,10 @@ impl CauseSet {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct Effects {
     pub cycles: u32,
-    pub states: u64,
+    pub states: crate::program::relations::Count,
     pub leverage: u64,
 }
 
@@ -80,16 +80,17 @@ impl PartialOrd for Score {
 pub fn score(causes: &CauseSet, effects: &Effects, work: &Cost) -> Score {
     let band = causes.band.max(if effects.cycles > 0 {
         100
-    } else if effects.states > 0 {
+    } else if !effects.states.is_zero() {
         10
     } else {
         0
     });
+    let (leading, exponent) = effects.states.leading_successor();
     let value = causes
         .value
         .saturating_add(effects.leverage)
         .saturating_add(100 * log2(1 + u64::from(effects.cycles)) / ONE)
-        .saturating_add(10 * log2(effects.states.saturating_add(1)) / ONE);
+        .saturating_add(10 * (exponent * ONE + log2(leading)) / ONE);
     Score { band, value, expense: 1 + cost(work), source: causes.source.clone() }
 }
 
@@ -243,7 +244,8 @@ impl Rank {
     /// Higher is better. The rounded ROI is for display only.
     pub fn score(&self, plan: &Plan, move_index: usize) -> Score {
         let p = &plan.moves[move_index].payoff;
-        let effects = Effects { cycles: p.cyclic_files.min(0).unsigned_abs(), states: p.states_cut, leverage: self.leverage[move_index] };
+        let effects =
+            Effects { cycles: p.cyclic_files.min(0).unsigned_abs(), states: p.states_cut.clone(), leverage: self.leverage[move_index] };
         let mut causes = p.causes.clone();
         if causes.count == 0 {
             causes.value = self.value[move_index];

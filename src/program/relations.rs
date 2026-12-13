@@ -27,12 +27,12 @@ pub struct Transition {
     pub cut: usize,
 }
 
-/// Little-endian base 10^9 digits. A product can exceed the width of the Board's payoff counter.
+/// Little-endian base 10^9 digits, from the state relation through the composed plan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Count(Vec<u32>);
 
 impl Count {
-    fn add(&mut self, other: &Self) {
+    pub fn add(&mut self, other: &Self) {
         self.0.resize(self.0.len().max(other.0.len()), 0);
         let mut carry = 0;
         for (i, digit) in self.0.iter_mut().enumerate() {
@@ -46,9 +46,9 @@ impl Count {
     }
 
     fn multiply(&mut self, n: usize) {
-        let mut carry = 0u64;
+        let mut carry = 0u128;
         for digit in &mut self.0 {
-            let product = u64::from(*digit) * n as u64 + carry;
+            let product = u128::from(*digit) * n as u128 + carry;
             *digit = (product % 1_000_000_000) as u32;
             carry = product / 1_000_000_000;
         }
@@ -60,6 +60,87 @@ impl Count {
 
     pub fn as_u64(&self) -> Option<u64> {
         self.0.iter().rev().try_fold(0u64, |n, &d| n.checked_mul(1_000_000_000)?.checked_add(u64::from(d)))
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The difference of two proved counts (the second is a subset of the first).
+    pub fn difference(&self, other: &Self) -> Self {
+        assert!(self >= other);
+        let mut result = self.clone();
+        let mut borrow = 0i64;
+        for (i, digit) in result.0.iter_mut().enumerate() {
+            let value = i64::from(*digit) - i64::from(other.0.get(i).copied().unwrap_or_default()) - borrow;
+            *digit = value.rem_euclid(1_000_000_000) as u32;
+            borrow = i64::from(value < 0);
+        }
+        result.normalize();
+        result
+    }
+
+    fn normalize(&mut self) {
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+    }
+
+    /// Split count + 1 into its leading 32–64 bits and a binary exponent.
+    /// The impact calculation uses a 1.31 mantissa, even for large products.
+    pub fn leading_successor(&self) -> (u64, u64) {
+        if let Some(small) = self.as_u64().and_then(|n| n.checked_add(1)) {
+            return (small, 0);
+        }
+        let mut number = self.clone();
+        number.add(&Count(vec![1]));
+        let mut shift = 0;
+        loop {
+            if let Some(n) = number.as_u64() {
+                return (n, shift);
+            }
+            let mut remainder = 0u64;
+            for digit in number.0.iter_mut().rev() {
+                let value = remainder * 1_000_000_000 + u64::from(*digit);
+                *digit = (value >> 32) as u32;
+                remainder = value & u64::from(u32::MAX);
+            }
+            number.normalize();
+            shift += 32;
+        }
+    }
+}
+
+impl Ord for Count {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.len().cmp(&other.0.len()).then_with(|| self.0.iter().rev().cmp(other.0.iter().rev()))
+    }
+}
+
+impl PartialOrd for Count {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::iter::Sum for Count {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        let mut total = Self::default();
+        for n in iter {
+            total.add(&n);
+        }
+        total
+    }
+}
+
+impl serde::Serialize for Count {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // JavaScript decodes a JSON number into a double. Wider products must
+        // travel as decimal strings to reach the offline report losslessly.
+        match self.as_u64() {
+            Some(n) if n < (1 << 53) => serializer.serialize_u64(n),
+            _ => serializer.collect_str(self),
+        }
     }
 }
 

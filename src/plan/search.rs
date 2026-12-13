@@ -70,7 +70,7 @@ pub struct Outcome {
 impl Outcome {
     /// A finding cleared, a file out of a cycle or a state cut.
     pub fn gains(&self) -> bool {
-        !self.clears.is_empty() || self.payoff.cyclic_files < 0 || self.payoff.states_cut > 0
+        !self.clears.is_empty() || self.payoff.cyclic_files < 0 || !self.payoff.states_cut.is_zero()
     }
 }
 
@@ -163,9 +163,9 @@ pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx
     let targets_cleared = cx.targets.list.iter().filter(|t| t.causes.iter().all(|i| clears.contains(i))).count() as u32;
     let states_cut = moves
         .iter()
-        .map(|m| match m.proof {
-            Proof::States { raw, reachable, .. } => raw.saturating_sub(reachable),
-            _ => 0,
+        .map(|m| match &m.proof {
+            Proof::States { raw, reachable, .. } => raw.difference(reachable),
+            _ => Default::default(),
         })
         .sum();
     let causes = if before.impacts.is_empty() {
@@ -232,7 +232,7 @@ fn cost(
             let (file, index) = symbols.decls[d];
             program.files[file].decls[index].exports.is_empty() && symbols.users[d].iter().any(|&u| now.home(u) != now.home(d))
         })
-        .count() as u16;
+        .count() as u32;
     let mut callers: BTreeSet<DeclId> = BTreeSet::new();
     for &d in moved.iter().chain(deleted) {
         let rehomed = |u: DeclId| was.home(u) != was.home(d) || now.home(u) != now.home(d);
@@ -275,7 +275,7 @@ pub fn score(p: &Payoff) -> Score {
             }
         }
     }
-    let effects = Effects { cycles: p.cyclic_files.min(0).unsigned_abs(), states: p.states_cut, leverage: 0 };
+    let effects = Effects { cycles: p.cyclic_files.min(0).unsigned_abs(), states: p.states_cut.clone(), leverage: 0 };
     impact::score(&causes, &effects, &p.cost)
 }
 
@@ -303,8 +303,8 @@ fn dominates(a: &Outcome, b: &Outcome) -> bool {
     let (pa, pb) = (&a.payoff, &b.payoff);
     let (ca, cb) = (&pa.cost, &pb.cost);
     let costs: [(u32, u32); 6] = [
-        (ca.inverted.into(), cb.inverted.into()),
-        (ca.newly_exported.into(), cb.newly_exported.into()),
+        (ca.inverted, cb.inverted),
+        (ca.newly_exported, cb.newly_exported),
         (ca.callers, cb.callers),
         (ca.files_edited, cb.files_edited),
         (ca.decls_moved, cb.decls_moved),

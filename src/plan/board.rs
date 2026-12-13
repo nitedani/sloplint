@@ -42,8 +42,8 @@ pub enum Edit {
     Unite {
         file: FileId,
         machine: usize,
-        slots: Vec<u16>,
-        variants: u16,
+        slots: Vec<usize>,
+        variants: usize,
     },
     /// Replace a span's text.
     Rewrite {

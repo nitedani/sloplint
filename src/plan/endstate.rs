@@ -17,7 +17,7 @@ pub struct EndState {
     pub cyclic_files_after: usize,
     /// Reported findings the moves together clear.
     pub findings_cured: usize,
-    pub states_cut: u64,
+    pub states_cut: crate::program::relations::Count,
     /// Every included move passed the blunder filter on the composed Board, and no rechecked
     /// finding is worse at the end than at the start.
     pub verified_zero_regressions: bool,
@@ -153,7 +153,7 @@ impl Solver<'_> {
                 }
             }
             effects.cycles = effects.cycles.saturating_add(p.cyclic_files.min(0).unsigned_abs());
-            effects.states = effects.states.saturating_add(p.states_cut);
+            effects.states.add(&p.states_cut);
             if !set.contains(&id) {
                 continue;
             }
@@ -169,7 +169,7 @@ impl Solver<'_> {
     fn provider_only(&self, id: usize) -> bool {
         let n = &self.dag.nodes[id];
         let m = &self.moves[n.move_index];
-        !n.unlocks.is_empty() && m.clears.is_empty() && m.payoff.cyclic_files >= 0 && m.payoff.states_cut == 0
+        !n.unlocks.is_empty() && m.clears.is_empty() && m.payoff.cyclic_files >= 0 && m.payoff.states_cut.is_zero()
     }
 
     /// A gain may still be possible through a provider that would earn
