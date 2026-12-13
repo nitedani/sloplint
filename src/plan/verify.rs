@@ -85,58 +85,43 @@ fn intersect(a: &Patch, b: &Patch) -> bool {
     })
 }
 
-struct Batch<'a, 'p> {
-    judge: &'a Judge<'p>,
-    cx: &'a PlanCx<'p>,
-    moves: &'a [Scored],
-    patches: &'a [Patch],
-    failed: BTreeMap<usize, Blocker>,
-    cleared: BTreeMap<usize, Vec<usize>>,
+/// Retain the evidence, never the Program, for repeated prerequisite and
+/// withdrawal trials. A proposal earns only the difference to its own prefix.
+#[derive(Clone, Default)]
+struct Observation {
+    closed: BTreeMap<Key, usize>,
+    cycles: i32,
 }
 
-impl Batch<'_, '_> {
-    fn check(&mut self, ids: &[usize]) {
-        if ids.is_empty() {
-            return;
-        }
-        let result = together(self.cx.program, self.patches, ids).and_then(|patch| self.judge.judge(&patch));
-        let failure = match result {
-            Ok(checked) if checked.regressions.is_empty() => {
-                let mut keys = checked.closed;
-                for &id in ids {
-                    let mv = &self.moves[id];
-                    let claims = mv.mv.aims.iter().chain(&mv.clears);
-                    let mut clears = BTreeSet::new();
-                    for &i in claims {
-                        if clears.contains(&i) {
-                            continue;
-                        }
-                        let key = self.cx.reported[i].finding.key();
-                        if let Some(n) = keys.get_mut(&key).filter(|n| **n > 0) {
-                            *n -= 1;
-                            clears.insert(i);
-                        }
-                    }
-                    if clears.is_empty() && mv.payoff.cyclic_files >= 0 {
-                        self.failed.insert(id, Blocker::NoBenefit);
-                    } else {
-                        self.cleared.insert(id, clears.into_iter().collect());
-                    }
-                }
-                return;
+fn observe(judge: &Judge, patch: &Patch, before: i32) -> Result<Observation, Blocker> {
+    let checked = judge.judge(patch)?;
+    if let Some((_, why)) = checked.regressions.first() {
+        return Err(Blocker::Regression(why.clone()));
+    }
+    let cycles = Board::new(&checked.program).components().iter().map(Vec::len).sum::<usize>() as i32;
+    Ok(Observation { closed: checked.closed, cycles: cycles - before })
+}
+
+impl Observation {
+    fn marginal(&self, before: &Self, cx: &PlanCx, mv: &Scored) -> (Vec<usize>, i32) {
+        let mut keys = self.closed.clone();
+        for (k, n) in &before.closed {
+            if let Some(after) = keys.get_mut(k) {
+                *after = after.saturating_sub(*n);
             }
-            Ok(checked) => Blocker::Regression(checked.regressions[0].1.clone()),
-            Err(e) => e,
-        };
-        if let [id] = ids {
-            self.failed.insert(*id, failure);
-            return;
         }
-        // A regression in a consumer may be caused by an entirely different
-        // edited file. Split evenly, preserving source and generator locality.
-        let (left, right) = ids.split_at(ids.len() / 2);
-        self.check(left);
-        self.check(right);
+        let mut clears = BTreeSet::new();
+        for &i in mv.mv.aims.iter().chain(&mv.clears) {
+            if clears.contains(&i) {
+                continue;
+            }
+            let key = cx.reported[i].finding.key();
+            if let Some(n) = keys.get_mut(&key).filter(|n| **n > 0) {
+                *n -= 1;
+                clears.insert(i);
+            }
+        }
+        (clears.into_iter().collect(), self.cycles - before.cycles)
     }
 }
 
@@ -190,7 +175,6 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx) {
     };
     let mut proposals = Vec::<Scored>::new();
     let mut patches = Vec::new();
-    let mut groups = Vec::<Vec<usize>>::new();
     let mut origin = Vec::new();
     for (old, m) in std::mem::take(&mut plan.moves).into_iter().enumerate() {
         let patch = materialize(cx.program, &m.mv.edits).and_then(|patch| {
@@ -204,68 +188,89 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx) {
                 continue;
             }
         };
-        let index = proposals.len();
-        let fits = |i: usize| !intersect(&patches[i], &patch) && m.mv.aims.iter().all(|a| !proposals[i].mv.aims.contains(a));
-        match groups.iter_mut().find(|g| g.iter().all(|&i| fits(i))) {
-            Some(g) => g.push(index),
-            None => groups.push(vec![index]),
-        }
         origin.push(old);
         proposals.push(m);
         patches.push(patch);
     }
-    let mut batch = Batch { judge: &judge, cx, moves: &proposals, patches: &patches, failed: BTreeMap::new(), cleared: BTreeMap::new() };
-    for mut group in groups {
-        group.sort_by_key(|&id| {
-            let item = &proposals[id].mv;
-            (item.aims.first().map(|&i| cx.reported[i].finding.rule), patches[id].files.first().map(|f| f.path.clone()))
-        });
-        batch.check(&group);
-    }
-    let Batch { mut failed, mut cleared, .. } = batch;
-    // The projected graph supplies provenance, never proof. Check the real
-    // postcondition of each dependent proposal against every candidate term.
     let index: BTreeMap<_, _> = origin.iter().enumerate().map(|(i, &old)| (old, i)).collect();
+    let mut failed = BTreeMap::new();
+    let mut cleared = BTreeMap::new();
+    let before = Board::new(cx.program).components().iter().map(Vec::len).sum::<usize>() as i32;
+    let mut cache = BTreeMap::from([(Vec::new(), Ok(Observation::default()))]);
+    let mut assess = |mut ids: Vec<usize>| {
+        ids.sort_unstable();
+        cache
+            .entry(ids.clone())
+            .or_insert_with(|| {
+                if let [id] = ids[..] {
+                    observe(&judge, &patches[id], before)
+                } else {
+                    together(cx.program, &patches, &ids).and_then(|p| observe(&judge, &p, before))
+                }
+            })
+            .clone()
+    };
     for (i, &old) in origin.iter().enumerate() {
-        let node = &plan.dag.nodes[old];
-        if node.requirements.is_empty() {
-            continue;
-        }
         let providers: Vec<Vec<_>> =
-            node.requirements.iter().filter_map(|term| term.iter().map(|n| index.get(n).copied()).collect()).collect();
-        let mut credit = None;
+            plan.dag.nodes[old].requirements.iter().filter_map(|term| term.iter().map(|n| index.get(n).copied()).collect()).collect();
+        let mut credit: Option<(Vec<usize>, i32)> = None;
+        let mut reason = Blocker::NoBenefit;
         let terms = dag::prove_terms(&providers, |term| {
-            let mut ids = term.to_vec();
-            ids.push(i);
-            let Ok(c) = together(cx.program, &patches, &ids).and_then(|p| judge.judge(&p)) else {
+            let Ok(prefix) = assess(term.to_vec()) else {
                 return false;
             };
-            if !c.regressions.is_empty() {
+            let mut ids = term.to_vec();
+            ids.push(i);
+            let after = match assess(ids) {
+                Ok(result) => result,
+                Err(why) => {
+                    if term.is_empty() {
+                        reason = why;
+                    }
+                    return false;
+                }
+            };
+            let (gain, cycles) = after.marginal(&prefix, cx, &proposals[i]);
+            if gain.is_empty() && cycles >= 0 {
                 return false;
             }
-            let gain: Vec<_> = proposals[i]
-                .mv
-                .aims
-                .iter()
-                .copied()
-                .filter(|&aim| {
-                    c.closed.contains_key(&cx.reported[aim].finding.key())
-                        && !term.iter().any(|n| cleared.get(n).is_some_and(|ids| ids.contains(&aim)))
-                })
-                .collect();
-            if gain.is_empty() {
-                return false;
+            if let Some((guaranteed, delta)) = &mut credit {
+                // A disjunction may only promise credit earned by every term.
+                let common: Vec<_> = guaranteed.iter().copied().filter(|n| gain.contains(n)).collect();
+                if common.is_empty() && cycles.max(*delta) >= 0 {
+                    return false;
+                }
+                *guaranteed = common;
+                *delta = cycles.max(*delta);
+            } else {
+                credit = Some((gain, cycles));
             }
-            credit.get_or_insert(gain);
             true
         });
-        if let Some(gain) = credit {
-            failed.remove(&i);
+        if let Some((gain, cycles)) = credit {
             cleared.insert(i, gain);
+            proposals[i].payoff.cyclic_files = cycles;
             plan.dag.nodes[old].requirements =
-                terms.into_iter().filter(|term| !term.is_empty()).map(|term| term.into_iter().map(|n| origin[n]).collect()).collect();
+                terms.into_iter().filter(|t| !t.is_empty()).map(|term| term.into_iter().map(|n| origin[n]).collect()).collect();
         } else {
-            failed.entry(i).or_insert(Blocker::NoBenefit);
+            failed.insert(i, reason);
+        }
+    }
+    // A verified, zero-credit provider can be indispensable. Keep it only
+    // when an independently checked term actually required its presence.
+    let mut needed: Vec<_> = cleared.keys().copied().collect();
+    while let Some(i) = needed.pop() {
+        for &provider in plan.dag.nodes[origin[i]].requirements.iter().flatten() {
+            let Some(&j) = index.get(&provider) else {
+                continue;
+            };
+            if failed.get(&j) == Some(&Blocker::NoBenefit) {
+                failed.remove(&j);
+                cleared.insert(j, Vec::new());
+                proposals[j].payoff.cyclic_files = 0;
+                proposals[j].payoff.states_cut = 0;
+                needed.push(j);
+            }
         }
     }
     loop {
@@ -513,4 +518,55 @@ fn discover(plan: &mut Plan, cx: &PlanCx, judge: &Judge, checked: &Checked, trie
         }
     }
     plan.moves.len() != count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Filters, Policy};
+    use crate::plan::{MoveKind, Proof};
+    use crate::snapshot::Snapshot;
+
+    #[test]
+    fn unrelated_sibling_cannot_earn_another_moves_credit() {
+        let values = "export const local = 1\nexport const other = 2\nexport function get() { return local + other }\n";
+        let snapshot = Snapshot::from_texts(&[
+            ("package.json", r#"{"private":true,"main":"src/main.ts"}"#),
+            ("src/main.ts", "import { get } from './values'\nconsole.log(get())\n"),
+            ("src/values.ts", values),
+        ]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let a = crate::program::analyze(&snapshot, &policy).unwrap();
+        let reported = diff::full_scan(&a.program, a.findings, &policy);
+        let mut exports = reported.iter().enumerate().filter(|(_, r)| r.finding.rule.name() == "unused-export");
+        let (first, r) = exports.next().unwrap();
+        let second = exports.next().unwrap().0;
+        let file = a.program.file(&r.finding.path).unwrap();
+        let start = values[..r.finding.span.start as usize].rfind("export ").unwrap();
+        let targets = targets::Targets { list: vec![], of: vec![None; reported.len()], health: None };
+        let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets };
+        let proposal = |range, text: &str, aim| Scored {
+            mv: Move {
+                kind: MoveKind::Delete,
+                edits: vec![Edit::Rewrite { file, span: crate::plan::syntax::span(values, range), text: text.into() }],
+                aims: vec![aim],
+                proof: Proof::Demand { sites: 0 },
+                steps: vec![],
+                text: None,
+            },
+            clears: vec![first],
+            payoff: Default::default(),
+            touches: vec![],
+            carries: vec![],
+            explanation: String::new(),
+        };
+        let mut plan = Plan {
+            moves: vec![proposal(values.len()..values.len(), "\n", first), proposal(start..start + 7, "", second)],
+            ..Default::default()
+        };
+        plan.dag.nodes = (0..2).map(|id| dag::DagNode { id, move_index: id, ..Default::default() }).collect();
+        finish(&mut plan, &cx);
+        assert!(plan.moves.iter().any(|m| m.clears.contains(&first)));
+        assert!(plan.moves.iter().all(|m| !matches!(&m.mv.edits[..],[Edit::Rewrite{text,..}] if text=="\n")));
+    }
 }
