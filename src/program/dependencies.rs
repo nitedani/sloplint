@@ -60,9 +60,9 @@ impl Dependencies {
             || program.snapshot.links() != old.snapshot.links()
             || program.files.iter().map(|f| &f.path).ne(old.files.iter().map(|f| &f.path))
             || program.snapshot.texts().any(|(path, text)| program.file(path).is_none() && old.snapshot.text(path) != Some(text))
-            || program.library.entries != old.library.entries
-            || program.library.functions != old.library.functions
-            || program.library.summaries != old.library.summaries
+            || program.installed.library.entries != old.installed.library.entries
+            || program.installed.library.functions != old.installed.library.functions
+            || program.installed.library.summaries != old.installed.library.summaries
         {
             return all();
         }

@@ -6,7 +6,7 @@ pub mod clones;
 mod demand;
 mod dependencies;
 mod evolution;
-mod externals;
+pub(crate) mod externals;
 mod frontier;
 mod geometry;
 mod link;
@@ -89,7 +89,7 @@ fn build_from(
     let docs = read_docs(snapshot, policy, &mut findings);
     profile.mark("extract");
     let resolutions: Vec<Vec<Resolution>> =
-        files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve(&f.path, &i.specifier)).collect()).collect();
+        files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve_import(&f.path, i)).collect()).collect();
     let roots = roots::find(snapshot, &workspace, &resolver, &files, policy)?;
     let verbatim = |f: FileId| workspace.package_of(&files[f].path).is_some_and(|p| p.verbatim);
     let imports = link::imports(&files, &resolutions, glob_targets(&files, &workspace), verbatim);
@@ -130,13 +130,13 @@ fn build_from(
         demand: Demand::default(),
         symbols,
         summaries: Vec::new(),
-        library: Default::default(),
+        installed: Default::default(),
         flow: Default::default(),
     };
     program.demand = demand::index(&program);
     program.frontier = frontier::find(&program);
     profile.mark("link");
-    program.library = externals::load(&program, policy);
+    program.installed = externals::load(&program, policy, previous.map(|(base, _)| &base.installed));
     profile.mark("libraries");
     let checks = front::oracle::enrich(&mut program, policy, previous.map(|(base, _)| base))?;
     profile.mark("checker-projects");

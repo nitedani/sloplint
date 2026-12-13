@@ -678,7 +678,7 @@ fn rule_counts<'a>(reported: impl IntoIterator<Item = &'a Reported>) -> Vec<(&'s
 
 fn footer(out: &mut String, report: &Report) {
     for path in &report.files.skipped {
-        let _ = writeln!(out, "skipped (over 1 MB or not UTF-8): {path}");
+        let _ = writeln!(out, "skipped (not UTF-8): {path}");
     }
     let files = &report.files;
     let [p1, p2, p3, p4] = report.by_priority();
@@ -737,7 +737,7 @@ fn measures(report: &Report, mut line: impl FnMut(&str, String)) {
             ),
         );
     }
-    let library = &report.program.library;
+    let library = &report.program.installed.library;
     if library.packages_demanded > 0 {
         line(
             "libraries",
@@ -1039,10 +1039,11 @@ fn json_report(report: &Report) -> Value {
         },
         "clusters": clusters,
         "libraries": {
-            "packages_demanded": report.program.library.packages_demanded,
-            "packages_summarized": report.program.library.packages_summarized,
-            "exports_demanded": report.program.library.demanded,
-            "exports_summarized": report.program.library.summarized,
+            "demands": report.program.installed.stats,
+            "packages_demanded": report.program.installed.library.packages_demanded,
+            "packages_summarized": report.program.installed.library.packages_summarized,
+            "exports_demanded": report.program.installed.library.demanded,
+            "exports_summarized": report.program.installed.library.summarized,
         },
     })
 }

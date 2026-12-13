@@ -177,13 +177,17 @@ fn kind(semantic: &Semantic, kind: FileKind) -> FileKind {
 /// The file's facts; with `lower`, each function body lowered for the flow engines too.
 fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
     let path = cx.path();
-    let module = extract::module(cx);
-    let mut functions = functions::functions(cx, &module.bindings);
+    let (module, _) = library::imports(cx);
+    // A const alias calls the imported function but still owns its declaration, initialization
+    // order and local readers. Keep the syntactic bindings for declaration edits.
+    let mut bindings = module.bindings.clone();
+    library::bind(cx, &module.imports, &mut bindings);
+    let mut functions = functions::functions(cx, &bindings);
     let mut statements = if cx.kind == FileKind::Source { elements::statements(cx) } else { Vec::new() };
     suppress::mark(cx, functions.iter_mut().flat_map(|f| &mut f.elements).chain(&mut statements));
-    let types = functions::types(cx, &module.bindings);
+    let types = functions::types(cx, &bindings);
     let decls = decls::decls(cx, &module, &functions, &types);
-    let lowered = if lower { flow::lower(cx, &functions, &module.bindings) } else { flow::Lowered::default() };
+    let lowered = if lower { flow::lower(cx, &functions, &bindings) } else { flow::Lowered::default() };
     let source = cx.kind == FileKind::Source;
     let references = if source { local::low_cohesion_module::module_references(cx, &functions) } else { Default::default() };
     FileFacts::from(SourceFacts {
@@ -194,26 +198,26 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         suppressions: suppress::directives(cx),
         types,
         shapes: functions::shapes(cx),
-        member_reads: functions::member_reads(cx, &module.bindings),
+        member_reads: functions::member_reads(cx, &bindings),
         env_reads: extract::env_reads(cx),
         comment_refs: extract::comment_refs(cx),
         decisions: decisions::decisions(cx, &functions),
         components: react::components(cx, &functions),
         class_states: state::class_states(cx),
         module_state_slots: state::module_state_slots(cx),
-        seams: seams::seams(cx, &functions, &module.bindings),
+        seams: seams::seams(cx, &functions, &bindings),
         async_traces: awaits::traces(cx, &functions),
-        renders: renders::renders(cx, &module.bindings, &functions),
+        renders: renders::renders(cx, &bindings, &functions),
         names: names::names(cx),
         unions: unions::unions(cx),
         literal_tests: unions::literal_tests(cx, &functions),
-        machines: machines::machines(cx, &module.bindings, &functions),
-        casts: casts::casts(cx, &module.bindings, &functions),
+        machines: machines::machines(cx, &bindings, &functions),
+        casts: casts::casts(cx, &bindings, &functions),
         initializer: lowered.initializer,
         flows: lowered.flows,
         atoms: lowered.atoms,
         regexes: lowered.regexes,
-        imported_sites: machines::imported_sites(cx, &module.bindings),
+        imported_sites: machines::imported_sites(cx, &bindings),
         type_exposers: if source { extract::type_exposers(cx, &module.exports) } else { Vec::new() },
         references,
         lines: if source { local::low_cohesion_module::lines(cx.semantic) } else { (0, 0) },

@@ -36,7 +36,7 @@ pub struct DemandKey {
     pub capture_class: Vec<(usize, usize)>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, serde::Serialize)]
 pub struct Stats {
     pub requested: usize,
     pub resolved: usize,
@@ -70,6 +70,7 @@ impl Completeness {
 
 #[derive(Default)]
 pub struct Report {
+    blobs: Blobs,
     pub stats: Stats,
     pub answers: BTreeMap<DemandKey, Completeness>,
     /// Index into library.summaries for each host-specific proof, even when the hosts disagree.
@@ -80,209 +81,203 @@ pub struct Report {
 
 type Entry = (FileId, usize, String);
 
-pub fn load(program: &Program, policy: &Policy) -> LibrarySummaries {
-    program.installed(policy).library
-}
-
-impl Program {
-    /// Include unresolved requests in coverage, even on a snapshot without an install.
-    pub fn installed(&self, policy: &Policy) -> Report {
-        let mut report = Report::default();
-        let demands = demand(self);
-        let mut disk = Disk::default();
-        let mut cache = Cache::default();
-        let mut entries = BTreeMap::<Entry, BTreeSet<usize>>::new();
-        let mut observed = BTreeMap::<Entry, BTreeSet<Runtime>>::new();
-        let mut graphs = Vec::new();
-        let mut paths = BTreeSet::new();
-        let mut requested = BTreeSet::new();
-        let mut packages = BTreeSet::new();
-        let mut answered = BTreeSet::new();
-        let mut installed = BTreeSet::new();
-        for host in [Runtime::Node, Runtime::Browser] {
-            let mut queue = BTreeSet::new();
-            let mut roots = BTreeMap::new();
-            let mut graph = Graph::default();
-            for (key, indices) in demands.iter().filter(|(k, _)| k.conditions == host) {
-                let name = key.export_path.join(".");
-                let (file, import) = indices[0];
-                let resolution = &self.resolutions[file][import];
-                if matches!(resolution, Resolution::Builtin) || platform::import(resolution, &key.specifier, &name).is_some() {
-                    if platform::import(resolution, &key.specifier, &name).is_some() {
-                        report.stats.builtin_model += 1;
-                        if let Resolution::External(_) = resolution
-                            && let Some(path) = self
-                                .snapshot
-                                .root
-                                .as_ref()
-                                .and_then(|root| disk.resolve(&root.join(key.importer.as_str()), &key.specifier, host, key.edge_kind))
-                        {
-                            for &(file, import) in indices {
-                                graph.links.insert((self.files[file].path.clone(), import), path.clone());
-                            }
+/// Include unresolved requests even on a snapshot without an install. Every build
+/// re-resolves the demand graph, reusing extraction only after a byte-for-byte match.
+pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Report {
+    let mut report = Report::default();
+    let demands = demand(program);
+    let mut disk = Disk::new(&program.snapshot);
+    let mut cache = Cache { previous: previous.map(|report| &report.blobs), ..Cache::default() };
+    let mut local = None;
+    let mut entries = BTreeMap::<Entry, BTreeSet<usize>>::new();
+    let mut observed = BTreeMap::<Entry, BTreeSet<Runtime>>::new();
+    let mut graphs = Vec::new();
+    let mut paths = BTreeSet::new();
+    let mut requested = BTreeSet::new();
+    let mut packages = BTreeSet::new();
+    let mut answered = BTreeSet::new();
+    let mut installed = BTreeSet::new();
+    for host in [Runtime::Node, Runtime::Browser] {
+        let mut queue = BTreeSet::new();
+        let mut roots = BTreeMap::new();
+        let mut graph = Graph::default();
+        for (key, indices) in demands.iter().filter(|(k, _)| k.conditions == host) {
+            let name = key.export_path.join(".");
+            let (file, import) = indices[0];
+            let resolution = &program.resolutions[file][import];
+            if matches!(resolution, Resolution::Builtin) || platform::import(resolution, &key.specifier, &name).is_some() {
+                if platform::import(resolution, &key.specifier, &name).is_some() {
+                    report.stats.builtin_model += 1;
+                    if let Resolution::External(_) = resolution
+                        && let Some(path) = program
+                            .snapshot
+                            .root
+                            .as_ref()
+                            .and_then(|root| disk.resolve(&root.join(key.importer.as_str()), &key.specifier, host, key.edge_kind))
+                    {
+                        for &(file, import) in indices {
+                            graph.links.insert((program.files[file].path.clone(), import), path.clone());
                         }
-                    } else {
-                        report.stats.open += 1;
                     }
-                    continue;
-                }
-                let path = self
-                    .snapshot
-                    .root
-                    .as_ref()
-                    .and_then(|root| disk.resolve(&root.join(key.importer.as_str()), &key.specifier, host, key.edge_kind));
-                if key.edge_kind == Edge::Type {
-                    report.stats.resolved += usize::from(path.is_some());
-                    report.stats.exact += usize::from(path.is_some());
-                    report.stats.open += usize::from(path.is_none());
-                    continue;
-                }
-                let package = match resolution {
-                    Resolution::External(p) => p.as_str(),
-                    _ => key.specifier.as_str(),
-                };
-                let identity = path.clone().unwrap_or_else(|| PathBuf::from(package));
-                if !name.is_empty() {
-                    requested.insert((identity.clone(), key.specifier.clone(), name.clone()));
-                    packages.insert((package, disk.manifests.get(&identity).unwrap_or(&identity).clone()));
-                }
-                let Some(path) = path else {
-                    report.stats.open += 1;
-                    continue;
-                };
-                report.stats.resolved += 1;
-                queue.insert((path.clone(), name.clone()));
-                for &(file, import) in indices {
-                    graph.links.insert((self.files[file].path.clone(), import), path.clone());
-                }
-                roots.insert(key, (path, package));
-            }
-            if roots.is_empty() {
-                if demands.keys().any(|key| key.conditions == host) {
-                    let versions = graph.versions(&disk);
-                    let index = Arc::new(if versions.is_empty() {
-                        boundaries::Index::infer(self)
-                    } else {
-                        boundaries::Index::installed(self, &versions)
-                    });
-                    report.boundaries.insert(host, index);
-                }
-                continue;
-            }
-            let root = self.snapshot.root.as_deref().unwrap();
-            graph.follow(root, host, &mut disk, &mut cache, policy, queue);
-            paths.extend(graph.files.keys().cloned());
-            graphs.push((host, graph, roots));
-        }
-        if graphs.len() == 2 && graphs[0].1.links == graphs[1].1.links && graphs[0].1.reached == graphs[1].1.reached {
-            let (_, _, other) = graphs.pop().unwrap();
-            graphs[0].2.extend(other);
-        }
-        for (host, graph, roots) in graphs {
-            let root = self.snapshot.root.as_deref().unwrap();
-            let mut joined = graph.program(self, &disk);
-            let contracts = boundaries::Index::installed(&joined, &graph.versions(&disk));
-            contracts.connect(&mut joined);
-            let mut solved = summaries::compute(&joined);
-            contracts.transfer(&joined, &mut solved);
-            let mut ids = BTreeMap::new();
-            let mut files = BTreeMap::new();
-            for (f, facts) in joined.files.iter().enumerate() {
-                if self.file(&facts.path).is_some() {
-                    continue;
-                }
-                let lib = report.library.files.len() + files.len();
-                files.insert(f, lib);
-                for (i, id) in joined.functions_of(f).enumerate() {
-                    ids.insert(id, report.library.functions.len());
-                    report.library.functions.push((lib, i));
-                }
-            }
-            let projected = Arc::new(contracts.project(self, &joined, &ids));
-            report.boundaries.insert(host, projected.clone());
-            for (key, (path, package)) in roots {
-                report.boundaries.entry(key.conditions).or_insert_with(|| projected.clone());
-                let name = key.export_path.join(".");
-                let Some(file) = joined.file(&repo_path(root, &path)) else {
-                    report.stats.open += 1;
-                    continue;
-                };
-                if name.is_empty() {
-                    report.stats.exact += 1;
-                    continue;
-                }
-                let Some(target) = trace(&joined, file, &name) else {
-                    report.stats.open += 1;
-                    continue;
-                };
-                let Some(&id) = ids.get(&target) else {
-                    report.stats.open += 1;
-                    continue;
-                };
-                let summary = &solved[target];
-                let completeness = Completeness::of(summary);
-                report.answers.insert(key.clone(), completeness);
-                report.targets.insert(key.clone(), id);
-                if summary.trust == Trust::Exact {
-                    answered.insert((path.clone(), key.specifier.clone(), name.clone()));
-                    installed.insert((package, disk.manifests.get(&path).unwrap_or(&path).clone()));
-                }
-                if summary.trust == Trust::Exact && !summary.effects.has(Effects::UNKNOWN) {
-                    report.stats.exact += 1;
-                } else if completeness != Completeness::default() {
-                    report.stats.partially_answered += 1;
                 } else {
                     report.stats.open += 1;
                 }
-                for &(file, import) in &demands[key] {
-                    observed.entry((file, import, name.clone())).or_default().insert(key.conditions);
-                    entries.entry((file, import, name.clone())).or_default().insert(id);
-                }
+                continue;
             }
-            for &id in ids.keys() {
-                let mut summary = std::mem::take(&mut solved[id]);
-                summary.forwards_to = summary.forwards_to.map(|to| {
-                    let (file, index) = joined.calls.functions[to];
-                    if let Some(lib) = ids.get(&to) {
-                        self.calls.functions.len() + lib
-                    } else {
-                        self.functions_of(self.file(&joined.files[file].path).unwrap()).start + index
-                    }
-                });
-                for fact in &mut summary.outer {
-                    fact.file =
-                        files.get(&fact.file).map_or_else(|| self.file(&joined.files[fact.file].path).unwrap(), |f| self.files.len() + f);
-                }
-                report.library.summaries.push(summary);
+            let path = program
+                .snapshot
+                .root
+                .as_ref()
+                .and_then(|root| disk.resolve(&root.join(key.importer.as_str()), &key.specifier, host, key.edge_kind));
+            if key.edge_kind == Edge::Type {
+                report.stats.resolved += usize::from(path.is_some());
+                report.stats.exact += usize::from(path.is_some());
+                report.stats.open += usize::from(path.is_none());
+                continue;
             }
-            for (file, facts) in joined.files.into_iter().enumerate() {
-                if files.contains_key(&file) {
-                    report.library.files.push(facts);
-                }
+            let package = match resolution {
+                Resolution::External(p) => p.as_str(),
+                _ => key.specifier.as_str(),
+            };
+            let identity = path.clone().unwrap_or_else(|| PathBuf::from(package));
+            if !name.is_empty() {
+                requested.insert((identity.clone(), key.specifier.clone(), name.clone()));
+                packages.insert((package, disk.manifests.get(&identity).unwrap_or(&identity).clone()));
             }
+            let Some(path) = path else {
+                report.stats.open += 1;
+                continue;
+            };
+            report.stats.resolved += 1;
+            queue.insert((path.clone(), name.clone()));
+            for &(file, import) in indices {
+                graph.links.insert((program.files[file].path.clone(), import), path.clone());
+            }
+            roots.insert(key, (path, package));
         }
-        let lib = &mut report.library;
-        for ((file, import, name), targets) in entries {
-            let mut targets = targets.into_iter();
-            let Some(first) = targets.next() else { continue };
-            let same = targets.all(|i| same_summary(self, lib, first, i));
-            // The unqualified projection is safe only when every applicable host proved it.
-            if same && observed[&(file, import, name.clone())].len() == Runtime::of(self.files[file].path.as_str()).len() {
-                lib.entries.entry((file, import)).or_default().insert(name, first);
-            }
+        if roots.is_empty() {
+            let versions = graph.versions(&disk);
+            let index = if versions.is_empty() {
+                Arc::clone(local.get_or_insert_with(|| Arc::new(boundaries::Index::infer(program))))
+            } else {
+                Arc::new(boundaries::Index::installed(program, &versions))
+            };
+            report.boundaries.insert(host, index);
+            continue;
         }
-        lib.demanded = requested.len() as u32;
-        lib.summarized = answered.len() as u32;
-        lib.packages_demanded = packages.len() as u32;
-        lib.packages_summarized = installed.len() as u32;
-        lib.files_loaded = paths.len() as u32;
-        report.stats.requested = demands.len();
-        report.stats.parsed = cache.blobs.values().flatten().filter(|(_, m)| m.is_some()).count();
-        report.stats.reached = lib.files.iter().flat_map(|f| f.flows.iter().flatten()).count();
-        report
+        let root = program.snapshot.root.as_deref().unwrap();
+        graph.follow(root, host, &mut disk, &mut cache, policy, queue);
+        paths.extend(graph.files.keys().cloned());
+        graphs.push((host, graph, roots));
     }
+    if graphs.len() == 2 && graphs[0].1.links == graphs[1].1.links && graphs[0].1.reached == graphs[1].1.reached {
+        let (_, _, other) = graphs.pop().unwrap();
+        graphs[0].2.extend(other);
+    }
+    for (host, graph, roots) in graphs {
+        let root = program.snapshot.root.as_deref().unwrap();
+        let mut joined = graph.program(program, &disk);
+        let contracts = boundaries::Index::installed(&joined, &graph.versions(&disk));
+        contracts.connect(&mut joined);
+        let mut solved = summaries::compute(&joined);
+        contracts.transfer(&joined, &mut solved);
+        let mut ids = BTreeMap::new();
+        let mut files = BTreeMap::new();
+        for (f, facts) in joined.files.iter().enumerate() {
+            if program.file(&facts.path).is_some() {
+                continue;
+            }
+            let lib = report.library.files.len() + files.len();
+            files.insert(f, lib);
+            for (i, id) in joined.functions_of(f).enumerate() {
+                ids.insert(id, report.library.functions.len());
+                report.library.functions.push((lib, i));
+            }
+        }
+        let projected = Arc::new(contracts.project(program, &joined, &ids));
+        report.boundaries.insert(host, projected.clone());
+        for (key, (path, package)) in roots {
+            report.boundaries.entry(key.conditions).or_insert_with(|| projected.clone());
+            let name = key.export_path.join(".");
+            let Some(file) = joined.file(&repo_path(root, &path)) else {
+                report.stats.open += 1;
+                continue;
+            };
+            if name.is_empty() {
+                report.stats.exact += 1;
+                continue;
+            }
+            let Some(target) = trace(&joined, file, &name) else {
+                report.stats.open += 1;
+                continue;
+            };
+            let Some(&id) = ids.get(&target) else {
+                report.stats.open += 1;
+                continue;
+            };
+            let summary = &solved[target];
+            let completeness = Completeness::of(summary);
+            report.answers.insert(key.clone(), completeness);
+            report.targets.insert(key.clone(), id);
+            if summary.trust == Trust::Exact {
+                answered.insert((path.clone(), key.specifier.clone(), name.clone()));
+                installed.insert((package, disk.manifests.get(&path).unwrap_or(&path).clone()));
+            }
+            if summary.trust == Trust::Exact && !summary.effects.has(Effects::UNKNOWN) {
+                report.stats.exact += 1;
+            } else if completeness != Completeness::default() {
+                report.stats.partially_answered += 1;
+            } else {
+                report.stats.open += 1;
+            }
+            for &(file, import) in &demands[key] {
+                observed.entry((file, import, name.clone())).or_default().insert(key.conditions);
+                entries.entry((file, import, name.clone())).or_default().insert(id);
+            }
+        }
+        for &id in ids.keys() {
+            let mut summary = std::mem::take(&mut solved[id]);
+            summary.forwards_to = summary.forwards_to.map(|to| {
+                let (file, index) = joined.calls.functions[to];
+                if let Some(lib) = ids.get(&to) {
+                    program.calls.functions.len() + lib
+                } else {
+                    program.functions_of(program.file(&joined.files[file].path).unwrap()).start + index
+                }
+            });
+            for fact in &mut summary.outer {
+                fact.file =
+                    files.get(&fact.file).map_or_else(|| program.file(&joined.files[fact.file].path).unwrap(), |f| program.files.len() + f);
+            }
+            report.library.summaries.push(summary);
+        }
+        for (file, facts) in joined.files.into_iter().enumerate() {
+            if files.contains_key(&file) {
+                report.library.files.push(facts);
+            }
+        }
+    }
+    let lib = &mut report.library;
+    for ((file, import, name), targets) in entries {
+        let mut targets = targets.into_iter();
+        let Some(first) = targets.next() else { continue };
+        let same = targets.all(|i| same_summary(program, lib, first, i));
+        // The unqualified projection is safe only when every applicable host proved it.
+        if same && observed[&(file, import, name.clone())].len() == Runtime::of(program.files[file].path.as_str()).len() {
+            lib.entries.entry((file, import)).or_default().insert(name, first);
+        }
+    }
+    lib.demanded = requested.len() as u32;
+    lib.summarized = answered.len() as u32;
+    lib.packages_demanded = packages.len() as u32;
+    lib.packages_summarized = installed.len() as u32;
+    lib.files_loaded = paths.len() as u32;
+    report.stats.requested = demands.len();
+    report.stats.parsed = cache.blobs.values().flatten().filter(|(_, m)| m.is_some()).count();
+    report.stats.reached = lib.files.iter().flat_map(|f| f.flows.iter().flatten()).count();
+    report.blobs = cache.blobs;
+    report
 }
-
 /// Each host has its own file and function indices. Compare references by declaration
 /// identity without merging either host's state or allocating a common module instance.
 fn same_summary(user: &Program, lib: &LibrarySummaries, left: usize, right: usize) -> bool {
@@ -412,12 +407,15 @@ fn demand(program: &Program) -> BTreeMap<DemandKey, Vec<(FileId, usize)>> {
 type Blob = (Arc<str>, Option<Arc<Module>>);
 
 #[derive(Default)]
-struct Cache {
+struct Cache<'a> {
+    previous: Option<&'a Blobs>,
     files: BTreeMap<PathBuf, Option<Arc<Module>>>,
-    blobs: BTreeMap<(u64, String), Vec<Blob>>,
+    blobs: Blobs,
 }
 
-impl Cache {
+type Blobs = BTreeMap<(u64, String), Vec<Blob>>;
+
+impl Cache<'_> {
     fn read(&mut self, root: &Path, policy: &Policy, paths: BTreeSet<PathBuf>) {
         let texts: Vec<_> = paths
             .into_par_iter()
@@ -438,8 +436,13 @@ impl Cache {
             let bucket = self.blobs.entry(key.clone()).or_default();
             let at = bucket.iter().position(|(bytes, _)| *bytes == text).unwrap_or_else(|| {
                 let at = bucket.len();
-                bucket.push((text.clone(), None));
-                work.push((key.clone(), at, repo_path(root, &path), text));
+                if let Some(hit) = self.previous.and_then(|blobs| blobs.get(&key)).and_then(|b| b.iter().find(|(bytes, _)| *bytes == text))
+                {
+                    bucket.push(hit.clone());
+                } else {
+                    bucket.push((text.clone(), None));
+                    work.push((key.clone(), at, repo_path(root, &path), text));
+                }
                 at
             });
             copies.push((path, key, at));
@@ -472,7 +475,7 @@ impl Graph {
         root: &Path,
         host: Runtime,
         disk: &mut Disk,
-        cache: &mut Cache,
+        cache: &mut Cache<'_>,
         policy: &Policy,
         mut queue: BTreeSet<(PathBuf, String)>,
     ) {
@@ -643,7 +646,7 @@ impl Graph {
             demand: Demand::default(),
             symbols: SymbolGraph::default(),
             summaries: Vec::new(),
-            library: LibrarySummaries::default(),
+            installed: Report::default(),
             flow: FlowResults::default(),
         }
     }
@@ -715,6 +718,43 @@ mod tests {
         assert_eq!(set_it(true), MutationKind::Writes);
     }
     #[test]
+    fn only_a_current_install_in_this_checkout_can_supply_a_call() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("repo");
+        let dependency = |dir: &std::path::Path, value: &str| {
+            let path = dir.join("node_modules/example");
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("index.js"), value).unwrap();
+        };
+        let write = "export function set(o) {o.x=1}";
+        dependency(home.path(), write);
+        fs::create_dir_all(&root).unwrap();
+        let mut snapshot = Snapshot::from_texts(&[("src/app.ts", "const {set: put}=require('example'); export function run(o){put(o)}")]);
+        snapshot.root = Some(root.clone());
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let cold = |snap| crate::program::build(snap, &policy).unwrap().0;
+        let rebuild = |base| crate::program::rebuild(base, &snapshot, &policy, &Default::default()).unwrap().0;
+        let missing = cold(&snapshot);
+        assert!(missing.installed.library.entries.is_empty());
+        dependency(&root, write);
+        let installed = rebuild(&missing);
+        assert_eq!(installed.installed.library.entries.len(), 1);
+        assert_eq!(installed.summaries[0].params[0].mutates.kind, MutationKind::Writes);
+        let warm = rebuild(&installed);
+        let module = |p: &crate::model::Program| p.installed.blobs.values().next().unwrap()[0].1.clone().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&module(&installed), &module(&warm)));
+        assert_eq!(cold(&snapshot).summaries, warm.summaries);
+        dependency(&root, "export function set(o) {o.x+1}");
+        let changed = rebuild(&warm);
+        assert_eq!(changed.summaries[0].params[0].mutates.kind, MutationKind::None);
+        assert_eq!(changed.summaries, cold(&snapshot).summaries);
+        snapshot.rev = Some("old".into());
+        let historical = cold(&snapshot);
+        assert!(historical.installed.library.entries.is_empty());
+        assert_eq!(historical.installed.stats.resolved, 0);
+    }
+
+    #[test]
     fn installed_wrappers_preserve_host_evidence_and_independent_effects() {
         use crate::front::library::Runtime;
         use crate::program::boundaries::Operation;
@@ -731,7 +771,7 @@ mod tests {
         snapshot.root = Some(root.path().to_path_buf());
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
         let program = crate::program::analyze(&snapshot, &policy).unwrap().program;
-        let report = program.installed(&policy);
+        let report = &program.installed;
         let index = &report.boundaries[&Runtime::Node];
         let body = program.files[0].flows[0].as_ref().unwrap();
         let slots: Vec<_> =

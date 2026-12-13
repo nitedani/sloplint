@@ -288,7 +288,7 @@ impl Terminal {
         let files = &report.files;
         self.out.push('\n');
         for path in &files.skipped {
-            self.row(MUTED, "skipped:  ", &format!("{path} (over 1 MB or not UTF-8)"));
+            self.row(MUTED, "skipped:  ", &format!("{path} (not UTF-8)"));
         }
         let [shape, local] = report.by_lane();
         let added = report.suppressions_added.map_or(String::new(), |n| format!(" ({n} added)"));

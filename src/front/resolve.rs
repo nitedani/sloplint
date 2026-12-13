@@ -56,6 +56,7 @@ impl Edge {
 /// Keep resolver caches separate for mutually exclusive sets of package conditions.
 #[derive(Default)]
 pub struct Disk {
+    root: Option<PathBuf>,
     resolvers: BTreeMap<(Runtime, Edge), oxc_resolver::Resolver>,
     pub versions: BTreeMap<PathBuf, String>,
     pub manifests: BTreeMap<PathBuf, PathBuf>,
@@ -63,7 +64,14 @@ pub struct Disk {
 }
 
 impl Disk {
+    pub fn new(snapshot: &Snapshot) -> Self {
+        // A checkout's install does not describe any of its historical revisions.
+        let root = snapshot.root.clone().filter(|_| snapshot.rev.is_none());
+        Self { root, ..Self::default() }
+    }
+
     pub fn resolve(&mut self, importer: &Path, specifier: &str, runtime: Runtime, edge: Edge) -> Option<PathBuf> {
+        let root = self.root.as_deref()?;
         let resolver = self.resolvers.entry((runtime, edge)).or_insert_with(|| {
             let browser = runtime == Runtime::Browser;
             let host = if browser { "browser" } else { "node" };
@@ -94,6 +102,12 @@ impl Disk {
             }
             Err(_) => return None,
         };
+        // The resolver follows symlinks, including pnpm's backing store. Neither a
+        // parent directory's install nor an arbitrary source file is a dependency.
+        let relative = resolution.path().strip_prefix(root).ok()?;
+        if !relative.iter().any(|part| part == "node_modules") {
+            return None;
+        }
         if let Some(package) = resolution.package_json() {
             let path = resolution.path().to_path_buf();
             self.manifests.insert(path.clone(), package.realpath().to_path_buf());
@@ -273,6 +287,12 @@ impl Resolver {
         let host = Runtime::of(from.as_str())[0];
         let edge = if from.as_str().ends_with(".cts") || from.as_str().ends_with(".cjs") { Edge::Require } else { Edge::Import };
         self.resolve_edge(from, specifier, host, edge)
+    }
+
+    pub fn resolve_import(&self, from: &RepoPath, import: &crate::model::Import) -> Resolution {
+        let Some(edge) = Edge::of(import) else { return self.resolve(from, &import.specifier) };
+        let host = Runtime::of(from.as_str())[0];
+        self.resolve_edge(from, &import.specifier, host, edge)
     }
 
     pub fn resolve_edge(&self, from: &RepoPath, specifier: &str, host: Runtime, edge: Edge) -> Resolution {

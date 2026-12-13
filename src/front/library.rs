@@ -42,34 +42,7 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<Module> {
     let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
     let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, bin: false, policy };
     let cx = Cx::new(&semantic, path, &lines, FileKind::Source, &file);
-    let mut module = extract::module(&cx);
-    // Keep finite alternatives as separate imports, each tied to its enclosing function.
-    let mut alternatives = BTreeMap::new();
-    for node in cx.nodes() {
-        let AstKind::ImportExpression(call) = node.kind() else { continue };
-        if !matches!(call.source.get_inner_expression(), Expression::ConditionalExpression(_)) {
-            continue;
-        }
-        let mut todo = vec![&call.source];
-        while let Some(expr) = todo.pop() {
-            match expr.get_inner_expression() {
-                Expression::ConditionalExpression(c) => todo.extend([&c.consequent, &c.alternate]),
-                Expression::StringLiteral(literal) if let Some(value) = literal.value.as_str() => {
-                    let span = literal.span;
-                    alternatives.insert(span.start, cx.index().owner(node.id()));
-                    module.imports.push(Import {
-                        specifier: value.into(),
-                        kind: ImportKind::Dynamic,
-                        type_only: false,
-                        span: cx.span(span.start, span.end),
-                        anchor: String::new(),
-                        uses: crate::model::Uses::All { type_only: false },
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
+    let (mut module, alternatives) = imports(&cx);
     bind(&cx, &module.imports, &mut module.bindings);
     for (symbol, (import, name)) in &module.bindings {
         for export in cx.index().exported(*symbol) {
@@ -180,6 +153,39 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<Module> {
         }
     }
     Some(Module { facts, loads, initializers, eager, top_level, exported, factories })
+}
+
+/// Keep the same import identities when an implementation moves across the package boundary.
+pub(super) fn imports(cx: &Cx) -> (extract::ModuleFacts, BTreeMap<u32, Option<usize>>) {
+    let mut module = extract::module(cx);
+    // Keep finite alternatives as separate imports, each tied to its enclosing function.
+    let mut alternatives = BTreeMap::new();
+    for node in cx.nodes() {
+        let AstKind::ImportExpression(call) = node.kind() else { continue };
+        if !matches!(call.source.get_inner_expression(), Expression::ConditionalExpression(_)) {
+            continue;
+        }
+        let mut todo = vec![&call.source];
+        while let Some(expr) = todo.pop() {
+            match expr.get_inner_expression() {
+                Expression::ConditionalExpression(c) => todo.extend([&c.consequent, &c.alternate]),
+                Expression::StringLiteral(literal) if let Some(value) = literal.value.as_str() => {
+                    let span = literal.span;
+                    alternatives.insert(span.start, cx.index().owner(node.id()));
+                    module.imports.push(Import {
+                        specifier: value.into(),
+                        kind: ImportKind::Dynamic,
+                        type_only: false,
+                        span: cx.span(span.start, span.end),
+                        anchor: String::new(),
+                        uses: crate::model::Uses::All { type_only: false },
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    (module, alternatives)
 }
 
 /// Follow immutable namespace selections and destructuring using symbol identities, including renamed bindings.

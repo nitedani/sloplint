@@ -174,11 +174,12 @@ fn receiver(text: &str, span: Span) -> Option<&str> {
 fn library_trace(program: &Program, file: FileId, function: &Function, span: Span) -> Vec<TraceStep> {
     let Some(call) = function.calls.iter().find(|c| c.span == span) else { return Vec::new() };
     let Callee::Import { import, name } = &call.callee else { return Vec::new() };
-    let Some(&lib_id) = program.library.entries.get(&(file, *import)).and_then(|m| m.get(name)) else { return Vec::new() };
-    let Some(&(lib_file, lib_index)) = program.library.functions.get(lib_id) else { return Vec::new() };
-    let Some(lib_facts) = program.library.files.get(lib_file) else { return Vec::new() };
+    let Some(&lib_id) = program.installed.library.entries.get(&(file, *import)).and_then(|m| m.get(name)) else { return Vec::new() };
+    let Some(&(lib_file, lib_index)) = program.installed.library.functions.get(lib_id) else { return Vec::new() };
+    let Some(lib_facts) = program.installed.library.files.get(lib_file) else { return Vec::new() };
     let Some(lib_fn) = lib_facts.functions.get(lib_index) else { return Vec::new() };
     let lib_span = program
+        .installed
         .library
         .summaries
         .get(lib_id)

@@ -1,6 +1,6 @@
 //! The `node_modules` code a program calls, read through `--dump-flow`: which export each call
-//! reaches through ES and CommonJS re-exports, what its summary says, and the bounds that keep the
-//! reading deterministic. No finding ever points into a library.
+//! reaches through ES and CommonJS re-exports, what its summary says, and the deterministic reading
+//! of long chains and wide graphs. No finding ever points into a library.
 
 mod support;
 
@@ -157,22 +157,22 @@ fn chain(td: &Path, name: &str, hops: usize) {
 }
 
 #[test]
-fn a_reexport_chain_past_six_hops_is_unknown() {
+fn reexports_reach_their_declarations_at_any_depth() {
     let td = TempDir::new().unwrap();
-    write(
-        td.path(),
-        "src/app.ts",
-        "import { f as six } from 'six'\nimport { f as seven } from 'seven'\nexport const run = (o: object) => {\n  six(o)\n  seven(o)\n}\n",
-    );
-    chain(td.path(), "six", 6);
-    chain(td.path(), "seven", 7);
-    let entries = lines_starting(&dump(td.path(), "", "4"), "entry ");
-    assert_eq!(entries, ["entry src/app.ts six f -> node_modules/six/h6.js f"]);
+    let mut source = String::new();
+    let mut expected = Vec::new();
+    for hops in [5, 6, 7, 100] {
+        let name = format!("chain{hops}");
+        source.push_str(&format!("import {{ f as {name} }} from '{name}'\n{name}({{}})\n"));
+        chain(td.path(), &name, hops);
+        expected.push(format!("entry src/app.ts {name} f -> node_modules/{name}/h{hops}.js f"));
+    }
+    write(td.path(), "src/app.ts", &source);
+    assert_eq!(lines_starting(&dump(td.path(), "", "4"), "entry "), expected);
 }
 
 #[test]
-fn truncation_is_stable() {
-    // 650 packages, each one file: the file bound reads the first 600 in (package, path) order.
+fn every_package_is_summarized_in_stable_order() {
     let td = TempDir::new().unwrap();
     let names: Vec<String> = (0..650).map(|i| format!("p{i:03}")).collect();
     let imports: String = names.iter().map(|n| format!("import {{ f as {n} }} from '{n}'\n")).collect();
@@ -187,9 +187,9 @@ fn truncation_is_stable() {
         write(td.path(), &format!("node_modules/{name}/index.js"), "export function f(o) {\n  o.x = 1\n}\n");
     }
     let first = dump(td.path(), "", "8");
-    assert_eq!(first[0], "libraries demanded 650 packages 650 exports, summarized 600 packages 600 exports, files 600, truncated yes");
+    assert_eq!(first[0], "libraries demanded 650 packages 650 exports, summarized 650 packages 650 exports, files 650, truncated no");
     let read: Vec<String> = lines_starting(&first, "entry ").iter().map(|l| l.split_whitespace().nth(2).unwrap().to_string()).collect();
-    assert_eq!(read, names[..600]);
+    assert_eq!(read, names);
     for threads in ["1", "8", "32"] {
         assert_eq!(dump(td.path(), "", threads), first, "with {threads} threads");
     }

@@ -110,8 +110,8 @@ fn callee_info(program: &Program, id: FunctionId) -> Option<(&Function, bool)> {
     let (files, (file, index)) = if let Some(&loc) = program.calls.functions.get(id) {
         (program.files.as_slice(), loc)
     } else {
-        let &loc = program.library.functions.get(id.checked_sub(program.calls.functions.len())?)?;
-        (program.library.files.as_slice(), loc)
+        let &loc = program.installed.library.functions.get(id.checked_sub(program.calls.functions.len())?)?;
+        (program.installed.library.files.as_slice(), loc)
     };
     Some((&files[file].functions[index], returns_value(&files[file], index)))
 }

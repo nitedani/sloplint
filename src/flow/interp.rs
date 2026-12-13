@@ -148,7 +148,7 @@ pub fn resolve<'p>(cx: &Cx<'p>, at: u32) -> Target<'p> {
             {
                 return Target::Platform(row);
             }
-            if let Some((index, summary)) = cx.program.library.callee(cx.file, &call.callee) {
+            if let Some((index, summary)) = cx.program.installed.library.callee(cx.file, &call.callee) {
                 // Library functions are numbered after the program's.
                 let id = cx.program.calls.functions.len() + index;
                 return if summary.trust == Trust::Exact { Target::Function { id, summary } } else { Target::Unknown };

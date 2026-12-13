@@ -31,7 +31,7 @@ pub fn dump(program: &Program, path: &str) -> String {
 /// What was read of `node_modules`, then each library file whose path ends with `path` and the summary
 /// of each function of it a demanded export reaches.
 fn library(out: &mut String, program: &Program, path: &str) {
-    let library = &program.library;
+    let library = &program.installed.library;
     let _ = writeln!(
         out,
         "libraries demanded {} packages {} exports, summarized {} packages {} exports, files {}, truncated {}",

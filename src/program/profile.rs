@@ -132,7 +132,8 @@ pub(super) fn program_size(program: &crate::model::Program, changed: Option<&std
             "state_families":program.machines.families.len(),
             "participant_edges":program.machines.families.values().map(|f|f.uses.len()).sum::<usize>(),
             "changed_files":changed.map(|set|set.len()),
-            "dependency_files":program.library.files.len()
+            "dependency_files":program.installed.library.files.len(),
+            "library_demands":program.installed.stats
         })
     );
 }

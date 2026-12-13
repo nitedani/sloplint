@@ -1453,7 +1453,7 @@ pub struct Program {
     /// Per function of `calls.functions`: what calling it does, in terms of its parameters.
     pub summaries: Vec<Summary>,
     /// The `node_modules` files the program's calls reach, and their summaries.
-    pub library: LibrarySummaries,
+    pub installed: crate::program::externals::Report,
     /// What the flow engines proved.
     pub flow: FlowResults,
 }
