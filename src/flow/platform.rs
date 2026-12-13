@@ -75,7 +75,6 @@ pub enum Returns {
 }
 
 #[derive(Debug)]
-#[allow(dead_code, reason = "the value, taint and protocol domains read what the effects domain does not")]
 pub struct Row {
     pub of: Of,
     pub member: &'static str,
@@ -98,19 +97,27 @@ pub struct Row {
     /// The member is read, not called: `location.search`, `response.ok`.
     pub property: bool,
     /// The result may be `null` or `undefined`: `Map.get`, `Array.find`, `RegExp.exec`.
+    #[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
     pub nullable: bool,
     /// For a promise, the tag of what it resolves to: `fetch` resolves to a `Response`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet"))]
     pub resolves: TyTag,
     /// The taint the result brings in from outside the program.
+    #[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
     pub source: TaintSet,
     /// An argument (`EVERY_ARG` for all) whose text the platform parses in the sink's context.
+    #[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
     pub sink: Option<(SinkKind, u8)>,
     /// The sanitizers of `taint` the result has been through: `encodeURIComponent`.
+    #[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
     pub sanitizes: u16,
     /// The protocol of `protocol::PROTOCOLS` the call opens, and on which value.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet"))]
     pub acquires: Option<(Protocol, On)>,
     /// The protocol the call closes, and on which value.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet"))]
     pub releases: Option<(Protocol, On)>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "the numeric domain reads its own contract table, not this column"))]
     pub contract: Option<Contract>,
 }
 
@@ -447,6 +454,7 @@ fn call(of: Of, name: &str) -> Option<&'static Row> {
     index().get(&(of, name)).copied().filter(|r| !r.property)
 }
 
+#[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
 fn read(of: Of, name: &str) -> Option<&'static Row> {
     index().get(&(of, name)).copied().filter(|r| r.property)
 }
@@ -469,13 +477,13 @@ pub fn constructor(name: &str) -> Option<&'static Row> {
 }
 
 /// A property of a value with tag `tag`, or of any value: `response.ok`, `element.innerHTML`.
-#[allow(dead_code, reason = "the value, taint and protocol domains read properties")]
+#[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
 pub fn property(tag: TyTag, name: &str) -> Option<&'static Row> {
     read(Of::Method(tag), name).or_else(|| read(Of::Any, name))
 }
 
 /// A property of a global namespace: `location.search`, `process.argv`.
-#[allow(dead_code, reason = "the value, taint and protocol domains read properties")]
+#[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
 pub fn global_property(owner: &str, name: &str) -> Option<&'static Row> {
     read(Of::Namespace(self::owner(owner)?), name)
 }

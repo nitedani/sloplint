@@ -73,9 +73,8 @@ fn module_regexes<'c>(cx: &'c Cx) -> impl Iterator<Item = RegexLiteral> + 'c {
         let constant = matches!(cx.parent(node.id()).1, AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const);
         let id = d.id.get_binding_identifier().filter(|_| constant)?;
         let symbol = id.symbol_id.get().filter(|s| scoping.symbol_scope_id(*s) == scoping.root_scope_id())?;
-        let span = cx.span(r.span.start, r.span.end);
         let (pattern, flags) = (r.regex.pattern.text.to_string(), r.regex.flags.to_string());
-        Some(RegexLiteral { pattern, flags, span, module: Some(scoping.symbol_name(symbol).to_string()) })
+        Some(RegexLiteral { pattern, flags, module: Some(scoping.symbol_name(symbol).to_string()) })
     })
 }
 

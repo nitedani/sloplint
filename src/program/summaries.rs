@@ -5,9 +5,8 @@
 //! with no lowered body is opaque: unknown, never pure.
 
 use super::calls;
-use crate::finding::Finding;
 use crate::flow::{EffectsDomain, interp};
-use crate::model::{Access, Effects, FunctionId, Op, Pending, Program, Slot, Summary, Trust, Unless};
+use crate::model::{Effects, FunctionId, Op, Pending, Program, Summary, Trust, Unless};
 use rayon::prelude::*;
 
 /// Rounds a component iterates before its members are truncated.
@@ -99,15 +98,9 @@ fn summarize(program: &Program, summaries: &[Summary], id: FunctionId, named: Ef
     domain.summary(&cx, named, outcome.truncated)
 }
 
-/// The findings of every file's syntax packs that the summaries do not rule out.
-#[allow(dead_code, reason = "the integrator collects the packs' pending findings into `FileFacts::pending` and reports these")]
-pub fn settle(program: &Program) -> Vec<Finding> {
-    let pending = program.files.iter().flat_map(|f| &f.pending);
-    pending.filter(|p| stands(program, p)).map(|p| p.finding.clone()).collect()
-}
-
 /// Whether a pending finding stands: no callee it names may do what would rule it out. A call that
 /// resolves to no exact summary may do anything, so it rules the finding out (unknown is silent).
+#[cfg_attr(not(test), expect(dead_code, reason = "no syntax pack defers a finding to the summaries yet"))]
 fn stands(program: &Program, pending: &Pending) -> bool {
     let finding = &pending.finding;
     let Some(caller) = program.file(&finding.path).and_then(|_| program.function_at(&finding.path, finding.span)) else { return false };
@@ -116,29 +109,10 @@ fn stands(program: &Program, pending: &Pending) -> bool {
         Some((target, &program.summaries[target])).filter(|(_, s)| s.trust == Trust::Exact)
     };
     let rules_out = |unless: &Unless| match *unless {
-        Unless::Writes { site, ref what } => callee(site).is_none_or(|(target, s)| writes(program, caller, target, s, what)),
         Unless::Impure { site } => callee(site).is_none_or(|(_, s)| !s.effects.is_pure()),
         Unless::Throws { site } => callee(site).is_none_or(|(_, s)| s.throws.may()),
-        Unless::Keeps { site, arg } => callee(site)
-            .is_none_or(|(_, s)| s.param(usize::from(arg)).is_none_or(|p| p.escapes.stored || p.escapes.captured || p.invoked.later)),
     };
     !pending.unless.iter().any(rules_out)
-}
-
-/// Whether `target`, called from `caller`, may write `what`, a slot as `caller`'s file names it.
-fn writes(program: &Program, caller: FunctionId, target: FunctionId, summary: &Summary, what: &Slot) -> bool {
-    let (file, other) = (program.calls.functions[caller].0, program.calls.functions[target].0);
-    let atoms = |f: usize| &program.files[f].atoms;
-    let same = |slot: &Slot| match (slot, what) {
-        (Slot::Module(a), Slot::Module(b)) | (Slot::Global(a), Slot::Global(b)) => atoms(other)[*a as usize] == atoms(file)[*b as usize],
-        (a, b) => a == b,
-    };
-    let named = summary.outer.iter().filter(|f| f.access != Access::Read);
-    if file != other || summary.outer.len() >= Summary::MAX_OUTER {
-        // Slots of another file, or past the slots a summary keeps, cannot be matched by name.
-        return summary.effects.any(Effects::WRITES_SLOT.with(Effects::WRITES_GLOBAL));
-    }
-    named.clone().any(|f| same(&f.slot)) || summary.effects.has(Effects::WRITES_SLOT) && named.count() == 0
 }
 
 /// Per function, the functions its summary reads: its resolved calls and the closures it creates.

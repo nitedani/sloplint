@@ -65,15 +65,9 @@ pub fn members(cx: &Cx, pattern: &BindingPattern) -> Vec<PatternMember> {
     let Some(object) = object_pattern(pattern) else { return Vec::new() };
     let member = |property: &BindingProperty| {
         let name = local::key_name(&property.key)?.to_string();
-        let defaulted = matches!(property.value, BindingPattern::AssignmentPattern(_));
-        Some(PatternMember { name, defaulted, span: cx.span(property.span.start, property.span.end) })
+        Some(PatternMember { name, span: cx.span(property.span.start, property.span.end) })
     };
     object.properties.iter().filter_map(member).collect()
-}
-
-/// An object pattern with a rest member.
-pub fn open(pattern: &BindingPattern) -> bool {
-    object_pattern(pattern).is_some_and(|object| object.rest.is_some())
 }
 
 fn object_pattern<'p, 'a>(pattern: &'p BindingPattern<'a>) -> Option<&'p ObjectPattern<'a>> {

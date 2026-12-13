@@ -107,7 +107,6 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<FileFacts> 
         flows: lowered.flows,
         atoms: lowered.atoms,
         regexes: lowered.regexes,
-        pending: Vec::new(),
         oracle_types: Default::default(),
         imported_sites: Vec::new(),
         type_exposers: Vec::new(),

@@ -439,7 +439,6 @@ fn parameters(cx: &Cx, params: &FormalParameters) -> Vec<Param> {
             rest: false,
             forwarded: None,
             members: args::members(cx, &p.pattern),
-            open: args::open(&p.pattern),
         })
         .collect();
     if let Some(rest) = &params.rest {
@@ -447,7 +446,7 @@ fn parameters(cx: &Cx, params: &FormalParameters) -> Vec<Param> {
         let annotation = rest.type_annotation.as_ref().map(|t| hash(t.type_annotation.span()));
         let type_text = rest.type_annotation.as_ref().map(|t| squashed(cx, t.type_annotation.span()));
         let members = Vec::new();
-        out.push(Param { name, annotation, type_text, optional: true, default: None, rest: true, forwarded: None, members, open: false });
+        out.push(Param { name, annotation, type_text, optional: true, default: None, rest: true, forwarded: None, members });
     }
     out
 }
@@ -715,7 +714,6 @@ fn field(cx: &Cx, signature: &TSSignature) -> Option<Field> {
         optional: p.optional,
         type_hash: xxhash_rust::xxh3::xxh3_64(type_text.as_bytes()),
         span: cx.span(p.span.start, p.span.end),
-        type_text,
     })
 }
 

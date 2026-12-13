@@ -240,7 +240,6 @@ fn cell<'a>(cx: &Cx<'_, 'a>, call: &'a CallExpression<'a>, hook: &str) -> Option
             name: binding.name.to_string(),
             setter: setter.map(|s| s.name.to_string()),
             nullable,
-            initial_const: initial.is_some_and(|e| constant(cx.semantic, e)),
             span: cx.span(call.span.start, call.span.end),
         },
         setter: setter.and_then(|id| id.symbol_id.get()),

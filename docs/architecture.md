@@ -1,6 +1,6 @@
 # Architecture
 
-slopzero builds a complete model of the repository at one moment, a *program*, and runs every rule on it. In diff mode it builds two programs, the base and the head, and subtracts the base's findings from the head's. Rules never see a diff: a rule that is right on one snapshot is right on a change.
+slopzero builds a complete model of the repository at one moment, a *program*, and runs every rule on it. In diff mode it builds two programs, the base and the head, and judges the head's findings against the base's. Rules never see a diff: a rule that is right on one snapshot is right on a change.
 
 ## Concepts
 
@@ -11,6 +11,15 @@ slopzero builds a complete model of the repository at one moment, a *program*, a
 - **Finding** (`src/finding.rs`): a rule, a path, a span and a key, `rule:path#anchor:content`. The anchor is the chain of enclosing named declarations and the content a normalized hash of the subject, so a key holds no line number.
 - **Markdown** (`src/markdown.rs`): a `.md` file read as lines (code, table, heading, list item, quote or prose), with code spans, quotes and URLs blanked out of the prose.
 - **Configuration** (`src/config.rs`): `.slopzero.toml`, the allowlist and the command-line filters, validated.
+- **FlowBody** (`src/model/flow.rs`): one function body lowered to locals, ops and basic blocks with explicit edges, which the flow engines interpret.
+- **Summary** (`src/program/summaries.rs`): what calling a function does, computed once from its `FlowBody` and its callees' summaries.
+- **Correspondence** (`src/correspondence.rs`): which file, declaration, function and parameter of the base is which of the head.
+- **Gate** (`src/gate.rs`): the one pass that decides which raw findings the policy reports, for every run kind.
+- **Closure** (`src/closure.rs`): what closed a base finding the head no longer has: a fix, a mask over the same code, or the same code moved into helpers.
+- **Impact** (`src/impact.rs`): one integer per finding that every list sorts by.
+- **Board** (`src/plan/board.rs`): the program's modules, declaration homes and runtime imports, with the edits of the moves applied so far.
+- **Refactor DAG** (`src/plan/dag.rs`): one node per proven move, with `conflicts`, `requires` and `unlocks` between them.
+- **Report** (`src/output.rs`): everything a run shows, built once and rendered as text, a terminal page, JSON, SARIF or HTML.
 
 ## The parser and the checker stay in `src/front/`
 
@@ -25,9 +34,12 @@ Only `src/front/` names `oxc_*` and `tsrs_*` crates; a test fails if any other f
 5. **Resolve every import** the way TypeScript does, with `oxc_resolver` over an in-memory view of the snapshot. Workspace packages resolve to their source through `exports`, `main` or `types`, and an import of a build output resolves to the file it is built from, so nothing needs `node_modules`.
 6. **Link** (`src/program/`): find the entry points, trace each imported name through re-exports and `export *` to its declaration, record who reads each export as a value or a type, mark which files a production entry point, only tests, or nothing reaches, and keep the runtime import edges. Then resolve calls, summarize each function by interpreting its `FlowBody` (see below), find clone classes, and resolve the type of each typed member read.
 7. **Type-check** the snapshot and run the `TypeAware` rules (see below).
-8. **Run the program rules**: `Program` rules read the linked program, and a rule with a `max` keeps the findings whose measure reaches it. Rules the configuration turns off drop out, and a finding drops when an active rule's finding that lists its rule in `shadows` covers its span. `Findings` rules then read the linked program together with the findings left, and suppressions apply.
-9. **Subtract.** In diff mode each head finding is matched to the base by key: more instances or a larger measure under a key is new or worsened, the rest inherited. A finding whose key vanished but whose content reappears elsewhere only moved. `Delta` rules compare the two programs directly.
-10. **Order and render.** By default findings sort by priority (P1 to P4), then rule, then worst measure first; `--sort path` sorts by file. The report renders as text, grouped by priority, JSON or SARIF; `--top` shortens only the text. The exit code is 1 when a finding's priority is at or above `--fail-on`.
+8. **Run the program rules.** `Program` rules read the linked program. In diff mode the base is built in parallel with the head, and the `Delta` rules (`diff::delta`) compare the two through one `Correspondence`.
+9. **Gate** (`gate::gate`): every raw finding, the delta rules' included, goes through one pass. Rules the policy turns off drop out, a rule with a `max` keeps the findings whose measure reaches it, and a finding drops when an active rule's finding that lists its rule in `shadows` covers its span. `Findings` rules then read the program together with the findings left, and suppressions apply.
+10. **Judge the change** (`diff::report`). Each head finding is matched to the base by key: more instances or a larger measure under a key is new or worsened, the rest inherited. A finding whose key vanished inherits only when its enclosing declaration corresponds to the vanished one's. For each base finding the head no longer has, `closure` decides whether it was fixed, masked (a cast, a `!`, a `@ts-*` directive or an empty catch over the same code) or relocated into helpers; a masked or relocated finding is reported again under its own rule and priority.
+11. **Rank** (`impact.rs`). Every finding gets one impact; refactor targets (`targets.rs`) and clusters sum their findings' impacts.
+12. **Plan** (`plan::run`): the move engine proposes refactors, proves each on the Board and composes them into one end state (see below).
+13. **Report.** One `Report` value renders as `text` (or a terminal page when stdout is a terminal), `json` (`schema: 6`), `sarif` (2.1.0) or `html`, one self-contained page. `--top N` keeps the N highest-impact items of each section and is the only cap. The exit code is 1 when a finding's priority is at or above `--fail-on`.
 
 ## Linking at symbol level
 
@@ -58,6 +70,20 @@ Each function body is lowered once, on the walk that built its scopes and contro
 
 Verdict: go. No API it needs is private. It costs a second program: on openagent (233,000 lines), 230,659 spans in 1,614 files, 56% of them typed (neither `any` nor `unknown`), take a run from 4.98 s and 773 MB to 5.44 s and 1,141 MB (best of five; RSS median); vike's 32,607 spans (49% typed) add no time beyond the noise and 88 MB, telefunc's 53,049 (59% typed) 0.1 s and 98 MB. Most `any` is a package the checkouts have no `node_modules` for. One checker instead of the pool saves about 200 MB on openagent and adds 1.4 s.
 
+### Wave-5 engines
+
+Each engine is a domain or a walk over the same `FlowBody`s and summaries, and each reports through `flow::report` with a `Trace`:
+
+| Engine | Module | What it proves |
+|---|---|---|
+| 1, values | `src/flow/value.rs` | which `null`, `undefined` and falsy values reach a local and from where, number intervals, text grammars, numeric contracts of platform calls |
+| 2, taint | `src/flow/taint.rs` | outside text followed across calls into the sink that parses it, with the escapers on its way |
+| 3, handles | `src/flow/protocol.rs` | acquired handles a throw or a path leaves unreleased, use after release, disposers, locks and retention chains |
+| 4, regex | `src/flow/regex/` | patterns that cannot work as written and inputs that make a backtracking matcher blow up |
+| React | `src/flow/react.rs` | when each closure of a component runs and where each value comes from, for render, effect and event rules |
+
+`src/front/oracle.rs` gives the engines the checker's type for a span (see the type oracle above); a call into `node_modules` reads a summary that `src/program/externals.rs` computed on demand with the same lowering and fixed point. Library files never join `Program::files`, so no finding points into them. `src/program/machines.rs` reads the state machines the front extracted, across files: which slots code outside a machine may write and which states are reachable.
+
 ## The clone engine
 
 Every function body of a source file becomes a sequence of elements: one per statement and one per place inside a compound statement, with the body's own names blinded and literals reduced to their kind. A suffix array and its LCP array over all bodies give every repeated run at every offset. Repeats that agree under a one-to-one renaming of locals form a clone class: two whole bodies, or a run of six or more three times. A run of statements of one shape counts as one element, so tables of data are not copies.
@@ -75,6 +101,44 @@ In diff mode `.slopzero.toml` and `.slopzero.allow` come from the base: a change
 `patch-pileup` correlates two signals. The history says a file keeps being patched: five fixes, reverts or workarounds among its recent commits, seven commits half of which are patches, or four commits on the branch under review. The code says the patches left marks: a function of cognitive complexity 15 or more, or two findings of rules that mark patched code (`silent-guard`, `swallowed-error`, `compat-shim`, `double-cast` and the like). Either alone is common; both together point at a module to consolidate. The finding's measure is its number of patches, so a branch that patches it once more worsens it.
 
 `temporal-coupling` reads the same history for pairs: two source files of one package that change together in five or more commits, seven in ten of the commits to either, with no import between them, share a contract that has no home. Sweeps (commits of more than ten files, releases, formatting) are not evidence, and neither are files kept in step by design: `x.client.ts` beside `x.server.ts`, or siblings that export the same names, such as one locale table per language.
+
+## The move engine
+
+`plan::run` turns reported findings into refactors a person can make. Solvers (`plan/cycle.rs`, `plan/split.rs`, `plan/chunks.rs`, `plan/demand.rs`, `plan/states.rs`) propose candidate edits; `plan/legality.rs` holds the one definition of what a move may do (relocate only, keep load order, keep behavior), which the solvers read to prune. Each candidate is played on the Board and judged: a candidate with no edits, or whose judged effect cures nothing, is advice, reported in its own section and never ranked among moves. `plan/dag.rs` links the proven moves: moves whose footprints do not interact are independent, and an interacting pair is played in both orders to find `conflicts`, `requires` and `unlocks`. `plan/endstate.rs` takes the conflict-free set with the most impact, applies it on one Board in the DAG's order and proves the combination; a move that regresses there is dropped and the rest proven again.
+
+## Stable core and brittle edges
+
+| Brittle edge | Kept behind |
+|---|---|
+| The parser's AST, semantic model and control-flow graph | `src/front/` (a test fails on any other file that names the parser's or the checker's crates) |
+| The TypeScript checker's version and API | `src/front/oracle.rs`, `src/front/typecheck.rs` |
+| Framework entry conventions (Vike pointers, Nest decorators, script directories) | `src/program/roots.rs` |
+| ECMAScript, Web, Node and React built-ins | `src/flow/platform.rs` and `src/flow/platform/` rows |
+| `node_modules` layout, CommonJS forms, minified files | `src/program/externals.rs`, `src/front/library.rs` |
+| git plumbing formats | `src/history.rs`, `src/snapshot.rs` |
+| SARIF 2.1.0 and the JSON schema | `src/output.rs` |
+
+The rest (ids, the import graph, linking, summaries, correspondence, the gate, closure, impact, the Board, the solvers, the DAG and the report model) is core and names none of them.
+
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| Program | One snapshot's file facts, resolved and linked, with summaries and history |
+| FlowBody | A function body as locals, ops and blocks with explicit edges |
+| Summary | What a call to a function does, computed bottom-up over the call graph |
+| Oracle | The type checker answering the type of a span |
+| Correspondence | The pairing of base and head files, declarations, functions and parameters |
+| Gate | The pass from raw findings to the findings the policy reports |
+| Status | A reported finding's verdict against the base: new, worsened, inherited, masked or relocated |
+| Closure | Why a base finding left: fixed, masked or relocated |
+| Impact | `severity × proof × blast × measure_term`, in integer fixed point |
+| Board | The module graph with the moves applied so far |
+| Move | Edits proven on the Board to cure findings without new ones |
+| Advice | A candidate the Board cannot prove |
+| Refactor DAG | Proven moves with `conflicts`, `requires` and `unlocks` |
+| End state | The conflict-free set of moves applied together and proven |
+| Report | The one value every output format renders |
 
 ## Adding a rule
 

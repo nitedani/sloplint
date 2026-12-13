@@ -56,8 +56,7 @@ pub fn class_states(cx: &Cx) -> Vec<ClassState> {
             }
         }
         let anchor = fingerprint::anchor(cx.semantic, node.id());
-        let name = class.id.as_ref().map_or_else(|| anchor.rsplit('.').next().unwrap_or_default().to_string(), |id| id.name.to_string());
-        out.push(ClassState { name, anchor, span: cx.span(class.span.start, class.span.end), fields });
+        out.push(ClassState { anchor, span: cx.span(class.span.start, class.span.end), fields });
     }
     out
 }

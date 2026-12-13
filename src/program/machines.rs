@@ -561,7 +561,7 @@ mod tests {
                 slot("error", SlotDomain::Nullable, Null, "string"),
                 slot("data", SlotDomain::Nullable, Null, "Data"),
             ],
-            batches: batches.iter().map(|w| Batch { writes: w.to_vec(), span: Span::default() }).collect(),
+            batches: batches.iter().map(|w| Batch { writes: w.to_vec() }).collect(),
             constructed: Vec::new(),
             coarse: false,
         }
@@ -597,7 +597,7 @@ mod tests {
         let mut machine = fetching(&FETCH);
         for i in 0..20u16 {
             machine.slots.push(slot(&format!("flag{i}"), SlotDomain::Bool, False, "boolean"));
-            machine.batches.push(Batch { writes: vec![(3 + i, True)], span: Span::default() });
+            machine.batches.push(Batch { writes: vec![(3 + i, True)] });
         }
         let groups = machine.solve(&[false; 23], &[]);
         assert_eq!(groups.len(), 21);

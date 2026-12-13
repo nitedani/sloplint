@@ -942,7 +942,7 @@ fn build<'a>(
     let sources: BTreeMap<NodeId, NodeId> = ops.keys().filter_map(|&node| Some((node, cx.enclosing_function(node).or(root)?))).collect();
     let mut spans: Vec<(SourceSpan, NodeId)> = ops.keys().map(|&n| (nodes.kind(n).span(), n)).collect();
     spans.sort_unstable_by_key(|(s, n)| (s.start, *n));
-    let mut batches: BTreeMap<State, SourceSpan> = BTreeMap::new();
+    let mut batches: BTreeSet<State> = BTreeSet::new();
     let mut visited = BTreeSet::new();
     let mut coarse = false;
     let mut start = initial.clone();
@@ -961,7 +961,6 @@ fn build<'a>(
             overflow: false,
         };
         let ends = walk.run();
-        let at = nodes.kind(source).span();
         if walk.overflow {
             coarse = true;
             for (&node, _) in sources.iter().filter(|(_, s)| **s == source) {
@@ -970,7 +969,7 @@ fn build<'a>(
                     if initializing && !ctor_exposes {
                         start[slot as usize].push(value);
                     } else {
-                        batches.entry(vec![(slot, value)]).or_insert(at);
+                        batches.insert(vec![(slot, value)]);
                     }
                 }
             }
@@ -993,7 +992,7 @@ fn build<'a>(
             }
         } else {
             for batch in walk.batches.into_iter().chain(ends).filter(|b| !b.is_empty()) {
-                batches.entry(batch).or_insert(at);
+                batches.insert(batch);
             }
         }
     }
@@ -1001,7 +1000,7 @@ fn build<'a>(
         if !visited.contains(node) {
             coarse = true;
             for &op in list {
-                batches.entry(vec![op]).or_insert(nodes.kind(*node).span());
+                batches.insert(vec![op]);
             }
         }
     }
@@ -1017,7 +1016,7 @@ fn build<'a>(
             open: d.open,
         })
         .collect();
-    let batches = batches.into_iter().map(|(writes, at)| Batch { writes, span: cx.span(at.start, at.end) }).collect();
+    let batches = batches.into_iter().map(|writes| Batch { writes }).collect();
     Some(StateMachine { kind, name, anchor, span: cx.span(span.start, span.end), slots, batches, constructed: Vec::new(), coarse })
 }
 

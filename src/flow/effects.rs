@@ -649,7 +649,7 @@ impl Domain for EffectsDomain {
             Origin::ParamField(i) => arg(i).field(),
             Origin::Outer => Value { outer: Outer::Many, ..Value::default() },
             Origin::Caught => Value { caught: true, ..Value::default() },
-            Origin::Unknown | Origin::Const | Origin::Mixed => Value::OTHER,
+            Origin::Unknown | Origin::Mixed => Value::OTHER,
         };
         state.locals[*to as usize] = Value { error: summary.ret.tag == TyTag::Error, ..result };
     }

@@ -3,13 +3,13 @@
 //! the function or later, which writes of a local reach a place, and whether something between a
 //! test and a read may change what the test saw. Places are given as source spans: a `finally` is
 //! lowered once per way into it, so one span may stand for several places.
-#![allow(dead_code, reason = "the rules that answer these questions from syntax move onto them one at a time")]
 
 use crate::finding::Span;
 use crate::model::{BlockId, CalleeRef, Effects, FlowBody, Key, Local, Op, Slot, Term};
 use std::collections::BTreeSet;
 
 /// How control that enters a block can leave the function.
+#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Exits {
     /// Past the last statement: the lowering ends the body with a `return` of no width there.
@@ -21,6 +21,7 @@ pub struct Exits {
 }
 
 /// Whether one place runs before another.
+#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
     /// Every path that reaches the second place runs the first before it.
@@ -43,6 +44,7 @@ pub enum Def {
 
 /// The ways out of the function from `block`, through every edge a throw can take to a `catch` or
 /// a `finally`.
+#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 pub fn can_complete(body: &FlowBody, block: BlockId) -> Exits {
     let mut seen = reachable(body, [block]);
     seen[block as usize] = true;
@@ -59,6 +61,7 @@ pub fn can_complete(body: &FlowBody, block: BlockId) -> Exits {
 }
 
 /// The blocks no path from the entry reaches, in order.
+#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 pub fn unreachable_blocks(body: &FlowBody) -> Vec<BlockId> {
     let mut seen = reachable(body, [0]);
     seen[0] = true;
@@ -66,6 +69,7 @@ pub fn unreachable_blocks(body: &FlowBody) -> Vec<BlockId> {
 }
 
 /// Whether the code at `a` runs before the code at `b`.
+#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 pub fn order(body: &FlowBody, a: Span, b: Span) -> Order {
     let (a, b) = (points(body, a, false), points(body, b, false));
     let then = a.iter().any(|from| {
@@ -82,6 +86,7 @@ pub fn order(body: &FlowBody, a: Span, b: Span) -> Order {
 /// Whether the code at `span` runs only when something calls a function written in `body` around
 /// it, rather than when `body` runs. A function passed straight to a call, or called where it is
 /// written, runs with `body`.
+#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 pub fn runs_later(body: &FlowBody, span: Span) -> bool {
     let closure = body.ops.iter().zip(&body.spans).find_map(|(op, at)| match op {
         Op::Closure { to, .. } if at.contains(span) => Some(*to),
@@ -100,6 +105,7 @@ pub fn runs_later(body: &FlowBody, span: Span) -> bool {
 
 /// The writes of `local` that reach the code at `at`, in order. A function written inside the body
 /// may write a captured local too: those writes are ops of its own body.
+#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 pub fn reaching_writes(body: &FlowBody, local: Local, at: Span) -> Vec<Def> {
     let entering = reaching(body, local);
     let defs = points(body, at, false).into_iter().flat_map(|point| writes_at(body, &entering, local, point));
@@ -217,6 +223,7 @@ fn reaching_to(predecessors: &[Vec<BlockId>], to: BlockId) -> Vec<bool> {
 
 /// Whether a path from the entry reaches one of `b` without passing one of `a`. A throw before `a`
 /// in its block still leaves through the block's unwind edge.
+#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 fn bypassed(body: &FlowBody, a: &[Point], b: &[Point]) -> bool {
     let first = |points: &[Point], block: BlockId| points.iter().filter(|p| p.block == block).map(|p| p.at).min();
     let mut seen = vec![false; body.blocks.len()];
@@ -316,7 +323,7 @@ mod tests {
 
     fn call(to: Local, args: &[Local]) -> Op {
         let args = args.iter().map(|&value| Arg { value, spread: false }).collect();
-        Op::Call { to, callee: CalleeRef::Member { key: OTHER }, this: None, args, new: false, site: 0 }
+        Op::Call { to, callee: CalleeRef::Member { key: OTHER }, this: None, args, new: false }
     }
 
     fn branch(on: Local, then: BlockId, otherwise: BlockId) -> Term {
@@ -436,7 +443,7 @@ mod tests {
                     (Op::Closure { to: 3, function: 2 }, span(23, 31)),
                     (Op::Store { base: 0, key: Key::Static(OTHER), from: 3 }, span(33, 40)),
                     (Op::Closure { to: 4, function: 3 }, span(43, 51)),
-                    (Op::Call { to: 5, callee: CalleeRef::Value(4), this: None, args: Vec::new(), new: false, site: 42 }, span(42, 54)),
+                    (Op::Call { to: 5, callee: CalleeRef::Value(4), this: None, args: Vec::new(), new: false }, span(42, 54)),
                 ],
                 Term::Return(None),
                 span(60, 60),

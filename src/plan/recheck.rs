@@ -10,7 +10,6 @@ use crate::model::{DeclId, FileId, FileKind, ImportKind, JsxRuntime, Program, Re
 use crate::rules::{Run, module_cycle};
 use std::collections::BTreeSet;
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Cleared,

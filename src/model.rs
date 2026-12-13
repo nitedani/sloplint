@@ -232,22 +232,16 @@ pub struct FileFacts {
     /// Per async function, what it reads, writes, checks and awaits, in order.
     pub async_traces: Vec<AsyncTrace>,
     /// JSX elements naming a component, in source order.
-    #[allow(dead_code, reason = "the v3 streams read it")]
     pub renders: Vec<Render>,
-    #[allow(dead_code, reason = "the v3 streams read it")]
     pub names: NameUses,
     /// Type aliases whose members are all string literals.
-    #[allow(dead_code, reason = "the v3 streams read it")]
     pub unions: Vec<UnionDecl>,
     /// Tests of a value against one string literal, in source order.
-    #[allow(dead_code, reason = "the v3 streams read it")]
     pub literal_tests: Vec<LiteralTest>,
     /// Top-level declarations and bare statements, in source order; imports and export lists aside.
     pub decls: Vec<TopDecl>,
     /// Pieces of state with small domains and the writes that change them.
-    #[allow(dead_code, reason = "the v4 streams read it")]
     pub machines: Vec<StateMachine>,
-    #[allow(dead_code, reason = "the v4 streams read it")]
     pub casts: Vec<CastFact>,
     /// Per function, in the order of `functions`: its body lowered for the flow engines, or `None`
     /// where it was not lowered (a library function no demanded export reaches).
@@ -256,13 +250,8 @@ pub struct FileFacts {
     pub atoms: Vec<String>,
     /// Regex literals of function bodies, in source order, which `AllocKind::Regex` indexes; then
     /// those module-level `const`s hold.
-    #[allow(dead_code, reason = "read by the Wave-5 streams")]
     pub regexes: Vec<RegexLiteral>,
-    /// Findings a syntax pack cannot decide without summaries.
-    #[allow(dead_code, reason = "read by the Wave-5 streams")]
-    pub pending: Vec<Pending>,
     /// By the span `[start, end)` of an expression or binding: what the TypeScript checker infers for it.
-    #[allow(dead_code, reason = "read by the Wave-5 streams")]
     pub oracle_types: BTreeMap<(u32, u32), OracleType>,
     /// Types imported from another file whose every value here the file follows to the object
     /// literals that build it. A type named here in a way the walk cannot follow has no entry.
@@ -292,16 +281,13 @@ pub struct ModuleReferences {
 pub struct TopDecl {
     /// The names it binds; empty for a statement. `default` for an anonymous default export.
     pub names: Vec<String>,
-    #[allow(dead_code, reason = "the v4 streams read it")]
     pub kind: DeclKind,
     pub span: Span,
     /// Indexes into the file's `exports`.
     pub exports: Vec<usize>,
     /// Index into the file's `functions` or `types`, when it is one.
     pub function: Option<usize>,
-    #[allow(dead_code, reason = "the v4 streams read it")]
     pub type_decl: Option<usize>,
-    #[allow(dead_code, reason = "the v4 streams read it")]
     pub init: Init,
     pub refs: Vec<DeclRef>,
 }
@@ -327,9 +313,6 @@ pub enum DeclKind {
 pub enum Init {
     /// A function, a class, a type, a literal, or an object or array of those.
     Inert,
-    /// A call or `new` whose callee the effect pass proves has no effect outside its result.
-    #[allow(dead_code, reason = "the v4 streams read it")]
-    Creates,
     /// Anything else: it runs code whose order may matter.
     Effect,
 }
@@ -353,7 +336,6 @@ pub enum RefTarget {
 }
 
 /// One piece of state with a small domain.
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
 pub struct StateSlot {
     pub name: String,
@@ -367,7 +349,6 @@ pub struct StateSlot {
     pub open: bool,
 }
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotDomain {
     Bool,
@@ -375,7 +356,6 @@ pub enum SlotDomain {
     Literals(Vec<String>),
 }
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SlotValue {
     False,
@@ -389,15 +369,12 @@ pub enum SlotValue {
 }
 
 /// The writes one run makes before other code can read the slots.
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
 pub struct Batch {
     /// Index into the machine's `slots`, and the value written.
     pub writes: Vec<(u16, SlotValue)>,
-    pub span: Span,
 }
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
 pub struct StateMachine {
     pub kind: MachineKind,
@@ -409,10 +386,10 @@ pub struct StateMachine {
     /// For `ObjectType`: each construction site's state. No batches.
     pub constructed: Vec<Vec<SlotValue>>,
     /// The path enumeration hit its limit; the batches are single writes, which is still sound.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests read it"))]
     pub coarse: bool,
 }
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineKind {
     Component,
@@ -503,21 +480,18 @@ pub fn site_state(fields: &[LiteralField], slots: &[StateSlot]) -> Option<Vec<Sl
 }
 
 /// A cast and the type it names.
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
 pub struct CastFact {
     /// Index into the file's `functions`; `None` at module level.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests read it"))]
     pub function: Option<usize>,
     pub target: TypeRef,
     pub span: Span,
 }
 
 /// A JSX element naming a component.
-#[allow(dead_code, reason = "the v3 streams read it")]
 #[derive(Clone, Debug)]
 pub struct Render {
-    /// Index into the file's `functions`; `None` at module level.
-    pub function: Option<usize>,
     pub component: Callee,
     /// The attribute names it passes.
     pub attrs: Vec<String>,
@@ -528,7 +502,6 @@ pub struct Render {
 }
 
 /// Member names a file reads, writes, mutates after construction, and writes as string literals, each sorted and unique.
-#[allow(dead_code, reason = "the v3 streams read it")]
 #[derive(Clone, Debug, Default)]
 pub struct NameUses {
     pub read: Vec<String>,
@@ -539,7 +512,6 @@ pub struct NameUses {
 }
 
 /// `type Status = 'open' | 'done'`.
-#[allow(dead_code, reason = "the v3 streams read it")]
 #[derive(Clone, Debug)]
 pub struct UnionDecl {
     pub name: String,
@@ -549,7 +521,6 @@ pub struct UnionDecl {
 }
 
 /// `x.status === 'done'`, `case 'done'`.
-#[allow(dead_code, reason = "the v3 streams read it")]
 #[derive(Clone, Debug)]
 pub struct LiteralTest {
     /// Index into the file's `functions`; `None` at module level.
@@ -603,9 +574,6 @@ pub struct StateCell {
     pub setter: Option<String>,
     /// Its initial value or type admits `null` or `undefined`.
     pub nullable: bool,
-    /// Its initial value is a constant.
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    pub initial_const: bool,
     pub span: Span,
 }
 
@@ -655,8 +623,6 @@ pub struct Acquire {
 /// A class and the fields it holds.
 #[derive(Clone, Debug)]
 pub struct ClassState {
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    pub name: String,
     pub anchor: String,
     pub span: Span,
     /// Its instance fields, declared or assigned through `this`.
@@ -691,8 +657,6 @@ pub struct DepsBagFact {
     pub param: String,
     pub member: String,
     pub span: Span,
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    pub anchor: String,
 }
 
 /// A cast to `Record<string, unknown>`, `any`, an index signature or an inline object type, read by member or index.
@@ -703,19 +667,12 @@ pub struct CastProbeFact {
     /// The probe as written: `(part as Record<string, unknown>)['type']`.
     pub text: String,
     pub span: Span,
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    pub anchor: String,
 }
 
 /// `...(x !== undefined ? { x } : {})`, mirrored, or with `!= null`.
 #[derive(Clone, Debug)]
 pub struct OptionalSpreadFact {
-    /// The property it adds.
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    pub name: String,
     pub span: Span,
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    pub anchor: String,
 }
 
 /// A destructuring with a rest element that binds properties to `_`-prefixed names.
@@ -736,9 +693,6 @@ pub enum EscapeKind {
     AsAny,
     /// `as unknown as`.
     DoubleCast,
-    /// A disabled type rule.
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    DisabledRule,
 }
 
 /// A type escape, with the names its expression reads.
@@ -748,8 +702,6 @@ pub struct EscapeFact {
     /// The local and imported names its expression reads, for the linker to resolve.
     pub reads: Vec<TypeRef>,
     pub span: Span,
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    pub anchor: String,
 }
 
 /// A `'fake'`, `'mock'`, `'stub'`, `'dummy'` or `'test'` union member or property of an exported type,
@@ -785,8 +737,6 @@ pub struct ResultMutationFact {
     /// The mutating method or assigned member: `push`, `set`, `name`.
     pub member: String,
     pub span: Span,
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    pub anchor: String,
 }
 
 /// What one async function reads, writes, checks and awaits, in order.
@@ -869,8 +819,6 @@ pub struct Step {
     pub removed: Delta,
     /// After the commit.
     pub statements: u32,
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    pub cognitive: u32,
     /// Percent of the body's element hashes this commit replaced.
     pub turnover: u8,
 }
@@ -882,8 +830,6 @@ pub struct Delta {
     pub decisions: Vec<(DecisionKind, u64)>,
     /// Type members, and whether each is optional.
     pub members: Vec<(String, bool)>,
-    #[allow(dead_code, reason = "no rule reads it yet")]
-    pub params: Vec<String>,
 }
 
 /// The program's shape as a graph: package cycles, call clusters per file, function slices.
@@ -1055,19 +1001,13 @@ pub struct Param {
     /// Its only use passes it on unchanged: argument `.1` of `calls[.0]`.
     pub forwarded: Option<(usize, usize)>,
     /// The members it destructures; empty unless it is an object pattern.
-    #[allow(dead_code, reason = "the v3 streams read it")]
     pub members: Vec<PatternMember>,
-    /// It destructures a rest member.
-    #[allow(dead_code, reason = "the v3 streams read it")]
-    pub open: bool,
 }
 
 /// A member of a destructuring parameter: `{ timeout = 10 }`.
-#[allow(dead_code, reason = "the v3 streams read it")]
 #[derive(Clone, Debug)]
 pub struct PatternMember {
     pub name: String,
-    pub defaulted: bool,
     pub span: Span,
 }
 
@@ -1134,18 +1074,14 @@ pub struct Call {
     pub step: bool,
     pub span: Span,
     /// What it passes at each position.
-    #[allow(dead_code, reason = "the v3 streams read it")]
     pub shapes: Vec<ArgShape>,
     /// It spreads an argument, so its positions are not all known.
-    #[allow(dead_code, reason = "the v3 streams read it")]
     pub spreads: bool,
     /// It throws away what the callee returns.
-    #[allow(dead_code, reason = "the v3 streams read it")]
     pub discarded: bool,
 }
 
 /// What a call passes at one position.
-#[allow(dead_code, reason = "the v3 streams read it")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArgShape {
     Undefined,
@@ -1214,11 +1150,7 @@ pub struct Field {
     pub optional: bool,
     /// Hash of the type annotation's text, whitespace removed.
     pub type_hash: u64,
-    #[allow(dead_code, reason = "the v3 streams read it")]
     pub span: Span,
-    /// The type annotation, whitespace removed.
-    #[allow(dead_code, reason = "the v3 streams read it")]
-    pub type_text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1245,7 +1177,6 @@ pub type FunctionId = usize;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Effects(u32);
 
-#[allow(dead_code, reason = "the Wave-5 streams read the bits the core interpreter does not")]
 impl Effects {
     pub const NONE: Effects = Effects(0);
     pub const ASSERTS: Effects = Effects(1);
@@ -1299,10 +1230,6 @@ impl Effects {
             | Self::UNKNOWN.0
             | Self::THROWS.0,
     );
-    /// The bits the call graph computes from each function's facts (`program::calls::effects`); the
-    /// interpreter computes the others.
-    pub const LEGACY: Effects =
-        Effects(Self::ASSERTS.0 | Self::RETRIES.0 | Self::WRITES_OUTER.0 | Self::IO.0 | Self::AWAITS.0 | Self::UNKNOWN.0 | Self::THROWS.0);
 
     pub const fn has(self, other: Effects) -> bool {
         self.0 & other.0 == other.0
@@ -1387,9 +1314,6 @@ pub struct Referrer {
 #[derive(Clone, Debug)]
 pub struct Edge {
     pub to: FileId,
-    /// The import it comes from, by index into the importer's `imports`.
-    #[allow(dead_code, reason = "the import-graph stream reads it")]
-    pub import: usize,
     pub span: Span,
     /// Through `export … from`.
     pub reexport: bool,
@@ -1487,7 +1411,6 @@ pub struct Program {
     /// Per function of `calls.functions`: what calling it does, in terms of its parameters.
     pub summaries: Vec<Summary>,
     /// The `node_modules` files the program's calls reach, and their summaries.
-    #[allow(dead_code, reason = "read by the Wave-5 streams")]
     pub library: LibrarySummaries,
     /// What the flow engines proved.
     pub flow: FlowResults,
@@ -1504,7 +1427,6 @@ pub struct SymbolGraph {
     /// Per declaration, what it uses.
     pub uses: Vec<Vec<Use>>,
     /// Per declaration, the declarations that use it.
-    #[allow(dead_code, reason = "the v4 streams read it")]
     pub users: Vec<Vec<DeclId>>,
     /// Per file, re-exports and imports that load their target whatever the file uses: edges that
     /// belong to a file, not a declaration.
@@ -1527,7 +1449,6 @@ pub struct Use {
 }
 
 /// The declarations every use of which is in the program.
-#[allow(dead_code, reason = "the v3 streams read it")]
 #[derive(Clone, Debug, Default)]
 pub struct Frontier {
     /// Per function of `CallGraph::functions`.
@@ -1537,7 +1458,6 @@ pub struct Frontier {
     pub coverage: Coverage,
 }
 
-#[allow(dead_code, reason = "the v3 streams read it")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Coverage {
     pub functions: u32,
@@ -1549,7 +1469,6 @@ pub struct Coverage {
 }
 
 /// Per closed declaration, the sites that feed it.
-#[allow(dead_code, reason = "the v3 streams read it")]
 #[derive(Clone, Debug, Default)]
 pub struct Demand {
     /// Per function: the calls that target it, as (caller, index into its `calls`).
@@ -1590,7 +1509,6 @@ impl Program {
     }
 
     /// The innermost function of `path` around `span`.
-    #[allow(dead_code, reason = "no rule reads it yet")]
     pub fn function_at(&self, path: &RepoPath, span: Span) -> Option<FunctionId> {
         let file = self.file(path)?;
         let ids = self.functions_of(file);

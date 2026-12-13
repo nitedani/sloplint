@@ -395,7 +395,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             }
             Statement::TSEnumDeclaration(e) if !e.declare => {
                 let to = self.temp(TyTag::PlainObject);
-                self.emit(Op::Alloc { to, kind: AllocKind::Object, site: e.span.start }, span);
+                self.emit(Op::Alloc { to, kind: AllocKind::Object }, span);
                 if let Some(symbol) = e.id.symbol_id.get() {
                     self.write_symbol(symbol, &e.id.name, to, span);
                 }
@@ -761,7 +761,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
                 }
                 if let Some(rest) = &p.rest {
                     let copy = self.temp(TyTag::PlainObject);
-                    self.emit(Op::Alloc { to: copy, kind: AllocKind::Object, site: rest.span.start }, self.at(rest.span));
+                    self.emit(Op::Alloc { to: copy, kind: AllocKind::Object }, self.at(rest.span));
                     self.emit(Op::Spread { to: copy, from: value, shallow: true }, self.at(rest.span));
                     self.bind(&rest.argument, copy);
                 }
@@ -775,7 +775,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
                 }
                 if let Some(rest) = &p.rest {
                     let copy = self.temp(TyTag::Array);
-                    self.emit(Op::Alloc { to: copy, kind: AllocKind::Array, site: rest.span.start }, self.at(rest.span));
+                    self.emit(Op::Alloc { to: copy, kind: AllocKind::Array }, self.at(rest.span));
                     self.emit(Op::Spread { to: copy, from: value, shallow: false }, self.at(rest.span));
                     self.bind(&rest.argument, copy);
                 }
@@ -796,7 +796,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
                 }
                 if let Some(rest) = &t.rest {
                     let copy = self.temp(TyTag::Array);
-                    self.emit(Op::Alloc { to: copy, kind: AllocKind::Array, site: rest.span.start }, self.at(rest.span));
+                    self.emit(Op::Alloc { to: copy, kind: AllocKind::Array }, self.at(rest.span));
                     self.emit(Op::Spread { to: copy, from: value, shallow: false }, self.at(rest.span));
                     self.assign_target(&rest.target, copy, span);
                 }
@@ -823,7 +823,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
                 }
                 if let Some(rest) = &t.rest {
                     let copy = self.temp(TyTag::PlainObject);
-                    self.emit(Op::Alloc { to: copy, kind: AllocKind::Object, site: rest.span.start }, self.at(rest.span));
+                    self.emit(Op::Alloc { to: copy, kind: AllocKind::Object }, self.at(rest.span));
                     self.emit(Op::Spread { to: copy, from: value, shallow: true }, self.at(rest.span));
                     self.assign_target(&rest.target, copy, span);
                 }
@@ -1160,9 +1160,9 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             Expression::RegExpLiteral(r) => {
                 let index = self.regexes.len() as u32;
                 let (pattern, flags) = (r.regex.pattern.text.to_string(), r.regex.flags.to_string());
-                self.regexes.push(RegexLiteral { pattern, flags, span, module: None });
+                self.regexes.push(RegexLiteral { pattern, flags, module: None });
                 let to = self.temp(TyTag::Regex);
-                self.emit(Op::Alloc { to, kind: AllocKind::Regex(index), site: r.span.start }, span);
+                self.emit(Op::Alloc { to, kind: AllocKind::Regex(index) }, span);
                 to
             }
             Expression::TemplateLiteral(t) => self.template(t, span),
@@ -1176,7 +1176,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             Expression::ThisExpression(_) => self.this(span),
             Expression::ArrayExpression(a) => {
                 let to = self.temp(TyTag::Array);
-                self.emit(Op::Alloc { to, kind: AllocKind::Array, site: a.span.start }, span);
+                self.emit(Op::Alloc { to, kind: AllocKind::Array }, span);
                 for (i, element) in a.elements.iter().enumerate() {
                     match element {
                         ArrayExpressionElement::SpreadElement(s) => {
@@ -1195,7 +1195,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             }
             Expression::ObjectExpression(o) => {
                 let to = self.temp(TyTag::PlainObject);
-                self.emit(Op::Alloc { to, kind: AllocKind::Object, site: o.span.start }, span);
+                self.emit(Op::Alloc { to, kind: AllocKind::Object }, span);
                 for property in &o.properties {
                     match property {
                         ObjectPropertyKind::ObjectProperty(p) => {
@@ -1342,7 +1342,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
                     _ => TyTag::Unknown,
                 };
                 let to = self.temp(tag);
-                self.emit(Op::Call { to, callee, this: None, args, new: true, site: n.span.start }, span);
+                self.emit(Op::Call { to, callee, this: None, args, new: true }, span);
                 to
             }
             Expression::ChainExpression(c) => {
@@ -1368,14 +1368,14 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             Expression::TaggedTemplateExpression(t) => {
                 let tag_value = self.expr(&t.tag);
                 let strings = self.temp(TyTag::Array);
-                self.emit(Op::Alloc { to: strings, kind: AllocKind::Array, site: t.quasi.span.start }, span);
+                self.emit(Op::Alloc { to: strings, kind: AllocKind::Array }, span);
                 let mut args = vec![Arg { value: strings, spread: false }];
                 for e in &t.quasi.expressions {
                     let value = self.expr(e);
                     args.push(Arg { value, spread: false });
                 }
                 let to = self.temp(TyTag::Unknown);
-                self.emit(Op::Call { to, callee: CalleeRef::Value(tag_value), this: None, args, new: false, site: t.span.start }, span);
+                self.emit(Op::Call { to, callee: CalleeRef::Value(tag_value), this: None, args, new: false }, span);
                 to
             }
             Expression::ImportExpression(i) => {
@@ -1387,7 +1387,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
                 }
                 let to = self.temp(TyTag::Promise);
                 let callee = CalleeRef::Global(self.atom("import"));
-                self.emit(Op::Call { to, callee, this: None, args, new: false, site: i.span.start }, span);
+                self.emit(Op::Call { to, callee, this: None, args, new: false }, span);
                 to
             }
             Expression::PrivateInExpression(p) => {
@@ -1427,7 +1427,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
                 let args = self.arguments(&v.arguments);
                 let to = self.temp(TyTag::Unknown);
                 let callee = CalleeRef::Global(self.atom(&format!("%{}", v.name)));
-                self.emit(Op::Call { to, callee, this: None, args, new: false, site: v.span.start }, span);
+                self.emit(Op::Call { to, callee, this: None, args, new: false }, span);
                 to
             }
             member => match member.as_member_expression() {
@@ -1473,7 +1473,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             self.expr(&heritage.expression);
         }
         let to = self.temp(TyTag::Function);
-        self.emit(Op::Alloc { to, kind: AllocKind::Class, site: class.span.start }, span);
+        self.emit(Op::Alloc { to, kind: AllocKind::Class }, span);
         for element in &class.body.body {
             match element {
                 ClassElement::MethodDefinition(m) => {
@@ -1631,7 +1631,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
                             let args = self.arguments(&call.arguments);
                             let to = self.temp(TyTag::Unknown);
                             let callee = CalleeRef::Value(method);
-                            self.emit(Op::Call { to, callee, this: Some(base), args, new: false, site: call.span.start }, span);
+                            self.emit(Op::Call { to, callee, this: Some(base), args, new: false }, span);
                             return to;
                         }
                         None
@@ -1660,7 +1660,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             (callee, _) => callee,
         };
         let to = self.temp(TyTag::Unknown);
-        self.emit(Op::Call { to, callee, this, args, new: false, site: call.span.start }, span);
+        self.emit(Op::Call { to, callee, this, args, new: false }, span);
         to
     }
 
@@ -1732,7 +1732,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
     fn jsx_element(&mut self, element: &'a JSXElement<'a>) -> Local {
         let span = self.at(element.span);
         let to = self.temp(TyTag::OtherObject);
-        self.emit(Op::Alloc { to, kind: AllocKind::Jsx, site: element.span.start }, span);
+        self.emit(Op::Alloc { to, kind: AllocKind::Jsx }, span);
         let opening = &element.opening_element;
         let tag = match &opening.name {
             JSXElementName::IdentifierReference(id) => Some(self.read_reference(id)),
@@ -1786,7 +1786,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
 
     fn jsx_fragment(&mut self, fragment: &'a JSXFragment<'a>) -> Local {
         let to = self.temp(TyTag::OtherObject);
-        self.emit(Op::Alloc { to, kind: AllocKind::Jsx, site: fragment.span.start }, self.at(fragment.span));
+        self.emit(Op::Alloc { to, kind: AllocKind::Jsx }, self.at(fragment.span));
         self.jsx_children(to, &fragment.children);
         to
     }

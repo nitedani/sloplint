@@ -56,9 +56,9 @@ pub fn seams(cx: &Cx, functions: &[Function], bindings: &ImportBindings) -> Seam
                 }
             }
             AstKind::SpreadElement(s) => {
-                if let Some(name) = optional_spread(cx, &s.argument) {
+                if optional_spread(cx, &s.argument).is_some() {
                     let span = cx.span(s.span.start, s.span.end);
-                    seams.optional_spreads.push(OptionalSpreadFact { name, span, anchor: fingerprint::anchor(cx.semantic, id) });
+                    seams.optional_spreads.push(OptionalSpreadFact { span });
                 }
             }
             AstKind::ObjectPattern(pattern) if pattern.rest.is_some() => {
@@ -220,15 +220,8 @@ fn deps_bags(cx: &Cx, functions: &[Function], index: usize, node: NodeId, out: &
         AstKind::ArrowFunctionExpression(f) => &f.params,
         _ => return,
     };
-    let anchor = &functions[index].anchor;
     let mut push = |param: &str, member: String, span: Span| {
-        out.push(DepsBagFact {
-            function: index,
-            param: param.to_string(),
-            member,
-            span: cx.span(span.start, span.end),
-            anchor: anchor.clone(),
-        });
+        out.push(DepsBagFact { function: index, param: param.to_string(), member, span: cx.span(span.start, span.end) });
     };
     for param in params.items.iter().filter(|p| p.optional || p.initializer.is_some()) {
         match &param.pattern {
@@ -336,7 +329,7 @@ impl Scan<'_, '_, '_> {
         if let Some(kind) = escape {
             let reads = reads_within(&self.references, span);
             let at = cx.span(span.start, span.end);
-            seams.escapes.push(EscapeFact { kind, reads, span: at, anchor: fingerprint::anchor(cx.semantic, node) });
+            seams.escapes.push(EscapeFact { kind, reads, span: at });
         }
         if !is_loose(ty) {
             return;
@@ -350,7 +343,7 @@ impl Scan<'_, '_, '_> {
             let span = cx.semantic.nodes().kind(member).span();
             let text = source(cx, span).to_string();
             let at = cx.span(span.start, span.end);
-            seams.cast_probes.push(CastProbeFact { function, text, span: at, anchor: fingerprint::anchor(cx.semantic, member) });
+            seams.cast_probes.push(CastProbeFact { function, text, span: at });
         };
         let (child, parent, kind) = climb(cx, node);
         let child_span = cx.semantic.nodes().kind(child).span();
@@ -423,9 +416,7 @@ fn escapes(cx: &Cx, references: &[(u32, TypeRef)], out: &mut Vec<EscapeFact>) {
         let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
         let next = Span::new(start as u32, line_end as u32);
         let span = cx.span(comment.span.start, comment.span.end);
-        let around = cx.nodes().filter(|n| n.kind().span().contains_inclusive(next)).last().map(|n| n.id());
-        let anchor = around.map_or_else(|| crate::finding::MODULE_ANCHOR.to_string(), |n| fingerprint::anchor(cx.semantic, n));
-        out.push(EscapeFact { kind, reads: reads_within(references, next), span, anchor });
+        out.push(EscapeFact { kind, reads: reads_within(references, next), span });
     }
 }
 
@@ -536,26 +527,26 @@ fn module_containers(cx: &Cx) -> BTreeSet<SymbolId> {
 /// `f().push(x)`, `f().k = v`, or the same on the binding `const r = f()`.
 fn result_mutations(cx: &Cx, function: usize, call: usize, node: NodeId, out: &mut Vec<ResultMutationFact>) {
     let (child, _, kind) = climb(cx, node);
-    let mut push = |member: String, span: Span, at: NodeId| {
+    let mut push = |member: String, span: Span| {
         let span = cx.span(span.start, span.end);
-        out.push(ResultMutationFact { function, call, member, span, anchor: fingerprint::anchor(cx.semantic, at) });
+        out.push(ResultMutationFact { function, call, member, span });
     };
     if let AstKind::VariableDeclarator(d) = kind {
         let Some(symbol) = d.id.get_binding_identifier().and_then(|b| b.symbol_id.get()) else { return };
         for reference in cx.semantic.scoping().get_resolved_references(symbol) {
-            if let Some((member, span, at)) = mutation(cx, reference.node_id()) {
-                push(member, span, at);
+            if let Some((member, span)) = mutation(cx, reference.node_id()) {
+                push(member, span);
             }
         }
         return;
     }
-    if let Some((member, span, at)) = mutation(cx, child) {
-        push(member, span, at);
+    if let Some((member, span)) = mutation(cx, child) {
+        push(member, span);
     }
 }
 
 /// A change made through the object at `node`: a mutating method, a member assignment or a `delete`.
-fn mutation(cx: &Cx, node: NodeId) -> Option<(String, Span, NodeId)> {
+fn mutation(cx: &Cx, node: NodeId) -> Option<(String, Span)> {
     let at = cx.semantic.nodes().kind(node).span();
     let (member, kind) = cx.parent(node);
     let name = match kind {
@@ -572,5 +563,5 @@ fn mutation(cx: &Cx, node: NodeId) -> Option<(String, Span, NodeId)> {
         AstKind::UnaryExpression(u) => u.operator == UnaryOperator::Delete,
         _ => false,
     };
-    changes.then(|| (name, cx.semantic.nodes().kind(outer).span(), outer))
+    changes.then(|| (name, cx.semantic.nodes().kind(outer).span()))
 }

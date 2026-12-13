@@ -53,7 +53,6 @@ impl Sites<'_, '_, '_> {
             }
         }
         Some(Render {
-            function: self.enclosing(opening.span),
             component,
             attrs,
             open,
@@ -120,7 +119,7 @@ impl Sites<'_, '_, '_> {
 
     fn open_site(&self, component: Callee, span: Span) -> Render {
         let at = self.cx.span(span.start, span.end);
-        Render { function: self.enclosing(span), component, attrs: Vec::new(), open: true, children: false, span: at }
+        Render { component, attrs: Vec::new(), open: true, children: false, span: at }
     }
 
     /// A component a JSX tag names: a function of this file or an imported name.

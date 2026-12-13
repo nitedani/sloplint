@@ -294,7 +294,7 @@ pub(super) fn walk<W: Walk>(cx: &Cx, walk: &mut W) -> bool {
 pub(super) fn throws(cx: &Cx, at: u32, op: &Op) -> bool {
     match op {
         Op::Call { .. } => match resolve(cx, at) {
-            Target::Function { summary, .. } => matches!(summary.throws, Throws::Always | Throws::May { sync: true, .. }),
+            Target::Function { summary, .. } => matches!(summary.throws, Throws::May { sync: true, .. }),
             Target::Platform(row) => row.throws,
             Target::Unknown => false,
         },

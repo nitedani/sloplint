@@ -246,16 +246,13 @@ fn step(commit: usize, before: &State, after: &State) -> Step {
             cells: minus(&after.cells, &before.cells),
             decisions: minus(&after.decisions, &before.decisions),
             members: minus(&after.members, &before.members),
-            params: minus(&after.params, &before.params),
         },
         removed: Delta {
             cells: minus(&before.cells, &after.cells),
             decisions: minus(&before.decisions, &after.decisions),
             members: minus(&before.members, &after.members),
-            params: minus(&before.params, &after.params),
         },
         statements: after.statements,
-        cognitive: after.cognitive,
         turnover,
     }
 }

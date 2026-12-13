@@ -11,7 +11,6 @@ use std::sync::Arc;
 /// A file, or `files.len() + n` for the n-th module a move creates.
 pub type ModuleId = usize;
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Edit {
     /// Re-home declarations; importers follow.
@@ -88,7 +87,6 @@ struct Start {
 /// An import statement: its file and index.
 pub type Site = (FileId, usize);
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 impl<'p> Board<'p> {
     /// The program as it is.
     pub fn new(program: &'p Program) -> Self {

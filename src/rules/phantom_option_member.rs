@@ -283,7 +283,7 @@ pub(super) mod tests {
     fn destructure(program: &mut Program, name: &str, position: usize, members: &[&str], line: u32) {
         let (file, index) = program.calls.functions[function(program, name)];
         let span = Span { start: 0, end: 0, line, column: 1 };
-        let members = members.iter().map(|m| PatternMember { name: m.to_string(), defaulted: true, span }).collect();
+        let members = members.iter().map(|m| PatternMember { name: m.to_string(), span }).collect();
         program.files[file].functions[index].params[position].members = members;
     }
 

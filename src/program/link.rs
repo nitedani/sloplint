@@ -253,12 +253,7 @@ impl<'p> Linker<'p> {
     fn runtime_edges(&self, file: FileId) -> Vec<Edge> {
         let imports = &self.files[file].imports;
         let mut edges: Vec<Edge> = (self.imports.of(file).filter(|(_, _, kind)| *kind == EdgeKind::Load))
-            .map(|(index, to, _)| Edge {
-                to,
-                import: index,
-                span: imports[index].span,
-                reexport: imports[index].kind == ImportKind::ReExport,
-            })
+            .map(|(index, to, _)| Edge { to, span: imports[index].span, reexport: imports[index].kind == ImportKind::ReExport })
             .collect();
         edges.sort_by_key(|e| (e.to, e.span));
         edges.dedup_by_key(|e| e.to);

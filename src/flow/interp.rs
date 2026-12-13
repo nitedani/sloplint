@@ -74,11 +74,7 @@ impl<'p> Cx<'p> {
 /// What a call reaches.
 pub enum Target<'p> {
     /// A function of the program whose summary is exact.
-    Function {
-        #[allow(dead_code, reason = "the Wave-5 domains step into the callee for a trace")]
-        id: FunctionId,
-        summary: &'p Summary,
-    },
+    Function { id: FunctionId, summary: &'p Summary },
     /// A built-in of the platform table.
     Platform(&'static Row),
     /// Nothing known: the call is `apply_unknown`.
@@ -182,8 +178,6 @@ pub enum Exit {
     Throw {
         value: Option<Local>,
         at: Option<u32>,
-        #[allow(dead_code, reason = "the Wave-5 domains report where an escaping throw leaves")]
-        block: BlockId,
     },
 }
 
@@ -280,7 +274,7 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
             if may_throw(cx, domain, at, op, &state) {
                 match unwind {
                     Some(handler) => out.push((handler, state.clone())),
-                    None => exits.push((Exit::Throw { value: None, at: Some(at), block }, state.clone())),
+                    None => exits.push((Exit::Throw { value: None, at: Some(at) }, state.clone())),
                 }
             }
             step(cx, domain, at, op, &mut state);
@@ -297,7 +291,7 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
             Term::Return(value) => exits.push((Exit::Return { value: *value, block }, state)),
             Term::Throw(value) => match unwind {
                 Some(handler) => out.push((handler, state)),
-                None => exits.push((Exit::Throw { value: Some(*value), at: None, block }, state)),
+                None => exits.push((Exit::Throw { value: Some(*value), at: None }, state)),
             },
             Term::Unreachable => {}
         }

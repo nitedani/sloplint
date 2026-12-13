@@ -39,7 +39,6 @@ pub trait Generator: Sync {
 }
 
 /// What every solver reads besides the Board.
-#[allow(dead_code, reason = "the v4 streams read it")]
 pub struct PlanCx<'a> {
     pub program: &'a Program,
     /// The run's: a rule run again on edited text applies the same configuration.
@@ -61,7 +60,6 @@ pub fn run(program: &Program, policy: &Policy, reported: &[Reported], targets: &
     search::search(board, &cx, GENERATORS, links, clusters)
 }
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveKind {
     BreakCycle,
@@ -88,7 +86,6 @@ impl MoveKind {
 }
 
 /// A list of edits to the Board, with the proof it carries.
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
 pub struct Move {
     pub kind: MoveKind,
@@ -103,7 +100,6 @@ pub struct Move {
 }
 
 /// One thing a person does, such as moving three declarations into a new module.
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
 pub struct Step {
     pub text: String,
@@ -111,7 +107,6 @@ pub struct Step {
     pub at: Option<(FileId, Span)>,
 }
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
 pub enum Proof {
     /// Cyclic files before and after, and positions searched.
@@ -140,7 +135,6 @@ pub enum Proof {
 }
 
 /// What a move or a line proves it achieves, and what it costs.
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug, Default)]
 pub struct Payoff {
     /// Findings the rule no longer reports on the position after the move, by priority P1..P4.
@@ -155,7 +149,6 @@ pub struct Payoff {
     pub cost: Cost,
 }
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug, Default)]
 pub struct Cost {
     pub inverted: u16,
@@ -167,7 +160,6 @@ pub struct Cost {
 }
 
 /// A sequence of moves, each legal on the position the last one left.
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
 pub struct Line {
     /// Indexes into `Plan::moves`.
@@ -178,7 +170,6 @@ pub struct Line {
 }
 
 /// How a finding is joined to the declaration it is about.
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Relation {
     On,
@@ -211,7 +202,6 @@ impl Relation {
     }
 }
 
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
 pub struct Link {
     /// Index into the reported findings.
@@ -221,7 +211,6 @@ pub struct Link {
 }
 
 /// Findings joined through one root declaration by one causal relation.
-#[allow(dead_code, reason = "the v4 streams read it")]
 #[derive(Clone, Debug)]
 pub struct Cluster {
     pub root: DeclId,
@@ -246,7 +235,6 @@ pub struct Scored {
 
 /// A candidate the Board cannot prove: what a person may do about its findings, never ranked
 /// among the moves.
-#[allow(dead_code, reason = "the report reads it")]
 #[derive(Clone, Debug)]
 pub struct Advice {
     pub kind: MoveKind,

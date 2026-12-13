@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 /// Branches the exact search of one component may take before it falls back to the greedy set.
 const BRANCHES: u32 = 100_000;
 
-#[allow(dead_code, reason = "the report reads it")]
 #[derive(Clone, Debug, Default)]
 pub struct EndState {
     /// DAG nodes made, in the order they were proven.

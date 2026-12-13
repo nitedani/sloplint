@@ -1,6 +1,5 @@
 //! The lowered form of function bodies and what the flow engines compute from it: per-function
 //! summaries, library summaries and flow findings. Names no parser type.
-#![allow(dead_code, reason = "the Wave-5 streams read what the core interpreter does not")]
 
 use super::{Callee, Effects, FileFacts, FileId, FunctionId};
 use crate::finding::{Finding, Span, TraceStep};
@@ -138,7 +137,6 @@ pub enum Op {
     Alloc {
         to: Local,
         kind: AllocKind,
-        site: u32,
     },
     Copy {
         to: Local,
@@ -199,7 +197,6 @@ pub enum Op {
         this: Option<Local>,
         args: Vec<Arg>,
         new: bool,
-        site: u32,
     },
     Await {
         to: Local,
@@ -433,7 +430,6 @@ pub enum TyTag {
 pub struct RegexLiteral {
     pub pattern: String,
     pub flags: String,
-    pub span: Span,
     /// The module-level `const` that holds it, for a literal outside every function.
     pub module: Option<String>,
 }
@@ -465,6 +461,7 @@ pub struct OracleType {
 
 impl OracleType {
     /// The type includes `null` or `undefined`.
+    #[allow(dead_code, reason = "the oracle integration tests read it and the unit tests do not, so no expect holds in both")]
     pub fn nullable(&self) -> bool {
         self.nullability != Nullability::NonNull
     }
@@ -600,14 +597,9 @@ pub enum SinkKind {
     Shell,
     Code,
     Html,
-    Sql,
     FsPath,
     Fetch,
     Pattern,
-    Key,
-    Compare,
-    /// A platform argument with a numeric contract: `process.kill`'s pid, `toFixed`'s digits.
-    Numeric,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -679,8 +671,6 @@ pub enum Origin {
     Outer,
     /// A thrown value.
     Caught,
-    /// A primitive constant.
-    Const,
     Mixed,
 }
 
@@ -690,7 +680,6 @@ pub enum PromiseFact {
     NotAPromise,
     Settles,
     MayReject,
-    MayNeverSettle,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -716,14 +705,11 @@ pub enum Access {
 pub enum Tick {
     Same,
     AfterAwait,
-    Deferred,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Restore {
     Never,
-    SameTickFinally,
-    Deferred,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -736,7 +722,6 @@ pub enum Throws {
         /// Every value thrown is an `Error`.
         errors_only: bool,
     },
-    Always,
 }
 
 impl Throws {
@@ -756,6 +741,7 @@ pub enum Trust {
 }
 
 /// A finding a syntax pack cannot decide without summaries.
+#[cfg_attr(not(test), expect(dead_code, reason = "no syntax pack defers a finding to the summaries yet"))]
 #[derive(Clone, Debug)]
 pub struct Pending {
     pub finding: Finding,
@@ -763,26 +749,13 @@ pub struct Pending {
     pub unless: Vec<Unless>,
 }
 
-#[derive(Clone, Debug)]
 /// Each names the call at `site` of the function around the finding: what its callee's summary must
 /// not say.
+#[cfg_attr(not(test), expect(dead_code, reason = "no syntax pack defers a finding to the summaries yet"))]
+#[derive(Clone, Debug)]
 pub enum Unless {
-    /// The callee may write `what`.
-    Writes {
-        site: u32,
-        what: Slot,
-    },
-    Impure {
-        site: u32,
-    },
-    Throws {
-        site: u32,
-    },
-    /// The callee keeps argument `arg`.
-    Keeps {
-        site: u32,
-        arg: u8,
-    },
+    Impure { site: u32 },
+    Throws { site: u32 },
 }
 
 /// The path a flow finding proves: at most `Trace::MAX_STEPS` steps.
@@ -790,6 +763,7 @@ pub enum Unless {
 pub struct Trace {
     pub steps: Vec<TraceStep>,
     /// The input that triggers the fault: `"throw null"`, `"constructor"`, `"#a#b"`.
+    #[expect(dead_code, reason = "no projection prints the triggering input yet")]
     pub input: Option<String>,
 }
 
@@ -914,8 +888,4 @@ pub enum FlowKind {
     ImpliedEval,
     /// A regex that backtracks polynomially, run on text from outside the program.
     CatastrophicRegex,
-    // Engine 4: regex automata.
-    BrokenRegex,
-    StatefulRegexLastindex,
-    NonGlobalRegexInAllMethod,
 }

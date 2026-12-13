@@ -52,7 +52,6 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                 EscapeKind::TsExpectError => "`@ts-expect-error`",
                 EscapeKind::AsAny => "`as any`",
                 EscapeKind::DoubleCast => "`as unknown as`",
-                EscapeKind::DisabledRule => "a disabled type rule",
             };
             finding.witness.push(Witness { path: program.files[*site_file].path.clone(), span: escape.span, note: note.to_string() });
         }
