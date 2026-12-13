@@ -238,6 +238,12 @@ fn one_descriptor_can_both_read_and_write_the_receiver() {
     let source = "export const account = { value: {name:'ok'}, get user() { return this.value }, set user(v: any) { this.value = v } }";
     let main = "import { account } from './state'; export function read() { account.user = undefined; return account.user!.name }\nread()";
     assert_eq!(rules(&scan(&[("main.ts", main), ("state.ts", source)], NULL)), [NULL]);
+    let twice = main.replace("\nread()", "\ntry { read() } catch {}\nread()");
+    let cases = scan(&[("main.ts", &twice), ("state.ts", source)], NULL);
+    assert_eq!(rules(&cases), [NULL, NULL]);
+    for finding in cases["findings"].as_array().unwrap() {
+        assert_eq!(finding["traceInput"], "read()");
+    }
     let safe = main.replace("undefined", "{name:'safe'}");
     assert!(rules(&scan(&[("main.ts", &safe), ("state.ts", source)], NULL)).is_empty());
 }

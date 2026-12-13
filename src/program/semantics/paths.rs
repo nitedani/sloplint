@@ -109,10 +109,18 @@ pub fn findings(program: &Program, modules: &mut Vec<Finding>) -> Vec<FlowFindin
     }
     let mut findings = Vec::new();
     let mut seen = BTreeSet::new();
-    for (at, observations) in failures {
+    for (at, mut observations) in failures {
         let operation = span(program, at);
         let mut safe_cases = BTreeMap::new();
+        // An externally callable body can also be reached by real callers. Prefer
+        // their evidence to a root walk reproducing the very same failing read.
+        observations.sort_by_key(|(context, _, _)| context.entry.is_none());
+        let mut witnessed = BTreeSet::new();
         for (context, reasons, receiver) in observations {
+            let proof = (context.phase, reasons, receiver);
+            if context.entry.is_none() && witnessed.contains(&proof) {
+                continue;
+            }
             let safe = safe_cases.entry(context.phase).or_insert_with(|| {
                 alternatives.get(&(at, context.phase))?.iter().find_map(|(other, value)| {
                     let path = entries(&callers, other).into_iter().min_by_key(Vec::len)?;
@@ -126,9 +134,10 @@ pub fn findings(program: &Program, modules: &mut Vec<Finding>) -> Vec<FlowFindin
                 }
                 chain.extend(reasons);
                 let origin = chain.first().map(|&site| (site.body, span(program, site)));
-                if !seen.insert((at.body, operation, origin, receiver)) {
+                if !seen.insert((at.body, operation, origin, context.phase, receiver)) {
                     continue;
                 }
+                witnessed.insert(proof);
                 let mut trace = describe(program, at, &chain, receiver);
                 trace.safe.clone_from(safe);
                 let message = format!(
