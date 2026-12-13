@@ -1,10 +1,7 @@
 //! The type-aware rules: one snapshot type-checked in process by tsrs, a Rust port of TypeScript 7.1.
 //!
-//! tsrs reads the snapshot's own texts through `source_overrides`, so a base and a head are each
-//! checked as committed; only what the snapshot lacks, such as `node_modules`, comes from disk, and
-//! the TypeScript `lib.*.d.ts` files are bundled in the binary. `engine::run` takes no file system of
-//! ours, so a path a snapshot lacks but the disk has, such as a file only the worktree adds, can
-//! still join that snapshot's program through a tsconfig `include` glob or an import.
+//! Lint and Oracle share the project loader and the same snapshot filesystem. Only owned
+//! diagnostics and type evidence survive a checker's project.
 
 pub use super::extract::exposed_types;
 use super::local::LineIndex;
@@ -20,12 +17,14 @@ use oxc_ast::ast::{Argument, ArrowFunctionBody, BinaryOperator, CallExpression, 
 use oxc_parser::Parser;
 use oxc_semantic::{AstNode, NodeId, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use tsrs_compiler::Context;
 use tsrs_core::json::{JsonMap, Value};
-use tsrs_lint::engine::{self, Options};
-use tsrs_lint::payload::{Config, ConfiguredRule, Payload};
+use tsrs_lint::engine::Options;
+use tsrs_lint::payload::ConfiguredRule;
+use tsrs_lint::protocol::{Diagnostic as Frame, Range, RuleMessage};
+use tsrs_lint::rule::{RuleContext, visit_lint_nodes};
 
 macro_rules! type_rule {
     ($name:ident, $id:literal, [$($tsrs:literal),+], $priority:ident, $category:ident, $lane:ident, $summary:literal, $help:literal $(, shadows: $shadows:expr)?) => {
@@ -653,37 +652,112 @@ static NEED_EVERY_TYPE: [&Rule; 16] = [
 
 /// Each type-aware rule's findings in the program's `Source` files, where the policy turns it on.
 pub fn check(program: &Program, policy: &Policy) -> Result<Vec<Finding>, String> {
-    let root = root(program);
-    // Every file is checked, for the types it cannot find; only `Source` files are linted.
-    let mut configs: BTreeMap<Vec<&'static str>, Vec<String>> = BTreeMap::new();
-    for facts in program.files.iter().filter(|f| f.parsed) {
+    let mut files = Vec::new();
+    let mut configs = BTreeMap::new();
+    for (id, facts) in program.files.iter().enumerate().filter(|(_, f)| f.parsed) {
+        files.push(id);
+        if facts.kind != FileKind::Source {
+            continue;
+        }
         let profile = program.profile(&facts.path);
-        let rules: Vec<&'static str> = RULES
-            .iter()
-            .filter_map(|rule| match rule.run {
-                Run::TypeAware(names) if policy.priority(RuleId::of(rule), &facts.path, profile).is_some() => Some(names),
-                _ => None,
-            })
-            .flatten()
-            .copied()
-            .filter(|_| facts.kind == FileKind::Source)
-            .collect();
-        configs.entry(rules).or_default().push(format!("{root}/{}", facts.path));
+        let mut rules = Vec::new();
+        for rule in RULES {
+            if let Run::TypeAware(names) = rule.run
+                && policy.priority(RuleId::of(rule), &facts.path, profile).is_some()
+            {
+                rules.extend(names.iter().map(|name| ConfiguredRule { name: name.to_string(), options: options(name) }));
+            }
+        }
+        if !rules.is_empty() {
+            configs.insert(id, rules);
+        }
     }
-    if configs.keys().all(|rules| rules.is_empty()) {
+    if configs.is_empty() {
         return Ok(Vec::new());
     }
-    let source_overrides = sources(program, &root).into_iter().collect();
-    let configs = configs
-        .into_iter()
-        .map(|(rules, file_paths)| Config {
-            file_paths,
-            rules: rules.into_iter().map(|name| ConfiguredRule { name: name.to_string(), options: options(name) }).collect(),
-        })
-        .collect();
-    let payload = Payload { configs, source_overrides, report_syntactic: false, report_semantic: true };
-    let frames = run(&payload, &root)?;
-    findings(program, &root, &frames)
+    let mut frames = Vec::new();
+    super::oracle::with_projects(program, files, true, |project, sources, _| {
+        project.bind_source_files();
+        let list: Vec<_> = sources.iter().map(|&(_, source)| source).collect();
+        let results: Vec<Mutex<Result<Vec<Frame>, String>>> = sources.iter().map(|_| Mutex::new(Ok(Vec::new()))).collect();
+        // Check every source before visiting lint nodes. A rule asking about a type too early
+        // could otherwise turn a file diagnostic into a global one with no location.
+        let pooled = project.for_each_checker_group(&Context::default(), &list, |checker, index, file| {
+            let diagnostics = project.get_semantic_diagnostics_with_checker(&Context::default(), checker, file);
+            let mut output = results[index].lock().unwrap_or_else(|e| e.into_inner());
+            for diagnostic in diagnostics {
+                if diagnostic.file() != Some(file) {
+                    continue;
+                }
+                let id = format!("TS{}", diagnostic.code());
+                if MISSING_TYPES.contains(&id.as_str()) {
+                    output.as_mut().expect("checking precedes lint").push(Frame {
+                        message: RuleMessage { id, ..Default::default() },
+                        file_path: Some(file.file_name().to_owned()),
+                        ..Default::default()
+                    });
+                }
+            }
+        });
+        assert!(pooled, "a program tsrs_compiler creates has a checker pool");
+        project.for_each_checker_group(&Context::default(), &list, |checker, index, file| {
+            let mut output = results[index].lock().unwrap_or_else(|e| e.into_inner());
+            let diagnostics = output.as_mut().expect("one lint pass per source");
+            if project.options().get_emit_declarations() {
+                for diagnostic in project.get_declaration_diagnostics_with_checker(&Context::default(), checker, file) {
+                    let id = format!("TS{}", diagnostic.code());
+                    if diagnostic.file() == Some(file) && MISSING_TYPES.contains(&id.as_str()) {
+                        diagnostics.push(Frame {
+                            message: RuleMessage { id, ..Default::default() },
+                            file_path: Some(file.file_name().to_owned()),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            if let Some(configured) = configs.get(&sources[index].0) {
+                let mut context = RuleContext {
+                    source_file: file,
+                    program: project,
+                    checker,
+                    rule_name: "",
+                    options: Options { suppress_program_diagnostics: true, ..Default::default() },
+                    diagnostics,
+                };
+                if let Err(error) = lint(configured, &mut context) {
+                    *output = Err(error);
+                }
+            }
+        });
+        for output in results {
+            frames.extend(output.into_inner().unwrap_or_else(|e| e.into_inner())?);
+        }
+        Ok(())
+    })?;
+    findings(program, &root(program), frames)
+}
+
+/// Use the native tsrs rule registry without its command-line engine, which always falls
+/// back to the host filesystem, even for files removed in this snapshot.
+fn lint<'a>(configured: &'a [ConfiguredRule], context: &mut RuleContext<'a>) -> Result<(), String> {
+    let mut rules = Vec::with_capacity(configured.len());
+    for config in configured {
+        let mut rule = tsrs_lint::registry::create_rule(config)?;
+        context.rule_name = &config.name;
+        rule.initialize(context);
+        rules.push(rule);
+    }
+    let mut listeners = std::collections::HashMap::new();
+    visit_lint_nodes(context.source_file, &mut |event, node| {
+        let active = listeners
+            .entry(event)
+            .or_insert_with(|| rules.iter().enumerate().filter_map(|(i, rule)| rule.listens_to(event).then_some(i)).collect::<Vec<_>>());
+        for &i in active.iter() {
+            context.rule_name = &configured[i].name;
+            rules[i].visit(event, node, context);
+        }
+    });
+    Ok(())
 }
 
 /// Each tsrs rule's options, as its constructor reads them.
@@ -757,16 +831,6 @@ pub(super) fn root(program: &Program) -> String {
     }
 }
 
-/// Runs the checker on a thread with the deep stack it recurses into, and returns its framed output.
-fn run(payload: &Payload, root: &str) -> Result<Vec<u8>, String> {
-    let options = Options { suppress_program_diagnostics: true, ..Default::default() };
-    on_checker_thread(|| {
-        let mut out = Vec::new();
-        engine::run(payload, options, root, &mut out).map(|()| out)
-    })?
-    .map_err(|e| format!("the type checker failed: {e}"))
-}
-
 /// Runs `work` with the checker on a thread of its own with the deep stack tsrs recurses into, one
 /// run at a time.
 pub(super) fn on_checker_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, String> {
@@ -782,71 +846,15 @@ pub(super) fn on_checker_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Res
     })
 }
 
-#[derive(Deserialize)]
-struct Frame {
-    rule: Option<String>,
-    file_path: Option<String>,
-    range: Option<Range>,
-    message: Message,
-    #[serde(default)]
-    labeled_ranges: Vec<Labeled>,
-}
-
-#[derive(Deserialize, Clone, Copy)]
-struct Range {
-    pos: u32,
-    end: u32,
-}
-
-#[derive(Deserialize)]
-struct Message {
-    id: String,
-    description: String,
-}
-
 /// What a rule says when it cannot judge a file whose config leaves `strictNullChecks` off, where
 /// every type may hold `null`: none of its findings there are trusted.
 const NO_STRICT_NULL_CHECKS: &str = "noStrictNullCheck";
 
-#[derive(Deserialize)]
-struct Labeled {
-    label: String,
-    range: Range,
-}
-
-#[derive(Deserialize)]
-struct ErrorFrame {
-    error: String,
-}
-
-/// Each frame is a little-endian `u32` length, a type byte (0 error, 1 diagnostic, 2 timing) and JSON.
-fn decode(out: &[u8]) -> Result<Vec<Frame>, String> {
-    let mut frames = Vec::new();
-    let mut rest = out;
-    while !rest.is_empty() {
-        let (Some(length), Some(&kind)) = (rest.get(..4), rest.get(4)) else {
-            return Err("the type checker wrote a truncated frame".to_string());
-        };
-        let length = u32::from_le_bytes(length.try_into().expect("four bytes")) as usize;
-        let body = rest.get(5..5 + length).ok_or("the type checker wrote a truncated frame")?;
-        rest = &rest[5 + length..];
-        match kind {
-            0 => {
-                let error: ErrorFrame = serde_json::from_slice(body).map_err(|e| format!("unreadable type checker error: {e}"))?;
-                return Err(error.error);
-            }
-            1 => frames.push(serde_json::from_slice(body).map_err(|e| format!("unreadable type checker diagnostic: {e}"))?),
-            _ => {}
-        }
-    }
-    Ok(frames)
-}
-
 /// Rule diagnostics as findings; the checker's own messages about the code's types are left to `tsc`.
-fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, String> {
+fn findings(program: &Program, root: &str, out: Vec<Frame>) -> Result<Vec<Finding>, String> {
     let mut missing = BTreeSet::new();
     let mut by_file: BTreeMap<RepoPath, Vec<(&'static Rule, Frame)>> = BTreeMap::new();
-    for frame in decode(out)? {
+    for frame in out {
         let Some(path) = frame.file_path.as_deref().and_then(|p| p.strip_prefix(root)?.strip_prefix('/')) else { continue };
         match frame.rule.as_deref().and_then(slopzero_rule) {
             Some(rule) => by_file.entry(RepoPath::new(path)).or_default().push((rule, frame)),
@@ -989,50 +997,116 @@ fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call
     let calls = &program.function(caller).calls;
     let Some(index) = calls.iter().position(|c| c.span.start == span.start && c.span.end == span.end) else { return false };
     let facts = &program.files[program.calls.functions[caller].0];
-    let by_type = || facts.oracle_types.get(&(span.start, span.end))?.callee.and_then(|d| super::oracle::implementation(program, d));
-    let Some(callee) = program.calls.targets[caller][index].or_else(by_type) else { return false };
-    let summary = &program.summaries[callee];
-    let handled = summary.effects.has(Effects::HANDLES_PROMISE.with(Effects::RETURNS_ARG));
-    if summary.trust != Trust::Exact || program.function(callee).is_async {
+    let actuals = &calls[index].shapes;
+    let answer = facts.oracle_types.get(&(span.start, span.end));
+    let mut candidates = BTreeSet::new();
+    if let Some(id) = program.calls.targets[caller][index] {
+        candidates.insert(id);
+    }
+    if let Some(answer) = answer {
+        candidates.extend(answer.callee_candidates.iter().filter_map(|&d| super::oracle::implementation(program, d)));
+    }
+    !candidates.is_empty() && candidates.into_iter().all(|id| handled_return(program, id, actuals, &mut BTreeSet::new()))
+}
+
+/// A handler follows the identity of the returned promise. Check every reachable return,
+/// specializing branches only with literal arguments at this call site.
+fn handled_return(program: &Program, callee: usize, actuals: &[crate::model::ArgShape], active: &mut BTreeSet<usize>) -> bool {
+    if !active.insert(callee) {
         return false;
     }
-    if handled {
+    let handled = returns_observed(program, callee, actuals, active);
+    active.remove(&callee);
+    handled
+}
+
+fn returns_observed(program: &Program, callee: usize, actuals: &[crate::model::ArgShape], active: &mut BTreeSet<usize>) -> bool {
+    use crate::model::{ArgShape, CalleeRef, Op, Term, Test, TyTag};
+    let summary = &program.summaries[callee];
+    let function = program.function(callee);
+    if summary.trust != Trust::Exact || function.is_async {
+        return false;
+    }
+    if summary.effects.has(Effects::HANDLES_PROMISE.with(Effects::RETURNS_ARG)) {
         return true;
     }
-    // A union signature permits a promise even when this implementation only falls through.
-    let actuals = &calls[index].shapes;
-    let (file, index) = program.calls.functions[callee];
-    let Some(body) = &program.files[file].flows[index] else { return false };
+    let Some(cx) = crate::flow::interp::Cx::new(program, &program.summaries, callee) else { return false };
+    let body = cx.body;
     if body.opaque || body.order.is_empty() {
         return false;
     }
-    let mut pending = vec![0];
-    let mut seen = BTreeSet::new();
-    while let Some(block) = pending.pop() {
-        if !seen.insert(block) {
-            continue;
+    let mut pending = vec![(0, BTreeSet::new())];
+    let mut inputs = BTreeMap::<_, BTreeSet<_>>::new();
+    while let Some((block, mut observed)) = pending.pop() {
+        if let Some(before) = inputs.get(&block) {
+            observed.retain(|l| before.contains(l));
+            if before == &observed {
+                continue;
+            }
         }
+        inputs.insert(block, observed.clone());
         let b = &body.blocks[block as usize];
-        pending.extend(b.unwind);
+        if let Some(handler) = b.unwind {
+            pending.push((handler, BTreeSet::new()));
+        }
+        for (_, op) in body.block_ops(block) {
+            if let Some(local) = op.defines() {
+                observed.remove(&local);
+            }
+            if let Op::Copy { to, from } = op
+                && observed.contains(from)
+            {
+                observed.insert(*to);
+            }
+            if let Op::Call { callee, this: Some(receiver), args, .. } = op {
+                let name = match callee {
+                    CalleeRef::Site(site) => function.calls[*site as usize].name.as_str(),
+                    CalleeRef::Member { key } => cx.atom(*key),
+                    _ => continue,
+                };
+                let callback = match name {
+                    "catch" => args.first(),
+                    "then" => args.get(1),
+                    _ => None,
+                };
+                if callback.is_some_and(|arg| {
+                    !arg.spread
+                        && (body.locals[arg.value as usize].tag == TyTag::Function
+                            || cx.defs[arg.value as usize].is_some_and(|d| matches!(body.ops[d as usize], Op::Closure { .. })))
+                }) {
+                    observed.insert(*receiver);
+                }
+            }
+        }
         match b.term {
-            crate::model::Term::Return(Some(local)) => {
-                if !matches!(body.locals[local as usize].tag, crate::model::TyTag::Undefined | crate::model::TyTag::Null) {
+            Term::Return(Some(local)) if !observed.contains(&local) => {
+                if matches!(body.locals[local as usize].tag, TyTag::Undefined | TyTag::Null) {
+                    continue;
+                }
+                let Some(i) = cx.defs[local as usize] else { return false };
+                let Op::Call { callee: CalleeRef::Site(site), .. } = body.ops[i as usize] else { return false };
+                let span = body.spans[i as usize];
+                let answer = cx.facts.oracle_types.get(&(span.start, span.end));
+                if answer.is_some_and(|ty| {
+                    matches!(ty.tag, TyTag::PlainObject | TyTag::String | TyTag::Number | TyTag::Bool | TyTag::Undefined | TyTag::Null)
+                }) {
+                    continue;
+                }
+                let next = program.calls.targets[callee][site as usize].or_else(|| super::oracle::implementation(program, answer?.callee?));
+                if !next.is_some_and(|next| handled_return(program, next, &function.calls[site as usize].shapes, active)) {
                     return false;
                 }
             }
-            crate::model::Term::Branch { on, test: crate::model::Test::Truthy, then, otherwise }
+            Term::Branch { on, test: Test::Truthy, then, otherwise }
                 if on < body.this()
                     && !body.locals[on as usize].captured
                     && !body.ops.iter().any(|op| op.defines() == Some(on))
-                    && matches!(actuals.get(on as usize),Some(crate::model::ArgShape::Literal(v)) if matches!(v.as_str(),"true"|"false")) =>
+                    && matches!(actuals.get(on as usize),Some(ArgShape::Literal(v)) if matches!(v.as_str(),"true"|"false")) =>
             {
-                pending.push(if matches!(&actuals[on as usize],crate::model::ArgShape::Literal(v) if v=="true") {
-                    then
-                } else {
-                    otherwise
-                });
+                let branch = if matches!(&actuals[on as usize],ArgShape::Literal(v) if v=="true") { then } else { otherwise };
+                pending.push((branch, observed));
             }
-            _ => pending.extend(body.successors(block)),
+            _ => pending.extend(body.successors(block).map(|next| (next, observed.clone()))),
         }
     }
     true

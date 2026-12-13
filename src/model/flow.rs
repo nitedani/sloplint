@@ -445,9 +445,51 @@ pub struct RegexLiteral {
     pub module: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OracleConfig {
+    pub path: Option<String>,
+    pub strict_null_checks: bool,
+    pub no_unchecked_indexed_access: bool,
+    pub exact_optional_property_types: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TupleBounds {
+    pub required: u32,
+    pub maximum: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Completeness {
+    Known,
+    Any,
+    Unknown,
+    Unreachable,
+    Assertion,
+    #[default]
+    MissingNode,
+}
+
+/// The same owned answer is kept on the file and returned to individual queries.
+pub type OracleType = TypeEvidence;
+
 /// What the TypeScript checker infers for one expression or binding.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct OracleType {
+pub struct TypeEvidence {
+    /// Type at the declaration before flow narrowing at this use.
+    pub declared: Option<(TyTag, Nullability)>,
+    /// Source of the constraint, independent of any implementation that satisfies it.
+    pub declaration: Option<(FileId, u32)>,
+    pub bundled: bool,
+    pub optional_call: bool,
+    pub tuple_bounds: Option<TupleBounds>,
+    /// All declarations and implementations, including ambiguous dispatch.
+    pub callee_candidates: Vec<(FileId, u32)>,
+    /// A null initializer observed through this selector's store registration.
+    pub initial_state: Option<(FileId, Span)>,
+    pub config: std::sync::Arc<OracleConfig>,
+    pub completeness: Completeness,
+    pub reason: Option<&'static str>,
     /// The tag of the type without `null` and `undefined`.
     pub tag: TyTag,
     /// Which of `null` and `undefined` the type includes; `NonNull` for `any` and `unknown`, which claim nothing.
@@ -456,7 +498,7 @@ pub struct OracleType {
     pub is_unknown: bool,
     /// `never`: no value gets here.
     pub is_never: bool,
-    /// A tuple's fixed length; its tag is `Array`.
+    /// A tuple's required prefix length; its tag is `Array`.
     pub tuple: Option<u32>,
     /// The members of a type that is a literal or a union of literals, without `null` and `undefined`, in the
     /// checker's order: by kind, then by value.
@@ -466,7 +508,7 @@ pub struct OracleType {
     pub index_element_nullable: bool,
     /// A type callers hand over to be changed: a builder, a context, a request or a response.
     pub is_contract_mutable: bool,
-    /// For a call or `new`: the file and byte offset of the declaration it resolves to, when the program has it.
+    /// The unique implementation or declaration. Open dispatch supplies no single target.
     pub callee: Option<(FileId, u32)>,
 }
 
