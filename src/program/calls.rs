@@ -6,7 +6,7 @@ use super::link::Linker;
 use crate::finding::Span;
 use crate::model::{BodyShape, Call, CallGraph, Callee, Effects, FileFacts, FileId, FunctionId, Owner};
 use crate::rules::lexicon;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
     let mut graph = CallGraph::default();
@@ -34,7 +34,7 @@ pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
                 let methods = facts.functions.iter().enumerate();
                 methods.filter(|(_, f)| f.class.as_ref() == Some(class) && f.name.as_ref() == Some(method)).map(|(i, _)| i).next()
             }
-            Callee::Method { class, name } => return method(files, linker, linker.type_decl(file, class)?, name, 0).map(|(f, i)| id(f, i)),
+            Callee::Method { class, name } => return method(files, linker, linker.type_decl(file, class)?, name).map(|(f, i)| id(f, i)),
             Callee::Unknown => None,
         };
         index.map(|index| id(file, index))
@@ -89,18 +89,19 @@ pub fn named(files: &[FileFacts], graph: &CallGraph) -> Vec<Effects> {
 }
 
 /// Method `name` of a class, or of the classes it extends.
-fn method(files: &[FileFacts], linker: &Linker, (file, class): (FileId, usize), name: &str, depth: usize) -> Option<(FileId, usize)> {
-    const MAX_DEPTH: usize = 8;
-    let decl = &files[file].types[class];
-    let own = files[file].functions.iter().position(|f| f.class.as_ref() == Some(&decl.name) && f.name.as_deref() == Some(name));
-    match own {
-        Some(index) => Some((file, index)),
-        None if depth < MAX_DEPTH => {
-            let parent = decl.extends.first().and_then(|r| linker.type_decl(file, r))?;
-            method(files, linker, parent, name, depth + 1)
+fn method(files: &[FileFacts], linker: &Linker, mut class: (FileId, usize), name: &str) -> Option<(FileId, usize)> {
+    let mut seen = BTreeSet::new();
+    while seen.insert(class) {
+        let (file, index) = class;
+        let decl = &files[file].types[index];
+        if let Some(index) =
+            files[file].functions.iter().position(|f| f.class.as_ref() == Some(&decl.name) && f.name.as_deref() == Some(name))
+        {
+            return Some((file, index));
         }
-        None => None,
+        class = linker.type_decl(file, decl.extends.first()?)?;
     }
+    None
 }
 
 /// The function itself, then each function it is written in, innermost first.
@@ -256,7 +257,7 @@ pub fn forwards_to(files: &[FileFacts], graph: &CallGraph, id: FunctionId) -> Op
         let (file, index) = graph.functions[f];
         matches!(files[file].functions[index].body, BodyShape::Forward { args_verbatim: true, .. })
     };
-    let mut seen = vec![id];
+    let mut seen = BTreeSet::from([id]);
     let mut current = graph.forwards[id].filter(|_| verbatim(id))?;
     while verbatim(current)
         && let Some(next) = graph.forwards[current]
@@ -264,7 +265,7 @@ pub fn forwards_to(files: &[FileFacts], graph: &CallGraph, id: FunctionId) -> Op
         if seen.contains(&next) {
             break;
         }
-        seen.push(current);
+        seen.insert(current);
         current = next;
     }
     Some(current)

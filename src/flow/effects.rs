@@ -12,17 +12,47 @@ use crate::model::{
 };
 use crate::program::calls;
 use crate::rules::lexicon;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// Most values come from at most one argument. Only a join needs a set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Params {
+    #[default]
+    None,
+    One(usize),
+    Many(Arc<BTreeSet<usize>>),
+}
+
+impl Params {
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let single = match self {
+            Self::One(i) => Some(*i),
+            _ => None,
+        };
+        let many = match self {
+            Self::Many(set) => Some(set.iter().copied()),
+            _ => None,
+        };
+        single.into_iter().chain(many.into_iter().flatten())
+    }
+
+    fn union(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::None, x) | (x, Self::None) => x.clone(),
+            (a, b) if a == b => a.clone(),
+            (a, b) => Self::Many(Arc::new(a.iter().chain(b.iter()).collect())),
+        }
+    }
+}
 
 /// Where a value may come from: a union over the paths into the op.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Value {
     /// Allocated by this function, or returned fresh by a callee.
     pub fresh: bool,
-    /// Bit `i`: parameter `i` itself.
-    pub params: u8,
-    /// Bit `i`: an object reached through parameter `i`'s fields.
-    pub fields: u8,
+    params: Params,
+    fields: Params,
     pub this: bool,
     pub this_field: bool,
     /// Module-level, captured or global state, or an object reached from it.
@@ -98,8 +128,8 @@ const FALSE: u8 = 1 << 5;
 impl Value {
     const OTHER: Value = Value {
         fresh: false,
-        params: 0,
-        fields: 0,
+        params: Params::None,
+        fields: Params::None,
         this: false,
         this_field: false,
         outer: Outer::None,
@@ -110,11 +140,11 @@ impl Value {
     };
     const FRESH: Value = Value { fresh: true, other: false, ..Value::OTHER };
 
-    fn join(self, b: Value) -> Value {
+    fn join(&self, b: &Value) -> Value {
         Value {
             fresh: self.fresh || b.fresh,
-            params: self.params | b.params,
-            fields: self.fields | b.fields,
+            params: self.params.union(&b.params),
+            fields: self.fields.union(&b.fields),
             this: self.this || b.this,
             this_field: self.this_field || b.this_field,
             outer: self.outer.join(b.outer),
@@ -126,14 +156,20 @@ impl Value {
     }
 
     /// An object this function did not allocate: writing it is visible outside.
-    fn foreign(self) -> bool {
-        self.params != 0 || self.fields != 0 || self.this || self.this_field || self.outer.any() || self.caught || self.other
+    fn foreign(&self) -> bool {
+        self.params != Params::None
+            || self.fields != Params::None
+            || self.this
+            || self.this_field
+            || self.outer.any()
+            || self.caught
+            || self.other
     }
 
     /// What a field read of it gives.
-    fn field(self) -> Value {
+    fn field(&self) -> Value {
         Value {
-            fields: self.params | self.fields,
+            fields: self.params.union(&self.fields),
             this_field: self.this || self.this_field,
             outer: self.outer,
             other: self.fresh || self.other || self.caught,
@@ -141,17 +177,22 @@ impl Value {
         }
     }
 
-    fn origin(self) -> Origin {
-        let only = |v: Value| v == Value { falsy: v.falsy, error: v.error, ..Value::default() };
-        let single = |bits: u8| bits.count_ones() == 1;
-        match self {
-            v if v.fresh && only(Value { fresh: false, ..v }) => Origin::Fresh,
-            v if single(v.params) && only(Value { params: 0, ..v }) => Origin::Param(v.params.trailing_zeros() as u8),
-            v if single(v.fields) && only(Value { fields: 0, ..v }) => Origin::ParamField(v.fields.trailing_zeros() as u8),
-            v if v.outer.any() && only(Value { outer: Outer::None, ..v }) => Origin::Outer,
-            v if v.caught && only(Value { caught: false, ..v }) => Origin::Caught,
-            v if v == Value::default() => Origin::Unknown,
-            v if v.other && only(Value { other: false, ..v }) => Origin::Unknown,
+    fn origin(&self) -> Origin {
+        let mut v = self.clone();
+        v.falsy = 0;
+        v.error = false;
+        let param = |index, field| match u8::try_from(index) {
+            Ok(i) if field => Origin::ParamField(i),
+            Ok(i) => Origin::Param(i),
+            Err(_) => Origin::WideParam { index, field },
+        };
+        match (&v.params, &v.fields) {
+            (Params::One(i), _) if v == Value { params: Params::One(*i), ..Value::default() } => param(*i, false),
+            (_, Params::One(i)) if v == Value { fields: Params::One(*i), ..Value::default() } => param(*i, true),
+            _ if v == Value::FRESH => Origin::Fresh,
+            _ if v.outer.any() && v == Value { outer: v.outer, ..Value::default() } => Origin::Outer,
+            _ if v == Value { caught: true, ..Value::default() } => Origin::Caught,
+            _ if *self == Value::default() || v == Value::OTHER => Origin::Unknown,
             _ => Origin::Mixed,
         }
     }
@@ -181,14 +222,13 @@ pub struct Collected {
 /// The effects domain over one function.
 pub struct EffectsDomain {
     facts: Collected,
-    count: usize,
     /// Per local, whether an `await` reads it.
     awaited: Vec<bool>,
 }
 
 impl EffectsDomain {
     pub fn new(cx: &Cx) -> Self {
-        let count = usize::from(cx.body.params).min(Summary::MAX_PARAMS);
+        let count = usize::from(cx.body.params);
         let mut facts = Collected { params: vec![ParamFact::default(); count], errors_only: true, ..Collected::default() };
         for (i, param) in facts.params.iter_mut().enumerate() {
             param.escapes.captured = cx.body.locals[i].captured;
@@ -199,21 +239,17 @@ impl EffectsDomain {
                 awaited[*of as usize] = true;
             }
         }
-        EffectsDomain { facts, count, awaited }
-    }
-
-    fn params(&self, value: Value) -> impl Iterator<Item = usize> + '_ {
-        (0..self.count).filter(move |i| value.params & (1 << i) != 0)
+        EffectsDomain { facts, awaited }
     }
 
     /// `value` is changed in place, by `kind`, through `key` when a field is written.
-    fn mutate(&mut self, cx: &Cx, extra: Extra, value: Value, kind: MutationKind, key: Option<&str>, span: Span) {
+    fn mutate(&mut self, cx: &Cx, extra: Extra, value: &Value, kind: MutationKind, key: Option<&str>, span: Span) {
         let mutation = |path: Vec<String>| Mutation { kind, path, span: Some(span) };
         let direct = key.map(|k| vec![k.to_string()]).unwrap_or_default();
-        for i in self.params(value).collect::<Vec<_>>() {
+        for i in value.params.iter() {
             raise(&mut self.facts.params[i].mutates, mutation(direct.clone()));
         }
-        for i in (0..self.count).filter(|i| value.fields & (1 << i) != 0) {
+        for i in value.fields.iter() {
             raise(&mut self.facts.params[i].mutates, mutation(vec!["*".to_string()]));
         }
         if value.this || value.this_field {
@@ -231,8 +267,8 @@ impl EffectsDomain {
     }
 
     /// `value` is kept somewhere that outlives the call.
-    fn store(&mut self, value: Value) {
-        for i in self.params(value).collect::<Vec<_>>() {
+    fn store(&mut self, value: &Value) {
+        for i in value.params.iter() {
             self.facts.params[i].escapes.stored = true;
         }
         if value.this {
@@ -241,15 +277,12 @@ impl EffectsDomain {
     }
 
     /// An access to state outside the function; a write sets the bit callers clobber by.
-    fn outer(&mut self, cx: &Cx, slot: &Slot, write: bool, from: Option<Value>, extra: Extra) {
+    fn outer(&mut self, cx: &Cx, slot: &Slot, write: bool, from: Option<&Value>, extra: Extra) {
         if write {
             let bit = if matches!(slot, Slot::Global(_)) { Effects::WRITES_GLOBAL } else { Effects::WRITES_SLOT };
             self.facts.effects = self.facts.effects.with(bit);
         }
-        if self.facts.outer.len() >= Summary::MAX_OUTER && !self.facts.outer.contains_key(slot) {
-            return;
-        }
-        let from_param = from.and_then(|v| self.params(v).next()).map(|i| i as u8);
+        let from_param = from.and_then(|v| v.params.iter().next());
         let tick = if extra.awaited { Tick::AfterAwait } else { Tick::Same };
         let fact = self.facts.outer.entry(slot.clone()).or_insert(OuterFact {
             file: cx.file,
@@ -278,13 +311,12 @@ impl EffectsDomain {
     /// the names of what the function calls.
     pub fn summary(self, cx: &Cx, named: Effects, truncated: bool) -> Summary {
         let facts = self.facts;
-        let returned = facts.returned.unwrap_or_default();
-        let origin = if facts.returned.is_some() { returned.origin() } else { Origin::Unknown };
+        let origin = facts.returned.as_ref().map_or(Origin::Unknown, Value::origin);
         let mut effects = facts.effects.with(named);
         if origin == Origin::Fresh {
             effects = effects.with(Effects::OWNED_RETURN);
         }
-        if matches!(origin, Origin::Param(_)) {
+        if matches!(origin, Origin::Param(_) | Origin::WideParam { field: false, .. }) {
             effects = effects.with(Effects::RETURNS_ARG);
         }
         let mutated = facts.params.iter().chain([&facts.this]).any(|p| p.mutates.kind != MutationKind::None);
@@ -343,7 +375,7 @@ impl EffectsDomain {
             let write = fact.access != Access::Read;
             match fact.slot {
                 Slot::Captured { function, local } if fact.file == cx.file && function == index => {
-                    let value = state.locals[local as usize];
+                    let value = &state.locals[local as usize];
                     if attribute && write && !value.fresh && value.foreign() && !value.other && !rebinds(cx, id, local) {
                         self.mutate(cx, state.extra, value, MutationKind::Writes, None, span);
                     }
@@ -353,9 +385,9 @@ impl EffectsDomain {
                 _ => {}
             }
         }
-        // A write the callee could not name a slot for, or past the slots a summary keeps.
+        // A write the callee could not name a slot for.
         let named_writes = summary.outer.iter().filter(|f| f.access != Access::Read).count();
-        if summary.effects.has(Effects::WRITES_SLOT) && (named_writes == 0 || summary.outer.len() >= Summary::MAX_OUTER) {
+        if summary.effects.has(Effects::WRITES_SLOT) && named_writes == 0 {
             self.facts.effects = self.facts.effects.with(Effects::WRITES_SLOT);
         }
     }
@@ -384,7 +416,7 @@ impl EffectsDomain {
         let span = cx.body.spans[at as usize];
         self.facts.effects = self.facts.effects.with(row.effects.only(Effects::TRANSITIVE));
         if let Some(receiver) = this {
-            let value = state.locals[*receiver as usize];
+            let value = &state.locals[*receiver as usize];
             if row.receiver != MutationKind::None {
                 self.mutate(cx, state.extra, value, row.receiver, None, span);
             }
@@ -393,11 +425,12 @@ impl EffectsDomain {
             }
         }
         if let Some(arg) = row.writes_arg.and_then(|i| args.get(usize::from(i))) {
-            self.mutate(cx, state.extra, state.locals[arg.value as usize], MutationKind::Writes, None, span);
+            self.mutate(cx, state.extra, &state.locals[arg.value as usize], MutationKind::Writes, None, span);
         }
-        for (i, arg) in args.iter().enumerate().take(8) {
-            let value = state.locals[arg.value as usize];
-            let invoked = Invoked { now: row.now & (1 << i) != 0, later: row.later & (1 << i) != 0, result_dropped: false };
+        for (i, arg) in args.iter().enumerate() {
+            let value = &state.locals[arg.value as usize];
+            let bit = 1u8.checked_shl(i as u32).unwrap_or_default();
+            let invoked = Invoked { now: row.now & bit != 0, later: row.later & bit != 0, result_dropped: false };
             self.invoke(value, invoked);
             if invoked.later {
                 self.store(value);
@@ -408,18 +441,18 @@ impl EffectsDomain {
         }
         let result = match row.returns {
             Returns::Fresh => Value::FRESH,
-            Returns::Receiver => this.map_or(Value::OTHER, |t| state.locals[t as usize]),
-            Returns::Arg(i) => args.get(usize::from(i)).map_or(Value::OTHER, |a| state.locals[a.value as usize]),
+            Returns::Receiver => this.map_or(Value::OTHER, |t| state.locals[t as usize].clone()),
+            Returns::Arg(i) => args.get(usize::from(i)).map_or(Value::OTHER, |a| state.locals[a.value as usize].clone()),
             Returns::Other => Value::OTHER,
         };
         state.locals[*to as usize] = Value { error: row.tag == TyTag::Error, ..result };
     }
 
-    fn invoke(&mut self, value: Value, invoked: Invoked) {
+    fn invoke(&mut self, value: &Value, invoked: Invoked) {
         if !invoked.now && !invoked.later {
             return;
         }
-        for i in self.params(value).collect::<Vec<_>>() {
+        for i in value.params.iter() {
             let fact = &mut self.facts.params[i].invoked;
             fact.now |= invoked.now;
             fact.later |= invoked.later;
@@ -427,8 +460,8 @@ impl EffectsDomain {
         }
     }
 
-    fn handles(&mut self, value: Value) {
-        if value.params != 0 {
+    fn handles(&mut self, value: &Value) {
+        if value.params != Params::None {
             self.facts.effects = self.facts.effects.with(Effects::HANDLES_PROMISE);
         }
     }
@@ -439,6 +472,12 @@ impl EffectsDomain {
     fn unknown(&mut self, cx: &Cx, at: u32, op: &Op, state: &State<Self>) {
         let Op::Call { to, callee, this, args, .. } = op else { return };
         self.facts.effects = self.facts.effects.with(Effects::UNKNOWN);
+        if let CalleeRef::Value(local) = callee {
+            self.invoke(
+                &state.locals[*local as usize],
+                Invoked { now: !state.extra.awaited, later: state.extra.awaited, result_dropped: cx.reads[*to as usize] == 0 },
+            );
+        }
         let span = cx.body.spans[at as usize];
         let site = match callee {
             CalleeRef::Site(site) => cx.function.calls.get(*site as usize),
@@ -459,9 +498,9 @@ impl EffectsDomain {
         // so on whatever it is called on; any other callback only may run.
         let now = this.and(platform::method(TyTag::Array, name)).map_or(0, |row| row.now);
         for (i, arg) in args.iter().enumerate() {
-            self.runs(cx, state, span, arg.value, i >= 8 || now & (1 << i) == 0);
+            self.runs(cx, state, span, arg.value, now & 1u8.checked_shl(i as u32).unwrap_or_default() == 0);
         }
-        let Some(receiver) = this.map(|r| state.locals[r as usize]) else { return };
+        let Some(receiver) = this.map(|r| &state.locals[r as usize]) else { return };
         if name == "catch" && !args.is_empty() || name == "then" && args.len() >= 2 {
             self.handles(receiver);
         }
@@ -499,8 +538,7 @@ impl Domain for EffectsDomain {
     fn entry(&self, cx: &Cx, local: Local) -> Value {
         let params = Local::from(cx.body.params);
         match local {
-            l if l < params && (l as usize) < self.count => Value { params: 1 << l, ..Value::default() },
-            l if l < params => Value::OTHER,
+            l if l < params => Value { params: Params::One(l as usize), ..Value::default() },
             l if l == params => Value { this: true, ..Value::default() },
             _ => Value { falsy: UNDEFINED, ..Value::OTHER },
         }
@@ -511,7 +549,7 @@ impl Domain for EffectsDomain {
     }
 
     fn join(&self, a: &Value, b: &Value) -> Value {
-        a.join(*b)
+        a.join(b)
     }
 
     fn join_extra(&self, into: &mut Extra, other: &Extra) {
@@ -520,7 +558,7 @@ impl Domain for EffectsDomain {
 
     fn transfer(&mut self, cx: &Cx, at: u32, op: &Op, state: &mut State<Self>) {
         let span = cx.body.spans[at as usize];
-        let value = |l: Local| state.locals[l as usize];
+        let value = |l: Local| &state.locals[l as usize];
         let result = match op {
             Op::Const { value: constant, .. } => {
                 let falsy = match constant {
@@ -535,10 +573,10 @@ impl Domain for EffectsDomain {
                 Value { falsy, ..Value::OTHER }
             }
             Op::Alloc { .. } | Op::Closure { .. } => Value::FRESH,
-            Op::Copy { from, .. } | Op::Assert { from, .. } => value(*from),
+            Op::Copy { from, .. } | Op::Assert { from, .. } => value(*from).clone(),
             Op::Load { base, key, .. } => {
                 if let Key::Dynamic(k) = key {
-                    for i in self.params(value(*k)).collect::<Vec<_>>() {
+                    for i in value(*k).params.iter() {
                         self.facts.params[i].tested.key = true;
                     }
                 }
@@ -610,7 +648,7 @@ impl Domain for EffectsDomain {
         let positional = args.iter().take_while(|a| !a.spread);
         for (i, arg) in positional.enumerate() {
             let Some(fact) = summary.params.get(i) else { break };
-            let value = state.locals[arg.value as usize];
+            let value = &state.locals[arg.value as usize];
             // The callee changes objects it is given; a primitive passed in has no fields to change.
             let primitive = matches!(
                 cx.body.locals[arg.value as usize].tag,
@@ -628,7 +666,7 @@ impl Domain for EffectsDomain {
             }
         }
         if let Some(receiver) = this {
-            let value = state.locals[*receiver as usize];
+            let value = &state.locals[*receiver as usize];
             if summary.this.mutates.kind != MutationKind::None {
                 self.mutate(cx, state.extra, value, summary.this.mutates.kind, None, span);
             }
@@ -636,17 +674,24 @@ impl Domain for EffectsDomain {
         // The callee awaits or catches a promise it is given: the caller's promises it passes are handled.
         if summary.effects.has(Effects::HANDLES_PROMISE) {
             for arg in args {
-                self.handles(state.locals[arg.value as usize]);
+                self.handles(&state.locals[arg.value as usize]);
             }
         }
         if let CalleeRef::Value(callee) = callee {
-            self.invoke(state.locals[*callee as usize], Invoked { now: true, later: false, result_dropped: dropped });
+            self.invoke(&state.locals[*callee as usize], Invoked { now: true, later: false, result_dropped: dropped });
         }
-        let arg = |i: u8| args.get(usize::from(i)).filter(|a| !a.spread).map_or(Value::OTHER, |a| state.locals[a.value as usize]);
+        let arg = |i: usize| args.get(i).filter(|a| !a.spread).map_or(Value::OTHER, |a| state.locals[a.value as usize].clone());
         let result = match summary.ret.origin {
             Origin::Fresh => Value::FRESH,
-            Origin::Param(i) => arg(i),
-            Origin::ParamField(i) => arg(i).field(),
+            Origin::Param(i) => arg(usize::from(i)),
+            Origin::ParamField(i) => arg(usize::from(i)).field(),
+            Origin::WideParam { index, field } => {
+                if field {
+                    arg(index).field()
+                } else {
+                    arg(index)
+                }
+            }
             Origin::Outer => Value { outer: Outer::Many, ..Value::default() },
             Origin::Caught => Value { caught: true, ..Value::default() },
             Origin::Unknown | Origin::Mixed => Value::OTHER,
@@ -684,14 +729,14 @@ impl Domain for EffectsDomain {
         match exit {
             Exit::Return { value, block } => {
                 let span = cx.body.blocks[block as usize].span;
-                let returned = value.map_or(Value { falsy: UNDEFINED, ..Value::default() }, |v| state.locals[v as usize]);
+                let returned = value.map_or(Value { falsy: UNDEFINED, ..Value::default() }, |v| state.locals[v as usize].clone());
                 let tag = value.map_or(TyTag::Undefined, |v| cx.body.locals[v as usize].tag);
                 self.facts.return_tag = match self.facts.return_tag {
                     None => Some(tag),
                     Some(t) if t == tag => Some(t),
                     Some(_) => Some(TyTag::Unknown),
                 };
-                for i in self.params(returned).collect::<Vec<_>>() {
+                for i in returned.params.iter() {
                     self.facts.params[i].escapes.returned = true;
                 }
                 self.facts.this.escapes.returned |= returned.this;
@@ -709,7 +754,7 @@ impl Domain for EffectsDomain {
                     mark(NAN, &mut self.facts.falsy.nan);
                     mark(FALSE, &mut self.facts.falsy.r#false);
                 }
-                self.facts.returned = Some(self.facts.returned.map_or(returned, |r| r.join(returned)));
+                self.facts.returned = Some(self.facts.returned.as_ref().map_or_else(|| returned.clone(), |r| r.join(&returned)));
             }
             Exit::Throw { value, at, .. } => {
                 // Only a throw something proves: a `throw`, or a callee whose summary or row throws.
@@ -788,5 +833,49 @@ mod tests {
         assert!(summary(&program, "sorted").effects.has(crate::model::Effects::OWNED_RETURN));
         assert_eq!(summary(&program, "inPlace").params[0].mutates.kind, MutationKind::Reorders);
         assert!(summary(&program, "inPlace").effects.has(crate::model::Effects::RETURNS_ARG));
+    }
+
+    #[test]
+    fn large_bodies_keep_the_last_write_and_every_capture() {
+        let captures = (0..40).map(|i| format!("let c{i} = 0;")).collect::<String>();
+        let updates = (0..40).map(|i| format!("c{i}++;")).collect::<String>();
+        let text = format!(
+            "export function run(x: any) {{ {captures} function bump() {{ {updates} }} bump(); const values = [{}]; x.last = 1; }}",
+            "0,".repeat(25_001)
+        );
+        let p = program(&text);
+        let body = p.files[0].flows[0].as_ref().unwrap();
+        assert!(!body.opaque && body.ops.len() > 50_000);
+        assert_eq!(summary(&p, "bump").outer.len(), 40);
+        assert_eq!(summary(&p, "run").params[0].mutates.path, ["last"]);
+    }
+
+    #[test]
+    fn every_argument_has_an_independent_origin_even_after_a_join() {
+        for count in [7, 8, 9, 37, 260] {
+            let last = count - 1;
+            let params = (0..count).map(|i| format!("a{i}: any")).collect::<Vec<_>>().join(",");
+            let p = program(&format!("export function run({params}) {{ const x = a1 ? a0 : a{last}; x.last = 1; return a{last} }}"));
+            let run = summary(&p, "run");
+            assert_eq!(run.params.len(), count);
+            assert!(run.params[last].escapes.returned);
+            assert_eq!(run.params[last].mutates.path, ["last"]);
+            assert_eq!(run.params[0].mutates.path, ["last"]);
+            assert!(run.params[1..last].iter().all(|param| param.mutates.kind == MutationKind::None));
+        }
+    }
+
+    #[test]
+    fn a_late_mutation_travels_around_the_whole_recursive_component() {
+        let mut source = String::new();
+        for i in 0..100 {
+            source.push_str(&format!("function f{i}(x: any, cb: () => void) {{ f{}(x, cb) }}\n", i + 1));
+        }
+        source.push_str("function f100(x: any, cb: () => void) { if (x.repeat) f0(x, cb); else { x.last = 1; cb() } }");
+        let p = program(&source);
+        let first = summary(&p, "f0");
+        assert_eq!(first.trust, crate::model::Trust::Exact);
+        assert_eq!(first.params[0].mutates.path, ["last"]);
+        assert!(first.params[1].invoked.now);
     }
 }

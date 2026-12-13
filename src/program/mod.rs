@@ -3,15 +3,18 @@
 pub mod calls;
 pub mod clones;
 mod demand;
+mod dependencies;
 mod evolution;
 mod externals;
 mod frontier;
 mod geometry;
 mod link;
 pub mod machines;
+pub mod places;
 pub(crate) mod profile;
 mod reuse;
 mod roots;
+pub mod semantics;
 mod summaries;
 mod symbols;
 
@@ -126,21 +129,32 @@ fn build_from(
         library: Default::default(),
         flow: Default::default(),
     };
+    program.demand = demand::index(&program);
+    program.frontier = frontier::find(&program);
     profile.mark("link");
     program.library = externals::load(&program, policy);
     profile.mark("libraries");
-    program.summaries = summaries::compute(&program);
-    profile.mark("summaries");
     front::oracle::enrich(&mut program)?;
     profile.mark("oracle");
+    let solution = semantics::solve(&program, previous.map(|(base, _)| base));
+    program.summaries = solution.summaries;
+    program.calls.semantics = solution.semantics;
+    profile.mark("summaries");
     program.flow = crate::flow::report::report(&program);
+    for failure in semantics::findings(&program, &mut findings) {
+        if let Some(local) =
+            program.flow.findings.iter_mut().find(|f| f.kind == failure.kind && f.function == failure.function && f.span == failure.span)
+        {
+            *local = failure;
+        } else {
+            program.flow.findings.push(failure);
+        }
+    }
     profile.mark("flow");
     program.evolution = evolution::trace(&program, policy);
     profile.mark("history");
     program.geometry = geometry::measure(&program);
-    program.demand = demand::index(&program);
-    program.frontier = frontier::find(&program);
-    profile.mark("geometry-demand");
+    profile.mark("geometry");
     findings.extend(front::typecheck::check(&program, policy)?);
     profile.mark("typecheck");
     for rule in RULES {
@@ -148,6 +162,7 @@ fn build_from(
             run(&program, &mut findings);
         }
     }
+    summaries::resolve_pending(&program, &mut findings);
     profile.mark("rules");
     Ok((program, findings))
 }

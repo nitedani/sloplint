@@ -12,10 +12,24 @@ pub type BlockId = u32;
 /// An index into the file's `atoms`.
 pub type Atom = u32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accessor {
+    Get,
+    Set,
+}
+
 /// One function body, lowered. Block 0 is the entry.
 #[derive(Clone, Debug, Default)]
 pub struct FlowBody {
     pub params: u16,
+    pub rest: bool,
+    pub accessor: Option<Accessor>,
+    /// Catch block and span of its try statement.
+    pub handlers: Vec<(BlockId, Span)>,
+    /// Literal arrays of known length, including holes.
+    pub array_lengths: BTreeMap<Local, usize>,
+    /// A module export may use a different name from its live local binding.
+    pub export_bindings: BTreeMap<String, Atom>,
     pub locals: Vec<LocalInfo>,
     pub ops: Vec<Op>,
     /// Per op, the source it came from.
@@ -26,14 +40,11 @@ pub struct FlowBody {
     /// this order sees each loop's head before its body: the weak topological order of the
     /// structured code the lowering emits.
     pub order: Vec<(BlockId, bool)>,
-    /// The lowering gave up (a `with` statement, over `MAX_OPS` ops): no summary, no finding.
+    /// A `with` statement makes name resolution dynamic.
     pub opaque: bool,
 }
 
 impl FlowBody {
-    /// The lowering gives up on a body with more ops than this.
-    pub const MAX_OPS: usize = 20_000;
-
     /// The local holding `this`.
     pub fn this(&self) -> Local {
         Local::from(self.params)
@@ -496,20 +507,17 @@ pub struct Summary {
     pub effects: Effects,
     /// For a function whose body only forwards its parameters: where the chain of forwarders ends.
     pub forwards_to: Option<FunctionId>,
-    /// At most `Summary::MAX_PARAMS`; a later parameter is `ParamFact::default()`, which says nothing.
+    /// One entry per formal, including the rest parameter.
     pub params: Vec<ParamFact>,
     pub this: ParamFact,
     pub ret: ReturnFact,
-    /// At most `Summary::MAX_OUTER`, by slot.
+    /// In slot order.
     pub outer: Vec<OuterFact>,
     pub throws: Throws,
     pub trust: Trust,
 }
 
 impl Summary {
-    pub const MAX_PARAMS: usize = 8;
-    pub const MAX_OUTER: usize = 16;
-
     pub fn param(&self, index: usize) -> Option<&ParamFact> {
         self.params.get(index)
     }
@@ -667,6 +675,11 @@ pub enum Origin {
     Param(u8),
     /// An object reachable from a parameter's fields.
     ParamField(u8),
+    /// A position that does not fit the byte-sized origin read by older domains.
+    WideParam {
+        index: usize,
+        field: bool,
+    },
     /// Module-level or captured state.
     Outer,
     /// A thrown value.
@@ -688,7 +701,7 @@ pub struct OuterFact {
     pub slot: Slot,
     pub access: Access,
     /// The write stores a value derived from this parameter.
-    pub from_param: Option<u8>,
+    pub from_param: Option<usize>,
     pub tick: Tick,
     pub restored: Restore,
 }
@@ -741,7 +754,6 @@ pub enum Trust {
 }
 
 /// A finding a syntax pack cannot decide without summaries.
-#[cfg_attr(not(test), expect(dead_code, reason = "no syntax pack defers a finding to the summaries yet"))]
 #[derive(Clone, Debug)]
 pub struct Pending {
     pub finding: Finding,
@@ -751,14 +763,13 @@ pub struct Pending {
 
 /// Each names the call at `site` of the function around the finding: what its callee's summary must
 /// not say.
-#[cfg_attr(not(test), expect(dead_code, reason = "no syntax pack defers a finding to the summaries yet"))]
 #[derive(Clone, Debug)]
 pub enum Unless {
-    Impure { site: u32 },
-    Throws { site: u32 },
+    Impure { site: crate::program::places::Site },
+    Throws { site: crate::program::places::Site },
 }
 
-/// The path a flow finding proves: at most `Trace::MAX_STEPS` steps.
+/// The complete path a flow finding proves.
 #[derive(Clone, Debug, Default)]
 pub struct Trace {
     pub steps: Vec<TraceStep>,
@@ -768,7 +779,7 @@ pub struct Trace {
 }
 
 impl Trace {
-    pub const MAX_STEPS: usize = 8;
+    pub const MAX_STEPS: usize = usize::MAX;
 }
 
 /// The `node_modules` files the program's calls reach, lowered and summarized. Never linted.

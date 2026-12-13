@@ -1,22 +1,25 @@
-//! Every function's `Summary`, bottom-up over the call graph: callees before callers, so a call is
-//! instantiated from its callee's final summary. A strongly connected component (mutual or self
-//! recursion) iterates its members in id order from the empty summary until none changes, at most
-//! `ROUNDS` times; a component that does not settle is truncated, which reads as unknown. A function
-//! with no lowered body is opaque: unknown, never pure.
+//! Compute the effect projection in dependency order. A changed recursive summary wakes only
+//! the members that read it.
 
 use super::calls;
+use super::places::{Body, Site};
+use crate::finding::Finding;
+use crate::flow::query;
 use crate::flow::{EffectsDomain, interp};
-use crate::model::{Effects, FunctionId, Op, Pending, Program, Summary, Trust, Unless};
+use crate::model::{CalleeRef, Effects, FunctionId, MutationKind, Op, Pending, Program, Summary, Term, Throws, Trust, TyTag, Unless};
 use rayon::prelude::*;
 
-/// Rounds a component iterates before its members are truncated.
-const ROUNDS: usize = 8;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn compute(program: &Program) -> Vec<Summary> {
+    update(program, None, &(0..program.files.len()).collect())
+}
+
+pub fn update(program: &Program, previous: Option<&Program>, dirty: &BTreeSet<usize>) -> Vec<Summary> {
     let graph = &program.calls;
     let named = calls::named(&program.files, graph);
     let edges = edges(program);
-    let components = tarjan(&edges);
+    let components = crate::graph::scc(&edges);
     // A component's level is one more than its callees' highest, so components of one level read only
     // finished summaries and run in parallel.
     let mut component_of = vec![0usize; edges.len()];
@@ -40,10 +43,21 @@ pub fn compute(program: &Program) -> Vec<Summary> {
     for (c, l) in level.iter().enumerate() {
         levels[*l].push(c);
     }
-    let mut summaries = vec![Summary::default(); edges.len()];
+    let mut summaries: Vec<_> = graph
+        .functions
+        .iter()
+        .enumerate()
+        .map(
+            |(id, (file, _))| {
+                if dirty.contains(file) { Summary::default() } else { previous.expect("reusable component").summaries[id].clone() }
+            },
+        )
+        .collect();
     for components_here in levels {
-        let (single, cyclic): (Vec<usize>, Vec<usize>) =
-            components_here.into_iter().partition(|&c| components[c].len() == 1 && !edges[components[c][0]].contains(&components[c][0]));
+        let (single, cyclic): (Vec<usize>, Vec<usize>) = components_here
+            .into_iter()
+            .filter(|&c| components[c].iter().any(|&id| dirty.contains(&graph.functions[id].0)))
+            .partition(|&c| components[c].len() == 1 && !edges[components[c][0]].contains(&components[c][0]));
         let done: Vec<(FunctionId, Summary)> = single
             .par_iter()
             .map(|&c| {
@@ -55,7 +69,7 @@ pub fn compute(program: &Program) -> Vec<Summary> {
             summaries[id] = summary;
         }
         for c in cyclic {
-            iterate(program, &mut summaries, &components[c], &named);
+            iterate(program, &mut summaries, &components[c], &named, &edges);
         }
     }
     for (id, summary) in summaries.iter_mut().enumerate() {
@@ -65,23 +79,27 @@ pub fn compute(program: &Program) -> Vec<Summary> {
 }
 
 /// Iterates one recursive component to its fixed point.
-fn iterate(program: &Program, summaries: &mut [Summary], members: &[FunctionId], named: &[Effects]) {
-    for _ in 0..ROUNDS {
-        let mut changed = false;
-        for &id in members {
-            let summary = summarize(program, summaries, id, named[id]);
-            if summary != summaries[id] {
-                summaries[id] = summary;
-                changed = true;
-            }
-        }
-        if !changed {
-            return;
+fn iterate(program: &Program, summaries: &mut [Summary], members: &[FunctionId], named: &[Effects], edges: &[Vec<FunctionId>]) {
+    let mut readers = BTreeMap::<_, Vec<_>>::new();
+    for &caller in members {
+        for &callee in &edges[caller] {
+            readers.entry(callee).or_default().push(caller);
         }
     }
-    for &id in members {
-        summaries[id].trust = Trust::Truncated;
-        summaries[id].effects = summaries[id].effects.with(Effects::UNKNOWN);
+    let mut work: BTreeSet<_> = members.iter().copied().collect();
+    while let Some(id) = work.pop_first() {
+        let mut next = summarize(program, summaries, id, named[id]);
+        let old = &summaries[id];
+        // Recursive calls can expose the same mutation through different fields on each turn.
+        for (new, prev) in next.params.iter_mut().zip(&old.params).chain([(&mut next.this, &old.this)]) {
+            if new.mutates.kind == prev.mutates.kind && new.mutates.path != prev.mutates.path {
+                new.mutates.path = vec![String::from("*")];
+            }
+        }
+        if next != *old {
+            summaries[id] = next;
+            work.extend(readers[&id].iter().copied());
+        }
     }
 }
 
@@ -98,21 +116,148 @@ fn summarize(program: &Program, summaries: &[Summary], id: FunctionId, named: Ef
     domain.summary(&cx, named, outcome.truncated)
 }
 
-/// Whether a pending finding stands: no callee it names may do what would rule it out. A call that
-/// resolves to no exact summary may do anything, so it rules the finding out (unknown is silent).
-#[cfg_attr(not(test), expect(dead_code, reason = "no syntax pack defers a finding to the summaries yet"))]
-fn stands(program: &Program, pending: &Pending) -> bool {
-    let finding = &pending.finding;
-    let Some(caller) = program.file(&finding.path).and_then(|_| program.function_at(&finding.path, finding.span)) else { return false };
-    let callee = |site: u32| {
-        let target = program.calls.targets[caller].get(site as usize).copied().flatten()?;
-        Some((target, &program.summaries[target])).filter(|(_, s)| s.trust == Trust::Exact)
-    };
-    let rules_out = |unless: &Unless| match *unless {
-        Unless::Impure { site } => callee(site).is_none_or(|(_, s)| !s.effects.is_pure()),
-        Unless::Throws { site } => callee(site).is_none_or(|(_, s)| s.throws.may()),
-    };
-    !pending.unless.iter().any(rules_out)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Stands,
+    Refuted,
+    Open,
+}
+
+/// A counterexample settles an obligation even if some other target is still open.
+fn stands(cx: &interp::Cx, pending: &Pending) -> Verdict {
+    let mut result = Verdict::Stands;
+    for unless in &pending.unless {
+        let site = match *unless {
+            Unless::Impure { site } | Unless::Throws { site } => site,
+        };
+        debug_assert_eq!(site.body, Body::Function(cx.id));
+        let answer = match interp::resolve(cx, site.op) {
+            interp::Target::Function { summary, .. } if summary.effects.has(Effects::UNKNOWN) => Verdict::Open,
+            interp::Target::Function { summary, .. } => {
+                let impure = !summary.effects.is_pure()
+                    || summary.this.mutates.kind != MutationKind::None
+                    || summary.params.iter().any(|p| p.mutates.kind != MutationKind::None || p.invoked.later || p.escapes.stored);
+                let throws =
+                    matches!(summary.throws, Throws::May { sync: true, .. }) || cx.program.calls.semantics.may_throw.contains(&site);
+                let blocked = match unless {
+                    Unless::Impure { .. } => impure || throws || summary.throws.may(),
+                    Unless::Throws { .. } => throws,
+                };
+                if blocked { Verdict::Refuted } else { Verdict::Stands }
+            }
+            interp::Target::Platform(row) => match unless {
+                Unless::Throws { .. } if row.throws => Verdict::Refuted,
+                Unless::Impure { .. } if !row.effects.is_pure() || row.receiver != MutationKind::None || row.writes_arg.is_some() => {
+                    Verdict::Refuted
+                }
+                Unless::Impure { .. } => callback_effects(cx, site.op),
+                _ => Verdict::Stands,
+            },
+            interp::Target::Unknown => {
+                let Op::Call { this, callee, .. } = &cx.body.ops[site.op as usize] else { return Verdict::Open };
+                let native = this.is_some_and(|v| matches!(cx.body.locals[v as usize].tag, TyTag::String | TyTag::Array));
+                if matches!(unless, Unless::Impure { .. }) && native && !matches!(callee, CalleeRef::Value(_)) {
+                    callback_effects(cx, site.op)
+                } else {
+                    Verdict::Open
+                }
+            }
+        };
+        match answer {
+            Verdict::Refuted => return Verdict::Refuted,
+            Verdict::Open => result = Verdict::Open,
+            Verdict::Stands => {}
+        }
+    }
+    result
+}
+
+fn callback_effects(cx: &interp::Cx, at: u32) -> Verdict {
+    let Op::Call { args, .. } = &cx.body.ops[at as usize] else { return Verdict::Open };
+    for arg in args {
+        let Some(def) = cx.definition(arg.value, at) else {
+            if cx.body.locals[arg.value as usize].tag == TyTag::Function {
+                return Verdict::Open;
+            }
+            continue;
+        };
+        if let Op::Closure { function, .. } = cx.body.ops[def as usize] {
+            let callback = &cx.summaries[cx.program.functions_of(cx.file).start + function];
+            if !callback.effects.is_pure() || callback.throws.may() {
+                return Verdict::Refuted;
+            }
+        }
+    }
+    Verdict::Stands
+}
+
+/// Finish the syntax rules after linking, with one obligation per actual lowered call.
+pub fn resolve_pending(program: &Program, findings: &mut Vec<Finding>) {
+    use crate::front::local::{ignored_pure_return, unthrowing_try};
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    let mut ready = Vec::new();
+    for finding in findings.drain(..) {
+        if finding.rule.name() == ignored_pure_return::RULE.id
+            && let Some(id) = program.function_at(&finding.path, finding.span)
+        {
+            candidates.entry(id).or_default().push(finding);
+        } else {
+            ready.push(finding);
+        }
+    }
+    for (id, &(file, index)) in program.calls.functions.iter().enumerate() {
+        let Some(Some(body)) = program.files[file].flows.get(index) else { continue };
+        if body.handlers.is_empty() && !candidates.contains_key(&id) {
+            continue;
+        }
+        let Some(cx) = interp::Cx::new(program, &program.summaries, id) else { continue };
+        let site = |op| Site::new(Body::Function(id), op);
+        let mut pending = Vec::new();
+        for finding in candidates.remove(&id).into_iter().flatten() {
+            let unless = body
+                .ops
+                .iter()
+                .enumerate()
+                .filter(|&(i, op)| matches!(op, Op::Call { .. }) && body.spans[i] == finding.span)
+                .map(|(i, _)| Unless::Impure { site: site(i as u32) })
+                .collect();
+            pending.push(Pending { finding, unless });
+        }
+        for &(handler, span) in &body.handlers {
+            let mut unless = Vec::new();
+            let mut other_throw = false;
+            for &(block, _) in &body.order {
+                let block = &body.blocks[block as usize];
+                if block.unwind != Some(handler) {
+                    continue;
+                }
+                other_throw |= matches!(block.term, Term::Throw(_));
+                for op in block.ops.clone() {
+                    let instr = &body.ops[op as usize];
+                    if matches!(instr, Op::Call { .. }) {
+                        unless.push(Unless::Throws { site: site(op) });
+                    } else {
+                        other_throw |= query::implicit_throw(instr);
+                    }
+                }
+            }
+            if !other_throw && !unless.is_empty() {
+                let path = program.function_path(id);
+                let text = &program.snapshot.text(path).expect("source")[span.start as usize..span.end as usize];
+                let finding = Finding::new(
+                    &unthrowing_try::RULE,
+                    path,
+                    span,
+                    &cx.function.anchor,
+                    text,
+                    "the calls in this `try` cannot throw into its handler".into(),
+                );
+                pending.push(Pending { finding, unless });
+            }
+        }
+        ready.extend(pending.into_iter().filter(|p| stands(&cx, p) == Verdict::Stands).map(|p| p.finding));
+    }
+    *findings = ready;
 }
 
 /// Per function, the functions its summary reads: its resolved calls and the closures it creates.
@@ -141,66 +286,9 @@ fn edges(program: &Program) -> Vec<Vec<FunctionId>> {
         .collect()
 }
 
-/// Tarjan's strongly connected components, iteratively, callees' components first; members sorted.
-fn tarjan(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    const UNSEEN: usize = usize::MAX;
-    let n = edges.len();
-    let mut index = vec![UNSEEN; n];
-    let mut low = vec![0usize; n];
-    let mut on_stack = vec![false; n];
-    let mut stack = Vec::new();
-    let mut components = Vec::new();
-    let mut next = 0usize;
-    for root in 0..n {
-        if index[root] != UNSEEN {
-            continue;
-        }
-        // (node, position in its edge list)
-        let mut frames = vec![(root, 0usize)];
-        index[root] = next;
-        low[root] = next;
-        next += 1;
-        stack.push(root);
-        on_stack[root] = true;
-        while let Some(&mut (v, ref mut at)) = frames.last_mut() {
-            if let Some(&w) = edges[v].get(*at) {
-                *at += 1;
-                if index[w] == UNSEEN {
-                    index[w] = next;
-                    low[w] = next;
-                    next += 1;
-                    stack.push(w);
-                    on_stack[w] = true;
-                    frames.push((w, 0));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(index[w]);
-                }
-                continue;
-            }
-            frames.pop();
-            if let Some(&(parent, _)) = frames.last() {
-                low[parent] = low[parent].min(low[v]);
-            }
-            if low[v] == index[v] {
-                let mut members = Vec::new();
-                while let Some(w) = stack.pop() {
-                    on_stack[w] = false;
-                    members.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                members.sort_unstable();
-                components.push(members);
-            }
-        }
-    }
-    components
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{stands, tarjan};
+    use super::{Body, Site, Verdict, stands};
     use crate::config::{Filters, Policy};
     use crate::finding::Finding;
     use crate::model::{Effects, Pending, Program, Unless};
@@ -231,7 +319,7 @@ mod tests {
     fn components_come_callees_first() {
         // 0 -> 1 <-> 2 -> 3
         let edges = vec![vec![1], vec![2], vec![1, 3], vec![]];
-        assert_eq!(tarjan(&edges), vec![vec![3], vec![1, 2], vec![0]]);
+        assert_eq!(crate::graph::scc(&edges), vec![vec![3], vec![1, 2], vec![0]]);
     }
 
     #[test]
@@ -301,12 +389,21 @@ mod tests {
         let function = program.function(f);
         let finding =
             Finding::new(crate::rules::RULES[0], &program.files[0].path, function.calls[0].span, &function.anchor, "s", "m".into());
-        let site = |name: &str| function.calls.iter().position(|c| c.name == name).unwrap() as u32;
+        let cx = crate::flow::interp::Cx::new(&program, &program.summaries, f).unwrap();
+        let site = |name: &str| {
+            let index = function.calls.iter().position(|c| c.name == name).unwrap() as u32;
+            let op = cx
+                .body
+                .ops
+                .iter()
+                .position(|op| matches!(op, crate::model::Op::Call { callee: crate::model::CalleeRef::Site(s), .. } if *s == index))
+                .unwrap();
+            Site::new(Body::Function(f), op as u32)
+        };
         let pending = |unless: Unless| Pending { finding: finding.clone(), unless: vec![unless] };
-        assert!(stands(&program, &pending(Unless::Impure { site: site("calm") })));
-        assert!(!stands(&program, &pending(Unless::Impure { site: site("bump") })));
-        // A call nothing resolves may do anything.
-        assert!(!stands(&program, &pending(Unless::Throws { site: site("other") })));
-        assert!(stands(&program, &pending(Unless::Throws { site: site("bump") })));
+        assert_eq!(stands(&cx, &pending(Unless::Impure { site: site("calm") })), Verdict::Stands);
+        assert_eq!(stands(&cx, &pending(Unless::Impure { site: site("bump") })), Verdict::Refuted);
+        assert_eq!(stands(&cx, &pending(Unless::Throws { site: site("other") })), Verdict::Open);
+        assert_eq!(stands(&cx, &pending(Unless::Throws { site: site("bump") })), Verdict::Stands);
     }
 }

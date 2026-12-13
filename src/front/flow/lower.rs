@@ -94,9 +94,15 @@ pub struct File<'b> {
 }
 
 pub fn function(cx: &Cx, file: &File, index: usize, atoms: &mut Atoms, regexes: &mut Vec<RegexLiteral>) -> FlowBody {
-    let node = file.owners.nodes[index];
-    let kind = cx.semantic.nodes().kind(node);
-    let calls = file.functions[index].calls.iter().enumerate().map(|(i, c)| ((c.span.start, c.span.end), i as u32)).collect();
+    let kind = file.owners.nodes.get(index).map(|node| cx.semantic.nodes().kind(*node));
+    let calls = file
+        .functions
+        .get(index)
+        .into_iter()
+        .flat_map(|f| &f.calls)
+        .enumerate()
+        .map(|(i, c)| ((c.span.start, c.span.end), i as u32))
+        .collect();
     let mut b = Builder {
         cx,
         file,
@@ -113,6 +119,27 @@ pub fn function(cx: &Cx, file: &File, index: usize, atoms: &mut Atoms, regexes: 
         label: None,
         opaque: false,
         ops: 0,
+        handlers: Vec::new(),
+        array_lengths: Default::default(),
+        export_bindings: Default::default(),
+        rest: false,
+        accessor: None,
+    };
+    let Some(kind) = kind else {
+        b.temp(TyTag::Unknown);
+        b.current = b.new_block();
+        let program = cx.semantic.nodes().program();
+        b.statements(&program.body);
+        b.terminate(Term::Return(None), b.span(program.span.end, program.span.end));
+        return b.finish();
+    };
+    use oxc_ast::ast::{MethodDefinitionKind, ObjectMethodKind};
+    b.accessor = match cx.parent(file.owners.nodes[index]).1 {
+        AstKind::MethodDefinition(m) if m.kind == MethodDefinitionKind::Get => Some(crate::model::Accessor::Get),
+        AstKind::MethodDefinition(m) if m.kind == MethodDefinitionKind::Set => Some(crate::model::Accessor::Set),
+        AstKind::ObjectMethodProperty(m) if m.kind == ObjectMethodKind::Get => Some(crate::model::Accessor::Get),
+        AstKind::ObjectMethodProperty(m) if m.kind == ObjectMethodKind::Set => Some(crate::model::Accessor::Set),
+        _ => None,
     };
     b.declare_locals(kind);
     b.current = b.new_block();
@@ -124,6 +151,7 @@ pub fn function(cx: &Cx, file: &File, index: usize, atoms: &mut Atoms, regexes: 
         },
         _ => unreachable!("only function-like nodes are functions"),
     };
+    b.rest = params.rest.is_some();
     b.lower_params(params);
     if let Some(body) = body {
         b.statements(&body.statements);
@@ -179,6 +207,11 @@ struct Builder<'b, 's, 'a> {
     label: Option<&'a str>,
     opaque: bool,
     ops: usize,
+    handlers: Vec<(BlockId, Span)>,
+    array_lengths: std::collections::BTreeMap<Local, usize>,
+    export_bindings: std::collections::BTreeMap<String, u32>,
+    rest: bool,
+    accessor: Option<crate::model::Accessor>,
 }
 
 impl<'b, 's, 'a> Builder<'b, 's, 'a> {
@@ -308,9 +341,8 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
         if self.blocks[self.current as usize].term.is_none() {
             self.blocks[self.current as usize].term = Some((Term::Unreachable, Span::default()));
         }
-        let params = params_of(self.cx.semantic.nodes().kind(self.file.owners.nodes[self.index]))
-            .map_or(0, |p| p.items.len() + usize::from(p.rest.is_some())) as u16;
-        if self.opaque || self.ops > FlowBody::MAX_OPS {
+        let params = self.params();
+        if self.opaque {
             let locals = self.locals.into_iter().take(usize::from(params) + 1).collect();
             return FlowBody { params, locals, opaque: true, ..FlowBody::default() };
         }
@@ -320,6 +352,11 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
         locals.shrink_to_fit();
         let mut body = FlowBody {
             params,
+            rest: self.rest,
+            accessor: self.accessor,
+            handlers: self.handlers,
+            array_lengths: self.array_lengths,
+            export_bindings: self.export_bindings,
             locals,
             ops: Vec::with_capacity(count),
             spans: Vec::with_capacity(count),
@@ -349,7 +386,15 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
     fn statements(&mut self, statements: &'a [Statement<'a>]) {
         // Function declarations are hoisted to the start of their block.
         for statement in statements {
-            if let Statement::FunctionDeclaration(f) = statement
+            let function = match statement {
+                Statement::FunctionDeclaration(f) => Some(f),
+                Statement::ExportDeclaration(d) => match &d.declaration {
+                    oxc_ast::ast::Declaration::FunctionDeclaration(f) => Some(f),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(f) = function
                 && f.body.is_some()
             {
                 self.declare_function(f);
@@ -385,6 +430,29 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             }
             Statement::VariableDeclaration(d) => self.variable_declaration(d),
             Statement::FunctionDeclaration(_) => {}
+            Statement::ExportDeclaration(d) => match &d.declaration {
+                oxc_ast::ast::Declaration::VariableDeclaration(v) => self.variable_declaration(v),
+                oxc_ast::ast::Declaration::ClassDeclaration(c) => {
+                    let value = self.class(c);
+                    if let Some(id) = &c.id
+                        && let Some(symbol) = id.symbol_id.get()
+                    {
+                        self.write_symbol(symbol, &id.name, value, span);
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(d) => {
+                let value = match &d.declaration {
+                    oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => Some(self.closure(f.span, span)),
+                    oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(c) => Some(self.class(c)),
+                    other => other.as_expression().map(|e| self.expr(e)),
+                };
+                if let Some(from) = value {
+                    let slot = Slot::Module(self.atom("default"));
+                    self.emit(Op::StoreOuter { slot, from }, span);
+                }
+            }
             Statement::ClassDeclaration(class) => {
                 let value = self.class(class);
                 if let Some(id) = &class.id
@@ -595,6 +663,9 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
         });
         if let Some(finalizer) = &s.finalizer {
             self.finallys.push(Finally { body: finalizer, unwind: outer });
+        }
+        if let Some(handler) = handler {
+            self.handlers.push((handler, span));
         }
         self.set_unwind(handler.or(rethrow).or(outer), span);
         self.statements(&s.block.body);
@@ -922,7 +993,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
 
     /// This function's own local for a symbol.
     fn own(&self, symbol: SymbolId) -> Option<Local> {
-        self.file.vars[self.index].get(&symbol).copied()
+        self.file.vars.get(self.index)?.get(&symbol).copied()
     }
 
     /// Where a symbol of another scope lives.
@@ -946,6 +1017,13 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             Some(local) => self.emit(Op::Copy { to: local, from: value }, span),
             None => {
                 let slot = self.outer_slot(symbol, name);
+                if self.index == self.file.functions.len()
+                    && let Slot::Module(binding) = slot
+                {
+                    for exported in self.cx.index().exported(symbol) {
+                        self.export_bindings.insert(exported.clone(), binding);
+                    }
+                }
                 self.emit(Op::StoreOuter { slot, from: value }, span);
             }
         }
@@ -991,7 +1069,9 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
         // An arrow function's `this` is its enclosing function's.
         let mut function = self.index;
         loop {
-            let node = self.file.owners.nodes[function];
+            let Some(&node) = self.file.owners.nodes.get(function) else {
+                return self.constant(Const::Undefined, span);
+            };
             if !matches!(self.cx.semantic.nodes().kind(node), AstKind::ArrowFunctionExpression(_)) {
                 break;
             }
@@ -1016,7 +1096,11 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
     }
 
     fn params(&self) -> u16 {
-        params_of(self.cx.semantic.nodes().kind(self.file.owners.nodes[self.index]))
+        self.file
+            .owners
+            .nodes
+            .get(self.index)
+            .and_then(|node| params_of(self.cx.semantic.nodes().kind(*node)))
             .map_or(0, |p| p.items.len() + usize::from(p.rest.is_some())) as u16
     }
 
@@ -1177,6 +1261,9 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             Expression::ArrayExpression(a) => {
                 let to = self.temp(TyTag::Array);
                 self.emit(Op::Alloc { to, kind: AllocKind::Array }, span);
+                if !a.elements.iter().any(|e| matches!(e, ArrayExpressionElement::SpreadElement(_))) {
+                    self.array_lengths.insert(to, a.elements.len());
+                }
                 for (i, element) in a.elements.iter().enumerate() {
                     match element {
                         ArrayExpressionElement::SpreadElement(s) => {

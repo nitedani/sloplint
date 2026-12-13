@@ -66,6 +66,33 @@ impl<'p> Cx<'p> {
         Some(Cx { program, summaries, id, file, facts, function: &facts.functions[index], body, defs, reads })
     }
 
+    /// Recover a definition at a particular use, even after an earlier assignment.
+    pub fn definition(&self, mut local: Local, mut at: u32) -> Option<u32> {
+        use super::query::{self, Def, Order};
+        let mut seen = BTreeSet::new();
+        while seen.insert((local, at)) {
+            let def = if self.body.locals[local as usize].name.is_none() {
+                self.defs[local as usize]?
+            } else {
+                let span = self.body.spans[at as usize];
+                let writes = query::reaching_writes(self.body, local, span);
+                let [Def::Op(def)] = writes.as_slice() else { return None };
+                if query::order(self.body, self.body.spans[*def as usize], span) != Order::Always {
+                    return None;
+                }
+                *def
+            };
+            match self.body.ops[def as usize] {
+                Op::Copy { from, .. } | Op::Assert { from, .. } => {
+                    local = from;
+                    at = def;
+                }
+                _ => return Some(def),
+            }
+        }
+        None
+    }
+
     pub fn atom(&self, atom: u32) -> &'p str {
         &self.facts.atoms[atom as usize]
     }
@@ -135,7 +162,7 @@ pub fn resolve<'p>(cx: &Cx<'p>, at: u32) -> Target<'p> {
         CalleeRef::Member { key } => method(cx.atom(*key)),
         CalleeRef::Global(name) if *new => platform::constructor(cx.atom(*name)),
         CalleeRef::Global(name) => platform::function(cx.atom(*name)),
-        CalleeRef::Value(value) => match cx.defs[*value as usize].map(|d| &cx.body.ops[d as usize]) {
+        CalleeRef::Value(value) => match cx.definition(*value, at).map(|d| &cx.body.ops[d as usize]) {
             Some(Op::Closure { function: index, .. }) => {
                 let first = cx.program.calls.functions.partition_point(|(f, _)| *f < cx.file);
                 return function(first + index);
@@ -218,8 +245,6 @@ pub trait Domain {
 
 /// A loop head joins this many times before it widens.
 pub const WIDEN_AFTER: u32 = 3;
-/// Visits per block before the run gives up and calls its result truncated.
-const VISITS_PER_BLOCK: usize = 24;
 
 /// The transfer of a call nothing knows: everything handed to it escapes, it may have done anything a
 /// call can do, and its result is the domain's silent value. Every line here can only remove what a
@@ -237,7 +262,7 @@ pub fn apply_unknown<D: Domain + ?Sized>(cx: &Cx, domain: &D, op: &Op, state: &m
 /// How a run ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outcome {
-    /// The visit bound was hit before the fixed point: what the domain saw is incomplete.
+    /// The body contains a construct the lowering cannot represent.
     pub truncated: bool,
 }
 
@@ -257,16 +282,9 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
     let entry = State { locals: (0..body.locals.len() as Local).map(|l| domain.entry(cx, l)).collect(), extra: D::Extra::default() };
     inputs[0] = Some(entry);
     let mut work = BTreeSet::from([0usize]);
-    let mut budget = body.blocks.len() * VISITS_PER_BLOCK + 64;
-    let mut truncated = false;
     #[cfg(feature = "profiling")]
     let mut processed = vec![false; body.blocks.len()];
     while let Some(pos) = work.pop_first() {
-        if budget == 0 {
-            truncated = true;
-            break;
-        }
-        budget -= 1;
         let (block, _) = body.order[pos];
         let Some(mut state) = inputs[block as usize].clone() else { continue };
         #[cfg(feature = "profiling")]
@@ -279,16 +297,24 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
             }
         }
         let mut out: Vec<(BlockId, State<D>)> = Vec::new();
-        let mut exits: Vec<(Exit, State<D>)> = Vec::new();
+        let mut handler_state = None;
         let unwind = body.blocks[block as usize].unwind;
         for (at, op) in body.block_ops(block) {
             if may_throw(cx, domain, at, op, &state) {
                 match unwind {
-                    Some(handler) => out.push((handler, state.clone())),
-                    None => exits.push((Exit::Throw { value: None, at: Some(at) }, state.clone())),
+                    Some(_) => match &mut handler_state {
+                        None => handler_state = Some(state.clone()),
+                        Some(current) => {
+                            merge(domain, current, &state, false);
+                        }
+                    },
+                    None => domain.exit(cx, Exit::Throw { value: None, at: Some(at) }, &state),
                 }
             }
             step(cx, domain, at, op, &mut state);
+        }
+        if let Some(edge) = unwind.zip(handler_state) {
+            out.push(edge);
         }
         match &body.blocks[block as usize].term {
             Term::Goto(to) => out.push((*to, state)),
@@ -299,15 +325,12 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
                 out.push((*then, yes));
                 out.push((*otherwise, state));
             }
-            Term::Return(value) => exits.push((Exit::Return { value: *value, block }, state)),
+            Term::Return(value) => domain.exit(cx, Exit::Return { value: *value, block }, &state),
             Term::Throw(value) => match unwind {
                 Some(handler) => out.push((handler, state)),
-                None => exits.push((Exit::Throw { value: Some(*value), at: None }, state)),
+                None => domain.exit(cx, Exit::Throw { value: Some(*value), at: None }, &state),
             },
             Term::Unreachable => {}
-        }
-        for (exit, state) in exits {
-            domain.exit(cx, exit, &state);
         }
         for (to, state) in out {
             let index = to as usize;
@@ -330,7 +353,7 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
             }
         }
     }
-    if report && !truncated {
+    if report {
         for (block, _) in &body.order {
             let Some(mut state) = inputs[*block as usize].clone() else { continue };
             for (at, op) in body.block_ops(*block) {
@@ -339,7 +362,7 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
             }
         }
     }
-    Outcome { truncated }
+    Outcome { truncated: false }
 }
 
 /// Joins `new` into `current`, widening at a loop head; whether anything changed.
@@ -464,5 +487,19 @@ pub mod tests {
         // The probe reports the tainted parameter stored directly; an unknown call's result is silent.
         assert_eq!(probe("export function f(o: any, t: string) {\n  o.direct = t\n}\n"), 1);
         assert_eq!(probe("import { g } from 'lib'\nexport function f(o: any, t: string) {\n  const v = g(t)\n  o.x = v\n}\n"), 0);
+    }
+
+    #[test]
+    fn a_loop_keeps_propagating_until_the_last_alias_is_reached() {
+        let mut source = String::from("export function f(o: any, t: string, go: boolean) {");
+        for i in 0..180 {
+            source.push_str(&format!("let a{i} = '';\n"));
+        }
+        source.push_str("while (go) {");
+        for i in (1..180).rev() {
+            source.push_str(&format!("a{i} = a{};\n", i - 1));
+        }
+        source.push_str("a0 = t; } o.last = a179 }");
+        assert_eq!(probe(&source), 1);
     }
 }

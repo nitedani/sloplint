@@ -278,6 +278,8 @@ pub struct SourceFacts {
     /// Pieces of state with small domains and the writes that change them.
     pub machines: Vec<StateMachine>,
     pub casts: Vec<CastFact>,
+    /// The executable module body, shared with the rest of the source facts.
+    pub initializer: Option<FlowBody>,
     /// Per function, in the order of `functions`: its body lowered for the flow engines, or `None`
     /// where it was not lowered (a library function no demanded export reaches).
     pub flows: Vec<Option<FlowBody>>,
@@ -1304,6 +1306,7 @@ impl Effects {
 /// Every function of the program, its statically resolved calls and their transitive effects.
 #[derive(Default)]
 pub struct CallGraph {
+    pub semantics: crate::program::semantics::Semantics,
     /// `(file, index into its functions)`.
     pub functions: Vec<(FileId, usize)>,
     /// Per function, per call in `Function::calls`, the function it resolves to.

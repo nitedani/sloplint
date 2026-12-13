@@ -15,6 +15,7 @@ use std::collections::HashMap;
 /// A file's lowered bodies and the strings and regexes they index.
 #[derive(Default)]
 pub struct Lowered {
+    pub initializer: Option<FlowBody>,
     pub flows: Vec<Option<FlowBody>>,
     pub atoms: Vec<String>,
     pub regexes: Vec<RegexLiteral>,
@@ -58,8 +59,9 @@ pub fn lower(cx: &Cx, functions: &[Function], bindings: &ImportBindings) -> Lowe
             Some(body)
         })
         .collect();
+    let initializer = Some(lower::function(cx, &file, functions.len(), &mut atoms, &mut regexes));
     regexes.extend(module_regexes(cx));
-    Lowered { flows, atoms: atoms.strings, regexes }
+    Lowered { initializer, flows, atoms: atoms.strings, regexes }
 }
 
 /// The regex literals module-level `const`s hold: a function reads them by name.
@@ -134,7 +136,7 @@ fn check_coverage(cx: &Cx, owners: &Owners, index: usize, body: &FlowBody) {
             let first = covered.partition_point(|(start, _)| *start < span.start);
             let inside =
                 covered[first..].iter().take_while(|(start, _)| *start < span.end.max(span.start + 1)).any(|(_, end)| *end <= span.end);
-            let around = covered.iter().any(|(start, end)| *start <= span.start && span.end <= *end);
+            let around = !inside && covered.iter().any(|(start, end)| *start <= span.start && span.end <= *end);
             assert!(
                 inside || around,
                 "{}: the lowering of function {index} skipped the statement at {}..{}: `{}`",

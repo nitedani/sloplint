@@ -64,3 +64,139 @@ impl<'p> Components<'p> {
         }
     }
 }
+
+use super::places::{Body, Place, Root, Selector, Site};
+use crate::flow::query;
+use crate::model::{CalleeRef, Key, Local, Op, Term};
+use std::collections::{BTreeSet, VecDeque};
+
+/// A consumer of a call's result is a consumer of each return operand. Conversely, observing a
+/// formal makes the corresponding actual live, including calls through arbitrarily many wrappers.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Node {
+    Local(Body, Local),
+    Result(Body),
+}
+
+#[derive(Default)]
+pub struct Needs {
+    pub arguments: BTreeMap<Body, BTreeSet<Local>>,
+    pub fields: BTreeMap<(Body, Local), BTreeSet<Selector>>,
+    pub targets: BTreeMap<Site, FunctionId>,
+    pub captured: BTreeMap<Body, Vec<Local>>,
+    pub bindings: BTreeMap<Body, BTreeSet<Place>>,
+}
+
+pub fn backward(program: &Program) -> Needs {
+    let mut needs = Needs::default();
+    let mut edges = BTreeMap::<Node, BTreeSet<Node>>::new();
+    let mut work = VecDeque::new();
+    let mut projections = BTreeMap::new();
+    for id in 0..program.calls.functions.len() {
+        let body = Body::Function(id);
+        let Some(flow) = body.flow(program).filter(|flow| !flow.opaque) else { continue };
+        let local = |v| Node::Local(body, v);
+        let file = body.file(program);
+        let mut observe = |v, key| work.push_back((local(v), key));
+        let dead = query::unreachable_blocks(flow);
+        for (index, block) in flow.blocks.iter().enumerate() {
+            if dead.binary_search(&(index as u32)).is_ok() {
+                continue;
+            }
+            match &block.term {
+                Term::Return(Some(v)) => {
+                    edges.entry(Node::Result(body)).or_default().insert(local(*v));
+                    if !program.frontier.closed[id] || program.demand.callers[id].is_empty() || program.function(id).used_as_value {
+                        observe(*v, None);
+                    }
+                }
+                Term::Throw(v) => observe(*v, None),
+                Term::Branch { on, test, .. } => {
+                    observe(*on, None);
+                    match test {
+                        crate::model::Test::Eq { other, .. }
+                        | crate::model::Test::Compare(_, other)
+                        | crate::model::Test::In { key: other }
+                        | crate::model::Test::InstanceOf(other) => observe(*other, None),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            for at in block.ops.clone() {
+                let op = &flow.ops[at as usize];
+                match op {
+                    Op::LoadOuter { slot, .. } => {
+                        if let Some(place @ Place(Root::Module(_) | Root::Global, _)) = Place::binding(program, file, slot, None) {
+                            needs.bindings.entry(body).or_default().insert(place);
+                        }
+                    }
+                    Op::Load { to, base, key } => {
+                        let name = match *key {
+                            Key::Static(atom) => Selector::Field(program.files[file].atoms[atom as usize].as_str().into()),
+                            Key::Index(i) => Selector::Field(i.to_string().into()),
+                            Key::Dynamic(v) => {
+                                observe(v, None);
+                                Selector::Unknown
+                            }
+                        };
+                        observe(*base, None);
+                        projections.insert(local(*to), (local(*base), name));
+                    }
+                    Op::Call { callee: CalleeRef::Site(site), to, args, this, .. }
+                        if let Some(target) = program.calls.targets[id][*site as usize]
+                            && let Some(callee) = Body::Function(target).flow(program) =>
+                    {
+                        let other = Body::Function(target);
+                        needs.targets.insert(Site::new(body, at), target);
+                        edges.entry(local(*to)).or_default().insert(Node::Result(other));
+                        for (i, arg) in args.iter().enumerate() {
+                            if arg.spread || callee.rest {
+                                observe(arg.value, Some(Selector::Unknown));
+                            }
+                            edges.entry(Node::Local(other, i as Local)).or_default().insert(local(arg.value));
+                        }
+                        if let Some(receiver) = this {
+                            edges.entry(Node::Local(other, callee.this())).or_default().insert(local(*receiver));
+                        }
+                    }
+                    Op::Copy { to, from } | Op::Assert { to, from, .. } => {
+                        edges.entry(local(*to)).or_default().insert(local(*from));
+                    }
+                    _ => {
+                        for v in op.uses() {
+                            observe(v, Some(Selector::Unknown));
+                        }
+                    }
+                }
+            }
+        }
+        for (local, info) in flow.locals.iter().enumerate() {
+            if info.captured {
+                needs.captured.entry(body).or_default().push(local as Local);
+            }
+            if local < usize::from(flow.params) && (info.captured || flow.rest) {
+                observe(local as Local, Some(Selector::Unknown));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some((node, field)) = work.pop_front() {
+        if !seen.insert((node, field.clone())) {
+            continue;
+        }
+        if let Node::Local(body, local) = node
+            && local <= body.flow(program).expect("lowered operand").this()
+        {
+            needs.arguments.entry(body).or_default().insert(local);
+            if let Some(field) = &field {
+                needs.fields.entry((body, local)).or_default().insert(field.clone());
+            }
+        }
+        if let Some((base, key)) = projections.get(&node) {
+            work.push_back((*base, Some(key.clone())));
+        }
+        work.extend(edges.get(&node).into_iter().flatten().map(|&next| (next, field.clone())));
+    }
+    needs
+}

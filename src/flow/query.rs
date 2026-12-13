@@ -5,11 +5,10 @@
 //! lowered once per way into it, so one span may stand for several places.
 
 use crate::finding::Span;
-use crate::model::{BlockId, CalleeRef, Effects, FlowBody, Key, Local, Op, Slot, Term};
+use crate::model::{BlockId, CalleeRef, Effects, FlowBody, Invoked, Key, Local, Op, Slot, Term};
 use std::collections::BTreeSet;
 
 /// How control that enters a block can leave the function.
-#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Exits {
     /// Past the last statement: the lowering ends the body with a `return` of no width there.
@@ -21,7 +20,6 @@ pub struct Exits {
 }
 
 /// Whether one place runs before another.
-#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
     /// Every path that reaches the second place runs the first before it.
@@ -44,12 +42,15 @@ pub enum Def {
 
 /// The ways out of the function from `block`, through every edge a throw can take to a `catch` or
 /// a `finally`.
-#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 pub fn can_complete(body: &FlowBody, block: BlockId) -> Exits {
+    if body.blocks.is_empty() {
+        return Exits::default();
+    }
     let mut seen = reachable(body, [block]);
     seen[block as usize] = true;
     let mut exits = Exits::default();
     for block in body.blocks.iter().zip(seen).filter_map(|(block, seen)| seen.then_some(block)) {
+        exits.throws |= block.unwind.is_none() && block.ops.clone().any(|at| implicit_throw(&body.ops[at as usize]));
         match block.term {
             Term::Return(_) if block.span.start == block.span.end => exits.falls_off = true,
             Term::Return(_) => exits.returns = true,
@@ -61,15 +62,16 @@ pub fn can_complete(body: &FlowBody, block: BlockId) -> Exits {
 }
 
 /// The blocks no path from the entry reaches, in order.
-#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 pub fn unreachable_blocks(body: &FlowBody) -> Vec<BlockId> {
+    if body.blocks.is_empty() {
+        return Vec::new();
+    }
     let mut seen = reachable(body, [0]);
     seen[0] = true;
     (0..body.blocks.len() as BlockId).filter(|b| !seen[*b as usize]).collect()
 }
 
 /// Whether the code at `a` runs before the code at `b`.
-#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 pub fn order(body: &FlowBody, a: Span, b: Span) -> Order {
     let (a, b) = (points(body, a, false), points(body, b, false));
     let then = a.iter().any(|from| {
@@ -83,32 +85,52 @@ pub fn order(body: &FlowBody, a: Span, b: Span) -> Order {
     }
 }
 
-/// Whether the code at `span` runs only when something calls a function written in `body` around
-/// it, rather than when `body` runs. A function passed straight to a call, or called where it is
-/// written, runs with `body`.
-#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
-pub fn runs_later(body: &FlowBody, span: Span) -> bool {
-    let closure = body.ops.iter().zip(&body.spans).find_map(|(op, at)| match op {
+/// A stored callback can run later. Passing one to a call only runs it synchronously
+/// if the target invokes that argument now and never keeps it.
+pub fn runs_later(body: &FlowBody, span: Span, timing: impl Fn(u32, usize) -> Option<Invoked>) -> bool {
+    let Some(closure) = body.ops.iter().zip(&body.spans).find_map(|(op, at)| match op {
         Op::Closure { to, .. } if at.contains(span) => Some(*to),
         _ => None,
-    });
-    let Some(closure) = closure else { return false };
-    let called = |op: &Op| match op {
-        Op::Call { callee, this, args, .. } => {
-            *this != Some(closure) && (*callee == CalleeRef::Value(closure) || args.iter().any(|a| a.value == closure && !a.spread))
-        }
-        _ => false,
+    }) else {
+        return false;
     };
-    let mut uses = body.ops.iter().filter(|op| op.uses().contains(&closure)).peekable();
-    uses.peek().is_none() || !uses.all(called)
+    let mut aliases = BTreeSet::from([closure]);
+    let mut used = false;
+    for (at, op) in body.ops.iter().enumerate() {
+        if let Op::Copy { to, from } | Op::Assert { to, from, .. } = op
+            && aliases.contains(from)
+        {
+            aliases.insert(*to);
+            continue;
+        }
+        if !op.uses().iter().any(|local| aliases.contains(local)) {
+            continue;
+        }
+        used = true;
+        let Op::Call { callee, args, this, .. } = op else { return true };
+        if this.is_some_and(|local| aliases.contains(&local)) {
+            return true;
+        }
+        if matches!(callee, CalleeRef::Value(v) if aliases.contains(v)) {
+            continue;
+        }
+        for (i, arg) in args.iter().enumerate().filter(|(_, arg)| aliases.contains(&arg.value)) {
+            if arg.spread || timing(at as u32, i).is_none_or(|t| t.later || !t.now) {
+                return true;
+            }
+        }
+    }
+    !used
 }
 
 /// The writes of `local` that reach the code at `at`, in order. A function written inside the body
 /// may write a captured local too: those writes are ops of its own body.
-#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 pub fn reaching_writes(body: &FlowBody, local: Local, at: Span) -> Vec<Def> {
     let entering = reaching(body, local);
-    let defs = points(body, at, false).into_iter().flat_map(|point| writes_at(body, &entering, local, point));
+    let defs = points(body, at, false)
+        .into_iter()
+        .filter(|p| !entering[p.block as usize].is_empty())
+        .flat_map(|point| writes_at(body, &entering, local, point));
     defs.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
@@ -182,9 +204,25 @@ fn points(body: &FlowBody, span: Span, last: bool) -> Vec<Point> {
     out
 }
 
+pub fn implicit_throw(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Call { .. }
+            | Op::Load { .. }
+            | Op::Store { .. }
+            | Op::Delete { .. }
+            | Op::Await { .. }
+            | Op::Yield { .. }
+            | Op::Spread { .. }
+            | Op::Iterate { .. }
+    )
+}
+
 /// The blocks control can enter from `block`: its successors, and where a throw inside it lands.
 fn next(body: &FlowBody, block: BlockId) -> impl Iterator<Item = BlockId> + use<> {
-    body.successors(block).chain(body.blocks[block as usize].unwind)
+    let b = &body.blocks[block as usize];
+    let handler = b.unwind.filter(|_| matches!(b.term, Term::Throw(_)) || b.ops.clone().any(|at| implicit_throw(&body.ops[at as usize])));
+    body.successors(block).chain(handler)
 }
 
 /// Per block, whether a path of at least one edge from one of `from` enters it.
@@ -223,7 +261,6 @@ fn reaching_to(predecessors: &[Vec<BlockId>], to: BlockId) -> Vec<bool> {
 
 /// Whether a path from the entry reaches one of `b` without passing one of `a`. A throw before `a`
 /// in its block still leaves through the block's unwind edge.
-#[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests call it until a rule asks this question"))]
 fn bypassed(body: &FlowBody, a: &[Point], b: &[Point]) -> bool {
     let first = |points: &[Point], block: BlockId| points.iter().filter(|p| p.block == block).map(|p| p.at).min();
     let mut seen = vec![false; body.blocks.len()];
@@ -254,29 +291,36 @@ fn writes_at(body: &FlowBody, entering: &[BTreeSet<Def>], local: Local, point: P
     }
 }
 
-/// Per block, the writes of `local` that reach its start. A throw may leave a block before or after
-/// any of its writes, so its handler gets every one of them and what reached the block.
+/// A handler sees the last completed write before each operation that can throw.
 fn reaching(body: &FlowBody, local: Local) -> Vec<BTreeSet<Def>> {
     let mut entering: Vec<BTreeSet<Def>> = vec![BTreeSet::new(); body.blocks.len()];
+    if entering.is_empty() {
+        return entering;
+    }
     entering[0].insert(Def::Entry);
-    let mut visited = vec![false; body.blocks.len()];
     let mut work: Vec<BlockId> = vec![0];
     while let Some(b) = work.pop() {
-        visited[b as usize] = true;
         let block = &body.blocks[b as usize];
-        let writes: Vec<Def> = block.ops.clone().filter(|&i| body.ops[i as usize].defines() == Some(local)).map(Def::Op).collect();
-        let normal = match writes.last() {
-            Some(last) => BTreeSet::from([*last]),
-            None => entering[b as usize].clone(),
-        };
-        let thrown: BTreeSet<Def> = entering[b as usize].iter().copied().chain(writes).collect();
-        let edges: Vec<(BlockId, &BTreeSet<Def>)> =
-            body.successors(b).map(|to| (to, &normal)).chain(block.unwind.map(|to| (to, &thrown))).collect();
+        let mut normal = entering[b as usize].clone();
+        let mut thrown = BTreeSet::new();
+        for (i, op) in body.block_ops(b) {
+            if block.unwind.is_some() && implicit_throw(op) {
+                thrown.extend(normal.iter().copied());
+            }
+            if op.defines() == Some(local) {
+                normal.clear();
+                normal.insert(Def::Op(i));
+            }
+        }
+        if matches!(block.term, Term::Throw(_)) {
+            thrown.extend(normal.iter().copied());
+        }
+        let edges = body.successors(b).map(|to| (to, &normal)).chain(block.unwind.map(|to| (to, &thrown)));
         for (to, defs) in edges {
             let into = &mut entering[to as usize];
             let before = into.len();
             into.extend(defs.iter().copied());
-            if into.len() != before || !visited[to as usize] {
+            if into.len() != before {
                 work.push(to);
             }
         }
@@ -360,7 +404,7 @@ mod tests {
             ],
         );
         assert_eq!(can_complete(&body, 0), Exits { falls_off: true, returns: false, throws: true });
-        assert_eq!(can_complete(&body, 1), Exits { falls_off: true, returns: false, throws: false });
+        assert_eq!(can_complete(&body, 1), Exits { falls_off: true, returns: false, throws: true });
     }
 
     /// `try { throw e } finally { return 1 }`: the `return` in the `finally` drops the error.
@@ -433,7 +477,7 @@ mod tests {
 
     /// `f(() => a); const g = () => b; o.k = g; (() => c)()`.
     #[test]
-    fn a_function_passed_or_called_runs_with_the_body_and_one_kept_runs_later() {
+    fn a_callback_runs_with_the_body_only_when_its_caller_invokes_it_now() {
         let body = body(
             6,
             vec![(
@@ -450,10 +494,12 @@ mod tests {
                 None,
             )],
         );
-        assert!(!runs_later(&body, span(8, 9)));
-        assert!(runs_later(&body, span(29, 30)));
-        assert!(!runs_later(&body, span(49, 50)));
-        assert!(!runs_later(&body, span(33, 40)));
+        assert!(!runs_later(&body, span(8, 9), |_, _| Some(Invoked { now: true, ..Invoked::default() })));
+        assert!(runs_later(&body, span(8, 9), |_, _| Some(Invoked { later: true, ..Invoked::default() })));
+        assert!(runs_later(&body, span(8, 9), |_, _| None));
+        assert!(runs_later(&body, span(29, 30), |_, _| None));
+        assert!(!runs_later(&body, span(49, 50), |_, _| None));
+        assert!(!runs_later(&body, span(33, 40), |_, _| None));
     }
 
     #[test]
@@ -478,7 +524,7 @@ mod tests {
 
     /// `try { x = 1; f(); x = 2 } catch { use(x) }` for a parameter `x`.
     #[test]
-    fn a_handler_sees_every_write_its_try_block_made_and_the_value_before() {
+    fn a_handler_sees_only_the_write_reaching_the_throwing_call() {
         let body = body(
             3,
             vec![
@@ -492,8 +538,8 @@ mod tests {
                 (vec![], Term::Return(None), span(50, 50), None),
             ],
         );
-        assert_eq!(reaching_writes(&body, 0, span(34, 40)), [Def::Entry, Def::Op(0), Def::Op(2)]);
-        assert_eq!(reaching_writes(&body, 0, span(50, 50)), [Def::Entry, Def::Op(0), Def::Op(2)]);
+        assert_eq!(reaching_writes(&body, 0, span(34, 40)), [Def::Op(0)]);
+        assert_eq!(reaching_writes(&body, 0, span(50, 50)), [Def::Op(0), Def::Op(2)]);
     }
 
     /// `if (this.ended) { <between>; this.ended } else { <other> }`, `this` being local 0.
