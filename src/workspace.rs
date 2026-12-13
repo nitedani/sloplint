@@ -44,6 +44,7 @@ pub struct Package {
     pub profile: Profile,
 }
 
+#[derive(Clone)]
 pub struct Workspace {
     /// Every `package.json`, sorted by directory.
     pub packages: Vec<Package>,

@@ -4,7 +4,7 @@ use crate::model::{FileId, FunctionId, Local, Program, Slot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Body {
     Module(FileId),
     Function(FunctionId),
@@ -29,14 +29,14 @@ impl Body {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Edge {
     Normal,
     Throw,
     Suspend,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Site {
     pub body: Body,
     pub op: u32,
@@ -49,7 +49,7 @@ impl Site {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Root {
     Module(FileId),
     Allocation(Site, Option<Site>),
@@ -57,7 +57,7 @@ pub enum Root {
     Global,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Selector {
     Field(Arc<str>),
     Setter(Arc<str>),
@@ -69,7 +69,7 @@ pub enum Selector {
     PossibleCallback(Arc<str>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Place(pub Root, pub Selector);
 
 impl Place {
@@ -91,7 +91,7 @@ impl Place {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Value {
     #[default]
     Unknown,
@@ -122,24 +122,87 @@ impl Value {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Phase {
     #[default]
     Now,
     Later,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
     pub value: Value,
     pub definition: Site,
     pub phase: Phase,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Heap(pub BTreeMap<Place, Version>);
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Heap(pub BTreeMap<Root, Arc<BTreeMap<Selector, Version>>>);
 
 impl Heap {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(feature = "profiling")]
+    pub fn cell_count(&self) -> usize {
+        self.0.values().map(|fields| fields.len()).sum()
+    }
+
+    pub fn get(&self, place: &Place) -> Option<&Version> {
+        self.0.get(&place.0)?.get(&place.1)
+    }
+
+    pub fn contains_key(&self, place: &Place) -> bool {
+        self.0.get(&place.0).is_some_and(|fields| fields.contains_key(&place.1))
+    }
+
+    pub fn insert(&mut self, place: Place, version: Version) {
+        Arc::make_mut(self.0.entry(place.0).or_default()).insert(place.1, version);
+    }
+
+    pub fn insert_if_missing(&mut self, place: Place, version: Version) {
+        let fields = self.0.entry(place.0).or_default();
+        if !fields.contains_key(&place.1) {
+            Arc::make_mut(fields).insert(place.1, version);
+        }
+    }
+
+    pub fn extend_from(&mut self, other: Self) {
+        for (root, fields) in other.0 {
+            match self.0.entry(root) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(fields);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if !Arc::ptr_eq(slot.get(), &fields) {
+                        let dst = Arc::make_mut(slot.get_mut());
+                        for (sel, ver) in fields.iter() {
+                            dst.insert(sel.clone(), ver.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn remove(&mut self, place: &Place) -> Option<Version> {
+        let fields = self.0.get_mut(&place.0)?;
+        let removed = Arc::make_mut(fields).remove(&place.1);
+        if fields.is_empty() {
+            self.0.remove(&place.0);
+        }
+        removed
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&Root, &Selector, &Version)> + '_ {
+        self.0.iter().flat_map(|(root, fields)| fields.iter().map(move |(sel, ver)| (root, sel, ver)))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Version> + '_ {
+        self.0.values().flat_map(|fields| fields.values())
+    }
+
     pub fn array(&mut self, root: &Root, len: usize, definition: Site, phase: Phase) {
         let value = Value::Number((len as f64).to_bits());
         self.write(Place(root.clone(), Selector::ArrayLength), Version { value, definition, phase });
@@ -156,29 +219,30 @@ impl Heap {
         if place.1 == Selector::Unknown {
             return Value::Unknown;
         }
-        if let Some(version) = self.0.get(place) {
+        let fields = self.0.get(&place.0);
+        if let Some(version) = fields.and_then(|m| m.get(&place.1)) {
             return version.value.clone();
         }
         let Place(root, key) = place;
         if let Selector::Field(name) = key
-            && self.0.contains_key(&Place(root.clone(), Selector::Setter(name.clone())))
+            && fields.is_some_and(|m| m.contains_key(&Selector::Setter(name.clone())))
         {
             return Value::Undefined;
         }
         // A constructed instance points at the class's method table, never another instance.
         if matches!(key, Selector::Field(_) | Selector::Setter(_))
-            && let Some(Version { value: Value::Object(prototype), .. }) = self.0.get(&Place(root.clone(), Selector::Prototype))
+            && let Some(Version { value: Value::Object(prototype), .. }) = fields.and_then(|m| m.get(&Selector::Prototype))
         {
-            return self.0.get(&Place(prototype.clone(), key.clone())).map(|v| v.value.clone()).unwrap_or_default();
+            return self.0.get(prototype).and_then(|m| m.get(key)).map(|v| v.value.clone()).unwrap_or_default();
         }
         if let Selector::Field(name) = key
             && name.parse::<u32>().is_err()
-            && let Some(len) = self.0.get(&Place(root.clone(), Selector::ArrayLength))
+            && let Some(len) = fields.and_then(|m| m.get(&Selector::ArrayLength))
         {
             return if &**name == "length" { len.value.clone() } else { Value::Unknown };
         }
         if let (Root::Allocation(..), Selector::Field(name)) = (root, key)
-            && !self.0.contains_key(&Place(root.clone(), Selector::Unknown))
+            && !fields.is_some_and(|m| m.contains_key(&Selector::Unknown))
             && !matches!(
                 &**name,
                 "constructor" | "hasOwnProperty" | "valueOf" | "isPrototypeOf" | "toString" | "propertyIsEnumerable" | "toLocaleString"
@@ -192,10 +256,15 @@ impl Heap {
 
     pub fn write(&mut self, place: Place, version: Version) {
         if place.1 == Selector::Unknown {
-            self.0.retain(|p, _| p.0 != place.0);
-        } else if let Selector::Field(name) = &place.1 {
-            self.0.remove(&Place(place.0.clone(), Selector::PossibleCallback(name.clone())));
-            if let Some(len) = self.0.get_mut(&Place(place.0.clone(), Selector::ArrayLength))
+            let mut next = BTreeMap::new();
+            next.insert(Selector::Unknown, version);
+            self.0.insert(place.0, Arc::new(next));
+            return;
+        }
+        let fields = Arc::make_mut(self.0.entry(place.0).or_default());
+        if let Selector::Field(name) = &place.1 {
+            fields.remove(&Selector::PossibleCallback(name.clone()));
+            if let Some(len) = fields.get_mut(&Selector::ArrayLength)
                 && (&**name == "length"
                     || (name
                         .parse::<u32>()
@@ -204,24 +273,26 @@ impl Heap {
                 len.value = Value::Unknown;
             }
         }
-        self.0.insert(place, version);
+        fields.insert(place.1, version);
     }
 
     /// A callback installed before an open spread can still escape via this object.
     /// The field is no longer a definite target of a call.
     pub fn open_spread(&mut self, root: Root, version: Version) {
-        let start = Place(root.clone(), Selector::Field("".into()));
-        let end = Place(root.clone(), Selector::Unknown);
-        let mut callbacks = Vec::new();
-        for (place, old) in self.0.extract_if(start..=end.clone(), |_, _| true) {
-            if let Selector::Field(name) = place.1
-                && matches!(old.value, Value::Function(..))
-            {
-                callbacks.push((Place(root.clone(), Selector::PossibleCallback(name)), old));
+        let mut next = BTreeMap::new();
+        if let Some(old) = self.0.get(&root) {
+            for (sel, val) in old.iter() {
+                if let Selector::Field(name) = sel
+                    && matches!(val.value, Value::Function(..))
+                {
+                    next.insert(Selector::PossibleCallback(name.clone()), val.clone());
+                } else if matches!(sel, Selector::PossibleCallback(_)) {
+                    next.insert(sel.clone(), val.clone());
+                }
             }
         }
-        self.0.extend(callbacks);
-        self.0.insert(end, version);
+        next.insert(Selector::Unknown, version);
+        self.0.insert(root, Arc::new(next));
     }
 
     /// The transitive mutable state reachable from the arguments. Keep alias equality.
@@ -233,12 +304,13 @@ impl Heap {
             if !seen.insert(root.clone()) {
                 continue;
             }
-            let start = Place(root.clone(), Selector::Field("".into()));
-            for (p, v) in self.0.range(start..).take_while(|(p, _)| p.0 == root) {
-                if let Value::Object(child) = &v.value {
-                    pending.push(child.clone());
+            if let Some(fields) = self.0.get(&root) {
+                for v in fields.values() {
+                    if let Value::Object(child) = &v.value {
+                        pending.push(child.clone());
+                    }
                 }
-                result.0.insert(p.clone(), v.clone());
+                result.0.insert(root, Arc::clone(fields));
             }
         }
         result

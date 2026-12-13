@@ -114,7 +114,8 @@ pub fn compute_reached(program: &Program, roots: &BTreeSet<FunctionId>) -> Vec<S
 pub fn update(
     program: &Program,
     previous: Option<&Program>,
-    dirty: &BTreeSet<usize>,
+    dirty: &mut BTreeSet<usize>,
+    old_to_new_file: Option<&[Option<crate::model::FileId>]>,
     new_to_old_fn: Option<&[Option<FunctionId>]>,
 ) -> Vec<Summary> {
     let graph = &program.calls;
@@ -144,6 +145,7 @@ pub fn update(
     for (c, l) in level.iter().enumerate() {
         levels[*l].push(c);
     }
+    let mut extra_dirty = Vec::new();
     let mut summaries: Vec<_> = graph
         .functions
         .iter()
@@ -154,10 +156,27 @@ pub fn update(
             } else {
                 let prev = previous.expect("reusable component");
                 let old_id = new_to_old_fn.and_then(|m| m[id]).unwrap_or(id);
-                prev.summaries[old_id].clone()
+                let mut cloned = prev.summaries[old_id].clone();
+                if let Some(file_map) = old_to_new_file {
+                    let mut ok = true;
+                    for fact in &mut cloned.outer {
+                        if let Some(nf) = file_map.get(fact.file).copied().flatten() {
+                            fact.file = nf;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        extra_dirty.push(*file);
+                        return Summary::default();
+                    }
+                }
+                cloned
             }
         })
         .collect();
+    dirty.extend(extra_dirty);
     for components_here in levels {
         let (single, cyclic): (Vec<usize>, Vec<usize>) = components_here
             .into_iter()

@@ -45,7 +45,7 @@ struct Log {
 }
 
 pub(super) struct Recorder {
-    fs: SnapshotFs,
+    fs: Arc<SnapshotFs>,
     log: Mutex<Log>,
 }
 
@@ -55,8 +55,27 @@ enum SeenSource {
     Unknown,
 }
 
+fn eval_non_source(fs: &SnapshotFs, op: Op, path: &str) -> Answer {
+    match op {
+        Op::Source => unreachable!("source reads are stamped directly"),
+        Op::File => Answer::Exists(fs.file_exists(path)),
+        Op::Directory => Answer::Exists(fs.directory_exists(path)),
+        Op::Children => Answer::Children(fs.get_accessible_entries(path)),
+        Op::Stat => Answer::Stat(fs.stat(path)),
+        Op::Real => Answer::Real(fs.realpath(path)),
+    }
+}
+
+/// Lock-free validation of one saved project's recorded reads directly against `fs`.
+pub(super) fn matches_snapshot(fs: &SnapshotFs, inputs: &Inputs) -> bool {
+    inputs.0.iter().all(|old| match (old.op, &old.answer) {
+        (Op::Source, Answer::Source(expected)) => fs.source_stamp(&old.path, expected) == *expected,
+        (op, _) => eval_non_source(fs, op, &old.path) == old.answer,
+    })
+}
+
 impl Recorder {
-    pub fn new(fs: SnapshotFs) -> Self {
+    pub fn new(fs: Arc<SnapshotFs>) -> Self {
         Self { fs, log: Mutex::default() }
     }
 
@@ -64,41 +83,6 @@ impl Recorder {
         let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
         log.epoch += 1;
         std::mem::take(&mut log.current)
-    }
-
-    /// Validation reads must not become dependencies of another project.
-    pub fn matches(&self, inputs: &Inputs) -> bool {
-        inputs.0.iter().all(|old| self.matches_read(old))
-    }
-
-    fn matches_read(&self, old: &Read) -> bool {
-        {
-            let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, cached)) = log.seen[old.op as usize].get(&old.path) {
-                return cached.answer == old.answer;
-            }
-        }
-        let answer = match (old.op, &old.answer) {
-            (Op::Source, Answer::Source(expected)) => Answer::Source(self.fs.source_stamp(&old.path, expected)),
-            (op, _) => self.eval_non_source(op, &old.path),
-        };
-        let same = answer == old.answer;
-        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-        log.seen[old.op as usize]
-            .entry(old.path.clone())
-            .or_insert_with(|| (usize::MAX, Arc::new(Read { op: old.op, path: old.path.clone(), answer })));
-        same
-    }
-
-    fn eval_non_source(&self, op: Op, path: &str) -> Answer {
-        match op {
-            Op::Source => unreachable!("source reads are stamped directly"),
-            Op::File => Answer::Exists(self.fs.file_exists(path)),
-            Op::Directory => Answer::Exists(self.fs.directory_exists(path)),
-            Op::Children => Answer::Children(self.fs.get_accessible_entries(path)),
-            Op::Stat => Answer::Stat(self.fs.stat(path)),
-            Op::Real => Answer::Real(self.fs.realpath(path)),
-        }
     }
 
     fn read(&self, op: Op, path: &str) -> Arc<Read> {
@@ -114,7 +98,7 @@ impl Recorder {
                 return read;
             }
         }
-        let answer = self.eval_non_source(op, path);
+        let answer = eval_non_source(&self.fs, op, path);
         let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = log.epoch;
         let (last_seen, item) = log.seen[op as usize]

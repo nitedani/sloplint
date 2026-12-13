@@ -624,8 +624,9 @@ const VIRTUAL_ROOT: &str = "/repo";
 /// a bounds check such as `if (items[0] === undefined)` from reading as an unnecessary condition.
 const DEFAULT_OPTIONS: &str = r#"{"strict":true,"noUncheckedIndexedAccess":true,"target":"ESNext","module":"ESNext","moduleResolution":"bundler","jsx":"preserve","noEmit":true}"#;
 
-/// The checker spreads one run over every core itself, so a base and a head take turns.
-static CHECKER: Mutex<()> = Mutex::new(());
+/// Persistent pool of deep-stack threads for concurrent `tsrs` project checks.
+static CHECKER_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+static CHECKER_FAST: std::sync::Once = std::sync::Once::new();
 
 /// The checker's codes for a type it cannot find: a module, a package's types, a global, JSX.
 const MISSING_TYPES: &[&str] =
@@ -923,19 +924,26 @@ pub(super) fn root(program: &Program) -> String {
     }
 }
 
-/// Runs `work` with the checker on a thread of its own with the deep stack tsrs recurses into, one
-/// run at a time.
-pub(super) fn on_checker_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, String> {
-    let _turn = CHECKER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    tsrs_core::fast::set_enabled(true);
-    std::thread::scope(|scope| {
-        let checker = std::thread::Builder::new()
-            .name("slopzero-typecheck".into())
-            .stack_size(512 << 20)
-            .spawn_scoped(scope, work)
-            .map_err(|e| format!("cannot start the type checker: {e}"))?;
-        checker.join().map_err(|_| "the type checker crashed".to_string())
+fn checker_pool() -> &'static rayon::ThreadPool {
+    CHECKER_FAST.call_once(|| tsrs_core::fast::set_enabled(true));
+    CHECKER_POOL.get_or_init(|| {
+        let threads = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, std::num::NonZero::get).div_ceil(2).clamp(2, 16));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(256 << 20)
+            .thread_name(|i| format!("slopzero-typecheck-{i}"))
+            .build()
+            .expect("create typecheck thread pool")
     })
+}
+
+/// Runs `work` on the deep-stack checker pool so concurrent trials and TS projects run in parallel.
+pub(super) fn on_checker_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, String> {
+    Ok(checker_pool().install(work))
 }
 
 /// What a rule says when it cannot judge a file whose config leaves `strictNullChecks` off, where

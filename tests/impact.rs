@@ -204,8 +204,15 @@ fn every_list_is_sorted_by_one_currency_and_keeps_every_item() {
 #[test]
 fn json_is_identical_across_runs() {
     let td = repo_fixture();
-    let first = json(td.path(), &["--fail-on", "none"]).1;
+    let normalize = |mut v: serde_json::Value| {
+        if let Some(budget) = v.pointer_mut("/plan/budget").and_then(serde_json::Value::as_object_mut) {
+            budget.insert("analysis_ms".into(), serde_json::json!(0));
+            budget.insert("planning_ms".into(), serde_json::json!(0));
+        }
+        v
+    };
+    let first = normalize(json(td.path(), &["--fail-on", "none"]).1);
     for _ in 0..2 {
-        assert_eq!(json(td.path(), &["--fail-on", "none"]).1, first);
+        assert_eq!(normalize(json(td.path(), &["--fail-on", "none"]).1), first);
     }
 }

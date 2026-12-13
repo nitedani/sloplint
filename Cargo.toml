@@ -44,8 +44,8 @@ unicode-width = "0.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 yaml-rust2 = "0.13"
 
-# musl's allocator takes a global lock, which makes the type checker and rayon several times slower.
-[target.'cfg(target_env = "musl")'.dependencies]
+# mimalloc avoids glibc/musl allocator lock contention across the type checker and rayon workers.
+[target.'cfg(target_os = "linux")'.dependencies]
 mimalloc-safe = "0.1.67"
 
 [dev-dependencies]

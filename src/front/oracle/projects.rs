@@ -160,122 +160,148 @@ impl Batch {
 pub(in crate::front) fn with_projects(
     request: Request<'_>,
     previous: Option<&Batch>,
-    mut visit: impl FnMut(&'static tsrs_compiler::Program, &[(FileId, P<SourceFile>)], &Arc<Config>) -> Result<Answers, String> + Send,
+    visit: impl Fn(&'static tsrs_compiler::Program, &[(FileId, P<SourceFile>)], &Arc<Config>) -> Result<Answers, String> + Send + Sync,
 ) -> Result<Batch, String> {
+    use rayon::prelude::*;
+
     let Request { program, files: project_files, lint_only: lint, checks, lint_files, queries, snapshot_files } = request;
     let root = typecheck::root(program);
     let absolute = |file: FileId| format!("{root}/{}", program.files[file].path);
     let origin_files: Arc<[RepoPath]> = program.files.iter().map(|f| f.path.clone()).collect();
     // Inferred index reads keep the element type. A possible miss travels separately.
     let synthetic_tsconfig = lint.then(|| typecheck::default_tsconfig(program)).flatten().map(Arc::<str>::from);
-    typecheck::on_checker_thread(|| {
-        let region = tsrs_core::arena::Region::new_scratch(1 << 20);
-        let _entered = region.enter();
-        let installed = program.snapshot.root.as_ref().filter(|_| program.snapshot.rev.is_none()).map(|_| root.clone());
-        let recorder = Arc::new(reads::Recorder::new(SnapshotFs::new(root.clone(), snapshot_files, synthetic_tsconfig, installed)));
-        let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::clone(&recorder)));
-        let host = ConfigHost::new(Arc::clone(&fs), root.clone());
-        let mut configs = Default::default();
-        let mut groups = BTreeMap::<_, Vec<FileId>>::new();
-        for file in project_files {
-            groups.entry(find_tsconfig(&absolute(file), &host, &mut configs)).or_default().push(file);
-        }
-        drop(configs);
-        // Discovery reads span every package; each project records its own tsconfig reads on miss.
-        let _ = recorder.take();
+    let installed = program.snapshot.root.as_ref().filter(|_| program.snapshot.rev.is_none()).map(|_| root.clone());
+    let snapshot_fs = Arc::new(SnapshotFs::new(root.clone(), snapshot_files, synthetic_tsconfig, installed));
+    let discovery_fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::clone(&snapshot_fs)));
+    let discovery_host = ConfigHost::new(discovery_fs, root.clone());
+    let mut configs = Default::default();
+    let mut groups = BTreeMap::<Option<String>, Vec<FileId>>::new();
+    for file in project_files {
+        groups.entry(find_tsconfig(&absolute(file), &discovery_host, &mut configs)).or_default().push(file);
+    }
+    drop(configs);
+    drop(discovery_host);
 
-        let mut batch = Batch::default();
-        for (path, group) in groups {
-            let group_paths: Vec<RepoPath> = group.iter().map(|&f| program.files[f].path.clone()).collect();
-            let group_lint: Vec<RepoPath> = lint_files
-                .map(|set| group.iter().filter(|f| set.contains(f)).map(|&f| program.files[f].path.clone()).collect())
-                .unwrap_or_default();
-            let rules = checks.map(|c| {
-                group
-                    .iter()
-                    .filter(|f| lint_files.is_none_or(|set| set.contains(f)))
-                    .filter_map(|&f| Some((program.files[f].path.clone(), c.rules_for_file(f)?)))
-                    .collect()
-            });
-            let aliases = aliases(program, &root, &group).into_iter().collect::<Vec<_>>();
-            let key = Key {
-                queries: group.iter().filter_map(|&f| Some((program.files[f].path.clone(), queries.get(&f)?.clone()))).collect(),
-                lint_files: group_lint,
-                rules,
-                aliases,
-                group: group_paths,
-            };
-            if let Some(saved) = previous.and_then(|old| old.projects.get(&path))
-                && saved.key == key
-                && recorder.matches(&saved.inputs)
-            {
-                batch.projects.insert(path, Arc::clone(saved));
-                continue;
-            }
-            let group_region = tsrs_core::arena::Region::new_scratch(1 << 20);
-            let _group = group_region.enter();
-            let config = path.as_ref().and_then(|tsconfig| {
-                let (config, diagnostics) = tsrs_tsoptions::get_parsed_command_line_of_config_file(tsconfig, None, None, &host, None);
-                diagnostics
-                    .is_empty()
-                    .then_some(config)
-                    .flatten()
-                    .filter(|config| config.config_file.is_none_or(|file| file.source_file.diagnostics().is_empty()))
-            });
-            let mut config = config.unwrap_or_else(|| inferred(&root, &*fs, group.iter().copied().map(absolute).collect()));
-            // A same-stem file of higher extension priority can hide a requested source.
-            let mut roots = config.file_names().to_vec();
-            let known: BTreeSet<_> = config.file_names().iter().collect();
-            roots.extend(group.iter().copied().map(absolute).filter(|path| !known.contains(path)));
-            if roots.len() != config.file_names().len() {
-                config = config.with_file_names(roots);
-            }
-            let mut options = (*config.compiler_options().expect("a parsed config has compiler options")).clone();
-            if let Ok(threads) = std::env::var("RAYON_NUM_THREADS")
-                && let Ok(count) = threads.parse::<i64>()
-                && count > 0
-            {
-                options.checkers = Some(count);
-            }
-            let paths = Arc::make_mut(options.paths.get_or_insert_with(Default::default));
-            for (name, targets) in &key.aliases {
-                paths.entry(name.clone()).or_insert_with(|| targets.clone());
-            }
-            let settings = Arc::new(Config {
-                path: path.as_deref().map(|p| p.strip_prefix(&root).unwrap_or(p).trim_start_matches('/').to_owned()),
-                strict_null_checks: options.get_strict_option_value(options.strict_null_checks),
-                no_unchecked_indexed_access: options.no_unchecked_indexed_access.is_true(),
-                exact_optional_property_types: options.exact_optional_property_types.is_true(),
-            });
-            config.parsed_config.compiler_options = Some(P::new(options));
-            let directory = path.as_deref().map(tspath::get_directory_path).unwrap_or_else(|| root.clone());
-            let host = tsrs_compiler::new_compiler_host(&directory, Arc::clone(&fs), &bundled::default_lib_path(), None, None, None);
-            let mut options = ProgramOptions::new(P::new(config), host);
-            options.use_source_of_project_reference = true;
-            // The compiler's parallel loader and binder run on long-lived pool threads.
-            // Their arenas need the same lifetime as this program, including its teardown.
-            let loaders = Arc::new(tsrs_compiler::ProgramRegions::default());
-            options.regions = Some(Arc::clone(&loaders));
-            options.checker_regions = true;
-            let tsrs = tsrs_compiler::new_program(&Context::default(), options).expect("a program without cancellation is always created");
-            let owner = Owner { program: tsrs, _loaders: loaders };
-            let sources: Vec<_> = group.iter().filter_map(|&f| tsrs.get_source_file(&absolute(f)).map(|source| (f, source))).collect();
-            if sources.len() != group.len() {
-                return Err("a configured source is missing from its TypeScript project".into());
-            }
-            let answers = visit(owner.program, &sources, &settings)?;
-            drop(owner);
-            batch.projects.insert(
-                path,
-                Arc::new(Saved {
-                    key,
-                    answers,
-                    inputs: recorder.take(),
-                    origin_files: Arc::clone(&origin_files),
-                    prepared: std::sync::OnceLock::new(),
-                }),
-            );
+    // Validate cached projects sequentially (takes ~1ms for dozens of projects) without entering
+    // the global Rayon pool, preventing work-stealing stalls against concurrent trials' solvers.
+    let mut batch = Batch::default();
+    let mut misses = Vec::new();
+    for (path, group) in groups {
+        let group_paths: Vec<RepoPath> = group.iter().map(|&f| program.files[f].path.clone()).collect();
+        let group_lint: Vec<RepoPath> = lint_files
+            .map(|set| group.iter().filter(|f| set.contains(f)).map(|&f| program.files[f].path.clone()).collect())
+            .unwrap_or_default();
+        let rules = checks.map(|c| {
+            group
+                .iter()
+                .filter(|f| lint_files.is_none_or(|set| set.contains(f)))
+                .filter_map(|&f| Some((program.files[f].path.clone(), c.rules_for_file(f)?)))
+                .collect()
+        });
+        let aliases = aliases(program, &root, &group).into_iter().collect::<Vec<_>>();
+        let key = Key {
+            queries: group.iter().filter_map(|&f| Some((program.files[f].path.clone(), queries.get(&f)?.clone()))).collect(),
+            lint_files: group_lint,
+            rules,
+            aliases,
+            group: group_paths,
+        };
+        if let Some(saved) = previous.and_then(|old| old.projects.get(&path))
+            && saved.key == key
+            && reads::matches_snapshot(&snapshot_fs, &saved.inputs)
+        {
+            batch.projects.insert(path, Arc::clone(saved));
+        } else {
+            misses.push((path, group, key));
         }
-        Ok(batch)
-    })?
+    }
+    if misses.is_empty() {
+        return Ok(batch);
+    }
+
+    let misses_len = misses.len();
+    let compiled: Vec<(Option<String>, Arc<Saved>)> = typecheck::on_checker_thread(|| {
+        misses
+            .into_par_iter()
+            .map(|(path, group, key)| -> Result<(Option<String>, Arc<Saved>), String> {
+                let group_region = tsrs_core::arena::Region::new_scratch(1 << 20);
+                let _group = group_region.enter();
+                let recorder = Arc::new(reads::Recorder::new(Arc::clone(&snapshot_fs)));
+                let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::clone(&recorder)));
+                let host = ConfigHost::new(Arc::clone(&fs), root.clone());
+                let config = path.as_ref().and_then(|tsconfig| {
+                    let (config, diagnostics) = tsrs_tsoptions::get_parsed_command_line_of_config_file(tsconfig, None, None, &host, None);
+                    diagnostics
+                        .is_empty()
+                        .then_some(config)
+                        .flatten()
+                        .filter(|config| config.config_file.is_none_or(|file| file.source_file.diagnostics().is_empty()))
+                });
+                let mut config = config.unwrap_or_else(|| inferred(&root, &*fs, group.iter().copied().map(absolute).collect()));
+                // A same-stem file of higher extension priority can hide a requested source.
+                let mut roots = config.file_names().to_vec();
+                let known: BTreeSet<_> = config.file_names().iter().collect();
+                roots.extend(group.iter().copied().map(absolute).filter(|path| !known.contains(path)));
+                if roots.len() != config.file_names().len() {
+                    config = config.with_file_names(roots);
+                }
+                let mut options = (*config.compiler_options().expect("a parsed config has compiler options")).clone();
+                if let Ok(threads) = std::env::var("RAYON_NUM_THREADS")
+                    && let Ok(count) = threads.parse::<i64>()
+                    && count > 0
+                {
+                    options.checkers = Some(count);
+                }
+                let paths = Arc::make_mut(options.paths.get_or_insert_with(Default::default));
+                for (name, targets) in &key.aliases {
+                    paths.entry(name.clone()).or_insert_with(|| targets.clone());
+                }
+                let settings = Arc::new(Config {
+                    path: path.as_deref().map(|p| p.strip_prefix(&root).unwrap_or(p).trim_start_matches('/').to_owned()),
+                    strict_null_checks: options.get_strict_option_value(options.strict_null_checks),
+                    no_unchecked_indexed_access: options.no_unchecked_indexed_access.is_true(),
+                    exact_optional_property_types: options.exact_optional_property_types.is_true(),
+                });
+                config.parsed_config.compiler_options = Some(P::new(options));
+                let directory = path.as_deref().map(tspath::get_directory_path).unwrap_or_else(|| root.clone());
+                let host = tsrs_compiler::new_compiler_host(&directory, Arc::clone(&fs), &bundled::default_lib_path(), None, None, None);
+                let mut options = ProgramOptions::new(P::new(config), host);
+                options.use_source_of_project_reference = true;
+                // The compiler's parallel loader and binder run on long-lived pool threads.
+                // Their arenas need the same lifetime as this program, including its teardown.
+                let loaders = Arc::new(tsrs_compiler::ProgramRegions::default());
+                options.regions = Some(Arc::clone(&loaders));
+                options.checker_regions = true;
+                options.checker_diagnostic_regions = true;
+                options.size_load_pool = true;
+                if misses_len > 1 {
+                    options.build_checkers = true;
+                    options.min_parallel_round_files = 8;
+                }
+                let tsrs =
+                    tsrs_compiler::new_program(&Context::default(), options).expect("a program without cancellation is always created");
+                let owner = Owner { program: tsrs, _loaders: loaders };
+                let sources: Vec<_> = group.iter().filter_map(|&f| tsrs.get_source_file(&absolute(f)).map(|source| (f, source))).collect();
+                if sources.len() != group.len() {
+                    return Err("a configured source is missing from its TypeScript project".into());
+                }
+                let answers = visit(owner.program, &sources, &settings)?;
+                drop(owner);
+                Ok((
+                    path,
+                    Arc::new(Saved {
+                        key,
+                        answers,
+                        inputs: recorder.take(),
+                        origin_files: Arc::clone(&origin_files),
+                        prepared: std::sync::OnceLock::new(),
+                    }),
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })??;
+    for (path, saved) in compiled {
+        batch.projects.insert(path, saved);
+    }
+    Ok(batch)
 }

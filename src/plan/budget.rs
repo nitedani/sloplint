@@ -81,12 +81,13 @@ impl Budget {
 pub struct Escrow {
     budget: Budget,
     ema_judge: Duration,
+    ema_wave: Duration,
     judge_runs: u32,
 }
 
 impl Escrow {
     pub fn new(budget: Budget) -> Self {
-        Self { budget, ema_judge: Duration::ZERO, judge_runs: 0 }
+        Self { budget, ema_judge: Duration::ZERO, ema_wave: Duration::ZERO, judge_runs: 0 }
     }
 
     pub fn budget(&self) -> Budget {
@@ -107,19 +108,24 @@ impl Escrow {
     }
 
     /// Record a wave of `runs` parallel `Judge::judge` calls that completed in `wall` time.
-    /// `ema_judge` tracks the single-trial cost (`wall / runs`) so `endstate_escrow` reserves
-    /// one closing check rather than a full multi-worker wave.
+    /// `ema_wave` tracks parallel wave wall latency while `ema_judge` tracks single-trial cost
+    /// for closing endstate escrow.
     pub fn record_wave(&mut self, wall: Duration, runs: u32) {
         let prev = self.judge_runs;
         self.judge_runs = self.judge_runs.saturating_add(runs);
-        let per_trial = wall / runs.max(1);
+        let per_trial = if runs <= 1 { wall } else { wall / runs.max(1) };
         if prev == 0 {
             self.ema_judge = per_trial;
+            self.ema_wave = wall;
         } else {
-            let prev_ns = self.ema_judge.as_nanos();
-            let cur_ns = per_trial.as_nanos();
-            let next_ns = (prev_ns * 3 + cur_ns) / 4;
-            self.ema_judge = Duration::from_nanos(next_ns.min(u64::MAX as u128) as u64);
+            let blend = |old: Duration, cur: Duration| {
+                let next_ns = (old.as_nanos() * 3 + cur.as_nanos()) / 4;
+                Duration::from_nanos(next_ns.min(u64::MAX as u128) as u64)
+            };
+            self.ema_judge = blend(self.ema_judge, per_trial);
+            if runs > 1 {
+                self.ema_wave = blend(self.ema_wave, wall);
+            }
         }
     }
 
@@ -128,9 +134,7 @@ impl Escrow {
         if !self.budget.is_limited() || self.judge_runs == 0 {
             return true;
         }
-        // `tsrs` checker turns serialize across concurrent trials, so reserve `wave_size * ema_judge`
-        // (capped to actual remaining trials) plus one closing endstate check.
-        let wave_cost = self.ema_judge.saturating_mul(wave_size.max(1) as u32);
+        let wave_cost = if wave_size <= 1 { self.ema_judge } else { self.ema_wave.max(self.ema_judge) };
         let needed = wave_cost.saturating_add(self.endstate_escrow(verified_count, needs_compose));
         self.budget.admits(needed)
     }

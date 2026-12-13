@@ -71,10 +71,31 @@ fn build_from(
     previous: Option<(&Program, &BTreeSet<RepoPath>)>,
 ) -> Result<(Program, Vec<Finding>), String> {
     let mut profile = profile::Clock::default();
-    let workspace = Workspace::discover(snapshot);
-    let resolver = Resolver::new(snapshot, &workspace);
-    let workspace = workspace.with_bins(|package, target| resolver.source_of(package, target));
     let prev = previous.map(|(base, _)| base);
+    let is_manifest = |p: &RepoPath| {
+        matches!(p.file_name(), "package.json" | "pnpm-workspace.yaml" | "tsconfig.json" | ".gitignore")
+            || p.as_str().ends_with(".openapi-generator/FILES")
+            || p.as_str().ends_with(".json")
+    };
+    let same_text = |base: &Program, path: &RepoPath| match (snapshot.text(path), base.snapshot.text(path)) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    };
+    let same_layout = previous.is_some_and(|(base, changed)| {
+        snapshot.paths() == base.snapshot.paths()
+            && snapshot.links() == base.snapshot.links()
+            && changed.iter().all(|p| !is_manifest(p))
+            && snapshot.paths().iter().filter(|p| is_manifest(p)).all(|p| same_text(base, p))
+    });
+    let (workspace, cached_resolver) = if same_layout {
+        (prev.expect("same_layout requires prev").workspace.clone(), None)
+    } else {
+        let workspace = Workspace::discover(snapshot);
+        let resolver = Resolver::new(snapshot, &workspace);
+        let workspace = workspace.with_bins(|package, target| resolver.source_of(package, target));
+        (workspace, Some(resolver))
+    };
     let inputs: Vec<_> = snapshot.texts().filter(|(path, _)| workspace::is_source(path) && !policy.is_excluded(path)).collect();
     let ((files, local), (docs, doc_findings)) = rayon::join(
         || {
@@ -96,22 +117,51 @@ fn build_from(
     findings.extend(local.iter().flat_map(|run| run.findings.iter().cloned()));
     findings.extend(doc_findings);
     profile.mark("extract");
-    let resolutions: Vec<Vec<Resolution>> =
-        files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve_import(&f.path, i)).collect()).collect();
+    let resolver = cached_resolver.unwrap_or_else(|| Resolver::new(snapshot, &workspace));
+    let resolutions: Vec<Vec<Resolution>> = if same_layout
+        && let Some((base, changed)) = previous
+        && base.files.len() == files.len()
+    {
+        files
+            .par_iter()
+            .enumerate()
+            .map(|(i, f)| {
+                if !changed.contains(&f.path) && base.files[i].path == f.path && same_text(base, &f.path) {
+                    base.resolutions[i].clone()
+                } else {
+                    f.imports.iter().map(|imp| resolver.resolve_import(&f.path, imp)).collect()
+                }
+            })
+            .collect()
+    } else {
+        files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve_import(&f.path, i)).collect()).collect()
+    };
     let roots = roots::find(snapshot, &workspace, &resolver, &files, policy)?;
     let verbatim = |f: FileId| workspace.package_of(&files[f].path).is_some_and(|p| p.verbatim);
     let imports = link::imports(&files, &resolutions, glob_targets(&files, &workspace), verbatim);
     let linker = link::Linker::new(&files, &imports);
-    let links = link::link(&linker, &roots.files, |f| roots.open[f]);
-    let symbols = symbols::graph(&files, &linker, verbatim);
-    let calls = calls::graph(&files, &linker);
-    let implementers = linker.implementers();
-    let clones = clones::classes(&files, &calls.functions);
-    let receiver_types = files
-        .iter()
-        .enumerate()
-        .map(|(file, facts)| facts.member_reads.iter().map(|read| linker.type_decl(file, &read.receiver)).collect())
-        .collect();
+    let fn_index: Vec<(FileId, usize)> =
+        files.iter().enumerate().flat_map(|(f, facts)| (0..facts.functions.len()).map(move |i| (f, i))).collect();
+    let (((links, symbols), (calls, implementers)), (clones, receiver_types)) = rayon::join(
+        || {
+            rayon::join(
+                || rayon::join(|| link::link(&linker, &roots.files, |f| roots.open[f]), || symbols::graph(&files, &linker, verbatim)),
+                || rayon::join(|| calls::graph(&files, &linker), || linker.implementers()),
+            )
+        },
+        || {
+            rayon::join(
+                || clones::classes(&files, &fn_index),
+                || {
+                    files
+                        .par_iter()
+                        .enumerate()
+                        .map(|(file, facts)| facts.member_reads.iter().map(|read| linker.type_decl(file, &read.receiver)).collect())
+                        .collect()
+                },
+            )
+        },
+    );
     let mut program = Program {
         workspace,
         files,
@@ -146,25 +196,12 @@ fn build_from(
     profile.mark("link");
     program.installed = externals::load(&program, policy, previous.map(|(base, _)| base));
     profile.mark("libraries");
-    let (checks, solution) = match previous {
-        Some((base, _)) => {
-            let checks = front::oracle::enrich(&mut program, policy, Some(base))?;
-            profile.mark("checker-projects");
-            let solution = semantics::solve(&program, Some(base));
-            (checks, solution)
-        }
-        None => {
-            let (batch, solution) = std::thread::scope(|scope| {
-                let checker = scope.spawn(|| front::oracle::analyze(&program, policy, None));
-                let solution = semantics::solve(&program, None);
-                (checker.join().expect("checker coordinator"), solution)
-            });
-            (batch?.attach(&mut program), solution)
-        }
-    };
+    let checks = front::oracle::enrich(&mut program, policy, prev)?;
+    profile.mark("checker-projects");
+    let solution = semantics::solve(&program, prev);
     program.summaries = solution.summaries;
     program.calls.semantics = solution.semantics;
-    profile.mark(if previous.is_none() { "checker-and-summaries" } else { "summaries" });
+    profile.mark("summaries");
     program.flow = crate::flow::report::report(&program);
     let linked = semantics::findings(&program, &mut findings);
     // Replace a local explanation once, before appending every distinct proven caller.

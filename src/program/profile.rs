@@ -109,7 +109,7 @@ pub(super) fn program_size(program: &crate::model::Program, changed: Option<&std
         let file = context.body.file(program);
         let row = hot.entry(file).or_insert((0usize, 0usize));
         row.0 += 1;
-        row.1 += context.heap.0.len() + case.heap.0.len() + case.thrown.as_ref().map_or(0, |h| h.0.len());
+        row.1 += context.heap.cell_count() + case.heap.cell_count() + case.thrown.as_ref().map_or(0, |h| h.cell_count());
     }
     let mut by_heap = hot.into_iter().collect::<Vec<_>>();
     by_heap.sort_by_key(|(_, (_, cells))| std::cmp::Reverse(*cells));
@@ -128,8 +128,8 @@ pub(super) fn program_size(program: &crate::model::Program, changed: Option<&std
                 cases.values().filter(|case|std::sync::Arc::strong_count(case)>1).count()
             },
             "largest_context_owner":largest,
-            "heap_inputs":cases.keys().map(|c|c.heap.0.len()).sum::<usize>(),
-            "heap_outputs":count(|c|c.heap.0.len()+c.thrown.as_ref().map_or(0,|h|h.0.len())),
+            "heap_inputs":cases.keys().map(|c|c.heap.cell_count()).sum::<usize>(),
+            "heap_outputs":count(|c|c.heap.cell_count()+c.thrown.as_ref().map_or(0,|h|h.cell_count())),
             "calls":count(|c|c.calls.len()),"reads_writes":count(|c|c.accesses.len()),
             "events":count(|c|c.events.len()),
             "oracle":files.iter().map(|f| f.oracle_types.len()).sum::<usize>(),

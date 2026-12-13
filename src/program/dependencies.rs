@@ -4,7 +4,7 @@
 use super::demand::Needs;
 use super::places::{Body, Heap, Place, Root, Site, Value, Version};
 use super::semantics::{Access, Case, Context};
-use crate::model::{FileId, FunctionId, Program};
+use crate::model::{FileId, FunctionId, Program, TypeEvidence};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -63,8 +63,13 @@ impl IdMap {
 
     pub fn heap(&self, heap: &Heap) -> Option<Heap> {
         let mut out = BTreeMap::new();
-        for (p, v) in &heap.0 {
-            out.insert(self.place(p)?, self.version(v)?);
+        for (root, fields) in &heap.0 {
+            let new_root = self.root(root)?;
+            let mut mapped_fields = BTreeMap::new();
+            for (sel, v) in fields.iter() {
+                mapped_fields.insert(sel.clone(), self.version(v)?);
+            }
+            out.insert(new_root, Arc::new(mapped_fields));
         }
         Some(Heap(out))
     }
@@ -74,14 +79,14 @@ impl IdMap {
         for (&local, val) in &ctx.args {
             args.insert(local, self.value(val)?);
         }
-        Some(Context {
-            body: self.body(ctx.body)?,
-            entry: self.opt_site(ctx.entry)?,
-            enclosing: self.opt_site(ctx.enclosing)?,
-            phase: ctx.phase,
+        Some(Context::new(
+            self.body(ctx.body)?,
+            self.opt_site(ctx.entry)?,
+            self.opt_site(ctx.enclosing)?,
+            ctx.phase,
             args,
-            heap: self.heap(&ctx.heap)?,
-        })
+            self.heap(&ctx.heap)?,
+        ))
     }
 
     pub fn case(&self, case: &Case, ctx_cache: &mut BTreeMap<usize, Arc<Context>>) -> Option<Case> {
@@ -194,7 +199,7 @@ impl Dependencies {
         }
         // A callback can be passed as a property and inspected for an accessor or
         // escaping writes without being called. Its numeric function ID alone is insufficient.
-        for value in context.args.values().chain(context.heap.0.values().map(|v| &v.value)) {
+        for value in context.args.values().chain(context.heap.values().map(|v| &v.value)) {
             if let Value::Function(id, _) = value {
                 self.read(file, program.calls.functions[*id].0);
             }
@@ -283,7 +288,15 @@ impl Dependencies {
                 _ => false,
             };
             let same_oracle = Arc::ptr_eq(&f.oracle_types, &old.files[old_file].oracle_types)
-                || f.oracle_types == old.files[old_file].oracle_types;
+                || if identity {
+                    f.oracle_types == old.files[old_file].oracle_types
+                } else {
+                    f.oracle_types.len() == old.files[old_file].oracle_types.len()
+                        && f.oracle_types
+                            .iter()
+                            .zip(old.files[old_file].oracle_types.iter())
+                            .all(|((ns, nt), (os, ot))| ns == os && same_evidence(nt, ot, &map))
+                };
             let ids = program.functions_of(file);
             let old_ids = old.functions_of(old_file);
             let same_res = if identity {
@@ -506,6 +519,41 @@ impl Dependencies {
             }
         }
     }
+}
+
+fn same_file_pair<T: PartialEq>(new: Option<(FileId, T)>, old: Option<(FileId, T)>, map: &IdMap) -> bool {
+    match (new, old) {
+        (None, None) => true,
+        (Some((nf, nv)), Some((of, ov))) => nv == ov && map.old_to_new_file.get(of).copied().flatten() == Some(nf),
+        _ => false,
+    }
+}
+
+fn same_evidence(new: &TypeEvidence, old: &TypeEvidence, map: &IdMap) -> bool {
+    new.declared == old.declared
+        && new.bundled == old.bundled
+        && new.optional_call == old.optional_call
+        && new.tuple_bounds == old.tuple_bounds
+        && new.config == old.config
+        && new.completeness == old.completeness
+        && new.reason == old.reason
+        && new.tag == old.tag
+        && new.nullability == old.nullability
+        && new.is_any == old.is_any
+        && new.is_unknown == old.is_unknown
+        && new.is_never == old.is_never
+        && new.tuple == old.tuple
+        && new.literals == old.literals
+        && new.index_element_nullable == old.index_element_nullable
+        && new.is_contract_mutable == old.is_contract_mutable
+        && same_file_pair(new.declaration, old.declaration, map)
+        && same_file_pair(new.callee, old.callee, map)
+        && same_file_pair(new.initial_state, old.initial_state, map)
+        && new.callee_candidates.len() == old.callee_candidates.len()
+        && new.callee_candidates
+            .iter()
+            .zip(&old.callee_candidates)
+            .all(|(&(nf, no), &(of, oo))| no == oo && map.old_to_new_file.get(of).copied().flatten() == Some(nf))
 }
 
 fn differences<K: Ord, V: Eq>(new: &BTreeMap<K, V>, old: &BTreeMap<K, V>, mut changed: impl FnMut(&K)) {

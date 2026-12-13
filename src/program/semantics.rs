@@ -13,11 +13,12 @@ use crate::model::{
     Term, Test, TyTag, UnOp,
 };
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct Context {
     pub body: Body,
     pub entry: Option<Site>,
@@ -25,6 +26,28 @@ pub struct Context {
     pub phase: Phase,
     pub args: BTreeMap<Local, Value>,
     pub heap: Heap,
+    hash: u64,
+}
+
+impl PartialEq for Context {
+    fn eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        self.hash == other.hash
+            && self.body == other.body
+            && self.entry == other.entry
+            && self.enclosing == other.enclosing
+            && self.phase == other.phase
+            && self.args == other.args
+            && self.heap == other.heap
+    }
+}
+
+impl Hash for Context {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 impl Ord for Context {
@@ -32,8 +55,12 @@ impl Ord for Context {
         if std::ptr::eq(self, other) {
             return std::cmp::Ordering::Equal;
         }
-        (self.body, self.entry, self.enclosing, self.phase, &self.args, &self.heap).cmp(&(
+        let self_non_root = !self.is_root();
+        let other_non_root = !other.is_root();
+        (self.body, self_non_root, self.hash, self.entry, self.enclosing, self.phase, &self.args, &self.heap).cmp(&(
             other.body,
+            other_non_root,
+            other.hash,
             other.entry,
             other.enclosing,
             other.phase,
@@ -50,8 +77,35 @@ impl PartialOrd for Context {
 }
 
 impl Context {
+    pub(super) fn new(
+        body: Body,
+        entry: Option<Site>,
+        enclosing: Option<Site>,
+        phase: Phase,
+        args: BTreeMap<Local, Value>,
+        heap: Heap,
+    ) -> Self {
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        body.hash(&mut h);
+        entry.hash(&mut h);
+        enclosing.hash(&mut h);
+        phase.hash(&mut h);
+        args.hash(&mut h);
+        heap.hash(&mut h);
+        let hash = h.finish();
+        Self { body, entry, enclosing, phase, args, heap, hash }
+    }
+
+    fn is_root(&self) -> bool {
+        self.entry.is_none()
+            && self.enclosing.is_none()
+            && self.phase == Phase::Now
+            && self.args.is_empty()
+            && self.heap.is_empty()
+    }
+
     fn root(body: Body) -> Self {
-        Self { body, entry: None, enclosing: None, phase: Phase::Now, args: BTreeMap::new(), heap: Heap::default() }
+        Self::new(body, None, None, Phase::Now, BTreeMap::new(), Heap::default())
     }
 }
 
@@ -179,9 +233,10 @@ struct Solver<'p> {
     program: &'p Program,
     summaries: &'p [Summary],
     needs: &'p Needs,
-    cases: BTreeMap<Arc<Context>, Arc<Case>>,
+    cases: HashMap<Arc<Context>, Arc<Case>>,
+    case_keys: Vec<Arc<Context>>,
     work: VecDeque<Arc<Context>>,
-    queued: BTreeSet<Arc<Context>>,
+    queued: HashSet<Arc<Context>>,
     readers: Readers,
     functions: &'p BTreeMap<Place, FunctionId>,
     /// Many contexts make precisely the same read at a site. Keep one representative
@@ -189,11 +244,52 @@ struct Solver<'p> {
     accesses: BTreeMap<Body, Vec<Option<Arc<Access>>>>,
 }
 
+impl<'p> Solver<'p> {
+    fn from_cases(
+        program: &'p Program,
+        summaries: &'p [Summary],
+        needs: &'p Needs,
+        existing: BTreeMap<Arc<Context>, Arc<Case>>,
+        items: Vec<Arc<Context>>,
+        functions: &'p BTreeMap<Place, FunctionId>,
+    ) -> Self {
+        let mut cases = HashMap::with_capacity(existing.len() + items.len());
+        let mut case_keys = Vec::with_capacity(existing.len() + items.len());
+        for (ctx, case) in existing {
+            case_keys.push(ctx.clone());
+            cases.insert(ctx, case);
+        }
+        let queued: HashSet<_> = items.iter().cloned().collect();
+        Self {
+            program,
+            summaries,
+            needs,
+            cases,
+            case_keys,
+            work: items.into_iter().collect(),
+            queued,
+            readers: Readers::default(),
+            functions,
+            accesses: BTreeMap::new(),
+        }
+    }
+
+    fn into_cases(mut self) -> BTreeMap<Arc<Context>, Arc<Case>> {
+        let mut out = BTreeMap::new();
+        for key in self.case_keys {
+            if let Some((k, v)) = self.cases.remove_entry(&key) {
+                out.insert(k, v);
+            }
+        }
+        out
+    }
+}
+
 /// Keep readers ordered by their full inputs for deterministic wakeups, while
 /// following dense indices when checking cycles in the growing dependency graph.
 #[derive(Default)]
 struct Readers {
-    ids: BTreeMap<Arc<Context>, usize>,
+    ids: HashMap<Arc<Context>, usize>,
     callers: Vec<BTreeMap<Arc<Context>, usize>>,
 }
 
@@ -246,9 +342,10 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
     if let (Some(old), Some(ch)) = (previous, &mut changes) {
         dependencies.invalidate(program, old, &needs, ch);
     }
-    let dirty = changes.as_ref().map_or_else(|| (0..program.files.len()).collect(), |ch| ch.dirty.clone());
+    let mut dirty = changes.as_ref().map_or_else(|| (0..program.files.len()).collect(), |ch| ch.dirty.clone());
+    let old_to_new_file = changes.as_ref().filter(|ch| !ch.map.identity).map(|ch| ch.map.old_to_new_file.as_slice());
     let new_to_old_fn = changes.as_ref().map(|ch| ch.map.new_to_old_fn.as_slice());
-    let summaries = summaries::update(program, previous, &dirty, new_to_old_fn);
+    let summaries = summaries::update(program, previous, &mut dirty, old_to_new_file, new_to_old_fn);
     let mut model = Semantics { dependencies, needs, ..Semantics::default() };
     if let (Some(old), Some(ch)) = (previous, &changes)
         && dirty.len() < program.files.len()
@@ -259,28 +356,46 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
             model.cases = old.calls.semantics.cases.clone();
             model.cases.retain(|context, _| !dirty.contains(&context.body.file(program)));
         } else {
-            let mut ctx_cache: BTreeMap<usize, Arc<Context>> = BTreeMap::new();
+            let entries: Vec<(&Arc<Context>, &Arc<Case>)> = old.calls.semantics.cases.iter().collect();
+            let mapped: Vec<_> = entries
+                .par_chunks(256)
+                .flat_map_iter(|chunk| {
+                    let mut ctx_cache: BTreeMap<usize, Arc<Context>> = BTreeMap::new();
+                    let mut local_out = Vec::with_capacity(chunk.len());
+                    for &(old_ctx, old_case) in chunk {
+                        let Some(new_body) = ch.map.body(old_ctx.body) else { continue };
+                        let file = new_body.file(program);
+                        if dirty.contains(&file) {
+                            continue;
+                        }
+                        let ptr = Arc::as_ptr(old_ctx) as usize;
+                        let mapped_ctx = if let Some(cached) = ctx_cache.get(&ptr) {
+                            Some(cached.clone())
+                        } else {
+                            ch.map.context(old_ctx).map(|c| {
+                                let arc = Arc::new(c);
+                                ctx_cache.insert(ptr, arc.clone());
+                                arc
+                            })
+                        };
+                        if let (Some(new_ctx), Some(new_case)) = (mapped_ctx, ch.map.case(old_case, &mut ctx_cache)) {
+                            local_out.push(Ok((new_ctx, Arc::new(new_case))));
+                        } else {
+                            local_out.push(Err(file));
+                        }
+                    }
+                    local_out
+                })
+                .collect();
             let mut extra_dirty = BTreeSet::new();
-            for (old_ctx, old_case) in &old.calls.semantics.cases {
-                let Some(new_body) = ch.map.body(old_ctx.body) else { continue };
-                let file = new_body.file(program);
-                if dirty.contains(&file) {
-                    continue;
-                }
-                let ptr = Arc::as_ptr(old_ctx) as usize;
-                let mapped_ctx = if let Some(cached) = ctx_cache.get(&ptr) {
-                    Some(cached.clone())
-                } else {
-                    ch.map.context(old_ctx).map(|c| {
-                        let arc = Arc::new(c);
-                        ctx_cache.insert(ptr, arc.clone());
-                        arc
-                    })
-                };
-                if let (Some(new_ctx), Some(new_case)) = (mapped_ctx, ch.map.case(old_case, &mut ctx_cache)) {
-                    model.cases.insert(new_ctx, Arc::new(new_case));
-                } else {
-                    extra_dirty.insert(file);
+            for item in mapped {
+                match item {
+                    Ok((new_ctx, new_case)) => {
+                        model.cases.insert(new_ctx, new_case);
+                    }
+                    Err(file) => {
+                        extra_dirty.insert(file);
+                    }
                 }
             }
             if !extra_dirty.is_empty() {
@@ -347,20 +462,10 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         comp_queued.entry(comp).or_default().push(ctx);
     }
     if comp_queued.len() <= 1 {
-        let queued: BTreeSet<_> = comp_queued.into_values().flatten().collect();
-        let mut solver = Solver {
-            program,
-            summaries: &summaries,
-            needs: &model.needs,
-            cases: std::mem::take(&mut model.cases),
-            work: queued.iter().cloned().collect(),
-            queued,
-            readers: Readers::default(),
-            functions: &functions,
-            accesses: BTreeMap::new(),
-        };
+        let items: Vec<Arc<Context>> = comp_queued.into_values().flatten().collect();
+        let mut solver = Solver::from_cases(program, &summaries, &model.needs, std::mem::take(&mut model.cases), items, &functions);
         solver.run_worklist();
-        model.cases = solver.cases;
+        model.cases = solver.into_cases();
     } else {
         let mut comp_cases: BTreeMap<usize, BTreeMap<Arc<Context>, Arc<Case>>> = BTreeMap::new();
         for (ctx, case) in std::mem::take(&mut model.cases) {
@@ -382,20 +487,9 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         let solved: Vec<BTreeMap<Arc<Context>, Arc<Case>>> = active
             .into_par_iter()
             .map(|(items, existing)| {
-                let queued: BTreeSet<_> = items.iter().cloned().collect();
-                let mut solver = Solver {
-                    program,
-                    summaries: summaries_ref,
-                    needs: needs_ref,
-                    cases: existing,
-                    work: items.into_iter().collect(),
-                    queued,
-                    readers: Readers::default(),
-                    functions: functions_ref,
-                    accesses: BTreeMap::new(),
-                };
+                let mut solver = Solver::from_cases(program, summaries_ref, needs_ref, existing, items, functions_ref);
                 solver.run_worklist();
-                solver.cases
+                solver.into_cases()
             })
             .collect();
         model.cases = untouched;
@@ -404,12 +498,13 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         }
     }
     // A refinement can remove the only call to a context. It can no longer witness a fault.
-    let mut reachable = BTreeSet::new();
-    while let Some(context) = roots.pop_first() {
+    let mut reachable = HashSet::with_capacity(model.cases.len());
+    let mut stack: Vec<Arc<Context>> = roots.into_iter().collect();
+    while let Some(context) = stack.pop() {
         if reachable.insert(context.clone())
             && let Some(case) = model.cases.get(&context)
         {
-            roots.extend(case.calls.iter().map(|(_, c)| c.clone()));
+            stack.extend(case.calls.iter().map(|(_, c)| c.clone()));
         }
     }
     model.cases.retain(|c, _| reachable.contains(c));
@@ -471,18 +566,32 @@ impl State {
     fn apply(&mut self, input: &Context, site: Site, result: &Heap, after_suspend: bool) {
         // An open write forgets old fields. Apply it before the surviving specific
         // fields of the same result, e.g. an object returned as { ...opts, save }.
-        let open = |(place, _): &(&Place, &Version)| place.1 == Selector::Unknown;
-        for (place, version) in result.0.iter().filter(open).chain(result.0.iter().filter(|row| !open(row))) {
-            let delayed = version.phase == Phase::Later && input.phase == Phase::Now;
-            if input.heap.0.get(place) == Some(version) || delayed != after_suspend {
+        for (root, fields) in &result.0 {
+            let input_fields = input.heap.0.get(root);
+            if input_fields.is_some_and(|old| Arc::ptr_eq(old, fields)) {
                 continue;
             }
-            if let Place(Root::Closure(caller, _), Selector::Captured(local)) = place
-                && site.body == Body::Function(*caller)
-            {
-                self.set(*local, version.value.clone(), vec![site, version.definition]);
+            if let Some(version) = fields.get(&Selector::Unknown) {
+                let delayed = version.phase == Phase::Later && input.phase == Phase::Now;
+                if input_fields.and_then(|m| m.get(&Selector::Unknown)) != Some(version) && delayed == after_suspend {
+                    Rc::make_mut(&mut self.heap).write(Place(root.clone(), Selector::Unknown), version.clone());
+                }
             }
-            Rc::make_mut(&mut self.heap).write(place.clone(), version.clone());
+            for (sel, version) in fields.iter() {
+                if *sel == Selector::Unknown {
+                    continue;
+                }
+                let delayed = version.phase == Phase::Later && input.phase == Phase::Now;
+                if input_fields.and_then(|m| m.get(sel)) == Some(version) || delayed != after_suspend {
+                    continue;
+                }
+                if let (Root::Closure(caller, _), Selector::Captured(local)) = (root, sel)
+                    && site.body == Body::Function(*caller)
+                {
+                    self.set(*local, version.value.clone(), vec![site, version.definition]);
+                }
+                Rc::make_mut(&mut self.heap).write(Place(root.clone(), sel.clone()), version.clone());
+            }
         }
     }
 
@@ -565,29 +674,101 @@ impl State {
     }
 }
 
-/// Both heaps are ordered by place. Most of the bindings on either side of a
-/// branch are the same, so compare those in one pass, without repeated tree searches.
+fn join_root_fields(
+    root: &Root,
+    left_arc: &mut Arc<BTreeMap<Selector, Version>>,
+    right: &BTreeMap<Selector, Version>,
+    other: &Heap,
+) -> bool {
+    // Fast scan to avoid cloning `left_arc` when both arms agree on every binding.
+    let mut needs_mut = false;
+    {
+        let mut incoming = right.iter().peekable();
+        for (sel, ver) in left_arc.iter() {
+            if incoming.peek().is_some_and(|(k, _)| *k < sel) {
+                needs_mut = true;
+                break;
+            }
+            let same = if let Some((_, rv)) = incoming.next_if(|(k, _)| *k == sel) {
+                *sel != Selector::Unknown && rv.value == ver.value
+            } else {
+                ver.value == Value::Unknown || other.read(&Place(root.clone(), sel.clone())) == ver.value
+            };
+            if !same && ver.value != Value::Unknown {
+                needs_mut = true;
+                break;
+            }
+        }
+        if incoming.peek().is_some() {
+            needs_mut = true;
+        }
+    }
+    if !needs_mut {
+        return false;
+    }
+    let left = Arc::make_mut(left_arc);
+    let mut changed = false;
+    let mut incoming = right.iter().peekable();
+    let mut added = Vec::new();
+    for (sel, ver) in left.iter_mut() {
+        while let Some(entry) = incoming.next_if(|(k, _)| *k < sel) {
+            added.push(entry);
+        }
+        let same = if let Some((_, rv)) = incoming.next_if(|(k, _)| *k == sel) {
+            *sel != Selector::Unknown && rv.value == ver.value
+        } else {
+            ver.value == Value::Unknown || other.read(&Place(root.clone(), sel.clone())) == ver.value
+        };
+        if !same && ver.value != Value::Unknown {
+            ver.value = Value::Unknown;
+            changed = true;
+        }
+    }
+    for (sel, ver) in added.into_iter().chain(incoming) {
+        left.insert(sel.clone(), Version { value: Value::Unknown, ..ver.clone() });
+        changed = true;
+    }
+    changed
+}
+
+/// Both heaps are ordered by root. Identical subtrees share an `Arc`, so untouched
+/// objects skip merging in O(1) via `Arc::ptr_eq`.
 fn join_heap(into: &mut Heap, other: &Heap) -> bool {
     let mut changed = false;
     let mut incoming = other.0.iter().peekable();
     let mut added = Vec::new();
-    for (place, version) in &mut into.0 {
-        while let Some(entry) = incoming.next_if(|(key, _)| *key < place) {
+    for (root, left_arc) in &mut into.0 {
+        while let Some(entry) = incoming.next_if(|(key, _)| *key < root) {
             added.push(entry);
         }
-        let same = if let Some((_, right)) = incoming.next_if(|(key, _)| *key == place) {
-            place.1 != Selector::Unknown && right.value == version.value
+        if let Some((_, right_arc)) = incoming.next_if(|(key, _)| *key == root) {
+            if !Arc::ptr_eq(left_arc, right_arc) && join_root_fields(root, left_arc, right_arc, other) {
+                changed = true;
+            }
         } else {
-            version.value == Value::Unknown || other.read(place) == version.value
-        };
-        if !same && version.value != Value::Unknown {
-            version.value = Value::Unknown;
-            changed = true;
+            let needs_mut = left_arc
+                .iter()
+                .any(|(sel, ver)| ver.value != Value::Unknown && other.read(&Place(root.clone(), sel.clone())) != ver.value);
+            if needs_mut {
+                let left = Arc::make_mut(left_arc);
+                for (sel, ver) in left.iter_mut() {
+                    if ver.value != Value::Unknown && other.read(&Place(root.clone(), sel.clone())) != ver.value {
+                        ver.value = Value::Unknown;
+                        changed = true;
+                    }
+                }
+            }
         }
     }
-    for (place, version) in added.into_iter().chain(incoming) {
-        into.0.insert(place.clone(), Version { value: Value::Unknown, ..version.clone() });
-        changed = true;
+    for (root, right_arc) in added.into_iter().chain(incoming) {
+        let mut unknown = BTreeMap::new();
+        for (sel, ver) in right_arc.iter() {
+            unknown.insert(sel.clone(), Version { value: Value::Unknown, ..ver.clone() });
+        }
+        if !unknown.is_empty() {
+            into.0.insert(root.clone(), Arc::new(unknown));
+            changed = true;
+        }
     }
     changed
 }
@@ -632,6 +813,9 @@ impl Solver<'_> {
                         self.work.push_back(reader.clone());
                     }
                 }
+            }
+            if !self.cases.contains_key(&context) {
+                self.case_keys.push(context.clone());
             }
             self.cases.insert(context, Arc::new(next));
         }
@@ -823,7 +1007,7 @@ impl Solver<'_> {
             Op::LoadOuter { slot, .. } => {
                 let Some(place) = Place::binding(self.program, file, slot, context.enclosing) else { return Step::NORMAL };
                 let mut value = state.heap.read(&place);
-                if !state.heap.0.contains_key(&place) {
+                if !state.heap.contains_key(&place) {
                     if let Some(&function) = self.functions.get(&place) {
                         value = Value::Function(function, None);
                     } else if let Root::Module(source) = place.0
@@ -834,12 +1018,12 @@ impl Solver<'_> {
                         self.readers.subscribe(&module, context);
                         if let Some(answer) = self.cases.get(&module) {
                             value = answer.heap.read(&place);
-                            if let Some(version) = answer.heap.0.get(&place) {
-                                Rc::make_mut(&mut state.heap).0.insert(place.clone(), version.clone());
+                            if let Some(version) = answer.heap.get(&place) {
+                                Rc::make_mut(&mut state.heap).insert(place.clone(), version.clone());
                             }
                             if let Value::Object(root) = &value {
-                                for (p, version) in answer.heap.reachable([root.clone()]).0 {
-                                    Rc::make_mut(&mut state.heap).0.entry(p).or_insert(version);
+                                for (r, sel, version) in answer.heap.reachable([root.clone()]).entries() {
+                                    Rc::make_mut(&mut state.heap).insert_if_missing(Place(r.clone(), sel.clone()), version.clone());
                                 }
                             }
                         }
@@ -867,7 +1051,7 @@ impl Solver<'_> {
                     _ => None,
                 };
                 let read = place.as_ref().map_or(Value::Unknown, |p| state.heap.read(p));
-                let on = place.as_ref().and_then(|p| state.heap.0.get(p)).cloned().unwrap_or_else(|| version(read.clone()));
+                let on = place.as_ref().and_then(|p| state.heap.get(p)).cloned().unwrap_or_else(|| version(read.clone()));
                 self.record(case, site, Access { place, receiver: receiver.clone(), version: on, write: false });
                 why = state.reasons(*base);
                 if receiver.nullish() {
@@ -910,7 +1094,7 @@ impl Solver<'_> {
                         if accessor == Some(Accessor::Set) {
                             place = setter;
                         } else if matches!(op, Op::Delete { .. }) {
-                            Rc::make_mut(&mut state.heap).0.remove(&setter);
+                            Rc::make_mut(&mut state.heap).remove(&setter);
                         } else if accessor.is_none()
                             && let Value::Function(id, enclosing) = state.heap.read(&setter)
                         {
@@ -935,9 +1119,11 @@ impl Solver<'_> {
                         let copied: Vec<_> = state
                             .heap
                             .0
-                            .iter()
-                            .filter(|(p, _)| p.0 == source && !matches!(p.1, Selector::ArrayLength | Selector::Setter(_)))
-                            .map(|(p, v)| (Place(target.clone(), p.1.clone()), v.clone()))
+                            .get(&source)
+                            .into_iter()
+                            .flat_map(|fields| fields.iter())
+                            .filter(|(sel, _)| !matches!(sel, Selector::ArrayLength | Selector::Setter(_)))
+                            .map(|(sel, v)| (Place(target.clone(), sel.clone()), v.clone()))
                             .collect();
                         let heap = Rc::make_mut(&mut state.heap);
                         if copied.iter().any(|(p, _)| p.1 == Selector::Unknown) {
@@ -1044,7 +1230,7 @@ impl Solver<'_> {
                             result = match arguments.first() {
                                 Some(Value::Unknown) => Value::Unknown,
                                 Some(Value::Object(root)) => {
-                                    if state.heap.0.contains_key(&Place(root.clone(), Selector::ArrayLength)) {
+                                    if state.heap.contains_key(&Place(root.clone(), Selector::ArrayLength)) {
                                         Value::Bool(true)
                                     } else {
                                         Value::Unknown
@@ -1073,8 +1259,8 @@ impl Solver<'_> {
                 }
                 if !writes.is_empty() {
                     let escaped = state.heap.reachable(writes.iter().cloned());
-                    writes.extend(escaped.0.values().filter_map(|v| object(&v.value)));
-                    for version in escaped.0.values() {
+                    writes.extend(escaped.values().filter_map(|v| object(&v.value)));
+                    for version in escaped.values() {
                         if let Value::Function(id, enclosing) = version.value {
                             self.escape(state, case, site, id, enclosing);
                         }
@@ -1090,7 +1276,7 @@ impl Solver<'_> {
                         let body = Body::Function(id);
                         if case.inspect(self.program, body).is_some_and(|b| !b.opaque) {
                             self.escape(state, case, site, id, enclosing);
-                            let callback = Arc::new(Context { entry: Some(site), phase: Phase::Later, ..Context::root(body) });
+                            let callback = Arc::new(Context::new(body, Some(site), None, Phase::Later, BTreeMap::new(), Heap::default()));
                             case.calls.insert((site, callback.clone()));
                             if !self.cases.contains_key(&callback) && self.queued.insert(callback.clone()) {
                                 self.work.push_front(callback);
@@ -1198,7 +1384,7 @@ impl Solver<'_> {
         }
         if !roots.is_empty() {
             let escaped = state.heap.reachable(roots.iter().cloned());
-            roots.extend(escaped.0.values().filter_map(|v| object(&v.value)));
+            roots.extend(escaped.values().filter_map(|v| object(&v.value)));
             for root in roots {
                 let place = Place(root, Selector::Unknown);
                 state.deferred.insert(place.clone());
@@ -1259,9 +1445,9 @@ impl Solver<'_> {
         }
         let source = site.body.flow(self.program).expect("caller");
         for place in self.needs.bindings.get(&body).into_iter().flatten() {
-            if let Some(version) = state.heap.0.get(place) {
+            if let Some(version) = state.heap.get(place) {
                 roots.extend(object(&version.value));
-                heap.0.insert(place.clone(), version.clone());
+                heap.insert(place.clone(), version.clone());
             }
         }
         // An accessor can inspect other keys of the same receiver. An unknown key can name all of them.
@@ -1272,12 +1458,12 @@ impl Solver<'_> {
             }
             for key in keys.into_iter().chain([Selector::ArrayLength, Selector::Unknown]) {
                 let place = Place(root.clone(), key);
-                if let Some(version) = state.heap.0.get(&place) {
+                if let Some(version) = state.heap.get(&place) {
                     roots.extend(object(&version.value));
                     if matches!(version.value, Value::Function(..)) {
                         roots.insert(root.clone());
                     }
-                    heap.0.insert(place, version.clone());
+                    heap.insert(place, version.clone());
                 } else if matches!(place.1, Selector::Field(_) | Selector::Setter(_)) {
                     let value = state.heap.read(&place);
                     if matches!(value, Value::Function(..)) {
@@ -1285,16 +1471,16 @@ impl Solver<'_> {
                         continue;
                     }
                     if value != Value::Unknown && matches!(place.1, Selector::Field(_)) {
-                        heap.0.insert(place, Version { value, definition: site, phase });
+                        heap.insert(place, Version { value, definition: site, phase });
                     }
                 }
             }
             // Only a key whose absence was checked on the actual can be missing here.
             if !roots.contains(&root) {
-                heap.0.entry(Place(root, Selector::Unknown)).or_insert(Version { value: Value::Unknown, definition: site, phase });
+                heap.insert_if_missing(Place(root, Selector::Unknown), Version { value: Value::Unknown, definition: site, phase });
             }
         }
-        heap.0.extend(state.heap.reachable(roots).0);
+        heap.extend_from(state.heap.reachable(roots));
         // A callback passed as an object property needs the same cells as a bare callback.
         let mut roots = BTreeSet::new();
         let mut callbacks = Vec::new();
@@ -1306,7 +1492,7 @@ impl Solver<'_> {
                 pending.push(*id);
             }
         };
-        for value in call.args.iter().chain(heap.0.values().map(|v| &v.value)) {
+        for value in call.args.iter().chain(heap.values().map(|v| &v.value)) {
             enqueue(&mut callbacks, value);
         }
         callbacks.push(call.id);
@@ -1324,20 +1510,23 @@ impl Solver<'_> {
                     heap.write(place, Version { value, definition: site, phase });
                 }
             }
-            for (place, version) in &state.heap.0 {
-                if let Place(Root::Closure(owner, _), Selector::Captured(local)) = place
-                    && cells.contains(&(*owner, *local))
-                {
-                    enqueue(&mut callbacks, &version.value);
-                    roots.extend(object(&version.value));
-                    heap.0.entry(place.clone()).or_insert_with(|| version.clone());
+            for (root, fields) in state.heap.0.range(Root::Closure(0, None)..Root::Global) {
+                let Root::Closure(owner, _) = *root else { continue };
+                for (sel, version) in fields.iter() {
+                    if let Selector::Captured(local) = *sel
+                        && cells.contains(&(owner, local))
+                    {
+                        enqueue(&mut callbacks, &version.value);
+                        roots.extend(object(&version.value));
+                        heap.insert_if_missing(Place(root.clone(), sel.clone()), version.clone());
+                    }
                 }
             }
         }
         if !roots.is_empty() {
-            heap.0.extend(state.heap.reachable(roots).0);
+            heap.extend_from(state.heap.reachable(roots));
         }
-        let input = Context { body, entry: Some(site), enclosing: call.enclosing, args, heap, phase };
+        let input = Context::new(body, Some(site), call.enclosing, phase, args, heap);
         let context = self
             .cases
             .get_key_value(&input)
@@ -1358,9 +1547,15 @@ impl Solver<'_> {
         };
         if call.later {
             for heap in [&answer.heap].into_iter().chain(&answer.thrown) {
-                for (place, version) in &heap.0 {
-                    if context.heap.0.get(place) != Some(version) {
-                        state.deferred.insert(place.clone());
+                for (root, fields) in &heap.0 {
+                    let old_fields = context.heap.0.get(root);
+                    if old_fields.is_some_and(|old| Arc::ptr_eq(old, fields)) {
+                        continue;
+                    }
+                    for (sel, version) in fields.iter() {
+                        if old_fields.and_then(|m| m.get(sel)) != Some(version) {
+                            state.deferred.insert(Place(root.clone(), sel.clone()));
+                        }
                     }
                 }
             }
@@ -1421,21 +1616,42 @@ impl Step {
 /// Only caller-visible writes and objects escaping through a result survive the frame.
 fn output_heap(context: &Context, heap: &Heap, result: Option<&Value>) -> Heap {
     let mut roots: BTreeSet<_> = context.args.values().filter_map(object).chain(result.and_then(object)).collect();
-    for (place, version) in &context.heap.0 {
-        roots.insert(place.0.clone());
-        roots.extend(object(&version.value));
+    for (root, fields) in &context.heap.0 {
+        roots.insert(root.clone());
+        for version in fields.values() {
+            roots.extend(object(&version.value));
+        }
     }
-    for place in heap.0.keys() {
-        if matches!(place.0, Root::Module(_) | Root::Global)
-            || (matches!(place.0, Root::Closure(..)) && matches!(result, Some(Value::Function(..) | Value::Object(_))))
+    for root in heap.0.keys() {
+        if matches!(root, Root::Module(_) | Root::Global)
+            || (matches!(root, Root::Closure(..)) && matches!(result, Some(Value::Function(..) | Value::Object(_))))
         {
-            roots.insert(place.0.clone());
+            roots.insert(root.clone());
         }
     }
     // The input remains available on the context. Retaining it again on both normal
     // and exceptional exits multiplies storage for every read-only helper.
     let mut writes = heap.reachable(roots);
-    writes.0.retain(|place, version| context.heap.0.get(place) != Some(version));
+    writes.0.retain(|root, fields| {
+        let Some(old) = context.heap.0.get(root) else {
+            return !fields.is_empty();
+        };
+        if Arc::ptr_eq(old, fields) {
+            return false;
+        }
+        let mut diff = BTreeMap::new();
+        for (sel, ver) in fields.iter() {
+            if old.get(sel) != Some(ver) {
+                diff.insert(sel.clone(), ver.clone());
+            }
+        }
+        if diff.is_empty() {
+            false
+        } else {
+            *fields = Arc::new(diff);
+            true
+        }
+    });
     writes
 }
 
@@ -1604,9 +1820,9 @@ mod tests {
             let Some(name @ ("readCell" | "finalCell")) = program.function(id).name.as_deref() else { continue };
             assert_eq!(case.result, Some(Value::Number(39f64.to_bits())));
             // readCell also holds its sibling's function binding.
-            let data = context.heap.0.values().filter(|v| !matches!(v.value, Value::Function(..)));
+            let data = context.heap.values().filter(|v| !matches!(v.value, Value::Function(..)));
             assert_eq!(data.count(), 2);
-            assert!(case.heap.0.is_empty());
+            assert!(case.heap.is_empty());
             checked.insert(name);
         }
         assert_eq!(checked, BTreeSet::from(["finalCell", "readCell"]));
