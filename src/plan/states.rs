@@ -42,11 +42,11 @@ impl Generator for SynthesizeUnion {
         if aims.is_empty() {
             return moves;
         }
-        let index = MachineIndex::build(program);
+        let index = &program.machines;
         for (owner, aims) in aims {
             for group in index.groups(program, owner) {
                 if group.constrained()
-                    && let Some(mv) = union_move(program, &index, owner, &group, aims.clone())
+                    && let Some(mv) = union_move(program, index, owner, &group, aims.clone())
                 {
                     moves.push(mv);
                 }
@@ -56,7 +56,7 @@ impl Generator for SynthesizeUnion {
     }
 }
 
-fn union_move(program: &Program, index: &MachineIndex, owner: Owner, group: &Group, aims: Vec<usize>) -> Option<Move> {
+pub(super) fn union_move(program: &Program, index: &MachineIndex, owner: Owner, group: &Group, aims: Vec<usize>) -> Option<Move> {
     let (file, m) = owner;
     let facts = &program.files[file];
     let machine = &facts.machines[m];

@@ -1413,6 +1413,8 @@ pub struct Program {
     /// Sorted by path.
     pub files: Vec<FileFacts>,
     pub(crate) local: Vec<crate::program::Local>,
+    /// Distributed state participants resolved for these exact source and type bindings.
+    pub machines: crate::program::relations::MachineIndex,
     /// Per file, per import, in the same order.
     pub resolutions: Vec<Vec<Resolution>>,
     pub imports: ImportGraph,

@@ -1,6 +1,6 @@
 use super::imports::{Routes, relative};
 use super::{Blocker, Compiler, DeclId, Edit, FileId, FileOp, ModuleId, RepoPath, newline, range};
-use crate::model::{DeclKind, ImportKind, Init, Liveness, MachineKind, RefTarget, Resolution, SlotDomain, Uses};
+use crate::model::{DeclKind, ImportKind, Init, Liveness, RefTarget, Resolution, Uses};
 use crate::plan::{
     demand::declared,
     syntax::{pair, parameters, tokens},
@@ -418,127 +418,16 @@ fn comments(text: &str, mut start: usize) -> usize {
 impl Compiler<'_> {
     pub(super) fn unite(&mut self, file: FileId, index: usize, slots: &[u16]) -> Result<(), Blocker> {
         let p = self.base;
-        let facts = &p.files[file];
-        let machine = &facts.machines[index];
-        let text = self.source(file)?;
-        let fail = || Blocker::Unsupported(format!("unmapped state update in {} for {}", facts.path, machine.name));
-        let group = machine.groups(p, file).into_iter().find(|g| g.slots == slots).ok_or_else(fail)?;
-        let cubes = group.union(machine).ok_or_else(fail)?;
-        let members: Vec<_> = slots.iter().map(|&i| &machine.slots[usize::from(i)]).collect();
-        let nl = newline(text);
-        let mut arms = Vec::new();
-        for cube in cubes {
-            let mut arm = group.variant(machine, &cube);
-            let mut missing = Vec::new();
-            for (s, value) in members.iter().zip(&cube) {
-                if s.domain == SlotDomain::Nullable && *value == Some(0) && !arm.contains(&format!("{}?:", s.name)) {
-                    missing.push(if machine.kind == MachineKind::ObjectType {
-                        format!("{}?: never", s.name)
-                    } else {
-                        format!("{}: null", s.name)
-                    });
-                }
-            }
-            if !missing.is_empty() {
-                let original = arm.strip_prefix('{').and_then(|a| a.strip_suffix('}')).ok_or_else(fail)?.trim();
-                if !original.is_empty() {
-                    missing.insert(0, original.into());
-                }
-                arm = format!("{{ {} }}", missing.join("; "));
-            }
-            arms.push(arm);
-        }
-        let union = arms.join(&format!("{nl}  | "));
-        if machine.kind == MachineKind::ObjectType {
-            let ty = facts.types.iter().find(|t| t.name == machine.name && t.span.contains(machine.span)).ok_or_else(fail)?;
-            if !ty.extends.is_empty() || ty.fields.len() != ty.members.len() {
-                return Err(fail());
-            }
-            let extra: Vec<_> = ty
-                .fields
-                .iter()
-                .filter(|f| !members.iter().any(|s| s.name == f.name))
-                .map(|f| text[range(f.span)].trim_end_matches([',', ';']))
-                .collect();
-            let union = if extra.is_empty() { union } else { format!("{{ {} }} & ({union})", extra.join("; ")) };
-            let r = range(ty.span);
-            if text[r.clone()].split_once('{').is_some_and(|(header, _)| header.contains('<')) {
-                return Err(fail());
-            }
-            return self.replace(file, r, format!("type {} ={nl}  | {union}", ty.name));
-        }
-        if !matches!(machine.kind, MachineKind::Module | MachineKind::Closure) {
+        let owner = (file, index);
+        let machine = &p.files[file].machines[index];
+        let fail =
+            || Blocker::Unsupported(format!("no checked rewrite of every update and read of {} in {}", machine.name, p.files[file].path));
+        let group = p.machines.groups(p, owner).into_iter().find(|g| g.slots == slots).ok_or_else(fail)?;
+        let proposal = crate::plan::states::union_move(p, &p.machines, owner, &group, vec![]).ok_or_else(fail)?;
+        // A standalone Unite uses the very same binding-aware, type-checked rewrite as the generator.
+        let [Edit::Unite { .. }, Edit::Rewrite { file, span, text }] = proposal.edits.as_slice() else {
             return Err(fail());
-        }
-        let mut name = String::from("state");
-        while text.contains(&name) {
-            name.push_str("Value");
-        }
-        let ty = format!(
-            "{}State",
-            machine.name.chars().next().map(char::to_uppercase).into_iter().flatten().collect::<String>()
-                + machine.name.get(1..).unwrap_or_default()
-        );
-        let scope = if machine.kind == MachineKind::Module { 0..text.len() } else { range(machine.span) };
-        let t = tokens(text, scope);
-        let mut found = BTreeSet::new();
-        let mut writes = Vec::new();
-        let mut reads = Vec::new();
-        let mut i = 0;
-        while i < t.len() {
-            let x = t[i];
-            if !members.iter().any(|s| s.name == x.text) {
-                i += 1;
-                continue;
-            }
-            let prev = i.checked_sub(1).map(|k| t[k].text);
-            let next = t.get(i + 1).map(|x| x.text);
-            if matches!(prev, Some("." | "?.")) {
-                i += 1;
-                continue;
-            }
-            let decl = matches!(prev, Some("let" | "var"));
-            if decl || next == Some("=") {
-                let eq = (i + 1..t.len()).find(|&j| t[j].text == "=").ok_or_else(fail)?;
-                let start = if decl { t[i - 1].start } else { x.start };
-                let mut end = eq + 1;
-                while end + 1 < t.len() && !matches!(t[end + 1].text, ";" | "}") && !text[t[end].end..t[end + 1].start].contains('\n') {
-                    end += 1;
-                }
-                let rhs = &text[t[eq + 1].start..t[end].end];
-                if rhs.contains(['(', '[', '{']) || members.iter().any(|s| s.name == rhs) {
-                    return Err(fail());
-                }
-                if decl {
-                    found.insert(x.text);
-                }
-                let last = if t.get(end + 1).is_some_and(|x| x.text == ";") { end + 1 } else { end };
-                writes.push((start..t[last].end, decl, format!("{}: {rhs}", x.text)));
-                i = last + 1;
-            } else {
-                let shorthand = matches!(prev, Some("{" | ",")) && matches!(next, Some("}" | ","));
-                let key = if shorthand { format!("{}: ", x.text) } else { String::new() };
-                reads.push((x.start..x.end, format!("{key}{name}.{}", x.text)));
-                i += 1;
-            }
-        }
-        if found.len() != members.len() || !writes.len().is_multiple_of(members.len()) {
-            return Err(fail());
-        }
-        for (i, batch) in writes.chunks(members.len()).enumerate() {
-            if !batch.iter().all(|w| w.1 == (i == 0))
-                || !batch.windows(2).all(|w| text[w[0].0.end..w[1].0.start].trim().is_empty())
-                || !members.iter().all(|s| batch.iter().any(|w| w.2.starts_with(&format!("{}:", s.name))))
-            {
-                return Err(fail());
-            }
-            let values = batch.iter().map(|w| w.2.as_str()).collect::<Vec<_>>().join(", ");
-            let left = if i == 0 { format!("type {ty} ={nl}  | {union}{nl}let {name}: {ty}") } else { name.clone() };
-            self.replace(file, batch[0].0.start..batch.last().unwrap().0.end, format!("{left} = {{ {values} }}"))?;
-        }
-        for (r, value) in reads {
-            self.replace(file, r, value)?;
-        }
-        Ok(())
+        };
+        self.replace(*file, range(*span), text.as_str())
     }
 }

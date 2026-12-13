@@ -107,6 +107,7 @@ fn build_from(
         workspace,
         files,
         local,
+        machines: Default::default(),
         resolutions,
         imports,
         roots: roots.files,
@@ -158,6 +159,8 @@ fn build_from(
     profile.mark("geometry");
     findings.extend(front::typecheck::check(&program, policy)?);
     profile.mark("typecheck");
+    program.machines = relations::MachineIndex::build(&program);
+    profile.mark("state-participants");
     for rule in RULES {
         if let Run::Program(run) | Run::LocalAndProgram(_, run) = rule.run {
             run(&program, &mut findings);

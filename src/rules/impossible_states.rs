@@ -1,7 +1,7 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, Witness};
 use crate::model::{FileKind, MachineKind, Program, SlotDomain};
-use crate::program::relations::{MachineIndex, Participant, UseRole};
+use crate::program::relations::{Participant, UseRole};
 
 pub static RULE: Rule = Rule {
     id: "impossible-states",
@@ -24,7 +24,7 @@ const UNREACHED: u64 = 2;
 /// A group of a state machine's closed slots that reaches fewer combinations than its types allow,
 /// with a witness for each distributed participant.
 fn run(program: &Program, out: &mut Vec<Finding>) {
-    let index = MachineIndex::build(program);
+    let index = &program.machines;
     for (file, facts) in program.files.iter().enumerate().filter(|(_, f)| f.kind == FileKind::Source) {
         for (m, machine) in facts.machines.iter().enumerate() {
             for group in index.groups(program, (file, m)) {
