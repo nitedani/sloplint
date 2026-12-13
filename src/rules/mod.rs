@@ -57,7 +57,7 @@ mod package_cycle;
 mod patch_pileup;
 mod persisted_rmw_across_await;
 mod phantom_option_member;
-mod pr_oversized;
+pub(crate) mod pr_oversized;
 mod prop_drilling;
 mod pure_forwarder;
 mod repeated_dispatch;

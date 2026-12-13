@@ -19,11 +19,11 @@ pub static RULE: Rule = Rule {
     rewitness: None,
 };
 
-const MAX_FILES: usize = 100;
-const MAX_LINES: usize = 2_500;
+pub(crate) const MAX_FILES: usize = 100;
+pub(crate) const MAX_LINES: usize = 2_500;
 
 /// Lines in one text and not the other, counted both ways.
-fn changed_lines(before: &str, after: &str) -> usize {
+pub(crate) fn changed_lines(before: &str, after: &str) -> usize {
     let mut counts: BTreeMap<&str, isize> = BTreeMap::new();
     for line in before.lines() {
         *counts.entry(line).or_default() -= 1;
