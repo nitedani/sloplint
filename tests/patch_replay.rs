@@ -390,7 +390,8 @@ fn replay_three_deletions_need_a_remaining_reader() {
         ),
         ("src/other.ts", "export const spare = 2\nexport function read() { return 9 }\n"),
     ]);
-    let plan = plan::run(&p, &policy, &r, &targets());
+    let (_, raw) = program::build(&p.snapshot, &policy).unwrap();
+    let plan = plan::run(&p, &policy, &r, &targets(), raw);
     let readers: Vec<_> = plan
         .patches
         .iter()
