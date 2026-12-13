@@ -65,6 +65,8 @@ pub enum Selector {
     ArrayLength,
     Prototype,
     Unknown,
+    /// An unknown spread may or may not have replaced this callback.
+    PossibleCallback(Arc<str>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -191,14 +193,35 @@ impl Heap {
     pub fn write(&mut self, place: Place, version: Version) {
         if place.1 == Selector::Unknown {
             self.0.retain(|p, _| p.0 != place.0);
-        } else if let Selector::Field(name) = &place.1
-            && let Some(len) = self.0.get_mut(&Place(place.0.clone(), Selector::ArrayLength))
-            && (&**name == "length"
-                || (name.parse::<u32>().is_ok_and(|i| matches!(len.value, Value::Number(bits) if f64::from(i) >= f64::from_bits(bits)))))
-        {
-            len.value = Value::Unknown;
+        } else if let Selector::Field(name) = &place.1 {
+            self.0.remove(&Place(place.0.clone(), Selector::PossibleCallback(name.clone())));
+            if let Some(len) = self.0.get_mut(&Place(place.0.clone(), Selector::ArrayLength))
+                && (&**name == "length"
+                    || (name
+                        .parse::<u32>()
+                        .is_ok_and(|i| matches!(len.value, Value::Number(bits) if f64::from(i) >= f64::from_bits(bits)))))
+            {
+                len.value = Value::Unknown;
+            }
         }
         self.0.insert(place, version);
+    }
+
+    /// A callback installed before an open spread can still escape via this object.
+    /// The field is no longer a definite target of a call.
+    pub fn open_spread(&mut self, root: Root, version: Version) {
+        let start = Place(root.clone(), Selector::Field("".into()));
+        let end = Place(root.clone(), Selector::Unknown);
+        let mut callbacks = Vec::new();
+        for (place, old) in self.0.extract_if(start..=end.clone(), |_, _| true) {
+            if let Selector::Field(name) = place.1
+                && matches!(old.value, Value::Function(..))
+            {
+                callbacks.push((Place(root.clone(), Selector::PossibleCallback(name)), old));
+            }
+        }
+        self.0.extend(callbacks);
+        self.0.insert(end, version);
     }
 
     /// The transitive mutable state reachable from the arguments. Keep alias equality.

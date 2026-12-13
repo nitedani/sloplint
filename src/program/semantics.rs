@@ -300,7 +300,10 @@ impl State {
     }
 
     fn apply(&mut self, input: &Context, site: Site, result: &Heap, after_suspend: bool) {
-        for (place, version) in &result.0 {
+        // An open write forgets old fields. Apply it before the surviving specific
+        // fields of the same result, e.g. an object returned as { ...opts, save }.
+        let open = |(place, _): &(&Place, &Version)| place.1 == Selector::Unknown;
+        for (place, version) in result.0.iter().filter(open).chain(result.0.iter().filter(|row| !open(row))) {
             let delayed = version.phase == Phase::Later && input.phase == Phase::Now;
             if input.heap.0.get(place) == Some(version) || delayed != after_suspend {
                 continue;
@@ -750,12 +753,17 @@ impl Solver<'_> {
                             .filter(|(p, _)| p.0 == source && !matches!(p.1, Selector::ArrayLength | Selector::Setter(_)))
                             .map(|(p, v)| (Place(target.clone(), p.1.clone()), v.clone()))
                             .collect();
+                        let heap = Rc::make_mut(&mut state.heap);
                         if copied.iter().any(|(p, _)| p.1 == Selector::Unknown) {
-                            Rc::make_mut(&mut state.heap).write(Place(target, Selector::Unknown), version(Value::Unknown));
+                            heap.open_spread(target, version(Value::Unknown));
                         }
-                        Rc::make_mut(&mut state.heap).0.extend(copied);
+                        for (place, value) in copied {
+                            if place.1 != Selector::Unknown {
+                                heap.write(place, value);
+                            }
+                        }
                     } else {
-                        Rc::make_mut(&mut state.heap).write(Place(target, Selector::Unknown), version(Value::Unknown));
+                        Rc::make_mut(&mut state.heap).open_spread(target, version(Value::Unknown));
                     }
                 }
                 return step;

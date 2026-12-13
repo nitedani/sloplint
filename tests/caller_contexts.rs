@@ -348,6 +348,16 @@ fn a_wrapped_callback_can_still_write_the_original_cell() {
     };
     assert!(rules(&run("wrapped()")).is_empty());
     assert!(rules(&run("host({wrapped})")).is_empty());
+    assert!(rules(&run("host({wrapped, ...options()})")).is_empty());
+    assert_eq!(rules(&run("const io = {wrapped, ...options()}; io.wrapped = () => {}; host(io)")), [NULL]);
     assert_eq!(rules(&run("void wrapped")), [NULL]);
     assert_eq!(rules(&run("host(() => typeof wrapped)")), [NULL]);
+}
+
+#[test]
+fn a_concrete_field_after_a_spread_survives_the_return_edge() {
+    let source = "function options() { return {...input(), user: undefined} } function read() { return options().user.name } read()";
+    assert_eq!(rules(&scan(&[("main.ts", source)], NULL)), [NULL]);
+    let safe = source.replace("...input(), user: undefined", "user: undefined, ...input()");
+    assert!(rules(&scan(&[("main.ts", &safe)], NULL)).is_empty());
 }
