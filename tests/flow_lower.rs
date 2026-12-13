@@ -229,13 +229,15 @@ fn with_makes_the_body_opaque() {
 }
 
 #[test]
-fn a_body_over_the_op_bound_is_opaque() {
+fn long_bodies_keep_the_last_statement_and_return() {
     let mut text = String::from("export function f(n: number) {\n");
     for _ in 0..7_000 {
         text.push_str("  n = n * 2 + 1\n");
     }
     text.push_str("  return n\n}\nexport function g(n: number) {\n  return n + 1\n}\n");
     let bodies = lower("src/a.ts", &text);
-    assert!(bodies["f"].lines().next().unwrap().ends_with(" opaque"), "f is not opaque");
+    assert!(!bodies["f"].lines().next().unwrap().ends_with(" opaque"));
+    assert!(bodies["f"].lines().count() > 20_000);
+    assert!(bodies["f"].contains("return %"));
     assert!(!bodies["g"].lines().next().unwrap().ends_with(" opaque"), "g is opaque");
 }
