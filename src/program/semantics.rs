@@ -112,7 +112,6 @@ pub struct Semantics {
     pub(super) needs: Needs,
     pub dependencies: Dependencies,
     pub cases: BTreeMap<Arc<Context>, Arc<Case>>,
-    pub by_place: BTreeMap<Place, BTreeSet<Site>>,
     /// Includes implicit throws discovered when the receiver is supplied by the caller.
     pub may_throw: BTreeSet<Site>,
     pub unresolved_exits: BTreeSet<Site>,
@@ -273,11 +272,6 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         for &event in &case.events {
             if event.continuation == Edge::Throw {
                 model.may_throw.insert(Site::new(event.body, event.op));
-            }
-        }
-        for (&site, access) in &case.accesses {
-            if let Some(place) = &access.place {
-                model.by_place.entry(place.clone()).or_default().insert(site);
             }
         }
     }
@@ -1392,7 +1386,6 @@ mod tests {
             assert_eq!(incremental.summaries, cold.summaries);
             let model = &incremental.calls.semantics;
             assert_eq!(model.cases, cold.calls.semantics.cases);
-            assert_eq!(model.by_place, cold.calls.semantics.by_place);
             assert_eq!(model.may_throw, cold.calls.semantics.may_throw);
             assert_eq!(model.unresolved_exits, cold.calls.semantics.unresolved_exits);
             assert_eq!(format!("{reports:?}"), format!("{expected:?}"));

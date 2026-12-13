@@ -131,7 +131,7 @@ pub(super) fn program_size(program: &crate::model::Program, changed: Option<&std
             "heap_inputs":cases.keys().map(|c|c.heap.0.len()).sum::<usize>(),
             "heap_outputs":count(|c|c.heap.0.len()+c.thrown.as_ref().map_or(0,|h|h.0.len())),
             "calls":count(|c|c.calls.len()),"reads_writes":count(|c|c.accesses.len()),
-            "placements":model.by_place.len(),"events":count(|c|c.events.len()),
+            "events":count(|c|c.events.len()),
             "oracle":files.iter().map(|f| f.oracle_types.len()).sum::<usize>(),
             "state_families":program.machines.families.len(),
             "participant_edges":program.machines.families.values().map(|f|f.uses.len()).sum::<usize>(),
