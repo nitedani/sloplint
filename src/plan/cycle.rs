@@ -69,10 +69,10 @@ struct Key {
     callers: u32,
     /// Moved declarations that run code at load or are a `let`.
     order_sensitive: u32,
-    new_modules: u32,
     newly_exported: u32,
     decls_moved: u32,
     lines_moved: u32,
+    new_modules: u32,
     files_edited: u32,
     edits: u32,
 }

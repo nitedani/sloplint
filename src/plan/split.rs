@@ -208,7 +208,7 @@ fn blocks(g: &Graph) -> Blocks {
             if r.value {
                 glued[i].push(r.to);
             }
-            if (g.state[r.to] && r.value) || r.load_order {
+            if (g.state[r.to] && r.value) || r.load_order || (g.pinned[i] && r.value && !g.imported[r.to]) {
                 glued[r.to].push(i);
             }
         }
@@ -609,9 +609,11 @@ struct Cut {
 }
 
 impl Cut {
-    /// Fewer names crossing first, then the smaller largest part, then source order.
-    fn rank(&self) -> (usize, u32, &[Vec<usize>]) {
-        (self.crossing.len(), self.lines.iter().copied().max().unwrap_or(0), &self.parts)
+    /// Order proposals by the largest part plus an import and its separator
+    /// on each side of a new boundary. Keep both layouts for the linked judge.
+    fn rank(&self) -> (usize, usize, &[Vec<usize>]) {
+        let longest = self.lines.iter().copied().max().unwrap_or(0) as usize;
+        (longest + 4 * self.parts.len(), self.crossing.len(), &self.parts)
     }
 }
 
