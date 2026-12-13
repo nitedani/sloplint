@@ -135,15 +135,37 @@ def shared_evidence(page, binary, root):
     assert cards.first.locator(".badge").first.inner_text() == "P2"
 
 
-def embedded_review(page, html):
+def fit_frame(page, frame):
+    root = frame.locator("html")
+    height = root.evaluate("""async root => {
+        await document.fonts.ready;
+        await new Promise(requestAnimationFrame);
+        return root.offsetHeight;
+    }""")
+    page.locator("iframe").evaluate("(el,h) => el.height = h", height)
+    size = root.evaluate("""async root => {
+        await new Promise(requestAnimationFrame);
+        return [root.scrollWidth - innerWidth, root.scrollHeight - innerHeight, scrollY];
+    }""")
+    assert size == [0, 0, 0], (page.viewport_size, height, size)
+
+
+def embedded_review(page, binary, root):
     # The host owns the address bar. An opaque iframe may deny storage and clipboard access.
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
+    with (root / "other.ts").open("a") as source:
+        for i in range(5):
+            source.write(f"\nexport const spare{i} = {i}\n")
+    html = subprocess.check_output(
+        [binary, "--format", "html", "--only", "unused-export", "--fail-on", "none", "."], cwd=root
+    ).decode()
+    html = html.replace("</head>", "<style>html {padding:8px}</style></head>")
     page.goto("about:blank")
     page.set_content("""
         <style>
           body {margin:0}
-          iframe {width:100%;border:0}
+          iframe {width:100%;border:0;display:block}
           button {position:absolute;top:8px;right:8px;width:36px;height:36px}
         </style>
         <iframe height="640" sandbox="allow-scripts"></iframe>
@@ -154,12 +176,20 @@ def embedded_review(page, html):
     frame.locator("html.embedded").wait_for()
     for width in (320, 360, 390, 728, 1440):
         page.set_viewport_size({"width":width, "height":680})
+        fit_frame(page, frame)
+        assert frame.locator(".issue").count() == 5
+        assert not frame.locator("main article, main .patch").count()
+        assert frame.locator(".position").inner_text() == "1–5 of 7"
+        page.mouse.move(width // 2, 160)
+        page.mouse.wheel(0, 100)
+        fit_frame(page, frame)
         host = page.get_by_role("button", name="Open full screen").bounding_box()
         for menu in ("#appearance", "#summary"):
             trigger = frame.locator(menu + " summary")
             bounds = trigger.bounding_box()
             assert bounds["x"] + bounds["width"] <= host["x"] - 4, (width, bounds, host)
             trigger.click()
+            fit_frame(page, frame)
             panel = frame.locator(menu + " .panel")
             panel.wait_for()
             assert panel.evaluate("""p => {
@@ -169,7 +199,41 @@ def embedded_review(page, html):
             }"""), (width, menu, panel.bounding_box())
             page.keyboard.press("Escape")
             assert trigger.evaluate("el => el === document.activeElement && !el.parentNode.open")
+        frame.locator(".issue").first.click()
+        fit_frame(page, frame)
+        assert frame.get_by_role("button", name="Previous finding").is_disabled()
+        frame.get_by_role("button", name="Next finding").click()
+        fit_frame(page, frame)
+        assert frame.locator(".position").inner_text() == "2 of 7"
+        assert frame.locator(".position").evaluate("n => n.clientHeight <= 21")
+        assert frame.locator("main article").count() == 1
+        page.keyboard.press("ArrowLeft")
+        assert frame.locator(".position").inner_text() == "1 of 7"
+        page.keyboard.press("Escape")
+        assert frame.locator(".issue").first.evaluate("n => n === document.activeElement")
+        frame.get_by_role("button", name="Next page").click()
+        fit_frame(page, frame)
+        assert frame.locator(".position").inner_text() == "6–7 of 7"
+        frame.locator(".issue").last.click()
+        assert frame.get_by_role("button", name="Next finding").is_disabled()
+        frame.get_by_role("button", name="All findings").click()
+        assert frame.locator(".issue").last.evaluate("n => n === document.activeElement")
+        frame.get_by_role("button", name="Previous page").click()
     page.set_viewport_size({"width":360, "height":680})
+    frame.get_by_role("button", name="Show all 7").click()
+    assert frame.locator(".issue").count() == 7
+    frame.get_by_role("button", name="Use pages").click()
+    frame.get_by_role("button", name="Search and filter").click()
+    frame.locator("#q").fill("spare3")
+    assert frame.locator(".issue").count() == 1
+    frame.locator(".issue").first.click()
+    assert not frame.locator(".pager").count()
+    frame.locator(".reader-bar .back").click()
+    assert frame.locator("#q").input_value() == "spare3"
+    frame.locator("#q").fill("")
+    frame.locator("#q").press("Escape")
+    assert not frame.locator("#q").is_visible()
+    frame.locator(".issue").first.click()
     frame.get_by_role("button", name="Copy finding for agent").first.click()
     field = frame.locator("textarea")
     field.wait_for()
@@ -177,6 +241,7 @@ def embedded_review(page, html):
     assert "other.ts:" in context and "unused-export" in context and "export " in context, context
     assert "Run details" not in context and "slopzero:" not in context
     frame.get_by_role("button", name="Close", exact=True).click()
+    frame.locator(".reader-bar .back").click()
     frame.locator('a[href="#plan"]').click()
     frame.locator("#plan details > summary").first.click()
     frame.locator("#plan .patch").first.wait_for()
@@ -197,7 +262,7 @@ if __name__ == "__main__":
         page = browser.new_page(offline=True)
         try:
             check(page, url)
-            embedded_review(page, (Path(tmp) / 'report.html').read_text())
+            embedded_review(page, Path(sys.argv[1]).resolve(), Path(tmp))
             with tempfile.TemporaryDirectory() as single:
                 single_change(page, Path(sys.argv[1]).resolve(), Path(single))
                 shared_evidence(page, Path(sys.argv[1]).resolve(), Path(single))

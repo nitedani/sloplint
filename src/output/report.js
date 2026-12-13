@@ -5,9 +5,18 @@ function byId(id) {
   if (!node) throw new Error('Missing report element ' + id);
   return node;
 }
+const feedback = byId('feedback');
 const data = JSON.parse(byId('slopzero-data').textContent);
 const { findings, moves, plan, paths } = data;
-const patches = new Map(plan.patches.map(p => [p.id, p.files]));
+function planIndex(plan) {
+  const patches = new Map(plan.patches.map(p => [p.id,p.files]));
+  const nodes = new Map(plan.dag.nodes.map(n => [n.move,n.id]));
+  const constraints = new Map(plan.constraints.map(n => [n.node,n]));
+  const moveOf = id => plan.dag.nodes[id].move;
+  const included = new Set(plan.endstate.included.map(moveOf));
+  return {patches,nodes,constraints,moveOf,included};
+}
+const {patches,nodes,constraints,moveOf,included} = planIndex(plan);
 // Sandboxed frames and agent canvases own navigation and size themselves to the report.
 const hostStyle = getComputedStyle(document.documentElement);
 const embedded = window.self !== window.top || Boolean(hostStyle.getPropertyValue('--foreground') && hostStyle.getPropertyValue('--background'));
@@ -28,6 +37,10 @@ function button(label, run) {
   const node = el('button', '', label);
   node.onclick = run;
   return node;
+}
+
+function iconButton(glyph,label,action) {
+  return named(button(icon(glyph),action),label);
 }
 
 function expand(label, content, open) {
@@ -64,6 +77,7 @@ const strokes = {
   link: 'M9 15 15 9M10 7 13 4A5 5 0 0 1 20 11L17 14M14 17 11 20A5 5 0 0 1 4 13L7 10',
   check: 'M4 13 9 18 20 6',
   arrow: 'M4 12H20M14 6L20 12L14 18',
+  list: 'M8 6h13M8 12h13M8 18h13M3 6h.25M3 12h.25M3 18h.25',
   left: 'M15 6 9 12 15 18',
   right: 'M9 6 15 12 9 18',
   menu: 'M4 12h1m6.5 0h1m6.5 0h1',
@@ -93,7 +107,7 @@ function named(node, name) {
 const appearances = Array.from(byId('theme').children);
 function appearance(mode) {
   document.documentElement.dataset.theme = mode;
-  byId('appearance').firstElementChild.replaceChildren(icon(mode));
+  byId('appearance-trigger').replaceChildren(icon(mode));
   for (const item of appearances) pressed(item, item.textContent === mode);
 }
 function preferences() {
@@ -133,7 +147,7 @@ function closeMenu(menu) {
 }
 document.addEventListener('click', event => {
   for (const menu of document.querySelectorAll('.menu[open]')) {
-    if (!menu.contains(event.target) || event.target.closest('a')) menu.open = false;
+    if (!menu.contains(event.target) || (event.target instanceof Element && event.target.closest('a'))) menu.open = false;
   }
 });
 document.addEventListener('focusin',event => {
@@ -142,11 +156,25 @@ document.addEventListener('focusin',event => {
   }
 });
 document.addEventListener('keydown', event => {
+  if (event.defaultPrevented || !(event.target instanceof Element) || event.target.closest('dialog')) return;
   const menu = document.querySelector('.menu[open]');
-  if (event.key === 'Escape' && menu) closeMenu(menu);
-  if (event.key === '/' && !event.target.matches('input,textarea,select') && !byId('filters').hidden) {
+  if (event.key === 'Escape' && menu) {
     event.preventDefault();
-    byId('q').focus();
+    closeMenu(menu);
+    return;
+  }
+  if (event.key === 'Escape' && compactFilters && !aside.hidden && !filters.hidden) {
+    event.preventDefault();
+    toggleSearch(false);
+    searchToggle.focus({preventScroll:true});
+    return;
+  }
+  if (event.key !== '/' || event.target.closest('input,textarea,select,dialog') || menu) return;
+  if (compactFilters || !filters.hidden) {
+    if (reader.reading >= 0) showIndex();
+    event.preventDefault();
+    if (compactFilters) toggleSearch(true);
+    else q.focus();
   }
 });
 appearance(preferences());
@@ -275,7 +303,7 @@ function locationLine(item) {
   const pos = ':' + item.span.line + ':' + item.span.column;
   const row = el('div', 'location', icon('file'),el('span', '', pathLabel(item.path), pos));
   if (item.function && item.function !== 'an anonymous function') row.append(el('code', 'function', item.function));
-  row.append(copyButton('Copy location',item.path + pos,true));
+  row.append(copyButton('Copy location',item.path + pos));
   return row;
 }
 
@@ -307,8 +335,7 @@ function trace(item) {
   const step = el('div','paired');
   step.setAttribute('aria-live', 'polite');
   const ordinal = el('span');
-  const prev = named(button(icon('left'), () => show(index - 1)), 'Previous step');
-  const next = named(button(icon('right'), () => show(index + 1)), 'Next step');
+  const {prev,next} = directions('step',() => show(index - 1),() => show(index + 1));
   const header = el('div', 'tools', ordinal, prev, next);
   const box = el('div', 'trace', header, step);
   box.tabIndex = 0;
@@ -403,62 +430,61 @@ function coversLine(file,f) {
   });
 }
 
+function reviewAction(f,id,inline) {
+  const group = groups.find(g => g.some(e => e.move === id));
+  const entry = group.find(e => e.move === id);
+  const label = included.has(id) ? 'Review change' : 'Review alternative';
+  const review = expand(el('span','',label),() => moveBody(entry,group,f,inline),false);
+  review.className = 'action';
+  review.dataset.move = id;
+  review.tabIndex = -1;
+  if (solo) review.id = 'm-'+id;
+  const mount = review.ontoggle;
+  const line = inline ? excerpt(f) : null;
+  review.ontoggle = () => {
+    if (review.open) {
+      for (const previous of document.querySelectorAll('.action[open][data-move="'+id+'"]')) {
+        if (previous !== review) previous.open = false;
+      }
+      line?.remove();
+      mount();
+    } else {
+      for (const slot of review.querySelectorAll('.file')) {
+        lazy.unobserve(slot);
+        pending.delete(slot);
+      }
+      review.querySelector('.move')?.remove();
+      if (line) review.before(line);
+    }
+    review.firstElementChild.firstChild.textContent = review.open ? 'Close change' : label;
+  };
+  return inline ? el('div','source editable',locationLine(f),line,review) : review;
+}
+
+function hasEvidence(f) {
+  const observations = [...(f.trace ?? []),...(f.evidence?.safe?.trace ?? [])];
+  const longInput = f.traceInput?.length > 110 || f.evidence?.safe?.traceInput?.length > 110;
+  const values = observations.some(t => Object.keys(t.changes ?? {}).length > 0 || t.note.length > 110);
+  const related = f.also?.length > 0 || f.witness.length > 0 || f.links.some(l => l.relation !== 'on');
+  if (related || longInput || values) return true;
+  return Boolean(f.evidence?.reason) || headline(f) !== f.message;
+}
+
 function detail(f) {
   const box = el('div', 'detail');
+  const actions = el('div','actions');
   const edits = forFinding.get(f.key) ?? [];
-  const selected = edits.find(i => included.has(i));
-  const id = selected ?? edits[0];
+  const id = edits.find(i => included.has(i)) ?? edits[0];
   const files = patches.get(moves[id]?.patchId);
   const inline = !f.trace?.length && files?.length === 1 && coversLine(files[0],f);
-  const actions = el('div','actions');
   if (f.trace?.length) box.append(trace(f));
   else if (!inline) box.append(sourceBlock(f));
   if (!f.trace?.length && f.traceInput != null) box.append(el('code','input','Input  ' + clipped(f.traceInput)));
   if (edits.length) {
-    const group = groups.find(g => g.some(e => e.move === id));
-    const label = selected == null ? 'Review alternative' : 'Review change';
-    const review = expand(el('span','',label),() => moveBody(group.find(e => e.move === id),group,f,inline),false);
-    review.className = 'action';
-    review.dataset.move = id;
-    review.tabIndex = -1;
-    if (solo) review.id = 'm-'+id;
-    const mount = review.ontoggle;
-    review.ontoggle = () => {
-      if (review.open) {
-        for (const previous of document.querySelectorAll('.action[open][data-move="'+id+'"]')) {
-          if (previous !== review) previous.open = false;
-        }
-        mount();
-      } else {
-        for (const slot of review.querySelectorAll('.file')) {
-          lazy.unobserve(slot);
-          pending.delete(slot);
-        }
-        review.querySelector('.move')?.remove();
-      }
-      review.firstElementChild.firstChild.textContent = review.open ? 'Close change' : label;
-    };
-    if (inline) {
-      const row = locationLine(f);
-      const source = el('div','source editable',row,review);
-      const line = excerpt(f);
-      review.before(line);
-      const sync = review.ontoggle;
-      review.ontoggle = () => {
-        if (review.open) line.remove();
-        else review.before(line);
-        sync();
-      };
-      box.append(source);
-    } else actions.append(review);
+    const host = inline ? box : actions;
+    host.append(reviewAction(f,id,inline));
   } else if (f.help && f.help !== f.message) box.append(el('p','help',prose(f.help)));
-  const observations = [...(f.trace ?? []),...(f.evidence?.safe?.trace ?? [])];
-  const longInput = f.traceInput?.length > 110 || f.evidence?.safe?.traceInput?.length > 110;
-  const values = longInput || observations.some(t => Object.keys(t.changes ?? {}).length > 0 || t.note.length > 110);
-  const related = f.also?.length || f.witness.length > 0 || f.links.some(l => l.relation !== 'on');
-  if (related || values || f.evidence?.reason || headline(f) !== f.message) {
-    actions.append(expand('Evidence', () => evidence(f), false));
-  }
+  if (hasEvidence(f)) actions.append(expand('Evidence', () => evidence(f), false));
   if (actions.childElementCount) box.append(actions);
   return box;
 }
@@ -474,7 +500,7 @@ function findingText(f) {
     if (!steps?.length && input == null) return;
     lines.push('',input == null ? label : label + '  ' + input);
     for (const step of steps ?? []) {
-      const values = Object.entries(step.changes ?? {}).map(([k,v]) => k+'='+JSON.stringify(v));
+      const values = step.changes && Object.keys(step.changes).length ? [JSON.stringify(step.changes)] : [];
       lines.push([at(step),step.note,...values].join('  '));
     }
   };
@@ -491,7 +517,7 @@ function findingText(f) {
 function finding(f, first) {
   const meta = el('div','meta',badge(f.priority),el('code','',f.rule));
   if (!embedded) meta.append(named(link('f-' + f.index,icon('link')), 'Link to finding'));
-  meta.append(copyButton('Copy finding for agent',() => findingText(f),true,'clipboard'));
+  meta.append(copyButton('Copy finding for agent',() => findingText(f),'clipboard'));
   const heading = el('h2','',prose(headline(f)));
   const box = el('article','finding',meta);
   if (first) box.append(heading, detail(f));
@@ -517,7 +543,7 @@ function target(t) {
     if (t.subject.length > 110) content.append(el('code','',t.subject));
     const meta = el('div','meta',count(t.lines,'line'));
     if (t.subject !== '<module>') meta.prepend(pathLabel(t.path));
-    else meta.append(copyButton('Copy path',t.path,true));
+    else meta.append(copyButton('Copy path',t.path));
     content.append(meta);
     if (Number.isInteger(t.move) && routes.has('m-'+t.move)) content.append(link('m-'+t.move,'Review edit'));
     if (t.move?.blocked_by) content.append(el('p','',prose(t.move.blocked_by.reason)));
@@ -536,18 +562,18 @@ function savePatch(bytes) {
   setTimeout(() => URL.revokeObjectURL(save.href),1000);
 }
 
-function copyButton(label, bytes, compact = false, glyph = 'copy') {
-  const copy = named(button(icon(glyph), async () => {
+function copyButton(label, bytes, glyph = 'copy') {
+  const copy = iconButton(glyph,label,async () => {
     const text = typeof bytes === 'function' ? bytes() : bytes;
     try {
       await navigator.clipboard.writeText(text);
       copy.firstChild.replaceWith(icon('check'));
       copy.classList.add('copied');
-      byId('feedback').textContent = 'Copied';
+      feedback.textContent = 'Copied';
       setTimeout(() => {
         copy.firstChild.replaceWith(icon(glyph));
         copy.classList.remove('copied');
-        byId('feedback').textContent = '';
+        feedback.textContent = '';
       },1800);
     } catch (error) {
       const field = el('textarea');
@@ -567,14 +593,14 @@ function copyButton(label, bytes, compact = false, glyph = 'copy') {
       field.focus();
       field.select();
     }
-  }),label);
-  if (!compact) copy.append(label);
-  copy.className = compact ? 'quiet' : 'copy';
+  });
+  copy.className = 'quiet';
   return copy;
 }
 
 const tokens = /[\p{L}\p{M}\p{N}_$]+|\s+|./gu;
 const hunkAddress = /^@@ -(\d+)(?:,\d+)? \+(\d+)/;
+const identifierPart = /[\p{L}\p{N}_$]/u;
 function changed(text, other) {
   if (!other || text === other) return text;
   const words = text.match(tokens) ?? [];
@@ -602,7 +628,7 @@ function changed(text, other) {
   }
   for (const [word,i] of here) {
     const j = there.get(word);
-    if (i >= start && j >= offset && /[\p{L}\p{N}_$]/u.test(word)) segment(i,j);
+    if (i >= start && j >= offset && identifierPart.test(word)) segment(i,j);
   }
   segment(words.length,pair.length);
   return out;
@@ -683,10 +709,6 @@ function filePatch(file) {
 }
 
 const combined = patches.get(plan.endstate.patchId) ?? [];
-const nodes = new Map(plan.dag.nodes.map(n => [n.move,n.id]));
-const constraints = new Map(plan.constraints.map(n => [n.node,n]));
-const moveOf = id => plan.dag.nodes[id].move;
-const included = new Set(plan.endstate.included.map(moveOf));
 const groups = plan.groups.slice(0,data.scope.top ?? plan.groups.length);
 function indexMoves() {
   const forFinding = new Map();
@@ -712,7 +734,7 @@ function stats(file) {
   return el('span','stats',el('span','plus','+'+plus),el('span','minus','−'+minus));
 }
 
-function diff(file, single, original, inline, multiple) {
+function diff(file, {single, original, inline, multiple}) {
   const title = el('figcaption','tools',icon('file'),pathLabel(fileName(file)));
   const renamed = file.path && file.path !== file.oldPath;
   const from = file.renamedFrom ?? (renamed && file.oldPath);
@@ -720,12 +742,12 @@ function diff(file, single, original, inline, multiple) {
   else if (!file.path) title.append('Removed');
   else if (!file.oldPath) title.append('New file');
   title.append(stats(file));
-  if (multiple) title.append(copyButton('Copy file',() => filePatch(original),true));
+  if (multiple) title.append(copyButton('Copy file',() => filePatch(original)));
   const body = el('div','changes');
   if (!single) body.append(el('div','split labels',el('b','','Before'),el('b','','After')));
   for (const text of file.hunks) {
     if (file.hunks.length > 1) {
-      body.append(el('div','tools hunk',el('code','',text.split('\n',1)[0]),copyButton('Copy hunk',() => file.header+text,true)));
+      body.append(el('div','tools hunk',el('code','',text.split('\n',1)[0]),copyButton('Copy hunk',() => file.header+text)));
     }
     body.append(hunk(text,single));
   }
@@ -743,25 +765,26 @@ function differentFiles(files,parent) {
   });
 }
 
-function patchView(files, parent = [], original = files, inline = false) {
+const contextLine = /^ /m;
+function patchView(files, {parent = [], original = files, inline = false}) {
   const list = el('div','files');
-  const split = named(button(icon('diffs'), () => render(false)), 'Before / After');
-  const unified = named(button(icon('unified'), () => render(true)), 'Unified');
+  const split = iconButton('diffs','Before / After',() => render(false));
+  const unified = iconButton('unified','Unified',() => render(true));
   const modes = el('div','switch',unified,split);
   modes.setAttribute('role','group');
   modes.setAttribute(ariaLabel,'Diff layout');
-  const copy = copyButton('Copy full patch',() => original.map(filePatch).join(''),true);
+  const copy = copyButton('Copy full patch',() => original.map(filePatch).join(''));
   copy.append('Copy patch');
   copy.className = 'copy';
   const tools = el('div','tools review',modes,copy);
   const patch = inline ? el('div','patch',list,tools) : el('div','patch',tools,list);
   const sources = new Map(files.map(f => [f.header,f]));
-  if (inline && files[0].hunks.length === 1 && /^ /m.test(files[0].hunks[0])) {
-    const context = named(button(icon('context'),() => {
+  if (inline && files[0].hunks.length === 1 && contextLine.test(files[0].hunks[0])) {
+    const context = iconButton('context','Show context',() => {
       const shown = !patch.classList.toggle('compact');
       pressed(context,shown);
       named(context,shown ? 'Hide context' : 'Show context');
-    }),'Show context');
+    });
     pressed(context,false);
     patch.classList.add('compact');
     modes.after(context);
@@ -792,7 +815,7 @@ function patchView(files, parent = [], original = files, inline = false) {
     if (!shown.length) list.append(el('p','muted','No additional hunks.'));
     for (const file of shown) {
       const slot = el('div','file');
-      const drawFile = () => slot.append(diff(file,mode,sources.get(file.header),inline,original.length > 1));
+      const drawFile = () => slot.append(diff(file,{single:mode,original:sources.get(file.header),inline,multiple:original.length > 1}));
       list.append(slot);
       if (shown.length > 6) {
         const lines = file.hunks.reduce((n,h) => n + (h.match(/\n/g)?.length ?? 0),0);
@@ -893,9 +916,10 @@ function moveBody(entry, group, finding, inline = false) {
     view.append(relation(label,[[nodes.get(parentId)]],''));
   }
   if (files) {
-    view.append(patchView(files,other,files,inline));
+    view.append(patchView(files,{parent:other,inline}));
   }
-  if (inline && solo && !parent && m.kind === 'replace-chunk' && m.clears.length === 1 && included.has(id)) return view;
+  const simple = m.kind === 'replace-chunk' && m.clears.length === 1 && included.has(id);
+  if (inline && solo && !parent && simple) return view;
   view.append(expand(parent ? 'Different steps' : 'Details', () => {
     const steps = entry.steps ?? m.steps.map(s => s.text);
     const more = stepsFor(files ? {} : m,files && m.kind === 'replace-chunk' ? [] : steps);
@@ -956,13 +980,17 @@ function advice(items) {
 
 const scope = data.scope;
 const targets = data.targets.slice(0,scope.targets);
-const local = new Set(scope.local);
-const targetIds = new Set(targets.map(t => t.id));
-const visible = scope.top == null ? findings : findings.filter(f => local.has(f.index) || targetIds.has(f.target));
+function visibleFindings() {
+  if (scope.top == null) return findings;
+  const local = new Set(scope.local);
+  const targetIds = new Set(targets.map(t => t.id));
+  return findings.filter(f => local.has(f.index) || targetIds.has(f.target));
+}
+const visible = visibleFindings();
 // A type diagnostic can point to the argument while the flow proof points to
 // the call. Share a reading only for the same complete path and outcome.
-const aliases = new Map();
 function readings() {
+  const aliases = new Map();
   const proofs = new Map();
   const items = [];
   for (const f of visible.slice().sort((a,b) => b.impact - a.impact)) {
@@ -978,13 +1006,13 @@ function readings() {
     }
     items.push(f);
   }
-  return items;
+  const members = Map.groupBy(visible,f => f.target);
+  for (const t of targets) t.members = members.get(t.id) ?? [];
+  const byIndex = new Map(visible.map(f => [f.index,f]));
+  const byKey = new Map(visible.map(f => [f.key,f]));
+  return {problems:items,aliases,byIndex,byKey};
 }
-const problems = readings();
-const members = new Map(targets.map(t => [t.id,[]]));
-for (const f of visible) members.get(f.target)?.push(f);
-for (const t of targets) t.members = members.get(t.id);
-const byIndex = new Map(visible.map(f => [f.index,f]));
+const {problems,aliases,byIndex,byKey} = readings();
 function cluster(c) {
   const members = c.indices.map(i => byIndex.get(i)).filter(Boolean);
   return el('article','',expand(clipped(c.root.name) + ' (' + members.length + ')',
@@ -1003,7 +1031,6 @@ const sections = [
   ['audit','Closure audit',data.closures,c => el('article','',c.verdict,' ',pathLabel(c.path),el('code','',c.key))]
 ];
 
-const byKey = new Map(visible.map(f => [f.key,f]));
 function indexFiles() {
   const filesToFindings = new Map();
   for (const i of included) {
@@ -1057,6 +1084,14 @@ const onlyMove = groups[0]?.[0]?.move;
 const solo = problems.length === 1 && groups.length === 1 && groups[0].length === 1 &&
   forFinding.get(problems[0].key)?.includes(onlyMove) && moves[onlyMove].patchId === plan.endstate.patchId;
 
+function addTab(section, tab, size) {
+  if (section === mainSection) nav.append(tab);
+  else if (!size) return;
+  else if (section === 'plan' || section === 'diffs') {
+    if (!solo) nav.append(tab);
+  } else extra.append(tab);
+}
+
 function catalog() {
   const entries = new Map();
   const routes = new Map();
@@ -1068,10 +1103,7 @@ function catalog() {
     const number = el('span','total',items.length);
     const tab = link(section,el('span','',title));
     if (section !== 'diffs') tab.append(number);
-    if (items.length || section === mainSection) {
-      if (section === mainSection || (!solo && ['plan','diffs'].includes(section))) nav.append(tab);
-      else if (!['plan','diffs'].includes(section)) extra.append(tab);
-    }
+    addTab(section,tab,items.length);
     const rows = items.map((item,i) => searchEntry(item,section,i));
     const view = {section,title,rows,render,host,tab,number};
     for (const row of rows) {
@@ -1092,9 +1124,193 @@ lane.hidden = new Set(visible.map(f => f.lane)).size < 2;
 priority.hidden = new Set(visible.map(f => f.priority)).size < 2;
 rule.hidden = rules.length < 2;
 byId('options').hidden = lane.hidden && priority.hidden && rule.hidden;
-byId('filters').hidden = problems.length < 2 && groups.length < 2 && combined.length < 2 && targets.length < 2;
-document.querySelector('aside').hidden = nav.hidden && byId('filters').hidden;
-document.body.classList.toggle('focused',problems.length <= 1 && document.querySelector('aside').hidden);
+const aside = document.querySelector('aside');
+const filters = byId('filters');
+filters.hidden = problems.length < 2 && groups.length < 2 && combined.length < 2 && targets.length < 2;
+aside.hidden = nav.hidden && filters.hidden;
+document.body.classList.toggle('focused',problems.length <= 1 && aside.hidden);
+
+// The frame shares the conversation's scroll. Keep a short index and one
+// reading in the DOM at a time, with a stable place to return to.
+const compactFilters = embedded && !filters.hidden;
+const searchToggle = iconButton('search','Search and filter',() => toggleSearch(filters.hidden));
+if (compactFilters) {
+  searchToggle.setAttribute('aria-controls','filters');
+  byId('utilities').prepend(searchToggle);
+  toggleSearch(false);
+}
+
+function toggleSearch(open) {
+  filters.hidden = !open;
+  searchToggle.setAttribute(expanded,String(open));
+  aside.hidden = nav.hidden && filters.hidden;
+  if (open) q.focus({preventScroll:true});
+}
+
+const reader = entries.get(mainSection);
+reader.current = location.hash.slice(1);
+reader.reading = -1;
+reader.listStart = 0;
+reader.returnTo = '';
+reader.all = false;
+
+function directions(subject,previous,next) {
+  function arrow(glyph,label,action) {
+    const node = iconButton(glyph,label+' '+subject,action);
+    const word = el('span','direction',label);
+    if (glyph === 'left') node.append(word);
+    else node.prepend(word);
+    node.disabled = !action;
+    return node;
+  }
+  return {prev:arrow('left','Previous',previous), next:arrow('right','Next',next)};
+}
+
+function pager(label,previous,next) {
+  const subject = reader.reading < 0 ? 'page' : 'finding';
+  const position = el('span','position',label);
+  position.setAttribute('aria-live','polite');
+  const {prev,next:forward} = directions(subject,previous,next);
+  const controls = el('div','pager',prev,position,forward);
+  controls.setAttribute('role','group');
+  controls.setAttribute(ariaLabel,reader.reading < 0 ? 'Pages' : 'Findings');
+  return controls;
+}
+
+// Keep the exact expression that distinguishes two diagnostics on one line.
+// Longer explanations and all proof data remain in the reading.
+const trailingPeriod = /\.$/;
+function issueText(f) {
+  const subject = f.source.slice(...f.mark).trim();
+  const names = {
+    'unused-export':'Unused export',
+    'unused-file':'Unused file',
+    'non-null-assertion':'Non-null assertion',
+    'type-assertion':'Unchecked cast',
+    'unsafe-type-assertion':'Unsafe cast',
+    'unsafe-any-leak':'Unchecked `any`',
+    'unnecessary-condition':'Redundant check',
+    'floating-promise':'Unhandled promise',
+  };
+  if (Object.hasOwn(names,f.rule) && subject) return [names[f.rule],subject];
+  const message = headline(f).split('; ')[0].replace(trailingPeriod,'');
+  const title = message.charAt(0).toUpperCase()+message.slice(1);
+  if (f.rule === 'cognitive-complexity') {
+    const name = f.links.find(l => l.relation === 'on')?.root.name;
+    return [title.replace('Cognitive complexity ','Complexity ').replace(' is over ',' · limit '),name];
+  }
+  return [title];
+}
+
+function overviewRow(row) {
+  const f = selectedReading(row);
+  const title = el('span','issue-title');
+  const [label,code] = issueText(f);
+  for (const [i,part] of label.split('`').entries()) title.append(i%2 ? el('code','',part) : part);
+  if (code) title.append(el('code','sample',code));
+  const path = el('bdi','issue-path',shortPath(f.path));
+  const location = el('span','issue-location',path,':'+f.span.line);
+  const item = link(row.id,el('span','issue-label',title,location));
+  item.className = 'issue';
+  item.prepend(badge(f.priority));
+  item.append(icon('right'));
+  item.title = f.message+'\n'+f.path+':'+f.span.line+':'+f.span.column;
+  if (row.id === reader.returnTo) item.setAttribute('aria-current','true');
+  return item;
+}
+
+function overview(start) {
+  const {host,filtered} = reader;
+  reader.listStart = start;
+  const first = reader.all ? 0 : start;
+  const end = reader.all ? filtered.length : Math.min(start+pageSize,filtered.length);
+  const list = el('div',reader.all ? 'overview expanded' : 'overview');
+  for (const row of filtered.slice(first,end)) list.append(overviewRow(row));
+  host.replaceChildren(list);
+  if (filtered.length <= pageSize) return;
+  const toggle = button(reader.all ? 'Use pages' : 'Show all '+filtered.length,() => {
+    reader.all = !reader.all;
+    changePage(start);
+  });
+  const tools = el('div','browse',toggle);
+  if (reader.all) host.prepend(tools);
+  else {
+    tools.append(pager((start+1)+'–'+end+' of '+filtered.length,
+      start ? () => changePage(start-pageSize) : null,
+      end < filtered.length ? () => changePage(end) : null));
+    host.append(tools);
+  }
+}
+
+function changePage(start) {
+  overview(start);
+  const first = reader.host.querySelector('.issue');
+  first.focus({preventScroll:true});
+  feedback.textContent = reader.all ? 'All findings' : 'Page '+(start/pageSize+1)+' of '+Math.ceil(reader.filtered.length/pageSize);
+  window.scrollTo(0,0);
+}
+
+function showIndex() {
+  reader.current = mainSection;
+  draw(reader.current);
+  const last = reader.host.querySelector('.issue[aria-current]');
+  (last ?? reader.host).focus({preventScroll:true});
+  if (reader.all && last) last.scrollIntoView({block:'nearest'});
+  else window.scrollTo(0,0);
+}
+
+function readFinding(index) {
+  const {host,filtered} = reader;
+  const row = filtered[index];
+  const f = selectedReading(row);
+  reader.reading = index;
+  reader.listStart = Math.floor(index/pageSize)*pageSize;
+  reader.returnTo = row.id;
+  reader.current = row.id;
+  const back = button(el('span','',fields.some(field => field.value) ? 'Results' : 'All findings'),showIndex);
+  back.prepend(icon('list'));
+  back.className = 'back';
+  const bar = el('div','reader-bar',back);
+  if (filtered.length>1) bar.append(pager((index+1)+' of '+filtered.length,
+    index ? () => stepFinding(index-1) : null,
+    index+1<filtered.length ? () => stepFinding(index+1) : null));
+  const card = finding(f,true);
+  card.id = row.id;
+  card.tabIndex = -1;
+  aside.hidden = true;
+  searchToggle.hidden = true;
+  host.replaceChildren(bar,card);
+}
+
+function stepFinding(index) {
+  const forward = index > reader.reading;
+  lazy.disconnect();
+  pending.clear();
+  readFinding(index);
+  const f = selectedReading(reader.filtered[index]);
+  feedback.textContent = 'Finding '+(index+1)+' of '+reader.filtered.length+'. '+headline(f);
+  const action = reader.host.querySelector(forward ? '.pager button:last-child' : '.pager button:first-child');
+  (action.disabled ? reader.host.querySelector('.pager button:enabled') : action).focus({preventScroll:true});
+  window.scrollTo(0,0);
+}
+
+document.addEventListener('keydown', event => {
+  if (!embedded || reader.host.hidden || event.defaultPrevented) return;
+  if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+  if (!(event.target instanceof Element) || event.target.closest('input,textarea,select,dialog,.trace,.menu,.switch')) return;
+  if (document.querySelector('.menu[open],dialog[open]')) return;
+  if (event.key === 'Escape' && reader.reading>=0) {
+    event.preventDefault();
+    showIndex();
+    return;
+  }
+  const action = event.key === 'ArrowLeft' ? 'first-child' : event.key === 'ArrowRight' ? 'last-child' : null;
+  if (!action) return;
+  const target = reader.host.querySelector('.pager button:'+action);
+  if (!target || target.disabled) return;
+  event.preventDefault();
+  target.click();
+});
 
 function matching(row, term) {
   if (term && !row.text.includes(term)) return false;
@@ -1151,7 +1367,7 @@ const {lazy,pending,defer,mount} = deferredFiles();
 function combinedReview(rows) {
   const files = rows.map(r => r.item);
   const box = el('div','combined');
-  const patch = patchView(files,[],combined);
+  const patch = patchView(files,{original:combined});
   const label = files.length === combined.length ? count(files.length,'file') : files.length+' of '+count(combined.length,'file');
   patch.querySelector('.review').prepend(el('strong','',label));
   if (files.length !== combined.length) patch.querySelector('.copy').lastChild.textContent = 'Copy full patch';
@@ -1219,6 +1435,11 @@ function render(view,id,range) {
   host.replaceChildren();
   if (!view.rows.length) host.append(emptyState());
   else if (!filtered.length) host.append(el('p','muted','No matches.'),button('Clear filters',reset));
+  else if (embedded && view === reader && problems.length > 1) {
+    const index = filtered.indexOf(routes.get(id)?.row);
+    if (index >= 0) readFinding(index);
+    else overview(reader.listStart);
+  }
   else if (section === 'diffs') host.append(combinedReview(filtered));
   else {
     const index = filtered.indexOf(routes.get(id)?.row);
@@ -1231,9 +1452,8 @@ function render(view,id,range) {
 
 // Old local and combined-patch links resolve to the original finding when there is
 // only one representation. No second list or hidden review is kept in the DOM.
-let current = location.hash.slice(1);
 function destination() {
-  const raw = embedded ? current : location.hash.slice(1);
+  const raw = embedded ? reader.current : location.hash.slice(1);
   const id = raw.startsWith('l-') ? 'f-'+raw.slice(2) : raw;
   if (solo && (id === 'plan' || id === 'diffs')) return 'm-'+onlyMove;
   return aliases.get(id) ?? id;
@@ -1244,6 +1464,9 @@ function viewFor(id) {
 }
 
 function draw(id,saved) {
+  reader.reading = -1;
+  aside.hidden = nav.hidden && filters.hidden;
+  searchToggle.hidden = false;
   lazy.disconnect();
   pending.clear();
   paging.disconnect();
@@ -1252,6 +1475,7 @@ function draw(id,saved) {
   document.body.dataset.view = active.section;
   const filtering = fields.some(field => field.value.trim());
   byId('reset').hidden = !filtering;
+  searchToggle.classList.toggle('applied',filtering);
   byId('options').classList.toggle('applied',fields.slice(1).some(field => field.value));
   for (const view of entries.values()) {
     const {host,section,rows,tab} = view;
@@ -1271,7 +1495,7 @@ function draw(id,saved) {
 function jump(node) {
   if (node.matches('.editable .action')) node = node.firstElementChild;
   node.focus({preventScroll:true});
-  if (node.matches('section,main') || solo) window.scrollTo(0,0);
+  if (embedded || node.matches('section,main') || solo) window.scrollTo(0,0);
   else node.scrollIntoView({block:'start'});
 }
 
@@ -1297,7 +1521,7 @@ function state() {
 }
 
 function navigate(id) {
-  if (embedded) current = id;
+  if (embedded) reader.current = id;
   else {
     history.replaceState(state(),'');
     history.pushState(null,'','#'+id);
@@ -1306,19 +1530,22 @@ function navigate(id) {
   const route = routes.get(id);
   if (route && !route.view.filtered.includes(route.row)) {
     for (const field of fields) field.value = '';
+    reader.listStart = 0;
   }
   draw(id);
   jump(reveal(id));
 }
 
 function filter() {
+  reader.listStart = 0;
+  reader.returnTo = '';
   const active = viewFor(destination());
-  if (embedded) current = active.section;
+  if (embedded) reader.current = active.section;
   else if (routes.has(destination())) history.pushState(null,'','#'+active.section);
   draw(active.section);
   window.scrollTo(0,0);
   if (!embedded) history.replaceState(state(),'');
-  byId('feedback').textContent = active.filtered.length+' results';
+  feedback.textContent = active.filtered.length+' results';
 }
 
 function reset() {

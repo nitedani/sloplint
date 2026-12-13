@@ -72,7 +72,8 @@ a:hover,summary:hover,.path button:hover { color:var(--accent) }
 button:enabled:active,summary:active { transform:translateY(1px) }
 :focus-visible { outline:2px solid var(--accent); outline-offset:2px }
 main:focus,section:focus,article:focus { outline-offset:4px }
-.sr,.skip:not(:focus) { position:absolute; width:1px; min-width:0; height:44px; min-height:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; user-select:none }
+.sr,.skip:not(:focus) { position:absolute; top:0; left:0; width:1px; min-width:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; user-select:none }
+.sr { height:1px }
 .icon { flex:none; width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
 header,aside,nav,#filters,#utilities,.meta,.location,.tools,.actions,.switch,.relation { display:flex; align-items:center }
 header { padding:16px 0; gap:16px; border-bottom:1px solid var(--line) }
@@ -346,3 +347,78 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 .embedded .menu:has(.panel):is([open]) .panel { max-height:220px }
 .embedded:has(header .menu[open]) body { min-height:304px }
 .embedded:has(aside .menu[open]) body { min-height:460px }
+
+/* Embedded findings use a compact index. Selecting one replaces the index. */
+.embedded main:has(.overview),.embedded main:has(.reader-bar) { margin-top:0 }
+.overview { display:grid }
+.issue {
+  display:flex; text-align:left; justify-content:start; align-items:center;
+  padding:12px 4px; gap:12px; color:var(--ink); border-bottom:1px solid var(--line);
+}
+.issue .badge { align-self:flex-start; margin-top:1px }
+.issue .icon { width:16px; height:16px; color:var(--muted) }
+.issue-label { display:grid; gap:3px; flex:1 }
+.issue-title {
+  font:520 15px/21px var(--sans); letter-spacing:-.018em;
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+}
+.issue-title code { font:510 13px/20px var(--mono); letter-spacing:-.035em }
+.issue-location { display:flex; font:400 12px/18px var(--mono); color:var(--muted) }
+.issue-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.issue:hover,.issue[aria-current] { background:var(--paper); color:var(--ink) }
+.issue:hover .icon,.issue[aria-current] .icon { color:var(--accent) }
+.reader-bar,.pager { display:flex; align-items:center; justify-content:space-between }
+.reader-bar { border-bottom:1px solid var(--line); margin-bottom:12px }
+.reader-bar .back { padding-inline:4px 8px; gap:8px }
+.browse { display:flex; align-items:center; justify-content:space-between; margin-top:4px }
+.browse > button { color:var(--muted); font-size:13px; padding:6px }
+.browse > button:hover { color:var(--ink) }
+.overview.expanded .issue { content-visibility:auto; contain-intrinsic-block-size:auto 50px }
+.pager { flex:none; justify-content:center; gap:4px; color:var(--muted) }
+.pager .position { white-space:nowrap; min-width:max-content; text-align:center; font:450 13px/20px var(--sans); font-variant-numeric:tabular-nums }
+.pager button { min-width:44px; padding:8px; color:var(--ink) }
+.trace .direction { display:none }
+.pager .direction { font-size:13px }
+.embedded .reader-bar + .finding { padding:0 0 8px; border-bottom:0 }
+.embedded .reader-bar + .finding h2 { font-size:20px; line-height:28px; margin-top:4px }
+.embedded :is(.issue,.pager button,.back):focus-visible { outline-offset:-2px }
+.embedded #problems:focus,.embedded .reader-bar + .finding:focus { outline:none }
+@media (min-width:600px) {
+  .issue-label { grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:20px }
+  .issue-location { max-width:192px; justify-self:end }
+  .issue .badge { align-self:center; margin:0 }
+  .issue { min-height:56px; padding-block:10px }
+}
+.embedded aside:has(#filters[hidden]) { padding-block:0 }
+.embedded #sections > a[aria-current=page]::after { bottom:0 }
+.embedded #utilities > button { color:var(--muted); padding:8px }
+.embedded #utilities > button:is([aria-expanded=true],.applied) { color:var(--accent) }
+.embedded .issue-title .sample { display:block; line-height:19px; font-size:12px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+@media (min-width:600px) {
+  .embedded .issue-title:has(.sample) { display:flex; align-items:baseline; gap:12px; white-space:nowrap }
+  .embedded .issue-title .sample { display:inline; font-size:13px }
+  .embedded aside { padding-block:0; gap:8px }
+  .embedded #sections { gap:24px; flex-basis:auto; flex:1 }
+  .embedded #filters { flex:auto; flex-basis:100%; padding-bottom:8px }
+}
+@media (max-width:599px) {
+  .pager .direction { display:none }
+  .embedded .issue-title:has(.sample) { display:block }
+  .embedded .issue-title .sample { color:var(--ink); margin-top:1px }
+  .embedded .issue { gap:10px; padding:10px 0 }
+  .issue-label { gap:2px }
+  .issue-location { font-size:11px }
+  .embedded #sections { gap:12px }
+}
+@media (max-width:400px) {
+  .embedded header h1 { font-size:0; gap:0; flex:none }
+  .embedded header bdi::before { display:none }
+  .embedded header bdi { font-size:14px; color:var(--ink); font-weight:550 }
+  .embedded #sections { gap:8px }
+  .embedded .reader-bar .back { gap:6px; padding-inline:0 }
+  .embedded .pager { gap:0 }
+  .embedded .reader-bar:has(.position) .back { font-size:13px }
+  .embedded .reader-bar .back svg { width:16px }
+  .embedded .reader-bar:has(.pager) { flex-wrap:wrap }
+  .embedded .browse { flex-wrap:wrap }
+}
