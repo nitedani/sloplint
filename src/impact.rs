@@ -237,6 +237,21 @@ pub struct Rank {
     pub roi: Vec<u64>,
 }
 
+impl Rank {
+    /// Output comparisons use the same exact order as search, with the
+    /// downstream credit earned by each provider in this particular DAG.
+    /// Higher is better. The rounded ROI is for display only.
+    pub fn score(&self, plan: &Plan, move_index: usize) -> Score {
+        let p = &plan.moves[move_index].payoff;
+        let effects = Effects { cycles: p.cyclic_files.min(0).unsigned_abs(), states: p.states_cut, leverage: self.leverage[move_index] };
+        let mut causes = p.causes.clone();
+        if causes.count == 0 {
+            causes.value = self.value[move_index];
+        }
+        score(&causes, &effects, &p.cost)
+    }
+}
+
 pub fn rank(plan: &Plan, impacts: &[u64]) -> Rank {
     let value: Vec<u64> = plan.moves.iter().map(|m| m.clears.iter().map(|&i| impacts[i]).sum()).collect();
     let mut node_of = vec![None; plan.moves.len()];
@@ -270,20 +285,14 @@ pub fn rank(plan: &Plan, impacts: &[u64]) -> Rank {
             total
         })
         .collect();
-    let roi = plan
-        .moves
-        .iter()
-        .enumerate()
-        .map(|(m, s)| {
-            let score = score(
-                &CauseSet { value: value[m], ..CauseSet::default() },
-                &Effects { leverage: leverage[m], ..Effects::default() },
-                &s.payoff.cost,
-            );
+    let mut rank = Rank { value, leverage, roi: Vec::new() };
+    rank.roi = (0..plan.moves.len())
+        .map(|i| {
+            let score = rank.score(plan, i);
             score.value / score.expense
         })
         .collect();
-    Rank { value, leverage, roi }
+    rank
 }
 
 /// Files edited + callers + lines moved / 50 + 3 per inversion + 2 per new export.

@@ -203,6 +203,15 @@ fn closure_singleton_ranking_matches_search_and_optimizer() {
     assert_eq!(m.iter().enumerate().max_by_key(|(_, s)| rank(s)).unwrap().0, 1);
     assert_eq!(m.iter().enumerate().min_by(|(_, a), (_, b)| search::compare(&a.payoff, &b.payoff)).unwrap().0, 1);
     assert_eq!(endstate::select(&d, &m), [1]);
+    let mut plan = plan::Plan { dag: d, moves: m.clone(), ..Default::default() };
+    let output = impact::rank(&plan, &[1, 2, 3]);
+    assert_eq!((0..m.len()).max_by_key(|&i| output.score(&plan, i)), Some(1));
+    for (i, s) in m.iter().enumerate() {
+        assert_eq!(output.score(&plan, i), rank(s));
+    }
+    plan.dag.record(BTreeMap::from([(2, vec![vec![0]])]));
+    let output = impact::rank(&plan, &[1, 2, 3]);
+    assert_eq!(output.score(&plan, 0).value, rank(&m[0]).value + 1);
     let lower = CauseSet { value: 10000000, band: 1, ..Default::default() };
     assert!(score(&lower, &Effects::default(), &Cost::default()) < rank(&m[0]));
 }
