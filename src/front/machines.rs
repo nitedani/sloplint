@@ -2107,6 +2107,7 @@ mod participants {
     }
 
     impl MachineIndex {
+        #[allow(dead_code)]
         pub fn build(program: &Program) -> Self {
             Self::build_from(program, None)
         }
