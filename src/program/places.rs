@@ -63,6 +63,7 @@ pub enum Selector {
     Setter(Arc<str>),
     Captured(Local),
     ArrayLength,
+    Prototype,
     Unknown,
 }
 
@@ -161,6 +162,12 @@ impl Heap {
             && self.0.contains_key(&Place(root.clone(), Selector::Setter(name.clone())))
         {
             return Value::Undefined;
+        }
+        // A constructed instance points at the class's method table, never another instance.
+        if matches!(key, Selector::Field(_) | Selector::Setter(_))
+            && let Some(Version { value: Value::Object(prototype), .. }) = self.0.get(&Place(root.clone(), Selector::Prototype))
+        {
+            return self.0.get(&Place(prototype.clone(), key.clone())).map(|v| v.value.clone()).unwrap_or_default();
         }
         if let Selector::Field(name) = key
             && name.parse::<u32>().is_err()

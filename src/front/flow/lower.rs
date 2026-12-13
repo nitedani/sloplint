@@ -1553,7 +1553,7 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
         to
     }
 
-    /// A class value: its methods as closures stored on it, its static blocks run in place.
+    /// Keep instance methods apart from static ones, even when both use the same key.
     fn class(&mut self, class: &'a Class<'a>) -> Local {
         let span = self.at(class.span);
         if let Some(heritage) = &class.heritage {
@@ -1561,12 +1561,17 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
         }
         let to = self.temp(TyTag::Function);
         self.emit(Op::Alloc { to, kind: AllocKind::Class }, span);
+        let prototype = self.temp(TyTag::Unknown);
+        self.emit(Op::Alloc { to: prototype, kind: AllocKind::Class }, span);
+        let key = Key::Static(self.atom("prototype"));
+        self.emit(Op::Store { base: to, key, from: prototype }, span);
         for element in &class.body.body {
             match element {
                 ClassElement::MethodDefinition(m) => {
                     let key = self.property_key(&m.key);
                     let from = self.closure(m.value.span, self.at(m.span));
-                    self.emit(Op::Store { base: to, key, from }, self.at(m.span));
+                    let base = if m.r#static { to } else { prototype };
+                    self.emit(Op::Store { base, key, from }, self.at(m.span));
                 }
                 ClassElement::PropertyDefinition(p) => {
                     // An initializer runs at construction; a function value is created then too.
@@ -1575,7 +1580,8 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
                     {
                         let key = self.property_key(&p.key);
                         let from = self.closure(value.without_parentheses().span(), self.at(p.span));
-                        self.emit(Op::Store { base: to, key, from }, self.at(p.span));
+                        let base = if p.r#static { to } else { prototype };
+                        self.emit(Op::Store { base, key, from }, self.at(p.span));
                     }
                 }
                 ClassElement::StaticBlock(s) => self.statements(&s.body),

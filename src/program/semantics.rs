@@ -669,7 +669,7 @@ impl Solver<'_> {
                 }
                 return step;
             }
-            Op::Call { callee, this, args, .. } => {
+            Op::Call { callee, this, args, new, to } => {
                 let receiver = this.map_or(Value::Unknown, |v| state.get(v));
                 let mut target = self.needs.targets.get(&site).copied();
                 let mut enclosing = target.and_then(|id| {
@@ -692,6 +692,27 @@ impl Solver<'_> {
                         open_tail = true;
                         break;
                     }
+                }
+                if *new
+                    && let CalleeRef::Value(class) = callee
+                    && let Value::Object(Root::Allocation(declaration, _)) = state.get(*class)
+                    && let Some(body) = declaration.body.flow(self.program)
+                    && matches!(body.ops[declaration.op as usize], Op::Alloc { kind: AllocKind::Class, .. })
+                    && let prototype @ Value::Object(_) = method(state, &state.get(*class), "prototype")
+                {
+                    let root = Root::Allocation(site, context.entry);
+                    state.heap.write(Place(root.clone(), Selector::Prototype), version(prototype.clone()));
+                    let receiver = Value::Object(root);
+                    if let Value::Function(id, enclosing) = method(state, &prototype, "constructor") {
+                        let call = Call { id, enclosing, receiver: receiver.clone(), args: arguments, open_tail, later: false };
+                        let outcome = self.call(context, state, case, site, call);
+                        if outcome.normal && !matches!(state.get(*to), Value::Object(_) | Value::Function(..) | Value::Unknown) {
+                            state.set(*to, receiver, Vec::new());
+                        }
+                        return outcome;
+                    }
+                    state.set(*to, receiver, Vec::new());
+                    return step;
                 }
                 if target.is_none() {
                     let function = match callee {
@@ -937,6 +958,10 @@ impl Solver<'_> {
                     heap.0.insert(place, version.clone());
                 } else if matches!(place.1, Selector::Field(_)) {
                     let value = state.heap.read(&place);
+                    if matches!(value, Value::Function(..)) {
+                        roots.insert(root.clone());
+                        continue;
+                    }
                     heap.0.insert(place, Version { value, definition: site, phase });
                 }
             }

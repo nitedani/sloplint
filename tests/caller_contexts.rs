@@ -288,3 +288,13 @@ fn only_waiting_for_a_writer_can_observe_its_effects_after_suspension() {
     let bad = source.replace("await fill(x)", "fill(x)");
     assert_eq!(rules(&scan(&[("main.ts", &bad)], NULL)), [NULL]);
 }
+
+#[test]
+fn an_imported_class_getter_observes_the_constructed_receiver() {
+    let source = "export class Account { value: any; constructor(x: any) { this.value = x } get user() { if (this.value) return this.value } static get user() { return {name:'other'} } }";
+    let main = "import {Account} from './state'; function read(x: Account) { return x.user!.name } read(new Account(null))";
+    let run = |main: &str| scan(&[("main.ts", main), ("state.ts", source)], NULL);
+    assert_eq!(rules(&run(main)), [NULL]);
+    assert!(rules(&run(&main.replace("null", "{name:'ok'}"))).is_empty());
+    assert!(rules(&run("import {Account} from './state'; export const name = Account.user.name")).is_empty());
+}
