@@ -27,6 +27,23 @@ pub(super) fn unlist(text: &str, s: Span) -> Option<Span> {
     Some(span(text, drop_item(&t, item)))
 }
 
+fn remove_argument(text: &str, t: &[Token], item: Range<usize>) -> Range<usize> {
+    let mut r = drop_item(t, item);
+    if text[..r.end].ends_with(',') {
+        r.end += text[r.end..].chars().take_while(|c| matches!(c, ' ' | '\t')).count();
+    }
+    r
+}
+
+fn written<'a>(text: &'a str, t: &[Token], parameter: &Range<usize>, end: usize) -> Option<&'a str> {
+    let colon = (parameter.start..end).find(|&i| t[i].text == ":")?;
+    (colon + 1 < end).then(|| &text[t[colon + 1].start..t[end - 1].end])
+}
+
+fn when_omitted(ty: &str) -> String {
+    if ty.contains("=>") || ty.contains('?') { format!("({ty}) | undefined") } else { format!("{ty} | undefined") }
+}
+
 fn body_start(t: &[Token], close: usize) -> Option<usize> {
     let mut i = close + 1;
     while i < t.len() {
@@ -44,7 +61,20 @@ fn body_start(t: &[Token], close: usize) -> Option<usize> {
 
 fn insert_local(t: &[Token], close: usize, local: &str, text: &str, file: FileId) -> Option<Edit> {
     if let Some(body) = body_start(t, close) {
-        let start = t[body].end;
+        let mut start = t[body].end;
+        let mut i = body + 1;
+        while t.get(i)?.text.starts_with(['\'', '"']) {
+            let quoted = t[i];
+            i += 1;
+            if t.get(i)?.text == ";" {
+                start = t[i].end;
+                i += 1;
+            } else if text[quoted.end..t.get(i)?.start].contains('\n') {
+                start = quoted.end;
+            } else {
+                return None;
+            }
+        }
         let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
         return Some(rewrite(file, text, start..start, format!("{nl}  {local};")));
     }
@@ -96,7 +126,8 @@ impl At<'_, '_> {
         if !p.frontier.closed[id]
             || f.used_as_value
             || f.params.iter().any(|a| a.rest)
-            || t.iter().any(|x| x.text == "arguments")
+            || t.iter().any(|x| matches!(x.text, "arguments" | "eval" | "yield"))
+            || t[..open].iter().any(|x| x.text == "*")
             || t[r.start].text != name
         {
             return None;
@@ -143,22 +174,66 @@ impl At<'_, '_> {
             if !matches!(expr, "undefined" | "void 0") && Some(expr) != value {
                 return None;
             }
-            edits.push(rewrite(file, src, drop_item(&args, arg), ""));
+            edits.push(rewrite(file, src, remove_argument(src, &args, arg), ""));
         }
         let rhs = value.or_else(|| default.map(|eq| &text[t[eq + 1].start..t[r.end - 1].end])).unwrap_or("undefined");
-        if value.is_none() && default.is_some() && params.iter().skip(position + 1).any(|s| s.clone().any(|i| t[i].text == "=")) {
-            return None;
+        let ty = written(text, &t, &r, default.unwrap_or(r.end))
+            .map_or_else(String::new, |ty| if rhs == "undefined" { format!(": {}", when_omitted(ty)) } else { format!(": {ty}") });
+        let mut local = format!("const {name}{ty} = {rhs}");
+        if value.is_none()
+            && let Some(eq) = default
+        {
+            // Moving a default into the body also moves it past all later
+            // initializers. Lower that suffix together, in parameter order.
+            // A plain optional input would change the function's arity.
+            let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let index = p.calls.functions[id].1;
+            let facts = &p.files[self.file];
+            let flow = facts.flows.get(index)?.as_ref()?;
+            if flow.opaque {
+                return None;
+            }
+            let shadows = |from: usize, to: usize| {
+                t[from..to].iter().any(|x| {
+                    flow.locals
+                        .iter()
+                        .skip(usize::from(flow.params) + 1)
+                        .any(|l| l.name.is_some_and(|atom| facts.atoms[atom as usize] == x.text))
+                })
+            };
+            if shadows(eq + 1, r.end) {
+                return None;
+            }
+            let suffix = &params[position + 1..];
+            if suffix.iter().any(|tail| tail.clone().any(|i| t[i].text == "=")) {
+                let mut input = "remaining".to_string();
+                while text.contains(&input) {
+                    input.push('_');
+                }
+                let mut types = Vec::new();
+                let mut bindings = Vec::new();
+                for (i, tail) in params.iter().enumerate().skip(position + 1) {
+                    let param = f.params.get(i)?.name.as_deref()?;
+                    let assign = tail.clone().find(|&j| t[j].text == "=")?;
+                    if t[tail.start].text != param || f.returns.as_ref().is_some_and(|s| s.contains(param)) || shadows(assign + 1, tail.end)
+                    {
+                        return None;
+                    }
+                    let ty = written(text, &t, tail, assign)?;
+                    let rhs = &text[t[assign + 1].start..t[tail.end - 1].end];
+                    types.push(format!("{param}?: {}", when_omitted(ty)));
+                    bindings.push(format!("{param} = {rhs}"));
+                }
+                let start = t[suffix.first()?.start].start;
+                if text[start..t[close].start].contains("/*") || text[start..t[close].start].contains("//") {
+                    return None;
+                }
+                edits.push(rewrite(self.file, text, start..t[close].start, format!("...{input}: [{}]", types.join(", "))));
+                local.push_str(&format!(";{nl}  const [{}] = {input}", bindings.join(", ")));
+            }
         }
-        let ty = f.params[position]
-            .type_text
-            .as_deref()
-            .map_or_else(String::new, |ty| if rhs == "undefined" { format!(": {ty} | undefined") } else { format!(": {ty}") });
-        let mut removal = drop_item(&t, r);
-        if text[..removal.end].ends_with(',') {
-            removal.end += text[removal.end..].chars().take_while(|c| matches!(c, ' ' | '\t')).count();
-        }
-        edits.insert(0, rewrite(self.file, text, removal, ""));
-        edits.push(insert_local(&t, close, &format!("const {name}{ty} = {rhs}"), text, self.file)?);
+        edits.insert(0, rewrite(self.file, text, remove_argument(text, &t, r), ""));
+        edits.push(insert_local(&t, close, &local, text, self.file)?);
         Some(edits)
     }
 

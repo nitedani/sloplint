@@ -487,3 +487,49 @@ fn replay_renamed_clones_requires_every_literal_and_call_mode() {
         assert!(plan::GENERATORS.iter().flat_map(|g| g.on(&board, &cx)).filter(|m| m.aims.contains(&aim)).all(|m| m.edits.is_empty()));
     }
 }
+
+#[test]
+fn replay_option_preserves_later_defaults_and_directives() {
+    let (p, policy, reports) = analyze(&[
+        APP,
+        (
+            "src/main.ts",
+            "import { get } from './lib'\nfunction main() { return [get(1), get(2, undefined, 'extra'), get(3, undefined, 'other')] }\nmain()\n",
+        ),
+        (
+            "src/lib.ts",
+            "const events: string[] = []\nfunction mark(name: string) { events.push(name); return name }\nexport function get(n: number, tag: string = mark('tag'), suffix: string = mark('suffix')) {\n  'use server'\n  return [n, tag, suffix, events]\n}\n",
+        ),
+    ]);
+    let aim = reports.iter().position(|f| f.finding.rule.name() == "speculative-option").unwrap();
+    let targets = targets();
+    let cx = PlanCx { program: &p, policy: &policy, reported: &reports, targets: &targets };
+    let proposal = plan::GENERATORS.iter().flat_map(|g| g.seeds(&cx)).find(|m| m.aims.contains(&aim)).unwrap();
+    let patch = materialize(&p, &proposal.edits).unwrap();
+    let after = replay(&p.snapshot, &patch);
+    let lib = after.text(&RepoPath::new("src/lib.ts")).unwrap();
+    let main = after.text(&RepoPath::new("src/main.ts")).unwrap();
+    assert!(lib.contains("...remaining: [suffix?: string | undefined]"), "{lib}");
+    assert!(lib.contains("const [suffix = mark('suffix')] = remaining"), "{lib}");
+    assert!(lib.find("'use server'").unwrap() < lib.find("mark('tag')").unwrap());
+    assert!(lib.find("mark('tag')").unwrap() < lib.find("mark('suffix')").unwrap());
+    assert!(main.contains("get(2, 'extra')") && main.contains("get(3, 'other')"), "{main}");
+    assert!(keys(&after).iter().all(|(key, ..)| !key.starts_with("speculative-option:")));
+}
+
+#[test]
+fn replay_option_refuses_a_default_captured_by_a_body_local() {
+    let (p, policy, reports) = analyze(&[
+        APP,
+        ("src/main.ts", "import { get } from './lib'\nfunction main() { return [get(1), get(2), get(3)] }\nmain()\n"),
+        (
+            "src/lib.ts",
+            "const label = 'module'\nexport function get(n: number, tag: string = label) {\n  const label = 'local'\n  return [n, tag, label]\n}\n",
+        ),
+    ]);
+    let aim = reports.iter().position(|f| f.finding.rule.name() == "speculative-option").unwrap();
+    let targets = targets();
+    let cx = PlanCx { program: &p, policy: &policy, reported: &reports, targets: &targets };
+    let proposal = plan::GENERATORS.iter().flat_map(|g| g.seeds(&cx)).find(|m| m.aims.contains(&aim)).unwrap();
+    assert!(proposal.edits.is_empty(), "{proposal:?}");
+}
