@@ -241,7 +241,10 @@ impl At<'_, '_> {
             }
         }
         edits.insert(0, rewrite(self.file, text, remove_argument(text, &t, r), ""));
-        edits.push(insert_local(&t, close, &local, text, self.file)?);
+        let body_uses_name = t[close + 1..].iter().any(|tok| tok.text == name);
+        if body_uses_name || rhs != "undefined" || local.contains(';') {
+            edits.push(insert_local(&t, close, &local, text, self.file)?);
+        }
         Some(edits)
     }
 
@@ -280,7 +283,11 @@ impl At<'_, '_> {
                         let field = decl.fields.iter().find(|a| &a.name == name)?;
                         out.push(rewrite(f, text, bytes(field.span), ""));
                     }
-                    out.push(insert_local(&t, close, &format!("const {} = {rhs}", t[local].text), text, f)?);
+                    let local_name = t[local].text;
+                    let body_uses_local = t[close + 1..].iter().any(|tok| tok.text == local_name);
+                    if body_uses_local || rhs != "undefined" {
+                        out.push(insert_local(&t, close, &format!("const {local_name} = {rhs}"), text, f)?);
+                    }
                     return Some(out);
                 }
                 if let Some(bag) = facts.seams.deps_bags.iter().find(|b| b.span == s && Some(&b.param) == param.name.as_ref()) {

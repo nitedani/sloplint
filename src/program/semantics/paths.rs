@@ -39,6 +39,17 @@ fn entries<'a>(callers: &Callers<'a>, target: &'a Context) -> Vec<Vec<Site>> {
     routes.into_values().collect()
 }
 
+fn short_call_label(raw: &str) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX: usize = 80;
+    if collapsed.chars().count() <= MAX {
+        return collapsed;
+    }
+    let mut out: String = collapsed.chars().take(MAX - 1).collect();
+    out.push('…');
+    out
+}
+
 fn describe(program: &Program, at: Site, sites: &[Site], receiver: &Value) -> Trace {
     let source = |site: Site| {
         let path = &program.files[site.body.file(program)].path;
@@ -140,11 +151,9 @@ pub fn findings(program: &Program, modules: &mut Vec<Finding>) -> Vec<FlowFindin
                 witnessed.insert(proof);
                 let mut trace = describe(program, at, &chain, receiver);
                 trace.safe.clone_from(safe);
-                let message = format!(
-                    "{} reaches a property read on `{}`",
-                    trace.input.as_deref().unwrap_or("this call"),
-                    if *receiver == Value::Null { "null" } else { "undefined" }
-                );
+                let label = trace.input.as_deref().map(short_call_label).unwrap_or_else(|| "this call".to_string());
+                let message =
+                    format!("{label} reaches a property read on `{}`", if *receiver == Value::Null { "null" } else { "undefined" });
                 match at.body {
                     Body::Module(file) => {
                         let rule = RuleId::parse("null-deref-on-feasible-path").expect("registered value rule").rule();

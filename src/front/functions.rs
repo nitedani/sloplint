@@ -368,10 +368,12 @@ fn function(cx: &Cx, node: NodeId) -> Function {
         }),
         None => true,
     };
-    let (params, statements, is_async, returns) = match kind {
-        AstKind::Function(f) => (&f.params, f.body.as_ref().map_or(0, |b| b.statements.len()), f.r#async, f.return_type.as_deref()),
+    let (params, statements, is_async, is_generator, returns) = match kind {
+        AstKind::Function(f) => {
+            (&f.params, f.body.as_ref().map_or(0, |b| b.statements.len()), f.r#async, f.generator, f.return_type.as_deref())
+        }
         AstKind::ArrowFunctionExpression(f) => {
-            (&f.params, f.body.as_expression().map_or_else(|| arrow_statements(&f.body), |_| 1), f.r#async, f.return_type.as_deref())
+            (&f.params, f.body.as_expression().map_or_else(|| arrow_statements(&f.body), |_| 1), f.r#async, false, f.return_type.as_deref())
         }
         _ => unreachable!("only function-like nodes are functions"),
     };
@@ -403,6 +405,7 @@ fn function(cx: &Cx, node: NodeId) -> Function {
         statements: statements as u32,
         cognitive: cognitive_complexity::score(cx, node),
         is_async,
+        is_generator,
         returns: returns.map(|t| squashed(cx, t.type_annotation.span())),
         params: parameters(cx, params),
         body: BodyShape::Other,

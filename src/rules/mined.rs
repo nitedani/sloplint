@@ -5,7 +5,7 @@
 use super::{Category, Lane, Priority, Rule, Run};
 use crate::finding::{Finding, RuleId};
 use crate::model::{FileKind, ImportKind, Program, Resolution};
-use crate::plan::intent::IntentMap;
+use crate::plan::intent::runtime_for_file;
 
 pub static EDGE_TOP_LEVEL_NODE_IMPORT: Rule = Rule {
     id: "edge-top-level-node-import",
@@ -38,16 +38,52 @@ pub static NODE_ENGINE_UNSUPPORTED_API: Rule = Rule {
 };
 
 fn is_node_only_path(path: &str) -> bool {
-    path.split('/').any(|seg| matches!(seg, "node" | "cli" | "bin" | "scripts")) || path.contains(".node.") || path.contains(".cli.")
+    path.split('/').any(|seg| matches!(seg, "node" | "cli" | "bin" | "scripts" | "test" | "tests" | "fixtures" | "__tests__"))
+        || path.contains(".node.")
+        || path.contains(".cli.")
+        || path.contains(".fixture.")
+        || path.contains(".spec.")
+        || path.contains(".test.")
+}
+
+/// True when `file` has at least one runtime importer and every transitive runtime importer
+/// lives in Node-only or test/fixture code (so edge bundles never load `file`).
+fn only_imported_by_node_code(program: &Program, rev: &[Vec<usize>], file: usize) -> bool {
+    if rev[file].is_empty() {
+        return false;
+    }
+    let mut visited = vec![false; program.files.len()];
+    let mut stack = rev[file].clone();
+    visited[file] = true;
+    while let Some(cur) = stack.pop() {
+        if visited[cur] {
+            continue;
+        }
+        visited[cur] = true;
+        let facts = &program.files[cur];
+        if facts.kind == FileKind::Source && !is_node_only_path(facts.path.as_str()) {
+            return false;
+        }
+        stack.extend_from_slice(&rev[cur]);
+    }
+    true
 }
 
 fn check_edge_node_imports(program: &Program, out: &mut Vec<Finding>) {
-    let intent = IntentMap::build(program);
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); program.files.len()];
+    for (from, edges) in program.runtime_edges.iter().enumerate() {
+        for edge in edges {
+            rev[edge.to].push(from);
+        }
+    }
     for (file, facts) in program.files.iter().enumerate() {
         if facts.kind != FileKind::Source || !facts.parsed {
             continue;
         }
-        if !intent.module(file).runtime.is_edge || is_node_only_path(facts.path.as_str()) {
+        if !runtime_for_file(program, &facts.path).is_edge
+            || is_node_only_path(facts.path.as_str())
+            || only_imported_by_node_code(program, &rev, file)
+        {
             continue;
         }
         for (idx, imp) in facts.imports.iter().enumerate() {
@@ -88,12 +124,11 @@ const NODE_APIS: &[(&str, &str, u32, &str)] = &[
 const ARRAY_IMMUTABLE_APIS: &[(&str, u32)] = &[("toSorted", 20), ("toReversed", 20), ("toSpliced", 20)];
 
 fn check_node_engine_apis(program: &Program, out: &mut Vec<Finding>) {
-    let intent = IntentMap::build(program);
-    for (file, facts) in program.files.iter().enumerate() {
+    for facts in &program.files {
         if facts.kind != FileKind::Source || !facts.parsed {
             continue;
         }
-        let Some(min_node) = intent.module(file).runtime.node_major else { continue };
+        let Some(min_node) = runtime_for_file(program, &facts.path).node_major else { continue };
         let text = program.snapshot.text(&facts.path).map_or("", |t| t.as_ref());
         for func in &facts.functions {
             for call in &func.calls {
@@ -164,5 +199,21 @@ mod tests {
         let rules: Vec<&str> = analysis.findings.iter().map(|f| f.rule.name()).collect();
         assert!(rules.contains(&"edge-top-level-node-import"), "{rules:?}");
         assert!(rules.contains(&"node-engine-unsupported-api"), "{rules:?}");
+    }
+
+    #[test]
+    fn skips_node_builtin_helper_only_imported_by_node_code() {
+        let snap = Snapshot::from_texts(&[
+            (
+                "package.json",
+                r#"{ "name": "edge-lib", "exports": { ".": { "workerd": "./dist/edge.js", "default": "./dist/index.js" } } }"#,
+            ),
+            ("src/utils/docker.ts", "import fs from 'node:fs'\nexport function isDocker() { return fs.existsSync('/.dockerenv') }\n"),
+            ("src/node/cli.ts", "import { isDocker } from '../utils/docker'\nexport function run() { return isDocker() }\n"),
+        ]);
+        let policy = Policy::load(&snap, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = crate::program::analyze(&snap, &policy).unwrap();
+        let rules: Vec<&str> = analysis.findings.iter().map(|f| f.rule.name()).collect();
+        assert!(!rules.contains(&"edge-top-level-node-import"), "{rules:?}");
     }
 }

@@ -649,6 +649,12 @@ impl State {
                 }
                 value == other || (value.nullish() && other.nullish() && (!strict || value != Value::Null && other != Value::Null))
             }
+            Test::InstanceOf(_) => {
+                if matches!(value, Value::Object(_) | Value::Function(..)) {
+                    return None;
+                }
+                false
+            }
             Test::In { key } if let Value::Object(root) = value => {
                 let key = self.selector(*key);
                 let found = self.heap.read(&Place(root, key));
@@ -897,7 +903,7 @@ impl Solver<'_> {
                         enqueue(&mut inputs, &mut work, &order, *otherwise, no);
                     }
                     let yes = answer != Some(false);
-                    if yes && *test == Test::Truthy || !yes && *test == Test::Nullish {
+                    if yes && matches!(test, Test::Truthy | Test::InstanceOf(_)) || !yes && *test == Test::Nullish {
                         state.present.insert(*on);
                     }
                     enqueue(&mut inputs, &mut work, &order, if yes { *then } else { *otherwise }, state);
@@ -996,6 +1002,7 @@ impl Solver<'_> {
                 let negate = matches!(op, BinOp::NotEq | BinOp::StrictNotEq);
                 state.test(*a, &Test::Eq { other: *b, strict }).map_or(Value::Unknown, |equal| Value::Bool(equal != negate))
             }
+            Op::Binary { op: BinOp::InstanceOf, a, .. } => state.test(*a, &Test::InstanceOf(*a)).map_or(Value::Unknown, Value::Bool),
             Op::Closure { function, .. } => Value::Function(self.program.functions_of(file).start + function, context.entry),
             Op::LoadOuter { slot, .. } => {
                 let Some(place) = Place::binding(self.program, file, slot, context.enclosing) else { return Step::NORMAL };
@@ -1554,8 +1561,20 @@ impl Solver<'_> {
             }
             return Step::NORMAL;
         }
+        let generator = self.program.function(call.id).is_generator;
         let asynchronous = self.program.function(call.id).is_async;
         let mut step = Step::NORMAL;
+        if generator {
+            // Invoking a generator (`function*` / `async function*`) does not execute its body
+            // synchronously; it always returns a fresh Generator/AsyncGenerator object.
+            if let Some(to) = source.ops[site.op as usize].defines() {
+                let root = Root::Allocation(site, context.entry);
+                Rc::make_mut(&mut state.heap)
+                    .write(Place(root.clone(), Selector::Unknown), Version { value: Value::Unknown, definition: site, phase: state.phase });
+                state.set(to, Value::Object(root), vec![site]);
+            }
+            return step;
+        }
         if !asynchronous && let Some(thrown) = &answer.thrown {
             step.throws = true;
             if !thrown.0.is_empty() {

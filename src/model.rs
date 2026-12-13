@@ -964,6 +964,7 @@ pub struct Function {
     /// Cognitive complexity of the body alone.
     pub cognitive: u32,
     pub is_async: bool,
+    pub is_generator: bool,
     /// The return type annotation, whitespace removed.
     pub returns: Option<String>,
     pub params: Vec<Param>,

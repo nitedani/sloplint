@@ -34,7 +34,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             {
                 continue;
             }
-            let Some(set) = statements[i + 1..].iter().find(|s| sets(cx, s, flag, true)) else { continue };
+            let Some(set_idx) = statements[i + 1..].iter().position(|s| sets(cx, s, flag, true)).map(|o| i + 1 + o) else { continue };
+            let set = &statements[set_idx];
             let in_function =
                 |n: &oxc_semantic::AstNode| cx.enclosing_function(n.id()) == function && n.kind().span().start > set.span().end;
             let waits = cx.nodes().any(|n| in_function(n) && matches!(n.kind(), AstKind::AwaitExpression(_)));
@@ -47,7 +48,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 .collect();
             let protected = resets.iter().any(|r| {
                 cx.ancestors(*r).any(|(_, k)| matches!(k, AstKind::CatchClause(_)) || matches!(k, AstKind::TryStatement(t) if t.finalizer.as_ref().is_some_and(|f| f.span.contains_inclusive(cx.semantic.nodes().kind(*r).span()))))
-            });
+            }) || all_between_caught_without_exit(cx, function, statements, set_idx, flag);
             if waits && !resets.is_empty() && !protected {
                 let span = set.span();
                 let message = format!("`{flag}` stays `true` if anything after this throws: it is reset outside `finally`");
@@ -55,6 +56,36 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             }
         }
     }
+}
+
+/// True when `set` is followed only by `try { ... } catch { ... }` blocks (containing no
+/// `return` or `throw` belonging to `function`) before a top-level `flag = false` reset.
+fn all_between_caught_without_exit(
+    cx: &Cx,
+    function: Option<oxc_semantic::NodeId>,
+    statements: &[Statement],
+    set_idx: usize,
+    flag: &str,
+) -> bool {
+    let Some(reset_idx) = statements[set_idx + 1..].iter().position(|s| sets(cx, s, flag, false)).map(|o| set_idx + 1 + o) else {
+        return false;
+    };
+    let between = &statements[set_idx + 1..reset_idx];
+    if between.is_empty() {
+        return false;
+    }
+    between.iter().all(|stmt| {
+        let Statement::TryStatement(t) = stmt else { return false };
+        if t.handler.is_none() {
+            return false;
+        }
+        let span = t.span();
+        !cx.nodes().any(|n| {
+            cx.enclosing_function(n.id()) == function
+                && span.contains_inclusive(n.kind().span())
+                && matches!(n.kind(), AstKind::ReturnStatement(_) | AstKind::ThrowStatement(_))
+        })
+    })
 }
 
 /// `busy` in `if (busy)`, `this.loading` in `if (this.loading)`.

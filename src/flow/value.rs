@@ -972,6 +972,14 @@ impl<'p> ValueDomain<'p> {
             }
         }
         if let Target::Function { id, summary } = target(cx, at) {
+            // Calling a generator (`function*` or `async function*`) immediately returns
+            // a fresh Generator/AsyncGenerator object regardless of its body's returns.
+            if id < cx.program.calls.functions.len() && cx.program.function(id).is_generator {
+                v.tag = TyTag::OtherObject;
+                v.presence = Presence::from_tag(TyTag::OtherObject);
+                v.absent = NONE;
+                return v;
+            }
             // The body of an async function describes its fulfillment. The call itself
             // always produces an object, even for an explicit `return null`.
             if id < cx.program.calls.functions.len() && cx.program.function(id).is_async {

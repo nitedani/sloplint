@@ -24,7 +24,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
     for node in cx.nodes() {
         let AstKind::ComputedMemberExpression(m) = node.kind() else { continue };
-        let global = matches!(m.object.get_inner_expression(), Expression::Identifier(id) if matches!(id.name.as_str(), "globalThis" | "window" | "global" | "self"));
+        let global = matches!(m.object.get_inner_expression(), Expression::Identifier(id) if matches!(id.name.as_str(), "globalThis" | "window" | "global" | "self" | "process"));
         let Expression::Identifier(key) = m.expression.get_inner_expression() else { continue };
         if !global {
             continue;

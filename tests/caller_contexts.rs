@@ -361,3 +361,11 @@ fn a_concrete_field_after_a_spread_survives_the_return_edge() {
     let safe = source.replace("...input(), user: undefined", "user: undefined, ...input()");
     assert!(rules(&scan(&[("main.ts", &safe)], NULL)).is_empty());
 }
+
+#[test]
+fn instanceof_narrows_out_nullish_and_generators_always_return_objects() {
+    let instanceof_src = "function msg(v: unknown): string { if (v instanceof Error) return v.message; return 'fallback' }\nexport function run() { return msg(undefined) }\nrun()\n";
+    assert!(rules(&scan(&[("main.ts", instanceof_src)], NULL)).is_empty());
+    let gen_src = "function* items(xs: number[]) { for (const x of xs) yield x }\nfunction consume(it: Iterable<number>) { return it[Symbol.iterator]() }\nexport function run(xs: number[]) { return consume(items(xs)) }\nrun([1, 2])\n";
+    assert!(rules(&scan(&[("main.ts", gen_src)], NULL)).is_empty());
+}

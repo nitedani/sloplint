@@ -230,6 +230,10 @@ fn check_date_utc_two_digit_year(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         let Some(first_arg) = call.arguments.first().and_then(|a| a.as_expression()) else { continue };
+        let first_text = &text[first_arg.span().start as usize..first_arg.span().end as usize];
+        if first_text.contains("getUTCFullYear") || first_text.contains("getFullYear") {
+            continue;
+        }
         let risky = match first_arg.get_inner_expression() {
             Expression::NumericLiteral(n) => n.value >= 0.0 && n.value < 100.0,
             Expression::UnaryExpression(_) => false,
@@ -241,7 +245,7 @@ fn check_date_utc_two_digit_year(cx: &Cx, out: &mut Vec<Finding>) {
         if let Some(fn_node) = cx.enclosing_function(node.id()) {
             let fn_span = cx.semantic.nodes().kind(fn_node).span();
             let body = &text[fn_span.start as usize..fn_span.end as usize];
-            if body.contains("setUTCFullYear") || body.contains("< 100") || body.contains(">= 100") {
+            if body.contains("setUTCFullYear") || body.contains("< 100") || body.contains(">= 100") || body.contains("DateTimeFormat") {
                 continue;
             }
         }
@@ -256,6 +260,9 @@ fn check_date_utc_two_digit_year(cx: &Cx, out: &mut Vec<Finding>) {
 const ITERATING_ARRAY_METHODS: &[&str] = &["filter", "some", "find", "every", "forEach", "findIndex"];
 
 fn check_spread_concat_then_iterate(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     for node in cx.nodes() {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(callee) = &call.callee else { continue };
@@ -361,15 +368,74 @@ fn check_defensive_optional_chain(cx: &Cx, out: &mut Vec<Finding>) {
 }
 
 const IMPURE_METHOD_NAMES: &[&str] = &[
-    "push", "pop", "shift", "unshift", "splice", "set", "delete", "clear", "add", "write", "send", "emit", "log", "warn", "error", "info",
-    "debug", "next", "resolve", "reject",
+    "push",
+    "pop",
+    "shift",
+    "unshift",
+    "splice",
+    "set",
+    "delete",
+    "clear",
+    "add",
+    "write",
+    "send",
+    "emit",
+    "log",
+    "warn",
+    "error",
+    "info",
+    "debug",
+    "next",
+    "resolve",
+    "reject",
+    "abort",
+    "assign",
+    "objectAssign",
+    "consumed",
+    "onConsumed",
+    "close",
+    "dispose",
+    "notify",
+    "record",
 ];
 
-fn collect_branch_calls<'a>(cx: &Cx, span: oxc_span::Span, text: &'a str) -> BTreeSet<&'a str> {
+fn is_impure_callee(name: &str) -> bool {
+    if IMPURE_METHOD_NAMES.contains(&name) {
+        return true;
+    }
+    let prefixes = [
+        "set", "add", "remove", "delete", "abort", "assert", "assign", "emit", "send", "on", "handle", "start", "stop", "close", "dispose",
+        "update", "write", "notify", "record", "log", "warn", "throw", "mark", "register", "enqueue", "flush",
+    ];
+    prefixes.iter().any(|p| name.starts_with(p) && (name.len() == p.len() || name.as_bytes()[p.len()].is_ascii_uppercase()))
+}
+
+fn call_uses_branch_local(cx: &Cx, call_span: oxc_span::Span, if_start: u32) -> bool {
+    let scoping = cx.semantic.scoping();
+    for node in cx.nodes() {
+        let AstKind::IdentifierReference(id) = node.kind() else { continue };
+        if !call_span.contains_inclusive(id.span) {
+            continue;
+        }
+        if let Some(sym) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) {
+            let decl_span = cx.semantic.nodes().kind(scoping.symbol_declaration(sym)).span();
+            if decl_span.start >= if_start {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_branch_calls<'a>(cx: &Cx, span: oxc_span::Span, if_start: u32, text: &'a str) -> BTreeSet<&'a str> {
     let mut calls = BTreeSet::new();
     for node in cx.nodes() {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         if !span.contains_inclusive(call.span) {
+            continue;
+        }
+        // Only hoist pure value expressions, never standalone void side-effect statements.
+        if matches!(cx.parent(node.id()).1, AstKind::ExpressionStatement(_)) {
             continue;
         }
         let s = call.span;
@@ -377,7 +443,10 @@ fn collect_branch_calls<'a>(cx: &Cx, span: oxc_span::Span, text: &'a str) -> BTr
         if !(18..=120).contains(&len) {
             continue;
         }
-        if super::callee_name(&call.callee).is_some_and(|n| IMPURE_METHOD_NAMES.contains(&n)) {
+        if super::callee_name(&call.callee).is_some_and(is_impure_callee) {
+            continue;
+        }
+        if call_uses_branch_local(cx, s, if_start) {
             continue;
         }
         let snippet = text[s.start as usize..s.end as usize].trim();
@@ -415,12 +484,12 @@ fn check_repeated_branch_subexpression(cx: &Cx, out: &mut Vec<Finding>) {
         if !has_final_else || branch_spans.len() < 2 {
             continue;
         }
-        let mut common = collect_branch_calls(cx, branch_spans[0], text);
+        let mut common = collect_branch_calls(cx, branch_spans[0], if_stmt.span.start, text);
         for &sp in &branch_spans[1..] {
             if common.is_empty() {
                 break;
             }
-            let next = collect_branch_calls(cx, sp, text);
+            let next = collect_branch_calls(cx, sp, if_stmt.span.start, text);
             common.retain(|c| next.contains(c));
         }
         if let Some(expr) = common.into_iter().max_by_key(|s| s.len()) {
@@ -459,6 +528,44 @@ fn contains_ident_token(haystack: &str, ident: &str) -> bool {
     false
 }
 
+fn is_snapshot_local_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "old" | "prev" | "before" | "from" | "initial" | "orig" | "original" | "prior" | "snapshot" | "start" | "first"
+    ) || lower.starts_with("old")
+        || lower.ends_with("old")
+        || lower.starts_with("prev")
+        || lower.ends_with("prev")
+        || lower.starts_with("before")
+        || lower.ends_with("before")
+        || lower.starts_with("initial")
+        || lower.starts_with("orig")
+        || lower.starts_with("prior")
+        || lower.starts_with("existing")
+        || lower.starts_with("saved")
+        || lower.starts_with("was")
+}
+
+fn stmt_awaits_call_with_root(cx: &Cx, stmt_span: oxc_span::Span, root: &str) -> bool {
+    for node in cx.nodes() {
+        let AstKind::AwaitExpression(aw) = node.kind() else { continue };
+        if !stmt_span.contains_inclusive(aw.span) {
+            continue;
+        }
+        let Expression::CallExpression(call) = aw.argument.get_inner_expression() else { continue };
+        let receiver_matches = match call.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(m) => root_identifier(&m.object) == Some(root),
+            _ => false,
+        };
+        let arg_matches = call.arguments.iter().any(|a| a.as_expression().and_then(root_identifier) == Some(root));
+        if receiver_matches || arg_matches {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_async_read_before_await(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
@@ -480,60 +587,65 @@ fn check_async_read_before_await(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         // Track `const local = root.prop` declarations before an `await call(root)` statement.
-        let mut pre_reads: BTreeMap<String, (usize, String, oxc_span::Span)> = BTreeMap::new();
+        let mut pre_reads: BTreeMap<String, (usize, String, String, oxc_span::Span)> = BTreeMap::new();
         for (idx, stmt) in stmts.iter().enumerate() {
             if let Statement::VariableDeclaration(decl) = stmt
                 && decl.declarations.len() == 1
                 && let Some(d) = decl.declarations.first()
                 && let BindingPattern::BindingIdentifier(id) = &d.id
+                && !is_snapshot_local_name(id.name.as_str())
                 && let Some(init) = &d.init
                 && matches!(init.get_inner_expression(), Expression::StaticMemberExpression(_) | Expression::ChainExpression(_))
                 && let Some(root) = root_identifier(init)
                 && !matches!(root, "process" | "Math" | "Object" | "Array" | "JSON" | "Number" | "String" | "Date" | "console")
             {
-                pre_reads.insert(id.name.to_string(), (idx, root.to_string(), d.span));
+                let init_span = init.span();
+                let init_text = text[init_span.start as usize..init_span.end as usize].trim().to_string();
+                pre_reads.insert(id.name.to_string(), (idx, root.to_string(), init_text, d.span));
                 continue;
             }
-            // Check whether this statement awaits a call passing `root` as an argument.
+            if pre_reads.is_empty() {
+                continue;
+            }
             let stmt_span = stmt.span();
-            let stmt_text = &text[stmt_span.start as usize..stmt_span.end as usize];
-            let awaits_call = stmt_text.contains("await ");
-            if awaits_call && !pre_reads.is_empty() {
-                let mut flagged = Vec::new();
-                for (local, &(decl_idx, ref root, decl_span)) in &pre_reads {
-                    if !contains_ident_token(stmt_text, root) {
-                        continue;
-                    }
-                    // Ensure `local` was NOT read between declaration and the await statement,
-                    // and IS read after the await statement.
-                    let read_before = stmts[decl_idx + 1..=idx].iter().any(|s| {
-                        let sp = s.span();
-                        contains_ident_token(&text[sp.start as usize..sp.end as usize], local)
-                    });
-                    if read_before {
-                        continue;
-                    }
-                    let read_after = stmts[idx + 1..].iter().any(|s| {
-                        let sp = s.span();
-                        contains_ident_token(&text[sp.start as usize..sp.end as usize], local)
-                    });
-                    if read_after {
-                        // Find the matching AST node for the declarator span.
-                        if let Some(target_node) = cx.nodes().find(|n| n.kind().span() == decl_span) {
-                            out.push(cx.finding(
-                                &ASYNC_READ_BEFORE_AWAIT,
-                                target_node.id(),
-                                format!(
-                                    "`{local}` is read from `{root}` before `await` passes `{root}` to an async call, and only used afterwards"
-                                ),
-                            ));
-                            flagged.push(local.clone());
-                        }
-                    }
+            let mut flagged = Vec::new();
+            for (local, &(decl_idx, ref root, ref init_text, decl_span)) in &pre_reads {
+                if !stmt_awaits_call_with_root(cx, stmt_span, root) {
+                    continue;
                 }
-                for name in flagged {
-                    pre_reads.remove(&name);
+                // Ensure `local` was NOT read between declaration and the await statement,
+                // IS read after the await statement, and `root.prop` is NOT also re-read for a before/after diff.
+                let read_before = stmts[decl_idx + 1..=idx].iter().any(|s| {
+                    let sp = s.span();
+                    contains_ident_token(&text[sp.start as usize..sp.end as usize], local)
+                });
+                if read_before {
+                    continue;
                 }
+                let read_after = stmts[idx + 1..].iter().any(|s| {
+                    let sp = s.span();
+                    contains_ident_token(&text[sp.start as usize..sp.end as usize], local)
+                });
+                let re_read_same_prop = stmts[idx + 1..].iter().any(|s| {
+                    let sp = s.span();
+                    text[sp.start as usize..sp.end as usize].contains(init_text.as_str())
+                });
+                if read_after
+                    && !re_read_same_prop
+                    && let Some(target_node) = cx.nodes().find(|n| n.kind().span() == decl_span)
+                {
+                    out.push(cx.finding(
+                        &ASYNC_READ_BEFORE_AWAIT,
+                        target_node.id(),
+                        format!(
+                            "`{local}` is read from `{root}` before `await` passes `{root}` to an async call, and only used afterwards"
+                        ),
+                    ));
+                    flagged.push(local.clone());
+                }
+            }
+            for name in flagged {
+                pre_reads.remove(&name);
             }
         }
     }
@@ -596,9 +708,27 @@ export function safeUtc(y: number, m: number, d: number) {
   dt.setUTCFullYear(y, m, d)
   return dt
 }
+export async function snapshotBeforeUpdate(state: { version: string; refresh: (s: unknown) => Promise<void> }) {
+  const prevVersion = state.version
+  await state.refresh(state)
+  return prevVersion !== state.version
+}
+export function sideEffectsInBranches(cond: boolean, ctrl: { abort: () => void; log: (m: string) => void }) {
+  if (cond) {
+    const msg = 'left'
+    ctrl.log(msg)
+    ctrl.abort()
+  } else {
+    const msg = 'right'
+    ctrl.log(msg)
+    ctrl.abort()
+  }
+}
 "#;
         let found = rules_on(code);
         assert!(!found.iter().any(|r| r == "url-credential-leak-in-log"), "{found:?}");
         assert!(!found.iter().any(|r| r == "date-utc-two-digit-year"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "async-read-before-await"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "repeated-branch-subexpression"), "{found:?}");
     }
 }

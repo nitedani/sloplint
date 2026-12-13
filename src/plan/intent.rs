@@ -201,7 +201,7 @@ fn has_export_condition(val: &serde_json::Value, names: &[&str]) -> bool {
     }
 }
 
-fn runtime_for_file(program: &Program, path: &RepoPath) -> RuntimeTarget {
+pub(crate) fn runtime_for_file(program: &Program, path: &RepoPath) -> RuntimeTarget {
     let pkg = program.workspace.package_of(path);
     let node_major = pkg.and_then(|p| parse_min_node_major(&p.manifest["engines"]));
     let is_edge = pkg.is_some_and(|p| has_export_condition(&p.manifest["exports"], &["workerd", "worker", "edge-light", "edge"]));
