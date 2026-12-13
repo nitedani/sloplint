@@ -18,14 +18,18 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
         let Some(symbol) = r.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else {
             return portable(r);
         };
-        if !narrowed || !scoping.get_resolved_references(symbol).any(|r| r.is_write()) {
+        let mutable = narrowed && scoping.get_resolved_references(symbol).any(|r| r.is_write());
+        let declaration = semantic.nodes().kind(scoping.symbol_declaration(symbol)).span();
+        let Some(cx) = context(program, file, r.span) else { return mutable };
+        let Some(local) = cx.body.locals.iter().position(|l| l.span.start == declaration.start && l.span.end == declaration.end) else {
+            return mutable;
+        };
+        if unchecked_cast(&cx, local as Local, r.span.start) {
+            return true;
+        }
+        if !mutable {
             return false;
         }
-        let declaration = semantic.nodes().kind(scoping.symbol_declaration(symbol)).span();
-        let Some(cx) = context(program, file, r.span) else { return true };
-        let Some(local) = cx.body.locals.iter().position(|l| l.span.start == declaration.start && l.span.end == declaration.end) else {
-            return true;
-        };
         let last_test = cx
             .body
             .blocks
@@ -58,7 +62,10 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
     let member =
         |object: &Expression, read| on_portable_global(semantic, object) || narrowed && unstable_member(program, file, semantic, read);
     let subject = |e: &Expression| {
-        let e = e.get_inner_expression();
+        let mut e = e.get_inner_expression();
+        if let Expression::UnaryExpression(unary) = e {
+            e = unary.argument.get_inner_expression();
+        }
         match e {
             Expression::Identifier(r) => variable(r),
             _ => object_of(e).is_some_and(|object| member(object, e.span())),
@@ -76,6 +83,24 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
         _ => return false,
     };
     if id == "neverOptionalChain" { subject(object) } else { member(object, read.span()) }
+}
+
+/// Checking the runtime representation of an untyped input is useful even if a
+/// cast has promised a narrower type. A later assignment replaces that input.
+fn unchecked_cast(cx: &Cx, local: Local, before: u32) -> bool {
+    let write = cx
+        .body
+        .ops
+        .iter()
+        .zip(&cx.body.spans)
+        .filter(|(op, span)| op.defines() == Some(local) && span.end <= before)
+        .max_by_key(|(_, span)| span.end);
+    let Some((Op::Copy { from, .. }, _)) = write else { return false };
+    let Some(at) = cx.defs[*from as usize] else { return false };
+    let Op::Assert { from, claim: crate::model::Claim::As(_), .. } = cx.body.ops[at as usize] else { return false };
+    let Some(input) = cx.defs[from as usize] else { return false };
+    let span = cx.body.spans[input as usize];
+    cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|ty| ty.is_any || ty.is_unknown)
 }
 
 fn context(program: &Program, file: FileId, read: oxc_span::Span) -> Option<Cx<'_>> {

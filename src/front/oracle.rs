@@ -88,7 +88,15 @@ pub fn evidence(program: &Program, queries: &Queries) -> Result<Evidence, String
         spans.dedup();
     }
     let absolute = |file: FileId| format!("{root}/{}", program.files[file].path);
-    let files: HashMap<String, FileId> = (0..program.files.len()).map(|file| (absolute(file), file)).collect();
+    let files = SourcePositions {
+        ids: (0..program.files.len()).map(|file| (absolute(file), file)).collect(),
+        functions: program
+            .files
+            .iter()
+            .enumerate()
+            .flat_map(|(file, facts)| facts.functions.iter().map(move |f| ((file, f.span.end), f.span.start)))
+            .collect(),
+    };
     let mut out = Evidence::new();
     let selectors = Mutex::new(InitialFields::new());
     let methods = Mutex::new(Implementations::new());
@@ -434,7 +442,7 @@ fn node_at(file: P<SourceFile>, start: u32, end: u32) -> Option<P<Node>> {
 /// Use the checker to identify that declaration, never the spelling of the method alone.
 type Implementations = BTreeMap<Position, std::collections::BTreeSet<Position>>;
 
-fn implementations(checker: &mut Checker, source: P<SourceFile>, files: &HashMap<String, FileId>) -> Implementations {
+fn implementations(checker: &mut Checker, source: P<SourceFile>, files: &SourcePositions) -> Implementations {
     let mut out = Implementations::new();
     for &class in source.statements().nodes() {
         if !tsrs_ast::is_class_declaration(class) {
@@ -468,7 +476,7 @@ fn implementations(checker: &mut Checker, source: P<SourceFile>, files: &HashMap
 type Position = (FileId, u32);
 type InitialFields = BTreeMap<Position, (FileId, crate::finding::Span)>;
 
-fn selector_inputs(checker: &mut Checker, source: P<SourceFile>, files: &HashMap<String, FileId>) -> InitialFields {
+fn selector_inputs(checker: &mut Checker, source: P<SourceFile>, files: &SourcePositions) -> InitialFields {
     let mut calls = Vec::new();
     let mut pending = source.statements().nodes().to_vec();
     while let Some(node) = pending.pop() {
@@ -609,7 +617,7 @@ fn binding(checker: &mut Checker, node: P<Node>) -> Option<u32> {
     checker.get_symbol_at_location_exported(node)?.value_declaration()?.end().source_offset()
 }
 
-fn descriptors(checker: &mut Checker, file: P<SourceFile>, files: &HashMap<String, FileId>) -> Descriptors {
+fn descriptors(checker: &mut Checker, file: P<SourceFile>, files: &SourcePositions) -> Descriptors {
     let mut out = Descriptors::default();
     for &statement in file.statements().nodes() {
         if !tsrs_ast::is_expression_statement(statement) {
@@ -695,7 +703,7 @@ fn describe(checker: &mut Checker, t: P<Type>) -> (P<Type>, Nullability) {
     )
 }
 
-fn fact(checker: &mut Checker, node: P<Node>, files: &HashMap<String, FileId>, config: &Arc<Config>) -> TypeEvidence {
+fn fact(checker: &mut Checker, node: P<Node>, files: &SourcePositions, config: &Arc<Config>) -> TypeEvidence {
     let t = checker.get_type_at_location(node);
     // The short-circuit edge has its own block. The live edge keeps genuine optional fields.
     let t = if tsrs_ast::is_optional_chain(node) && !tsrs_ast::is_outermost_optional_chain(node) {
@@ -853,9 +861,22 @@ fn literals(checker: &Checker, t: P<Type>) -> Vec<Literal> {
     parts.iter().map(|&part| literal(part)).collect::<Option<_>>().unwrap_or_default()
 }
 
-fn position(declaration: P<Node>, files: &HashMap<String, FileId>) -> Option<(FileId, u32)> {
+struct SourcePositions {
+    ids: HashMap<String, FileId>,
+    functions: HashMap<Position, u32>,
+}
+
+fn position(declaration: P<Node>, files: &SourcePositions) -> Option<(FileId, u32)> {
     let source = tsrs_ast::get_source_file_of_node(declaration)?;
-    let file = *files.get(source.file_name())?;
+    let file = *files.ids.get(source.file_name())?;
+    // Class and object methods have a name in TypeScript's span. Oxc starts the
+    // function at its parameters. Both spans end at the same closing brace.
+    if (tsrs_ast::is_method_declaration(declaration) || tsrs_ast::is_get_accessor_declaration(declaration))
+        && declaration.body().is_some()
+        && let Some(&start) = files.functions.get(&(file, declaration.end().source_offset()?))
+    {
+        return Some((file, start));
+    }
     Some((file, tsrs_scanner::get_token_pos_of_node(declaration, source, false)))
 }
 

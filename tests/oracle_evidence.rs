@@ -458,3 +458,184 @@ fn actual_omission_survives_a_cross_file_assertion() {
     assert!(check(read, &bad.replace("read({})", "read({user:{name:'ok'}})")).is_empty());
     assert!(check(&read.replace("return get(x)!.name", "const user=get(x);if(user)return user.name"), bad).is_empty());
 }
+
+#[test]
+fn an_async_return_belongs_to_the_fulfillment() {
+    pairs(
+        "null-deref-on-feasible-path",
+        &[
+            (
+                "promise",
+                "async function get(){if(Math.random())return null;return 'ok'} export async function read(){get().then(console.log);const s=await get(); if(!s)return;return s.trim()}",
+                "if(!s)return;",
+                "",
+            ),
+            (
+                "null",
+                "async function get(){return null} export async function read(){return get().then(console.log)}",
+                "get().then",
+                "(await get()).then",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn reducer_initial_state_reaches_its_registered_selector() {
+    let reducer = "const start={choice:null};export function reduce(state=start,{type,payload}={}){if(type==='choose'){return {...state,choice:payload}} return state}";
+    let selector = "export const selected=s=>s.menu.choice;export const create=()=>s=>{const {label}=selected(s);return label}";
+    let store = "import {createStore,combineReducers} from 'redux';import {reduce} from './reduce';import {selected} from './view';export function run(){const store=createStore(combineReducers({menu:reduce}));store.dispatch({type:'choose',payload:{label:'open'}});const state=store.getState();return selected(state)}";
+    let check = |reduce: &str, view: &str, entry: &str| {
+        findings("null-deref-on-feasible-path", &[("reduce.js", reduce), ("view.js", view), ("entry.js", entry)])
+    };
+    let hits = check(reducer, selector, store);
+    assert_eq!(hits.len(), 1, "{hits:#?}");
+    assert_eq!(hits[0]["trace"][0]["path"], "reduce.js");
+    assert!(check(reducer, &selector.replace("selected(s);", "selected(s)||{};"), store).is_empty());
+    assert!(check(&reducer.replace("choice:null", "choice:{label:''}"), selector, store).is_empty());
+    assert!(check(reducer, selector, &store.replace("menu:reduce", "other:reduce")).is_empty());
+    assert!(
+        check(
+            reducer,
+            &selector.replace("const {label}=selected(s);", "const value=selected(s);if(!value)return;const {label}=value;"),
+            store
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn property_descriptors_distinguish_empty_text_from_absence() {
+    pairs(
+        "null-deref-on-feasible-path",
+        &[(
+            "descriptor",
+            "const req:any={};Object.defineProperty(req,'parts',{get:function(){const h=this.host;return h.split('.')}});Object.defineProperty(req,'host',{get:function(){if(Math.random())return 'ok';return ''}});export {req}",
+            "return ''",
+            "return",
+        )],
+    );
+}
+
+#[test]
+fn a_numeric_only_check_rejects_the_exponent_lexeme() {
+    let raw = "export function read(x:string){if(!isNaN(parseFloat(x)) && Number.isFinite(x))return parseInt(x,10)}";
+    pairs("numeric-contract-violation", &[("raw", raw, "Number.isFinite", "isFinite")]);
+}
+
+#[test]
+fn every_implementation_must_handle_the_returned_promise() {
+    pairs(
+        "floating-promise",
+        &[
+            (
+                "observed",
+                "type Api={send():Promise<void>};type End=Api & {port:number};class A implements End {port=1;send(){const r=Promise.reject(Error());r.catch(()=>{});return r}} class B implements End {port=2;send(){const p=Promise.reject(Error());p.catch(()=>{});return p}} function go(api:Api){api.send()} export function run(){go(new A());go(new B())}",
+                "p.catch(()=>{});",
+                "",
+            ),
+            (
+                "sometimes",
+                "function send(ok:boolean){const p=Promise.reject(Error());p.catch(()=>{});return p} export function run(flag:boolean){send(flag)}",
+                "p.catch",
+                "if(ok)p.catch",
+            ),
+            (
+                "handled",
+                "function send(){let p=Promise.reject(Error());p.catch(()=>{});return p} export function run(){send()}",
+                "return p",
+                "p=Promise.reject(Error());return p",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn regex_failure_is_null() {
+    pairs(
+        "unchecked-index-deref",
+        &[("exec", "export function read(text:string){const m=/a/.exec(text);if(m===null)return;return m[0]}", "if(m===null)return;", "")],
+    );
+}
+
+#[test]
+fn the_live_optional_chain_receiver_keeps_its_identity() {
+    pairs(
+        "null-deref-on-feasible-path",
+        &[
+            (
+                "read",
+                "export function read(x:{opt?:{text:string}}){const a=x.opt;if(a?.text){const {text}=a;return text}}",
+                "if(a?.text)",
+                "",
+            ),
+            (
+                "assert",
+                "function assert(ok:unknown):asserts ok {if(!ok)throw Error()} export function read(x?:{ok:boolean,name:string}){assert(x?.ok);return x.name}",
+                "assert(x?.ok);",
+                "",
+            ),
+            (
+                "replace",
+                "export function read(x?:{ok:boolean,name:string}){const yes=x?.ok;if(yes){return x.name}}",
+                "return x",
+                "x=undefined;return x",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn synchronous_receipts_and_observed_asynchronous_receipts() {
+    let source = r#"type Receipt = {key:string} & {seq?:number}
+        function receiptOf(key:string,result:number|Promise<number>):Receipt|Promise<Receipt>{
+            const toAck=(n:number):Receipt=>({key,seq:n})
+            if(typeof result==="number")return toAck(result)
+            const receipt=result.then(toAck)
+            receipt.catch(()=>{})
+            return receipt
+        }
+        const api = {publish<U = unknown>(key:string,data:U):Receipt|Promise<Receipt>{return receiptOf(key,Promise.resolve(2))}}
+        export function go(){api.publish('name',42)}"#;
+    pairs("floating-promise", &[("receipt", source, "receipt.catch(()=>{})", "")]);
+}
+
+#[test]
+fn an_external_receiver_may_supply_a_rejecting_implementation() {
+    let source = "type Api={close():Promise<void>|void};class Local implements Api{close(){}} export function go(api:Api){api.close()}";
+    assert_eq!(findings("floating-promise", &[("entry.ts", source)]).len(), 1);
+}
+
+#[test]
+fn casts_do_not_validate_json() {
+    pairs(
+        "unnecessary-condition",
+        &[
+            (
+                "init",
+                "export function read(s:string){const x=JSON.parse(s) as Record<string,unknown>;if(x===null)return;return x.name}",
+                "JSON.parse(s)",
+                "Object.create(null) as object",
+            ),
+            (
+                "write",
+                "export function read(s:string){let x:Record<string,unknown>;try{x=JSON.parse(s) as Record<string,unknown>}catch{return}if(typeof x!=='object'||x===null)return;return x.name}",
+                "JSON.parse(s)",
+                "{name:s}",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_text_only_tree_walker_yields_text_nodes() {
+    pairs(
+        "null-deref-on-feasible-path",
+        &[(
+            "tree",
+            "export function read(){const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);for(let n=walker.nextNode();n;n=walker.nextNode())if(n.nodeValue.trim())return n}",
+            "SHOW_TEXT",
+            "SHOW_ALL",
+        )],
+    );
+}

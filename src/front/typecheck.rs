@@ -1004,6 +1004,17 @@ fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call
         candidates.insert(id);
     }
     if let Some(answer) = answer {
+        if answer.callee.is_none()
+            && let Some(cx) = crate::flow::interp::Cx::new(program, &program.summaries, caller)
+            && cx.body.ops.iter().zip(&cx.body.spans).any(|(op, at)| {
+                matches!(op, crate::model::Op::Call { this: Some(receiver), .. }
+                    if *at == span && *receiver < cx.body.this())
+            })
+            && (!program.frontier.closed[caller] || program.demand.callers[caller].is_empty())
+        {
+            // A public caller can receive an implementation from outside the project.
+            return false;
+        }
         candidates.extend(answer.callee_candidates.iter().filter_map(|&d| super::oracle::implementation(program, d)));
     }
     !candidates.is_empty() && candidates.into_iter().all(|id| handled_return(program, id, actuals, &mut BTreeSet::new()))
@@ -1021,7 +1032,7 @@ fn handled_return(program: &Program, callee: usize, actuals: &[crate::model::Arg
 }
 
 fn returns_observed(program: &Program, callee: usize, actuals: &[crate::model::ArgShape], active: &mut BTreeSet<usize>) -> bool {
-    use crate::model::{ArgShape, CalleeRef, Op, Term, Test, TyTag};
+    use crate::model::{AllocKind, ArgShape, CalleeRef, Key, Op, Term, Test, TyTag};
     let summary = &program.summaries[callee];
     let function = program.function(callee);
     if summary.trust != Trust::Exact || function.is_async {
@@ -1084,6 +1095,16 @@ fn returns_observed(program: &Program, callee: usize, actuals: &[crate::model::A
                     continue;
                 }
                 let Some(i) = cx.defs[local as usize] else { return false };
+                // A fresh object built solely by fixed fields cannot be a thenable
+                // unless it defines then or replaces its prototype.
+                if matches!(body.ops[i as usize], Op::Alloc { kind: AllocKind::Object, .. })
+                    && body.ops.iter().filter(|op| op.uses().contains(&local)).all(|op| {
+                        matches!(op, Op::Store {base, key:Key::Static(k), ..}
+                            if *base == local && !matches!(cx.atom(*k), "then" | "__proto__"))
+                    })
+                {
+                    continue;
+                }
                 let Op::Call { callee: CalleeRef::Site(site), .. } = body.ops[i as usize] else { return false };
                 let span = body.spans[i as usize];
                 let answer = cx.facts.oracle_types.get(&(span.start, span.end));

@@ -52,6 +52,14 @@ const STORED_UNDEFINED: u16 = 1 << 12;
 const TUPLE: u16 = 1 << 13;
 const NORMAL_PROTOTYPE: u16 = 1 << 14;
 
+/// A text-only walker yields Text nodes, whose nodeValue is a string.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Dom {
+    Unknown,
+    TextWalker,
+    TextNode,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Parameter {
     None,
@@ -77,6 +85,7 @@ pub struct AbsVal {
     pub presence: Presence,
     pub bits: u16,
     pub host: Host,
+    dom: Dom,
     closure: Option<usize>,
     /// Purposeful falsy values: an explicit `null`, `undefined`, `''`, `0` or `false`, or a callee's
     /// explicit `return` of one.
@@ -124,6 +133,7 @@ impl AbsVal {
         presence: Presence::UNKNOWN,
         bits: OTHER,
         host: Host::None,
+        dom: Dom::Unknown,
         closure: None,
         null: NONE,
         undef: NONE,
@@ -162,6 +172,7 @@ impl AbsVal {
             bits: self.bits | b.bits,
             closure: self.closure.filter(|id| Some(*id) == b.closure),
             host: if self.host == b.host { self.host } else { Host::None },
+            dom: if self.dom == b.dom { self.dom } else { Dom::Unknown },
             null: self.null.min(b.null),
             undef: self.undef.min(b.undef),
             empty: self.empty.min(b.empty),
@@ -271,6 +282,8 @@ struct Guard {
 /// Only live definitions and their guard dependencies travel across control-flow edges.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Extra {
+    /// An assertion which always throws does not contribute to a later join.
+    unreachable: bool,
     values: BTreeMap<Local, AbsVal>,
     guards: BTreeMap<Local, BTreeSet<Guard>>,
     impossible: BTreeSet<(Local, bool)>,
@@ -566,6 +579,16 @@ fn named<'c>(cx: &Cx<'c>, at: u32) -> Named<'c> {
     }
 }
 
+fn text_filter(cx: &Cx, at: u32) -> bool {
+    let Op::Call { args, .. } = &cx.body.ops[at as usize] else { return false };
+    let Some(mask) = args.get(1).filter(|a| !a.spread && !args[0].spread) else { return false };
+    let Some(read) = cx.defs[original(cx, mask.value) as usize] else { return false };
+    let Op::Load { base, key: Key::Static(name), .. } = cx.body.ops[read as usize] else { return false };
+    cx.atom(name) == "SHOW_TEXT"
+        && cx.defs[base as usize]
+            .is_some_and(|d| matches!(cx.body.ops[d as usize],Op::LoadOuter {slot:Slot::Global(s),..} if cx.atom(s)=="NodeFilter"))
+}
+
 fn own_check(cx: &Cx, at: u32) -> bool {
     match named(cx, at) {
         Named::Namespace("Object", "hasOwn") => true,
@@ -588,6 +611,14 @@ fn target<'p>(cx: &Cx<'p>, at: u32) -> Target<'p> {
 }
 
 fn missing_argument(callers: &super::presence::Callers, cx: &Cx, at: u32) -> Option<TraceStep> {
+    let span = cx.body.spans[at as usize];
+    if let Some((file, span)) = cx.facts.oracle_types.get(&(span.start, span.end)).and_then(|t| t.initial_state) {
+        return Some(TraceStep {
+            path: cx.program.files[file].path.clone(),
+            span,
+            note: "the reducer initializes this field to null".into(),
+        });
+    }
     let Target::Function { id, .. } = target(cx, at) else { return None };
     callers.missing_field(cx, at, id)
 }
@@ -874,6 +905,37 @@ impl<'p> ValueDomain<'p> {
         let mut v = self.syntax_call_value(cx, state, at);
         let before = v.presence;
         v = v.typed(cx, at, Producer::Return);
+        let span = cx.body.spans[at as usize];
+        if oracle(cx, span).is_some_and(|ty| ty.bundled) {
+            match named(cx, at) {
+                Named::Namespace("document", "createTreeWalker") if text_filter(cx, at) => v.dom = Dom::TextWalker,
+                Named::Method("nextNode" | "previousNode", receiver)
+                    if self.known(state, receiver).is_some_and(|r| r.dom == Dom::TextWalker) =>
+                {
+                    v.dom = Dom::TextNode;
+                }
+                _ => {}
+            }
+        }
+        // A selected overload can exclude a conditional fallback from the shared body.
+        // An unconditional null or a concrete missing argument remains independent evidence.
+        if let Some(t) = oracle(cx, span)
+            && !t.nullable()
+            && t.callee.is_some()
+            && t.callee != t.declaration
+            && t.callee_candidates.len() > 1
+            && !matches!(v.tag, TyTag::Null | TyTag::Undefined)
+            && missing_argument(&self.info.callers, cx, at).is_none()
+        {
+            v.clear_absent();
+        }
+        if cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|t| t.initial_state.is_some())
+            && let Op::Call { args, .. } = &cx.body.ops[at as usize]
+            && args.first().is_some_and(|arg| arg.value < cx.body.this())
+        {
+            v.null = at;
+            v.presence = v.presence.join(Presence::from_tag(TyTag::Null).witness(Producer::Return, at));
+        }
         if let Named::Method(name, receiver) = named(cx, at) {
             let r = self.known(state, receiver).unwrap_or(AbsVal::UNKNOWN);
             if r.tag == TyTag::Map && name == "get" {
@@ -900,6 +962,14 @@ impl<'p> ValueDomain<'p> {
             }
         }
         if let Target::Function { id, summary } = target(cx, at) {
+            // The body of an async function describes its fulfillment. The call itself
+            // always produces an object, even for an explicit `return null`.
+            if id < cx.program.calls.functions.len() && cx.program.function(id).is_async {
+                v.tag = TyTag::Promise;
+                v.presence = Presence::from_tag(TyTag::Promise);
+                v.absent = NONE;
+                return v;
+            }
             if matches!(summary.ret.origin, Origin::Param(_))
                 || summary.ret.origin == Origin::Fresh && summary.ret.nullish == Default::default()
             {
@@ -1247,6 +1317,9 @@ impl<'p> ValueDomain<'p> {
             }
             Test::Nullish => v.clear_absent(),
             Test::Null => {
+                if v.presence.may_be_null() && !v.presence.may_be_undefined() && v.absent == v.presence.at {
+                    v.absent = NONE;
+                }
                 v.presence.exclude(true, false);
                 v.null = NONE;
                 if !v.presence.may_be_undefined() && v.undef == NONE && v.absent == NONE {
@@ -1466,7 +1539,8 @@ impl<'p> ValueDomain<'p> {
                 let validation = state.extra.validation.entry(original(cx, raw.value)).or_default();
                 validation.float = Some(i);
                 validation.finite |= finite;
-            } else if finite {
+            } else if matches!(name, Named::Global("isFinite")) {
+                // Number.isFinite never coerces a raw lexeme, so no string is accepted.
                 state.extra.validation.entry(arg).or_default().finite = true;
             }
         }
@@ -1493,6 +1567,9 @@ impl<'p> ValueDomain<'p> {
             return;
         }
         let value = self.value(cx, state, local);
+        if !value.is_text() && value.tag != TyTag::Unknown {
+            return;
+        }
         let raw = if value.text.exact != NONE { cx.atom(value.text.exact) } else { "1e2" };
         let Some((accepted, returned)) = representation::disagreement(raw) else { return };
         self.add(
@@ -1554,9 +1631,13 @@ impl<'p> ValueDomain<'p> {
                 return;
             }
             let source = self.snippet(Self::witness_span(cx, v.absent));
-            let message = format!(
-                "`{what}` reads through `{source}`, which is `undefined` when the element or entry is missing, and nothing checks it"
-            );
+            let message = if v.presence.may_be_null() && !v.presence.may_be_undefined() {
+                format!("`{what}` reads through `{source}`, which is `null` when there is no match, and nothing checks it")
+            } else {
+                format!(
+                    "`{what}` reads through `{source}`, which is `undefined` when the element or entry is missing, and nothing checks it"
+                )
+            };
             self.add(cx, FlowKind::UncheckedIndexDeref, span, message, &[(v.absent, "may be missing"), (at, "read through here")], None);
         } else if v.presence.at != NONE {
             if (v.presence.source != Producer::Value && v.null == NONE && v.undef == NONE || v.tag == TyTag::Unknown)
@@ -2291,6 +2372,13 @@ impl Domain for ValueDomain<'_> {
     fn join(&self, _: &(), _: &()) {}
 
     fn join_extra(&self, into: &mut Extra, other: &Extra) {
+        if other.unreachable {
+            return;
+        }
+        if into.unreachable {
+            *into = other.clone();
+            return;
+        }
         let initial = |l: &Local| self.initial.get(*l as usize).copied().unwrap_or(AbsVal::UNKNOWN);
         let widen = self.op_block.get(other.last as usize).is_some_and(|b| self.back_edges.contains(b));
         for (l, value) in &mut into.values {
@@ -2375,6 +2463,14 @@ impl Domain for ValueDomain<'_> {
                 let mut guards = implications(cx, &state.extra, *from);
                 if cx.body.locals[*to as usize].name.is_none() && cx.defs[*to as usize].is_none() {
                     guards.insert(Guard { op: at, when: true, holds: true, subject: *from });
+                    // The other arm of an optional chain produces undefined. A truthy
+                    // result therefore proves the receiver used on the live arm existed.
+                    if let Some(i) = cx.defs[*from as usize]
+                        && let Op::Load { base, ref key, .. } = cx.body.ops[i as usize]
+                        && state.extra.eq.contains(&(*from, Place::Field(base, key.clone())))
+                    {
+                        guards.insert(Guard { op: i, when: true, holds: true, subject: base });
+                    }
                 }
                 if cx.body.locals[*to as usize].name.is_none()
                     && cx.defs[*to as usize].is_none()
@@ -2566,7 +2662,15 @@ impl Domain for ValueDomain<'_> {
             Op::Await { of, .. } => {
                 let v = value(*of, state);
                 let tag = if v.tag == TyTag::Promise { TyTag::Unknown } else { v.tag };
-                AbsVal { tag, ..v }.typed(cx, at, Producer::Fulfillment)
+                let mut result = AbsVal { tag, ..v }.typed(cx, at, Producer::Fulfillment);
+                if v.tag == TyTag::Promise {
+                    for (witness, tag) in [(v.null, TyTag::Null), (v.undef, TyTag::Undefined)] {
+                        if witness != NONE {
+                            result.presence = result.presence.join(Presence::from_tag(tag).witness(Producer::Fulfillment, at));
+                        }
+                    }
+                }
+                result
             }
             Op::Yield { .. } => AbsVal::new(TyTag::Unknown, OTHER),
             Op::Iterate { of, keys, .. } => {
@@ -2585,9 +2689,11 @@ impl Domain for ValueDomain<'_> {
             Op::Assert { from, claim, .. } => {
                 let mut v = value(*from, state);
                 let concrete = v.presence.at != NONE
-                    && (v.null != NONE
-                        || v.undef != NONE
-                        || v.presence.source == Producer::Return && missing_argument(&self.info.callers, cx, v.presence.at).is_some());
+                    && (v.null != NONE || v.undef != NONE)
+                    && (v.presence.source != Producer::Return || matches!(v.tag, TyTag::Null | TyTag::Undefined))
+                    || v.presence.source == Producer::Return
+                        && v.presence.at != NONE
+                        && missing_argument(&self.info.callers, cx, v.presence.at).is_some();
                 if !concrete && !matches!(claim, Claim::Satisfies | Claim::Const) {
                     v.clear_absent();
                 }
@@ -2615,6 +2721,9 @@ impl Domain for ValueDomain<'_> {
         };
         if let Some(to) = op.defines() {
             state.extra.forget(to);
+            if matches!(op, Op::Const { value: Const::Undefined | Const::Null | Const::Bool(false), .. }) {
+                state.extra.impossible.insert((to, true));
+            }
             if let Op::Unary { op: UnOp::Not, a, .. } = op {
                 let inverted: BTreeSet<_> = implications(cx, &state.extra, *a).into_iter().map(|g| Guard { when: !g.when, ..g }).collect();
                 if !inverted.is_empty() {
@@ -2647,9 +2756,17 @@ impl Domain for ValueDomain<'_> {
             && let Target::Function { id, .. } = target
             && *id < cx.program.calls.functions.len()
             && let Some(ret) = cx.program.function(*id).returns.as_deref()
-            && ret.starts_with("asserts")
+            && ret
+                .strip_prefix("asserts")
+                .is_some_and(|name| Some(name) == cx.program.function(*id).params.first().and_then(|param| param.name.as_deref()))
         {
-            self.narrow(cx, arg.value, &Test::Truthy, true, state);
+            if cx.defs[arg.value as usize].is_some_and(|i| {
+                matches!(cx.body.ops[i as usize], Op::Const { value: Const::Bool(false) | Const::Null | Const::Undefined, .. })
+            }) {
+                state.extra.unreachable = true;
+            } else {
+                self.narrow(cx, arg.value, &Test::Truthy, true, state);
+            }
         }
         state.extra.forget(*to);
         state.extra.values.insert(*to, result);
@@ -2706,10 +2823,18 @@ impl Domain for ValueDomain<'_> {
         if *test == Test::Truthy {
             for g in implications(cx, &state.extra, on).into_iter().filter(|g| g.when == holds) {
                 match cx.body.ops[g.op as usize] {
+                    Op::Load { base, .. } if g.holds && base == g.subject => {
+                        let mut receiver = self.value(cx, state, base);
+                        receiver.clear_absent();
+                        state.extra.values.insert(base, receiver);
+                    }
                     Op::Load { base, ref key, .. } if g.holds && state.extra.eq.contains(&(g.subject, Place::Field(base, key.clone()))) => {
                         let mut v = self.value(cx, state, g.subject);
                         v.clear_falsy();
                         state.extra.set_field(base, key.clone(), v);
+                        let mut receiver = self.value(cx, state, base);
+                        receiver.clear_absent();
+                        state.extra.values.insert(base, receiver);
                     }
                     Op::Copy { .. } if g.holds => {
                         let mut v = self.value(cx, state, g.subject);
@@ -2759,7 +2884,14 @@ impl Domain for ValueDomain<'_> {
                     let n = self.narrowed(cx, self.value(cx, state, l), test, holds, witness, state);
                     state.extra.values.insert(l, n);
                 }
-                Place::Field(base, key) => state.extra.set_field(base, key, narrowed),
+                Place::Field(base, key) => {
+                    state.extra.set_field(base, key, narrowed);
+                    if *test == Test::Truthy && holds {
+                        let mut receiver = self.value(cx, state, base);
+                        receiver.clear_absent();
+                        state.extra.values.insert(base, receiver);
+                    }
+                }
             }
         }
         for l in copies {
@@ -2776,6 +2908,9 @@ impl Domain for ValueDomain<'_> {
     }
 
     fn report(&mut self, cx: &Cx, at: u32, op: &Op, state: &State<Self>) {
+        if state.extra.unreachable {
+            return;
+        }
         match op {
             Op::Load { to, base, key } => {
                 self.deref(cx, at, *base, state);
@@ -2865,12 +3000,17 @@ impl ValueDomain<'_> {
         if self.computed.contains(&at) {
             if let Some((_, method)) = cx.facts.oracle_types.range((span.start, span.start)..(span.start, span.end)).next_back() {
                 v.tag = method.tag;
-                v.presence = Presence::typed(method, Producer::Field, at);
+                if !cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|call| call.optional_call) {
+                    v.presence = Presence::typed(method, Producer::Field, at);
+                }
             }
             return v;
         }
         let getter = cx.facts.oracle_types.get(&(span.start, span.end)).and_then(|t| t.callee);
         v = v.typed(cx, at, if getter.is_some() { Producer::Getter } else { Producer::Field });
+        if b.dom == Dom::TextNode && name == Some("nodeValue") && oracle(cx, span).is_some_and(|ty| ty.bundled) {
+            v.presence.exclude(true, false);
+        }
         if let Some(id) = getter.and_then(|d| crate::front::oracle::implementation(cx.program, d)) {
             let (file, index) = cx.program.calls.functions[id];
             let facts = &cx.program.files[file];
