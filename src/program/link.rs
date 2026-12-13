@@ -91,7 +91,7 @@ impl<'p> Linker<'p> {
     /// into its `exports`; `None` when that is outside the program or ambiguous.
     pub fn origin(&self, file: FileId, import: usize, name: &str) -> Option<(FileId, usize)> {
         let target = self.target(file, import)?;
-        match self.trace(target, name, &mut Vec::new(), &mut Vec::new()).as_slice() {
+        match self.trace(target, name, None).as_slice() {
             [Origin::Declared(file, index)] => Some((*file, *index)),
             _ => None,
         }
@@ -150,66 +150,79 @@ impl<'p> Linker<'p> {
         }
     }
 
-    /// Follows `name` from `file` to the declarations it names, recording each export it passes.
-    /// A local export shadows a star export; names that several stars provide lead to all of them.
-    fn trace(&self, file: FileId, name: &str, visiting: &mut Vec<(FileId, String)>, hops: &mut Vec<(FileId, usize)>) -> Vec<Origin> {
-        if visiting.iter().any(|(f, n)| *f == file && n == name) {
-            return Vec::new();
-        }
-        visiting.push((file, name.to_string()));
-        let facts = &self.files[file];
-        let mut origins = Vec::new();
-        for (index, export) in facts.exports.iter().enumerate().filter(|(_, e)| e.name == name) {
-            hops.push((file, index));
-            match &export.source {
-                ExportSource::Local { .. } => origins.push(Origin::Declared(file, index)),
-                ExportSource::Reexport { import, name } => match self.target(file, *import) {
-                    Some(target) => origins.extend(self.trace(target, name, visiting, hops)),
-                    None => origins.push(Origin::Outside),
-                },
-                ExportSource::Namespace { import } => origins.push(self.target(file, *import).map_or(Origin::Outside, Origin::Namespace)),
+    /// Resolve a read over the finite set of (module, exported name) pairs.
+    /// Two star paths to one declaration are unambiguous. An explicit export
+    /// shadows stars even when the explicit alias itself is a cycle.
+    fn trace(&self, file: FileId, name: &str, mut hops: Option<&mut Vec<(FileId, usize)>>) -> Vec<Origin> {
+        let mut pending = vec![(file, name)];
+        let mut visited = BTreeSet::new();
+        let mut expanded = BTreeSet::new();
+        let mut origins = BTreeSet::new();
+        while let Some((file, name)) = pending.pop() {
+            if !visited.insert((file, name)) {
+                continue;
             }
-        }
-        if origins.is_empty() && name != "default" {
-            for star in &facts.stars {
-                match self.target(file, *star) {
-                    Some(target) => origins.extend(self.trace(target, name, visiting, hops)),
-                    None => origins.push(Origin::Outside),
+            let facts = &self.files[file];
+            let mut explicit = false;
+            for (index, export) in facts.exports.iter().enumerate().filter(|(_, e)| e.name == name) {
+                explicit = true;
+                if let Some(hops) = &mut hops {
+                    hops.push((file, index));
+                }
+                let origin = match &export.source {
+                    ExportSource::Local { .. } => Origin::Declared(file, index),
+                    ExportSource::Reexport { import, name } => {
+                        if let Some(target) = self.target(file, *import) {
+                            pending.push((target, name.as_str()));
+                            continue;
+                        }
+                        Origin::Outside
+                    }
+                    ExportSource::Namespace { import } => self.target(file, *import).map_or(Origin::Outside, Origin::Namespace),
+                };
+                if let Origin::Namespace(target) = origin
+                    && hops.is_some()
+                    && expanded.insert(target)
+                {
+                    pending.extend(self.names(target).into_iter().map(|name| (target, name)));
+                }
+                origins.insert(origin);
+            }
+            if !explicit && name != "default" {
+                for &import in &facts.stars {
+                    if let Some(target) = self.target(file, import) {
+                        pending.push((target, name));
+                    } else {
+                        origins.insert(Origin::Outside);
+                    }
                 }
             }
         }
-        visiting.pop();
-        origins
+        origins.into_iter().collect()
     }
 
-    /// Every name a module exports, through `export *` too (which never passes on `default`).
-    fn names(&self, file: FileId, visiting: &mut BTreeSet<FileId>) -> BTreeSet<String> {
-        if !visiting.insert(file) {
-            return BTreeSet::new();
-        }
-        let facts = &self.files[file];
-        let mut names: BTreeSet<String> = facts.exports.iter().map(|e| e.name.clone()).collect();
-        for star in &facts.stars {
-            if let Some(target) = self.target(file, *star) {
-                names.extend(self.names(target, visiting).into_iter().filter(|n| n != "default"));
+    /// A star export never passes on the target's default binding.
+    fn names(&self, file: FileId) -> BTreeSet<&'p str> {
+        let mut names = BTreeSet::new();
+        let mut pending = vec![file];
+        let mut visited = BTreeSet::new();
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current) {
+                continue;
             }
+            let facts = &self.files[current];
+            names.extend(facts.exports.iter().map(|e| e.name.as_str()).filter(|&n| current == file || n != "default"));
+            pending.extend(facts.stars.iter().filter_map(|&i| self.target(current, i)));
         }
         names
     }
 
-    /// Adds a referrer to every export a read of `name` from `target` passes through.
+    /// Namespace consumption follows all of its members, once per read.
     fn refer(&self, target: FileId, name: &str, referrer: &Referrer, out: &mut BTreeMap<(FileId, usize), Vec<Referrer>>) {
         let mut hops = Vec::new();
-        let origins = self.trace(target, name, &mut Vec::new(), &mut hops);
+        self.trace(target, name, Some(&mut hops));
         for hop in hops {
             out.entry(hop).or_default().push(referrer.clone());
-        }
-        for origin in origins {
-            if let Origin::Namespace(namespace) = origin {
-                for name in self.names(namespace, &mut BTreeSet::new()) {
-                    self.refer(namespace, &name, referrer, out);
-                }
-            }
         }
     }
 
@@ -218,27 +231,27 @@ impl<'p> Linker<'p> {
         let mut out = BTreeMap::new();
         for root in roots.iter().copied() {
             let facts = &self.files[root];
-            for name in self.names(root, &mut BTreeSet::new()) {
+            for name in self.names(root) {
                 let own = facts.exports.iter().find(|e| e.name == name).map(|e| e.span);
                 let span = own.or_else(|| facts.stars.first().map(|i| facts.imports[*i].span)).unwrap_or_default();
-                self.refer(root, &name, &Referrer { file: root, span, interface: true }, &mut out);
+                self.refer(root, name, &Referrer { file: root, span, interface: true }, &mut out);
             }
         }
         for (file, facts) in self.files.iter().enumerate() {
             for (index, import) in facts.imports.iter().enumerate() {
                 let Some(target) = self.target(file, index) else { continue };
-                let names: Vec<(String, _)> = match &import.uses {
+                let names: Vec<(&str, _)> = match &import.uses {
                     Uses::Nothing => Vec::new(),
-                    Uses::Names(uses) => uses.iter().map(|u| (u.name.clone(), u.span)).collect(),
-                    Uses::All { .. } => self.names(target, &mut BTreeSet::new()).into_iter().map(|n| (n, import.span)).collect(),
+                    Uses::Names(uses) => uses.iter().map(|u| (u.name.as_str(), u.span)).collect(),
+                    Uses::All { .. } => self.names(target).into_iter().map(|n| (n, import.span)).collect(),
                 };
                 for (name, span) in names {
-                    self.refer(target, &name, &Referrer { file, span, interface: false }, &mut out);
+                    self.refer(target, name, &Referrer { file, span, interface: false }, &mut out);
                 }
             }
             for (target, span) in &self.imports.globs[file] {
-                for name in self.names(*target, &mut BTreeSet::new()) {
-                    self.refer(*target, &name, &Referrer { file, span: *span, interface: false }, &mut out);
+                for name in self.names(*target) {
+                    self.refer(*target, name, &Referrer { file, span: *span, interface: false }, &mut out);
                 }
             }
         }
@@ -281,7 +294,7 @@ impl<'p> Linker<'p> {
             ExportSource::Namespace { .. } => true,
             ExportSource::Reexport { import, name } if !export.type_only => {
                 let target = self.target(file, *import).expect("a linked import has a target");
-                self.trace(target, name, &mut Vec::new(), &mut Vec::new()).iter().any(|origin| match origin {
+                self.trace(target, name, None).iter().any(|origin| match origin {
                     Origin::Declared(f, i) => !self.files[*f].exports[*i].type_only,
                     Origin::Namespace(_) | Origin::Outside => true,
                 })
@@ -363,5 +376,53 @@ export const use = (s: Shape, o: Other) => [value, loaded, s, o]
                 ("mocked.ts", Mock),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::{Filters, Policy};
+    use crate::model::{Program, RepoPath};
+    use crate::snapshot::Snapshot;
+
+    fn build(files: &[(&str, &str)]) -> Program {
+        let snapshot = Snapshot::from_texts(files);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        crate::program::build(&snapshot, &policy).unwrap().0
+    }
+
+    #[test]
+    fn namespace_cycles_keep_each_external_reader_once() {
+        let p = build(&[
+            ("a.js", "export * as self from './a.js'; export * as other from './b.js'; export const a=1"),
+            ("b.js", "export * as back from './a.js'; export const b=2"),
+            ("read.js", "import {self} from './a.js'; console.log(self)"),
+        ]);
+        let reader = p.file(&RepoPath::new("read.js")).unwrap();
+        for path in ["a.js", "b.js"] {
+            let f = p.file(&RepoPath::new(path)).unwrap();
+            assert!(p.files[f].exports.len() >= 2);
+            for (i, export) in p.files[f].exports.iter().enumerate() {
+                let refs = &p.referrers[&(f, i)];
+                assert_eq!(refs.iter().filter(|r| r.file == reader && !r.interface).count(), 1, "{path} {}", export.name);
+            }
+        }
+    }
+
+    #[test]
+    fn diamonds_preserve_a_unique_declaration_and_distinct_origins_remain_ambiguous() {
+        let p = build(&[
+            ("leaf.ts", "export const x=1; export default 1"),
+            ("left.ts", "export * from './leaf'; export const conflict=2"),
+            ("right.ts", "export { x } from './leaf'; export const conflict=3"),
+            ("all.ts", "export * from './left'; export * from './right'"),
+            ("use.ts", "import { x,conflict } from './all'; console.log(x,conflict)"),
+        ]);
+        let user = p.file(&RepoPath::new("use.ts")).unwrap();
+        let leaf = p.file(&RepoPath::new("leaf.ts")).unwrap();
+        let linker = p.linker();
+        assert_eq!(linker.declared(user, 0, "x"), Some((leaf, "x")));
+        assert_eq!(linker.declared(user, 0, "conflict"), None);
+        assert_eq!(linker.declared(user, 0, "default"), None);
     }
 }
