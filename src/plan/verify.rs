@@ -392,6 +392,75 @@ fn choose(plan: &mut Plan, cx: &PlanCx, judge: &Judge, start: &Position, after_f
     checked
 }
 
+/// A recipe discovered on a later revision may read many changed files.
+/// Replay subsets of the providers instead of ordering all readers behind
+/// every writer. Fixed preimages cheaply reject irrelevant combinations.
+fn prerequisites(plan: &Plan, cx: &PlanCx, judge: &Judge, patch: &Patch, reads: &BTreeSet<RepoPath>, aims: &[usize]) -> Vec<Vec<usize>> {
+    let mut providers = BTreeSet::new();
+    for &id in &plan.endstate.included {
+        if plan.patches[id].files.iter().any(|f| reads.contains(&f.path)) {
+            providers.insert(id);
+        }
+    }
+    // Include alternate producers of the same preimages and the complete
+    // dependency ancestry of each producer.
+    for (id, p) in plan.patches.iter().enumerate() {
+        if p.files.iter().any(|f| patch.files.iter().any(|g| f.path == g.path && f.after == g.before)) {
+            providers.insert(id);
+        }
+    }
+    let mut pending: Vec<_> = providers.iter().copied().collect();
+    while let Some(i) = pending.pop() {
+        for &id in plan.dag.nodes[i].requirements.iter().flatten() {
+            if providers.insert(id) {
+                pending.push(id);
+            }
+        }
+    }
+    dag::prove_terms(&[providers.into_iter().collect()], |term| {
+        if term.iter().any(|&i| plan.dag.nodes[i].conflicts.iter().any(|j| term.contains(j))) {
+            return false;
+        }
+        if !term.is_empty() && plan.dag.layers(term).is_empty() {
+            return false;
+        }
+        let Ok(prefix) = together(cx.program, &plan.patches, term) else {
+            return false;
+        };
+        let Ok(base) = prefix.apply(&cx.program.snapshot) else {
+            return false;
+        };
+        let Ok(head) = patch.apply(&base) else {
+            return false;
+        };
+        let Ok(combined) = Patch::between(&cx.program.snapshot, &head) else {
+            return false;
+        };
+        let Ok(after) = observe(judge, &combined, 0) else {
+            return false;
+        };
+        let mut closed = after.closed;
+        if !term.is_empty() {
+            let Ok(before) = observe(judge, &prefix, 0) else {
+                return false;
+            };
+            for (k, n) in before.closed {
+                let Some(count) = closed.get_mut(&k).filter(|v| **v >= n) else {
+                    return false;
+                };
+                *count -= n;
+            }
+        }
+        for &i in aims {
+            let Some(n) = closed.get_mut(&cx.reported[i].finding.key()).filter(|v| **v > 0) else {
+                return false;
+            };
+            *n -= 1;
+        }
+        true
+    })
+}
+
 type Attempt = (Vec<usize>, BTreeMap<RepoPath, u128>, Vec<Edit>);
 
 /// Generate on the committed candidate revision. Re-open selection with all
@@ -445,10 +514,17 @@ fn discover(plan: &mut Plan, cx: &PlanCx, judge: &Judge, checked: &Checked, trie
             let Ok(snapshot) = patch.apply(&after.snapshot) else { continue };
             let Ok(total) = Patch::between(&cx.program.snapshot, &snapshot) else { continue };
             let Ok(candidate) = judge.judge(&total) else { continue };
-            if !candidate.regressions.is_empty() || !checked.closed.keys().all(|k| candidate.closed.contains_key(k)) {
+            if !candidate.regressions.is_empty() || !checked.closed.iter().all(|(k, n)| candidate.closed.get(k) >= Some(n)) {
                 continue;
             }
-            let clears: Vec<_> = aims.into_iter().filter(|&i| candidate.closed.contains_key(&cx.reported[i].finding.key())).collect();
+            let clears: Vec<_> = aims
+                .into_iter()
+                .filter(|&i| {
+                    let key = cx.reported[i].finding.key();
+                    candidate.closed.get(&key) > checked.closed.get(&key)
+                })
+                .collect();
+            drop(candidate);
             if clears.is_empty() {
                 continue;
             }
@@ -472,8 +548,14 @@ fn discover(plan: &mut Plan, cx: &PlanCx, judge: &Judge, checked: &Checked, trie
                 Scored { mv, clears, payoff: Default::default(), touches: vec![], carries: vec![], explanation: String::new() };
             let model = Model::new(cx.program);
             describe(&mut scored, &patch, cx, &model, &cx.reported.iter().map(|f| model.impact(f)).collect::<Vec<_>>());
-            let requires: Vec<_> =
-                plan.endstate.included.iter().copied().filter(|&i| plan.patches[i].files.iter().any(|f| reads.contains(&f.path))).collect();
+            let mut requirements = prerequisites(plan, cx, judge, &patch, &reads, &scored.clears);
+            if requirements.is_empty() {
+                continue;
+            }
+            if requirements[0].is_empty() {
+                requirements.clear();
+            }
+            let requires: Vec<_> = requirements.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
             for other in 0..id {
                 if !requires.contains(&other) && intersect(&patch, &plan.patches[other]) {
                     plan.dag.nodes[other].conflicts.push(id);
@@ -489,15 +571,7 @@ fn discover(plan: &mut Plan, cx: &PlanCx, judge: &Judge, checked: &Checked, trie
             for &i in &requires {
                 plan.dag.nodes[i].unlocks.push(id);
             }
-            plan.dag.nodes.push(dag::DagNode {
-                id,
-                move_index: id,
-                requirements: (!requires.is_empty()).then(|| requires.clone()).into_iter().collect(),
-                conflicts,
-                footprint,
-                requires,
-                ..Default::default()
-            });
+            plan.dag.nodes.push(dag::DagNode { id, move_index: id, requirements, conflicts, footprint, requires, ..Default::default() });
             for t in search::targets_of(&scored.mv, cx) {
                 plan.best[t].get_or_insert(id);
             }

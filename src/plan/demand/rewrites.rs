@@ -236,9 +236,50 @@ impl At<'_, '_> {
                 if t[i].text != name || file == f && bytes(s).contains(&t[i].start) {
                     continue;
                 }
-                if !write && matches!(t[i - 1].text, "." | "?.") && i >= 2 && matches!(t[i + 1].text, "??" | "||") {
+                // Name-based demand alone does not establish receiver identity.
+                // Only change sites assigned to this closed type. An unrelated
+                // object can have the same spelling, even within the same file.
+                let local_type = if file == f {
+                    ty.name.as_str()
+                } else {
+                    let owner = decl_at(p, f, ty.span)?;
+                    let refs: Vec<_> = facts
+                        .imports
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| super::declared(p, file, *index, &ty.name) == Some(owner))
+                        .collect();
+                    if refs.len() != 1 {
+                        return None;
+                    }
+                    ty.name.as_str()
+                };
+                let fun = facts
+                    .functions
+                    .iter()
+                    .filter(|fun| bytes(fun.span).contains(&t[i].start))
+                    .min_by_key(|fun| fun.span.end - fun.span.start);
+                let typed_receiver = || {
+                    i >= 2
+                        && (i < 3 || !matches!(t[i - 3].text, "." | "?."))
+                        && fun.is_some_and(|fun| {
+                            fun.params
+                                .iter()
+                                .any(|a| a.name.as_deref() == Some(t[i - 2].text) && a.type_text.as_deref() == Some(local_type))
+                        })
+                };
+                if !write && matches!(t[i - 1].text, "." | "?.") && typed_receiver() && matches!(t[i + 1].text, "??" | "||") {
                     edits.push(rewrite(file, src, t[i - 2].start..t[i + 1].end, ""));
                 } else if write && matches!(t[i - 1].text, "{" | ",") && t[i + 1].text == ":" {
+                    let typed_result = fun
+                        .and_then(|fun| fun.returns.as_deref())
+                        .is_some_and(|ty| ty == local_type || ty.strip_suffix("[]") == Some(local_type));
+                    let typed_object = t[..i].iter().rposition(|tok| tok.text == "{").is_some_and(|start| {
+                        start >= 3 && t[start - 3].text == ":" && t[start - 2].text == local_type && t[start - 1].text == "="
+                    });
+                    if !typed_result && !typed_object {
+                        return None;
+                    }
                     let mut end = i + 2;
                     while end < t.len() && !matches!(t[end].text, "," | "}") {
                         if matches!(t[end].text, "(" | "[" | "{") {
@@ -247,12 +288,12 @@ impl At<'_, '_> {
                         end += 1;
                     }
                     let rhs = &src[t[i + 2].start..t[end - 1].end];
-                    if t[i + 2..end].iter().any(|x| matches!(x.text, "(" | "." | "?." | "[")) {
+                    if end > i + 3 || rhs.starts_with('`') {
                         edits.push(rewrite(file, src, t[i].start..t[end - 1].end, format!("...(({rhs}), {{}})")));
                     } else {
                         edits.push(rewrite(file, src, drop_item(&t, i..end), ""));
                     }
-                } else if write && t[i - 1].text == "." && i >= 2 && t[i + 1].text == "=" {
+                } else if write && t[i - 1].text == "." && typed_receiver() && t[i + 1].text == "=" {
                     edits.push(rewrite(file, src, t[i - 2].start..t[i + 1].end, ""));
                 } else {
                     return None;

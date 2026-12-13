@@ -349,7 +349,23 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
     let offered = seeds.iter().enumerate().map(|(i, m)| (Some(i), m)).chain(fresh.iter().map(|m| (None, m)));
     for (i, (seed, candidate)) in offered.enumerate() {
         if candidate.edits.is_empty() {
-            plan.advice.push(advice(candidate, Unproven::NoEdits));
+            let mut item = advice(candidate, Unproven::NoEdits);
+            if let Some(f) = candidate.aims.first().map(|&i| &cx.reported[i].finding) {
+                let reason = match f.rule.name() {
+                    "speculative-option" | "constant-parameter" => "could not bind the same parameter and default at every closed call",
+                    "dead-default" => "cannot remove the default with the same parameter type and ordering",
+                    "unpassed-prop" | "phantom-option-member" => "cannot separate this member from its other type or destructuring uses",
+                    "write-only-field" => "not every writer resolves to this closed receiver",
+                    "duplicate-type-shape" | "duplicate-union" => {
+                        "the type declarations do not have a common, non-nominal shape with resolved bindings"
+                    }
+                    "duplicate-code" => "the clone sites do not resolve to interchangeable functions with identical bodies and captures",
+                    "unused-export" | "unnecessary-export-hop" => "the export cannot be isolated in its declaration list",
+                    _ => "the generator could not map every affected binding",
+                };
+                item.reason = format!("{reason} at {}:{}", f.path, f.span.line);
+            }
+            plan.advice.push(item);
             continue;
         }
         plan.stats.positions += 1;
