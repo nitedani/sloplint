@@ -117,7 +117,6 @@ pub struct Row {
     /// The protocol the call closes, and on which value.
     #[cfg_attr(not(test), expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet"))]
     pub releases: Option<(Protocol, On)>,
-    #[cfg_attr(not(test), expect(dead_code, reason = "the numeric domain reads its own contract table, not this column"))]
     pub contract: Option<Contract>,
 }
 

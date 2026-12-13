@@ -1,6 +1,7 @@
 //! Engine 1, numbers: an interval with ±∞, whether the value is an integer, and the op that can make
 //! it `NaN`; the platform arguments whose numeric contract a value can break.
 
+use super::platform;
 use crate::model::{Cmp, TyTag};
 
 /// No op: the fact has no witness.
@@ -152,7 +153,7 @@ pub enum Arith {
     Mul,
 }
 
-fn negate(cmp: Cmp) -> Cmp {
+pub fn negate(cmp: Cmp) -> Cmp {
     match cmp {
         Cmp::Lt => Cmp::Ge,
         Cmp::Le => Cmp::Gt,
@@ -171,75 +172,63 @@ pub fn mirror(cmp: Cmp) -> Cmp {
     }
 }
 
-/// Where a platform call reads a number it has a contract for.
+/// Range and integral requirements come from the platform. Conversions decide whether NaN becomes zero.
 #[derive(Clone, Copy, Debug)]
-pub enum Owner {
-    /// A method of values with this tag.
-    Method(TyTag),
-    Namespace(&'static str),
-    New(&'static str),
-}
-
-/// A numeric argument the platform throws on, or misreads, below a bound.
-#[derive(Debug)]
 pub struct Contract {
-    pub owner: Owner,
-    pub member: &'static str,
     pub arg: usize,
-    /// The smallest value it accepts.
-    pub lo: f64,
-    /// `NaN` breaks it too: it becomes `0` where `0` is out of range, or the platform rejects it.
-    pub nan: bool,
-    /// What happens when the contract is broken.
+    range: platform::Contract,
+    nan: bool,
     pub fault: &'static str,
 }
 
 const RANGE_ERROR: &str = "throws a `RangeError`";
 
-pub static CONTRACTS: &[Contract] = &[
-    Contract { owner: Owner::Method(TyTag::Number), member: "toFixed", arg: 0, lo: 0.0, nan: false, fault: RANGE_ERROR },
-    Contract { owner: Owner::Method(TyTag::Number), member: "toPrecision", arg: 0, lo: 1.0, nan: true, fault: RANGE_ERROR },
-    Contract { owner: Owner::Method(TyTag::Number), member: "toString", arg: 0, lo: 2.0, nan: true, fault: RANGE_ERROR },
-    Contract { owner: Owner::Method(TyTag::String), member: "repeat", arg: 0, lo: 0.0, nan: false, fault: RANGE_ERROR },
-    Contract { owner: Owner::New("Array"), member: "", arg: 0, lo: 0.0, nan: true, fault: RANGE_ERROR },
-    Contract { owner: Owner::Namespace("Buffer"), member: "alloc", arg: 0, lo: 0.0, nan: true, fault: RANGE_ERROR },
-    Contract {
-        owner: Owner::Namespace("process"),
-        member: "kill",
-        arg: 0,
-        lo: 1.0,
-        nan: true,
-        fault: "signals a whole process group, or throws, instead of one process",
-    },
-];
-
-/// Member names only one built-in type has: the contract holds whatever the receiver's tag.
-fn unique_to_its_type(member: &str) -> bool {
-    matches!(member, "toFixed" | "toPrecision" | "repeat")
+fn contract(row: &platform::Row) -> Option<Contract> {
+    let range = row.contract?;
+    let nan = range.integer || range.min > 0.0;
+    let fault = match row.member {
+        "kill" => "can signal a process group or an unintended process, or throw",
+        "setTimeout" | "setInterval" => "uses a different delay",
+        _ => RANGE_ERROR,
+    };
+    Some(Contract { arg: usize::from(range.arg), range, nan, fault })
 }
 
-/// The contract of `member` called on a receiver tagged `tag`.
-pub fn method_contract(tag: TyTag, member: &str) -> Option<&'static Contract> {
-    CONTRACTS.iter().find(|c| {
-        c.member == member
-            && matches!(c.owner, Owner::Method(owner) if owner == tag || (tag == TyTag::Unknown && unique_to_its_type(member)))
-    })
+pub fn method_contract(tag: TyTag, member: &str) -> Option<Contract> {
+    let tag = match (tag, member) {
+        (TyTag::Unknown, "toFixed" | "toPrecision" | "toExponential") => TyTag::Number,
+        (TyTag::Unknown, "repeat") => TyTag::String,
+        _ => tag,
+    };
+    contract(platform::method(tag, member)?)
 }
 
-pub fn namespace_contract(namespace: &str, member: &str) -> Option<&'static Contract> {
-    CONTRACTS.iter().find(|c| c.member == member && matches!(c.owner, Owner::Namespace(n) if n == namespace))
+pub fn namespace_contract(namespace: &str, member: &str) -> Option<Contract> {
+    if (namespace, member) == ("Buffer", "alloc") {
+        return Some(Contract {
+            arg: 0,
+            range: platform::Contract { arg: 0, min: 0.0, max: f64::MAX, integer: false },
+            nan: true,
+            fault: RANGE_ERROR,
+        });
+    }
+    contract(platform::namespace(namespace, member)?)
 }
 
-pub fn constructor_contract(name: &str) -> Option<&'static Contract> {
-    CONTRACTS.iter().find(|c| matches!(c.owner, Owner::New(n) if n == name))
+pub fn constructor_contract(name: &str) -> Option<Contract> {
+    contract(platform::constructor(name)?)
 }
 
-/// How `value` breaks `contract` on a witnessed path: the op that shows it and the value it takes there.
-pub fn violation(contract: &Contract, value: Num) -> Option<(u32, String)> {
+pub fn violation(contract: Contract, value: Num) -> Option<(u32, String)> {
     if contract.nan && value.nan != NONE {
         return Some((value.nan, "NaN".to_string()));
     }
-    if value.known && value.low_at != NONE && value.lo.is_finite() && value.lo < contract.lo {
+    if !value.known || value.low_at == NONE {
+        return None;
+    }
+    let c = contract.range;
+    let n = if c.integer { value.lo } else { value.lo.trunc() };
+    if n < c.min && n.is_finite() || value.exact().is_some() && (n > c.max || c.integer && n.fract() != 0.0) {
         return Some((value.low_at, format_number(value.lo)));
     }
     None
