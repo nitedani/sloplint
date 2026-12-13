@@ -57,9 +57,6 @@ impl Verdict {
 /// The rules whose measure belongs to a unit; their measure is summed over the unit at the head.
 const MEASURED: [&str; 5] = ["cognitive-complexity", "state-explosion", "deps-bag", "cast-and-probe", "god-module"];
 
-/// Above this many cells the alignment falls back to matching statements by hash alone.
-const MAX_ALIGN_CELLS: usize = 1 << 22;
-
 /// `closed` holds the base findings whose key the head lost and that no head finding inherited;
 /// `places` goes from the base to the head.
 pub fn audit(places: &Correspondence, closed: &[&Finding]) -> Audit {
@@ -325,19 +322,6 @@ fn owner(facts: &FileFacts, mut function: Option<usize>) -> Option<usize> {
     function
 }
 
-/// How many items two sorted lists share, counting repeats.
-fn shared(a: &[u64], b: &[u64]) -> usize {
-    let (mut i, mut j, mut n) = (0, 0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => (i, j, n) = (i + 1, j + 1, n + 1),
-        }
-    }
-    n
-}
-
 /// The smallest statement that holds all of `span`.
 fn smallest_around(elements: &[Element], span: Span) -> Option<usize> {
     let holds = |e: &Element| !is_marker(e) && e.span.start <= span.start && span.end <= e.span.end;
@@ -349,65 +333,56 @@ fn is_marker(element: &Element) -> bool {
     element.span.start >= element.span.end
 }
 
-fn sorted_hashes(elements: &[Element]) -> Vec<u64> {
-    let mut sorted: Vec<u64> = elements.iter().map(|e| e.hash).collect();
-    sorted.sort_unstable();
-    sorted
-}
-
-/// Per base element, the head element it aligns with: the longest common subsequence of hashes
-/// after the common prefix and suffix. `None` when the rest is too large to align.
-fn align(base: &[Element], head: &[Element]) -> Option<Vec<Option<usize>>> {
-    let mut matches = vec![None; base.len()];
-    let prefix = base.iter().zip(head).take_while(|(a, b)| a.hash == b.hash).count();
-    let suffix = base[prefix..].iter().rev().zip(head[prefix..].iter().rev()).take_while(|(a, b)| a.hash == b.hash).count();
-    for (i, m) in matches.iter_mut().enumerate().take(prefix) {
+/// Hirschberg's alignment keeps just two rows even for a whole rewritten module.
+pub(crate) fn alignment<T: Eq>(a: &[T], b: &[T]) -> Vec<Option<usize>> {
+    fn lengths<'a, T: Eq + 'a>(left: impl Iterator<Item = &'a T>, right: impl ExactSizeIterator<Item = &'a T> + Clone) -> Vec<usize> {
+        let mut row = vec![0; right.len() + 1];
+        for x in left {
+            let mut diagonal = 0;
+            for (i, y) in right.clone().enumerate() {
+                let old = row[i + 1];
+                row[i + 1] = if x == y { diagonal + 1 } else { old.max(row[i]) };
+                diagonal = old;
+            }
+        }
+        row
+    }
+    fn visit<T: Eq>(a: &[T], b: &[T], offset: usize, out: &mut [Option<usize>]) {
+        if a.is_empty() || b.is_empty() {
+            return;
+        }
+        if let [x] = a {
+            out[0] = b.iter().position(|y| x == y).map(|i| offset + i);
+            return;
+        }
+        let mid = a.len() / 2;
+        let split = {
+            let l = lengths(a[..mid].iter(), b.iter());
+            let r = lengths(a[mid..].iter().rev(), b.iter().rev());
+            (0..=b.len()).max_by_key(|&j| (l[j] + r[b.len() - j], std::cmp::Reverse(j))).unwrap()
+        };
+        visit(&a[..mid], &b[..split], offset, &mut out[..mid]);
+        visit(&a[mid..], &b[split..], offset + split, &mut out[mid..]);
+    }
+    let mut out = vec![None; a.len()];
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
+    for (i, m) in out.iter_mut().take(prefix).enumerate() {
         *m = Some(i);
     }
-    for k in 0..suffix {
-        matches[base.len() - 1 - k] = Some(head.len() - 1 - k);
+    for i in 0..suffix {
+        out[a.len() - 1 - i] = Some(b.len() - 1 - i);
     }
-    let (a, b) = (&base[prefix..base.len() - suffix], &head[prefix..head.len() - suffix]);
-    if a.is_empty() || b.is_empty() {
-        return Some(matches);
-    }
-    if (a.len() + 1) * (b.len() + 1) > MAX_ALIGN_CELLS {
-        return None;
-    }
-    let width = b.len() + 1;
-    let mut table = vec![0u32; (a.len() + 1) * width];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            table[i * width + j] = match a[i].hash == b[j].hash {
-                true => table[(i + 1) * width + j + 1] + 1,
-                false => table[(i + 1) * width + j].max(table[i * width + j + 1]),
-            };
-        }
-    }
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i].hash == b[j].hash {
-            matches[prefix + i] = Some(prefix + j);
-            (i, j) = (i + 1, j + 1);
-        } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    Some(matches)
+    visit(&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix], prefix, &mut out[prefix..a.len() - suffix]);
+    out
 }
 
 /// The head elements that may have replaced base element `i`, and how many base elements the head
 /// kept. An aligned element is replaced by its match and the new elements around it, such as a
 /// `try` wrapping it; any other by the new elements between its aligned neighbours.
 fn candidates(base: &[Element], head: &[Element], i: usize) -> (Vec<usize>, usize) {
-    let Some(matches) = align(base, head) else {
-        let base_hashes: BTreeSet<u64> = base.iter().map(|e| e.hash).collect();
-        let replaced =
-            (0..head.len()).filter(|&j| !is_marker(&head[j]) && (!base_hashes.contains(&head[j].hash) || head[j].hash == base[i].hash));
-        return (replaced.collect(), shared(&sorted_hashes(base), &sorted_hashes(head)));
-    };
+    let hashes = |items: &[Element]| items.iter().map(|e| e.hash).collect::<Vec<_>>();
+    let matches = alignment(&hashes(base), &hashes(head));
     let kept = matches.iter().flatten().count();
     let aligned: BTreeSet<usize> = matches.iter().flatten().copied().collect();
     let replaced: Vec<usize> = match matches[i] {

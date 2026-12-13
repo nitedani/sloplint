@@ -59,9 +59,21 @@ pub fn report(
     policy: &Policy,
     changed: impl Fn(&RepoPath) -> bool,
 ) -> (Vec<Reported>, Vec<Closure>) {
+    against(program, findings, &base.program, &base.findings, policy, changed)
+}
+
+/// The same subtraction for a revision and a Board overlay, borrowing the already linked base.
+pub(crate) fn against(
+    program: &Program,
+    findings: Vec<Finding>,
+    base: &Program,
+    originals: &[Finding],
+    policy: &Policy,
+    changed: impl Fn(&RepoPath) -> bool,
+) -> (Vec<Reported>, Vec<Closure>) {
     let (delta, findings): (Vec<Finding>, Vec<Finding>) = findings.into_iter().partition(|f| matches!(f.rule.rule().run, Run::Delta(_)));
     let mut base_keys: BTreeMap<Key, Vec<&Finding>> = BTreeMap::new();
-    for f in &base.findings {
+    for f in originals {
         base_keys.entry(f.key()).or_default().push(f);
     }
     let mut head_keys: BTreeMap<Key, Vec<Finding>> = BTreeMap::new();
@@ -100,7 +112,7 @@ pub fn report(
     // Slop that only moved (a renamed file or function) keeps its rule and subject, and stays in the
     // declaration or file that corresponds to its base one: it is inherited, unless it also grew,
     // such as a clone whose new copy now comes first.
-    let places = Correspondence::between(&base.program, program);
+    let places = Correspondence::between(base, program);
     reported.sort_by(|a, b| (&a.finding.path, a.finding.span).cmp(&(&b.finding.path, b.finding.span)));
     for r in reported.iter_mut().filter(|r| r.status == Status::New) {
         let Some(gone) = vanished.get_mut(&(r.finding.rule, r.finding.subject())) else { continue };
