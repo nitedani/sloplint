@@ -277,7 +277,10 @@ impl Compiler<'_> {
                     || p.files.iter().enumerate().any(|(user, facts)| {
                         facts.imports.iter().enumerate().any(|(index, imp)| {
                             p.imports.target(user, index) == Some(f)
-                                && (matches!(imp.uses, Uses::All { .. }) || imp.kind == ImportKind::ReExport)
+                                && (matches!(imp.uses, Uses::All { .. })
+                                    || imp.kind == ImportKind::ReExport
+                                    || matches!(&imp.uses, Uses::Names(names) if names.iter().any(|n| n.name == export.name)
+                                        && !cuts.get(&(user,index)).is_some_and(|s| s.contains(&export.name))))
                         })
                     })
                 {

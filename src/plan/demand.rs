@@ -212,7 +212,17 @@ impl<'p> At<'_, 'p> {
         if program.roots.contains(&self.file) || referrers.iter().any(|r| r.interface) || home == self.file {
             return None;
         }
-        let importers: BTreeSet<FileId> = referrers.iter().map(|r| r.file).collect();
+        // Referrers include consumers further along the re-export chain.
+        // Retarget its immediate edges too, even when no declaration owns them.
+        let mut importers: BTreeSet<FileId> = referrers.iter().map(|r| r.file).collect();
+        for (file, facts) in program.files.iter().enumerate() {
+            if facts.exports.iter().any(|e| {
+                matches!(&e.source, ExportSource::Reexport { import, name }
+                if program.imports.target(file, *import) == Some(self.file) && *name == export.name)
+            }) {
+                importers.insert(file);
+            }
+        }
         let mut edits: Vec<Edit> =
             importers.iter().map(|&importer| Edit::Retarget { importer, via: self.file, decls: vec![decl] }).collect();
         let home_path = &program.files[home].path;
@@ -247,8 +257,7 @@ impl<'p> At<'_, 'p> {
     }
 
     /// `pure-forwarder`, `forwarding-chain`: the callers call the end of the chain, and the forwarders
-    /// go. On the Board that is the head moved into the end's module, the hops after it deleted:
-    /// every caller then loads that module, as a caller of the end does.
+    /// go. Caller imports keep their local names so call arguments and evaluation order are unchanged.
     fn forwarder(&self, board: &Board) -> Option<Move> {
         let program = self.program();
         let head = function_with_span(program, self.file, self.finding.span)?;
@@ -271,14 +280,12 @@ impl<'p> At<'_, 'p> {
         if sites == 0 || !as_is || !only_inside || decls.contains(&end_decl) {
             return None;
         }
-        let (from, to) = (board.home(decls[0]), board.home(end_decl));
-        let mut edits = Vec::new();
-        if from != to {
-            edits.push(Edit::Move { decls: vec![decls[0]], from, to });
+        if decls.iter().chain([&end_decl]).any(|&d| board.home(d) != program.symbols.decls[d].0) {
+            return None;
         }
-        if !gone.is_empty() {
-            edits.push(Edit::Delete { decls: gone.into_iter().collect() });
-        }
+        let callers = program.demand.callers[head].iter().map(|&(caller, _)| program.calls.functions[caller].0).collect();
+        let mut edits = super::patch::forward(program, decls[0], end_decl, &callers)?;
+        edits.push(Edit::Delete { decls });
         let (name, end_name) = (program.function(head).label(), program.function(end).label());
         let mut steps = vec![self.step(
             format!("call `{end_name}` directly in the {sites} call(s) of `{name}`; the arguments stay as they are"),
@@ -798,7 +805,12 @@ mod tests {
             steps(inline),
             ["call `save` directly in the 1 call(s) of `persist`; the arguments stay as they are", "delete `persist` (src/forward.ts:2)"]
         );
-        let main_loads = loads(&program, &inline.edits).into_iter().find(|(p, _)| p == "src/main.ts").unwrap().1;
+        let patch = crate::plan::patch::materialize(&program, &inline.edits).unwrap();
+        let snapshot = patch.apply(&program.snapshot).unwrap();
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let after = crate::program::analyze(&snapshot, &policy).unwrap();
+        assert!(!after.findings.iter().any(|f| matches!(f.rule.name(), "pure-forwarder" | "unused-file")));
+        let main_loads = loads(&after.program, &[]).into_iter().find(|(p, _)| p == "src/main.ts").unwrap().1;
         assert_eq!(main_loads, ["src/store.ts"]);
 
         let typed = ("src/forward.ts", "import { save } from './store'\nexport const persist = (key: string) => save<number>(key)\n");

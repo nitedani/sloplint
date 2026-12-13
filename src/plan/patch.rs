@@ -317,8 +317,8 @@ fn newline(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
-pub fn materialize(base: &Program, edits: &[Edit]) -> Result<Patch, Blocker> {
-    let mut cx = Compiler {
+fn compiler(base: &Program) -> Compiler<'_> {
+    Compiler {
         base,
         ops: Vec::new(),
         paths: BTreeMap::new(),
@@ -326,7 +326,77 @@ pub fn materialize(base: &Program, edits: &[Edit]) -> Result<Patch, Blocker> {
         removed: BTreeSet::new(),
         additions: BTreeMap::new(),
         imports: BTreeMap::new(),
-    };
+    }
+}
+
+/// Preserve a caller's local binding (including aliases) while replacing its
+/// source. Resolve each call through the program before editing its import.
+pub(super) fn forward(base: &Program, head: DeclId, end: DeclId, callers: &BTreeSet<FileId>) -> Option<Vec<Edit>> {
+    use crate::model::ImportKind;
+    let mut cx = compiler(base);
+    let from = base.symbols.decls[head].0;
+    let dest = base.symbols.decls[end].0;
+    let target = base.decl(end);
+    let exported = target.exports.first().map(|&i| &base.files[dest].exports[i].name);
+    let mut edits = Vec::new();
+    for &file in callers {
+        if file == from {
+            let at = base.decl(head).span.start as usize;
+            let name = base.decl(head).names.first()?;
+            let src = cx.source(file).ok()?;
+            if dest == from {
+                let local = target.names.first()?;
+                if target.kind != crate::model::DeclKind::Function {
+                    return None;
+                }
+                edits.push(Edit::Rewrite { file, span: super::syntax::span(src, at..at), text: format!("const {name} = {local};") });
+            } else {
+                let spec = cx.spec(file, dest);
+                cx.add_import(file, &spec, exported?, name, false, false);
+            }
+            continue;
+        }
+        let mut found = false;
+        for (i, imp) in base.files[file].imports.iter().enumerate() {
+            if base.imports.target(file, i) != Some(from) || imp.kind != ImportKind::Static {
+                continue;
+            }
+            let mut names = BTreeSet::new();
+            for binding in cx.statement(file, i).ok()?.bindings {
+                if super::demand::declared(base, file, i, &binding.name) != Some(head) {
+                    continue;
+                }
+                if dest == file {
+                    if !target.names.contains(&binding.local) {
+                        return None;
+                    }
+                } else {
+                    let spec = imports::relative(cx.path(file), cx.path(dest), &imp.specifier);
+                    cx.add_import(file, &spec, exported?, &binding.local, false, false);
+                }
+                names.insert(binding.name);
+            }
+            if !names.is_empty() {
+                found = true;
+                cx.cut(file, i, &names).ok()?;
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
+    if !cx.ops.is_empty() || !cx.imports.is_empty() {
+        for op in cx.finish().ok()?.ops {
+            let FileOp::Replace(path, r, text) = op else { return None };
+            let file = base.file(&path)?;
+            edits.push(Edit::Rewrite { file, span: super::syntax::span(base.snapshot.text(&path)?, r), text: text.to_string() });
+        }
+    }
+    Some(edits)
+}
+
+pub fn materialize(base: &Program, edits: &[Edit]) -> Result<Patch, Blocker> {
+    let mut cx = compiler(base);
     cx.relocate(edits)?;
     for edit in edits {
         match edit {
@@ -346,5 +416,27 @@ pub fn materialize(base: &Program, edits: &[Edit]) -> Result<Patch, Blocker> {
             _ => {}
         }
     }
-    cx.finish()
+    let patch = cx.finish()?;
+    // Remove an emptied private forwarding module only when its last
+    // declaration and imports have gone. The linked judge checks every user.
+    let empty: BTreeSet<_> = patch
+        .files
+        .iter()
+        .filter(|f| f.after.as_ref().is_some_and(|s| s.trim().is_empty()))
+        .filter_map(|f| {
+            let file = base.file(&f.path)?;
+            (!base.roots.contains(&file)
+                && edits.iter().any(|e| matches!(e,Edit::Delete{decls} if decls.iter().any(|&d|base.symbols.decls[d].0==file))))
+            .then_some(f.path.clone())
+        })
+        .collect();
+    if empty.is_empty() {
+        return Ok(patch);
+    }
+    let mut ops = patch.ops;
+    ops.retain(|op| !matches!(op,FileOp::Replace(path,..) if empty.contains(path)));
+    ops.extend(empty.into_iter().map(FileOp::Remove));
+    let mut result = Patch::from_ops(&base.snapshot, ops)?;
+    result.mapping = patch.mapping;
+    Ok(result)
 }

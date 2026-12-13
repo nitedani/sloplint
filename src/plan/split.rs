@@ -41,19 +41,20 @@ impl Generator for SplitModule {
         let mut moves = Vec::new();
         for module in modules {
             let component = components.iter().find(|c| c.contains(&module)).map_or(&[][..], Vec::as_slice);
-            let Some(split) = split(board, module, component, &reexported) else { continue };
-            let mut move_aims = aims.get(&module).cloned().unwrap_or_default();
-            if !component.is_empty() {
-                let around: BTreeSet<ModuleId> = component.iter().copied().chain(split.modules(module)).collect();
-                let around: Vec<ModuleId> = around.into_iter().collect();
-                let left: usize = applied(board, &split.edits).components_among(&around).iter().map(Vec::len).sum();
-                if left < component.len() {
-                    move_aims.extend(component.iter().filter_map(|m| cycle_aims.get(m)).flatten());
+            for split in splits(board, module, component, &reexported) {
+                let mut move_aims = aims.get(&module).cloned().unwrap_or_default();
+                if !component.is_empty() {
+                    let around: BTreeSet<ModuleId> = component.iter().copied().chain(split.modules(module)).collect();
+                    let around: Vec<ModuleId> = around.into_iter().collect();
+                    let left: usize = applied(board, &split.edits).components_among(&around).iter().map(Vec::len).sum();
+                    if left < component.len() {
+                        move_aims.extend(component.iter().filter_map(|m| cycle_aims.get(m)).flatten());
+                    }
                 }
-            }
-            if !move_aims.is_empty() {
-                move_aims.sort_unstable();
-                moves.push(split.into_move(board, module, move_aims));
+                if !move_aims.is_empty() {
+                    move_aims.sort_unstable();
+                    moves.push(split.into_move(board, module, move_aims));
+                }
             }
         }
         moves
@@ -614,10 +615,9 @@ impl Cut {
     }
 }
 
-/// Places the leaves and keeps the cut only if it is useful: parts, none under `min` but
-/// the shared leaves, the largest within its share, and more than a tenth of the lines in parts that
-/// other modules import. Parts only the module imports are satellites: the code merely moved.
-fn finish(g: &Graph, b: &Blocks, part: &[usize], total: u32, min: u32) -> Option<Cut> {
+/// Place the leaves and reject a mere relocation into private satellites.
+/// Consider sharing them separately as well as attaching them to a safe host.
+fn finish(g: &Graph, b: &Blocks, part: &[usize], total: u32, min: u32, attach: bool) -> Option<Cut> {
     let n = g.ids.len();
     let k = part.iter().max().map_or(0, |p| p + 1);
     let mut of = vec![NONE; n];
@@ -658,7 +658,7 @@ fn finish(g: &Graph, b: &Blocks, part: &[usize], total: u32, min: u32) -> Option
             lines[to] += g.lines[*l];
         }
     }
-    if lines[shared] > 0 && lines[shared] <= (users.iter().map(Vec::len).sum::<usize>() + k) as u32 {
+    if attach && lines[shared] > 0 {
         let rest = b.knot.map_or(k + 1, |x| part[x]);
         let mut edges = vec![BTreeSet::new(); k + 2];
         for (i, refs) in g.refs.iter().enumerate() {
@@ -715,28 +715,32 @@ fn finish(g: &Graph, b: &Blocks, part: &[usize], total: u32, min: u32) -> Option
     })
 }
 
-/// The best split of `module` on this position, if a useful one exists.
-fn split(board: &Board, module: ModuleId, component: &[ModuleId], reexported: &BTreeSet<DeclId>) -> Option<Split> {
-    let graph = graph(board, module, component, reexported);
+/// Keep distinct cuts. The cheapest local cut may conflict with a caller
+/// rewrite or fail validation, while another partition still works.
+fn splits(board: &Board, module: ModuleId, component: &[ModuleId], reexported: &BTreeSet<DeclId>) -> Vec<Split> {
+    let graph = std::sync::Arc::new(graph(board, module, component, reexported));
     let total: u32 = graph.lines.iter().sum();
-    let min = 1;
     let mut b = blocks(&graph);
     if b.members.len() < 2 {
-        return None;
+        return Vec::new();
     }
     let units = units(&mut b);
-    let mut best: Option<Cut> = None;
+    let mut cuts = Vec::new();
     for start in [Start::Shared, Start::Size, Start::Layer] {
         let mut part = merge(&b, units.clone(), start);
-        refine(&b, &mut part, min);
-        let Some(cut) = finish(&graph, &b, &part, total, min) else { continue };
-        if best.as_ref().is_none_or(|s| cut.rank() < s.rank()) {
-            best = Some(cut);
+        refine(&b, &mut part, 1);
+        for attach in [true, false] {
+            cuts.extend(finish(&graph, &b, &part, total, 1, attach));
         }
     }
-    let cut = best?;
-    let edits = edits(board, module, &graph, &cut);
-    Some(Split { graph, cut, edits })
+    cuts.sort_by(|a, b| a.rank().cmp(&b.rank()));
+    cuts.dedup_by(|a, b| a.parts == b.parts && a.kept == b.kept);
+    cuts.into_iter()
+        .map(|cut| {
+            let edits = edits(board, module, &graph, &cut);
+            Split { graph: graph.clone(), cut, edits }
+        })
+        .collect()
 }
 
 /// Every part but the kept one goes to a new module, in order.
@@ -756,7 +760,7 @@ fn applied<'p>(board: &Board<'p>, edits: &[Edit]) -> Board<'p> {
 
 /// A split of one module, checked on the Board.
 struct Split {
-    graph: Graph,
+    graph: std::sync::Arc<Graph>,
     cut: Cut,
     edits: Vec<Edit>,
 }
@@ -825,7 +829,7 @@ impl Split {
 
 #[cfg(test)]
 mod tests {
-    use super::{Blocks, Board, Edit, Split, applied, blocks, graph, reexported, refine, split};
+    use super::{Blocks, Board, Edit, Split, applied, blocks, graph, reexported, refine, splits};
     use crate::config::{Filters, Policy};
     use crate::model::{Program, RepoPath};
     use crate::snapshot::Snapshot;
@@ -863,7 +867,7 @@ mod tests {
         let program = board.program();
         let module = module(path, program);
         let component = board.components().into_iter().find(|c| c.contains(&module)).unwrap_or_default();
-        let split = split(board, module, &component, &reexported(program))?;
+        let split = splits(board, module, &component, &reexported(program)).into_iter().next()?;
         assert!(applied(board, &split.edits).components_among(&split.modules(module)).is_empty(), "the parts load each other");
         Some(split)
     }
