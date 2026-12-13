@@ -50,6 +50,7 @@ pub const SAFETY_RULES: &[&str] = &[
     "toctou-across-await",
     "stale-check-after-await",
     "raw-sql",
+    "url-credential-leak-in-log",
     "url-credential-redaction-in-logs",
 ];
 

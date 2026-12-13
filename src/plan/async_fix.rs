@@ -507,7 +507,10 @@ fn emit_read_before_await_moves(cx: &PlanCx, program: &Program, moves: &mut Vec<
                 .enumerate()
                 .filter_map(|(i, r)| {
                     (program.file(&r.finding.path) == Some(file)
-                        && matches!(r.finding.rule.name(), "async-read-before-await-ordering" | "stale-check-after-await")
+                        && matches!(
+                            r.finding.rule.name(),
+                            "async-read-before-await" | "async-read-before-await-ordering" | "stale-check-after-await"
+                        )
                         && r.finding.span.start <= read_end
                         && read_start <= r.finding.span.end)
                         .then_some(i)

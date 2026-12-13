@@ -18,11 +18,25 @@ pub static RULE: Rule = Rule {
     run: Run::Program(run),
     rewitness: None,
 };
-use crate::model::{ExportSource, FileKind, Program};
+use crate::model::{EdgeKind, ExportSource, FileKind, Program};
 
 fn run(program: &Program, out: &mut Vec<Finding>) {
+    // Modules reached through dynamic `import()` are intentional code-splitting / lazy-loading
+    // boundaries; bypassing them defeats chunk splitting.
+    let mut dynamic_targets = vec![false; program.files.len()];
+    for from in 0..program.files.len() {
+        for (_, to, kind) in program.imports.of(from) {
+            if kind == EdgeKind::Dynamic {
+                dynamic_targets[to] = true;
+            }
+        }
+    }
     for (file, facts) in program.files.iter().enumerate() {
-        if facts.kind != FileKind::Source || program.roots.contains(&file) || facts.path.file_name().starts_with("index.") {
+        if facts.kind != FileKind::Source
+            || program.roots.contains(&file)
+            || dynamic_targets[file]
+            || facts.path.file_name().starts_with("index.")
+        {
             continue;
         }
         let package = program.workspace.package_of(&facts.path).map(|p| &p.dir);

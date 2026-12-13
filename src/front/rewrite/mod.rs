@@ -57,7 +57,7 @@ pub(super) fn with_semantic<R>(path: &RepoPath, text: &str, f: impl for<'a> FnOn
     if !parsed.diagnostics.is_empty() {
         return None;
     }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
     Some(f(&parsed.program, &semantic))
 }
 

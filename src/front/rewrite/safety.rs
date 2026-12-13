@@ -207,7 +207,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
             "toctou-across-await" => self.fix_toctou_across_await(target, &mut out),
             "stale-check-after-await" => self.fix_stale_check_after_await(target, &mut out),
             "raw-sql" => self.fix_raw_sql(target, &mut out),
-            "url-credential-redaction-in-logs" => self.fix_url_credential_redaction(target, &mut out),
+            "url-credential-leak-in-log" | "url-credential-redaction-in-logs" => self.fix_url_credential_redaction(target, &mut out),
             // ---- Part B: S8 RepairResource & React Lifecycle (19 existing + N14) ----
             "leaked-listener" => self.fix_leaked_listener(target, &mut out),
             "effect-fetch-setstate" => self.fix_effect_fetch_setstate(target, &mut out),

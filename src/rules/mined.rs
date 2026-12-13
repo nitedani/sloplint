@@ -46,8 +46,80 @@ fn is_node_only_path(path: &str) -> bool {
         || path.contains(".test.")
 }
 
-/// True when `file` has at least one runtime importer and every transitive runtime importer
-/// lives in Node-only or test/fixture code (so edge bundles never load `file`).
+/// Collect all edge/worker export target strings (`workerd`, `worker`, `edge-light`, `edge`)
+/// from a `package.json#exports` JSON value.
+fn collect_edge_export_targets(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(k.to_ascii_lowercase().as_str(), "workerd" | "worker" | "edge-light" | "edge") {
+                    collect_strings(v, out);
+                } else {
+                    collect_edge_export_targets(v, out);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_edge_export_targets(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_strings(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if !k.eq_ignore_ascii_case("types") {
+                    collect_strings(v, out);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolve an export target like `./dist/server/runtime/index.js` inside `pkg_dir` to a
+/// matching source `FileId` (e.g. `<pkg_dir>/src/server/runtime/index.ts`), if present.
+fn resolve_edge_entry(program: &Program, pkg_dir: &str, target: &str) -> Option<usize> {
+    let rel = target.strip_prefix("./").unwrap_or(target);
+    let stem = rel
+        .strip_suffix(".mjs")
+        .or_else(|| rel.strip_suffix(".cjs"))
+        .or_else(|| rel.strip_suffix(".js"))
+        .or_else(|| rel.strip_suffix(".ts"))
+        .unwrap_or(rel);
+    let candidates_rel: Vec<String> = if let Some(rest) = stem.strip_prefix("dist/esm/") {
+        vec![format!("src/{rest}"), rest.to_string()]
+    } else if let Some(rest) = stem.strip_prefix("dist/cjs/") {
+        vec![format!("src/{rest}"), rest.to_string()]
+    } else if let Some(rest) = stem.strip_prefix("dist/") {
+        vec![format!("src/{rest}"), rest.to_string()]
+    } else {
+        vec![stem.to_string()]
+    };
+    let prefix = if pkg_dir.is_empty() { String::new() } else { format!("{pkg_dir}/") };
+    for base in candidates_rel {
+        for ext in [".ts", ".tsx", ".mts", ".js", ".mjs"] {
+            let full = format!("{prefix}{base}{ext}");
+            if let Some(id) = program.file(&crate::model::RepoPath::new(&full)) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// True when `file` has at least one direct runtime importer and every direct runtime importer
+/// is a Node-only or test/fixture file (e.g. `src/utils/isDocker.ts` only imported by `src/node/...`).
 fn only_imported_by_node_code(program: &Program, rev: &[Vec<usize>], file: usize) -> bool {
     if rev[file].is_empty() {
         return false;
@@ -61,7 +133,11 @@ fn only_imported_by_node_code(program: &Program, rev: &[Vec<usize>], file: usize
         }
         visited[cur] = true;
         let facts = &program.files[cur];
-        if facts.kind == FileKind::Source && !is_node_only_path(facts.path.as_str()) {
+        if facts.kind != FileKind::Source || is_node_only_path(facts.path.as_str()) {
+            // Stop walking once we reach a Node-only/test boundary.
+            continue;
+        }
+        if rev[cur].is_empty() {
             return false;
         }
         stack.extend_from_slice(&rev[cur]);
@@ -76,14 +152,47 @@ fn check_edge_node_imports(program: &Program, out: &mut Vec<Finding>) {
             rev[edge.to].push(from);
         }
     }
+    // Precompute exact forward-reachable sets for packages whose `exports` map to real source files.
+    let mut pkg_edge_reachable: std::collections::BTreeMap<String, Option<Vec<bool>>> = std::collections::BTreeMap::new();
     for (file, facts) in program.files.iter().enumerate() {
         if facts.kind != FileKind::Source || !facts.parsed {
             continue;
         }
-        if !runtime_for_file(program, &facts.path).is_edge
-            || is_node_only_path(facts.path.as_str())
-            || only_imported_by_node_code(program, &rev, file)
-        {
+        if !runtime_for_file(program, &facts.path).is_edge || is_node_only_path(facts.path.as_str()) {
+            continue;
+        }
+        let reachable_via_exports = if let Some(pkg) = program.workspace.package_of(&facts.path) {
+            let entry = pkg_edge_reachable.entry(pkg.dir.clone()).or_insert_with(|| {
+                let mut targets = Vec::new();
+                collect_edge_export_targets(&pkg.manifest["exports"], &mut targets);
+                let seeds: Vec<usize> = targets.iter().filter_map(|t| resolve_edge_entry(program, &pkg.dir, t)).collect();
+                if seeds.is_empty() {
+                    return None;
+                }
+                let mut reach = vec![false; program.files.len()];
+                let mut stack = seeds;
+                while let Some(cur) = stack.pop() {
+                    if reach[cur] {
+                        continue;
+                    }
+                    reach[cur] = true;
+                    for edge in &program.runtime_edges[cur] {
+                        if !reach[edge.to] {
+                            stack.push(edge.to);
+                        }
+                    }
+                }
+                Some(reach)
+            });
+            entry.as_ref().map(|r| r[file])
+        } else {
+            None
+        };
+        let is_edge_loaded = match reachable_via_exports {
+            Some(reached) => reached,
+            None => !only_imported_by_node_code(program, &rev, file),
+        };
+        if !is_edge_loaded {
             continue;
         }
         for (idx, imp) in facts.imports.iter().enumerate() {

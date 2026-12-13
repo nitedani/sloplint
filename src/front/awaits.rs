@@ -296,9 +296,16 @@ impl<'c, 's, 'a> Trace<'c, 's, 'a> {
                 }
             }
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => value.callback = true,
-            Expression::NewExpression(n) => value.promise = local::callee_name(&n.callee) == Some("Promise"),
+            Expression::NewExpression(n) => {
+                let callee = local::callee_name(&n.callee);
+                value.promise = callee == Some("Promise");
+                value.signal |= callee == Some("AbortController");
+            }
             Expression::CallExpression(c) => {
                 let callee = c.callee.get_inner_expression();
+                if local::root_name(callee) == Some("AbortSignal") {
+                    value.signal = true;
+                }
                 value.promise = local::root_name(callee) == Some("Promise") || local::callee_name(callee) == Some("fetch")
                     || self.functions[self.index].calls.iter().find(|f| f.span.start == c.span.start && f.span.end == c.span.end)
                         .is_some_and(|f| matches!(f.callee, Callee::Local(i) if self.functions[i].is_async || self.functions[i].returns.as_deref().is_some_and(promise_type)));
@@ -325,6 +332,7 @@ impl<'c, 's, 'a> Trace<'c, 's, 'a> {
             Expression::NewExpression(n) if local::callee_name(&n.callee) == Some("Request") => {
                 n.arguments.get(1).and_then(|a| a.as_expression()).is_some_and(|e| self.forwards_signal(e))
             }
+            Expression::CallExpression(c) if local::root_name(c.callee.get_inner_expression()) == Some("AbortSignal") => true,
             Expression::ObjectExpression(o) => o
                 .properties
                 .iter()
@@ -337,6 +345,7 @@ impl<'c, 's, 'a> Trace<'c, 's, 'a> {
                             _ => true,
                         })
                     }
+                    ObjectPropertyKind::ObjectProperty(p) if self.forwards_signal(&p.value) => Some(true),
                     ObjectPropertyKind::SpreadProperty(p) if self.forwards_signal(&p.argument) => Some(true),
                     _ => None,
                 })
