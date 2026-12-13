@@ -447,3 +447,58 @@ fn a_missing_import_in_a_payload_withholds_the_rewrite_until_it_resolves() {
     write(root, "types.ts", "export type Text = string");
     assert_eq!(rewrite(&report(root)).matches("?: never").count(), 6);
 }
+
+#[test]
+fn reducer_initializers_and_aliased_setters_contribute_their_own_states() {
+    let dir = app();
+    let root = dir.path();
+    write(
+        root,
+        "model.ts",
+        "export interface Task { done?: string; failed?: string; queued?: string }
+        export function reduce(task: Task, success: boolean): Task { return success ? {done:'yes'} : {failed:'no'} }",
+    );
+    let run = |source: &str| {
+        write(root, "main.ts", &format!("import {{reduce,type Task}} from './model'; {source}"));
+        report(root)
+    };
+    let array = run("const task=[false,true].reduce(reduce, {queued:'ready'}); void task");
+    assert_eq!(rewrite(&array).matches("?: never").count(), 6);
+    for code in [
+        "import {useReducer as reduceWithState} from 'react'; const [task, dispatch] = reduceWithState(reduce,{queued:'ready'}); dispatch(true); void task",
+        "import * as R from 'react'; const [task] = R.useReducer(reduce,'initial',value=>({queued:value})); void task",
+    ] {
+        let r = run(code);
+        assert!(finding(&r, "Task")["message"].as_str().unwrap().contains("3 of their 8"), "{r}");
+    }
+    let r = run(
+        "import {useState as pair} from 'react'; const [task, set] = pair<Task>({queued:'ready'}); const publish=set; publish(old=>({done:'ok',failed:'warn'})); void task",
+    );
+    let task = finding(&r, "Task");
+    assert!(task["message"].as_str().unwrap().contains("4 of their 8"), "{task}");
+    assert!(task["witness"].as_array().unwrap().iter().any(|w| w["note"] == "calls update"));
+}
+
+#[test]
+fn contexts_join_their_providers_and_consumers_by_identity() {
+    let dir = app();
+    let root = dir.path();
+    write(
+        root,
+        "context.ts",
+        "import {createContext} from 'react';
+        export interface Task {done?:string;failed?:string;queued?:string}
+        export const tasks = createContext<Task>({queued:'wait'}); export const other = createContext({done:'already'});",
+    );
+    write(root, "setup.tsx", "import {tasks as A,other as B} from './context';
+        export const element=<A.Provider value={{done:'ok'}}><A.Provider value={{failed:'no'}}><B.Provider value={{done:'x',failed:'y'}}/></A.Provider></A.Provider>");
+    let main = "import {tasks,other} from './context'; import {element} from './setup'; import {useContext} from 'react';
+        const value=useContext(tasks); const noise=useContext(other); void element; void value.done; noise.done='x'";
+    write(root, "main.ts", main);
+    let r = report(root);
+    let f = finding(&r, "Task");
+    assert!(f["message"].as_str().unwrap().contains("3 of their 8"), "{f}");
+    assert_eq!(files(f).len(), 3);
+    write(root, "main.ts", &main.replace("noise.done=", "value.done="));
+    assert!(report(root)["findings"].as_array().unwrap().is_empty());
+}

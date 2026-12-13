@@ -1864,6 +1864,7 @@ mod participants {
         let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::new(vfstest::from_map(files, true))));
         let options = CompilerOptions {
             allow_js: Tristate::True,
+            check_js: Tristate::True,
             strict: Tristate::True,
             paths: Some(Arc::clone(aliases)),
             exact_optional_property_types: if exact { Tristate::True } else { Tristate::False },
@@ -1872,7 +1873,7 @@ mod participants {
             target: ScriptTarget::ES2022,
             jsx: JsxEmit::REACT_JSX,
             allow_importing_ts_extensions: Tristate::True,
-            skip_lib_check: Tristate::True,
+            skip_default_lib_check: Tristate::True,
             no_emit: Tristate::True,
             ..Default::default()
         };
@@ -2096,6 +2097,7 @@ mod participants {
         assignments: Vec<(Expr, Expr, Expr)>,
         reads: Vec<Expr>,
         bindings: Vec<Expr>,
+        providers: Vec<(Expr, Expr)>,
         updates: Vec<Expr>,
         deletes: Vec<Expr>,
         tests: Vec<Expr>,
@@ -2120,6 +2122,7 @@ mod participants {
                 assignments: Vec::new(),
                 reads: Vec::new(),
                 bindings: Vec::new(),
+                providers: Vec::new(),
                 updates: Vec::new(),
                 deletes: Vec::new(),
                 tests: Vec::new(),
@@ -2301,6 +2304,15 @@ mod participants {
                     if let Some((base, key)) = member(n) {
                         self.event(base, n, UseRole::Read, key);
                         self.reads.push(n);
+                    }
+                }
+                K::JsxAttribute if n.name().and_then(name) == Some("value") => {
+                    if let Some(open) =
+                        n.parent().and_then(|a| a.parent()).filter(|p| matches!(p.kind(), K::JsxOpeningElement | K::JsxSelfClosingElement))
+                        && let Some((context, "Provider")) = member(open.tag_name())
+                        && let Some(value) = n.initializer().filter(|n| n.kind() == K::JsxExpression).and_then(|n| n.expression())
+                    {
+                        self.providers.push((context, value));
                     }
                 }
                 K::DeleteExpression => {
@@ -2521,6 +2533,137 @@ mod participants {
             None
         }
 
+        // Resolve the imported binding before looking at a hook name. A user's
+        // function with a matching name must keep its own calling convention.
+        fn hook(&mut self, call: Expr) -> Option<&'static str> {
+            let callee = inner(call.expression()?);
+            let (base, method) = member(callee).map_or((callee, None), |(base, key)| (base, Some(key)));
+            if base.kind() != K::Identifier {
+                return None;
+            }
+            if let Some(key) = method
+                && !matches!(key, "useState" | "useReducer" | "useContext" | "createContext")
+            {
+                return None;
+            }
+            let symbol = self.checker.get_symbol_at_location_exported(base)?;
+            let decl = *symbol.declarations().first()?;
+            if !matches!(decl.kind(), K::ImportSpecifier | K::ImportClause | K::NamespaceImport) {
+                return None;
+            }
+            let import = enclosing(decl).find(|n| n.kind() == K::ImportDeclaration)?;
+            if !matches!(import.module_specifier().and_then(name), Some("react" | "preact/hooks" | "preact/compat")) {
+                return None;
+            }
+            if decl.kind() == K::ImportSpecifier && method.is_none() {
+                let spec = decl.as_import_specifier();
+                return name(spec.property_name().unwrap_or_else(|| spec.name()));
+            }
+            method
+        }
+
+        // The accumulator, the reducer's result and the initial state belong to
+        // one family. The actions are a separate input, even when structurally
+        // similar. Follow a dispatched value through aliases of the setter.
+        fn reductions(&mut self, handled: &HashSet<Expr>) {
+            let mut invocations = HashMap::<_, Vec<_>>::new();
+            for &(call, target) in &self.calls {
+                invocations.entry(target).or_default().push(call);
+            }
+            for (call, target) in self.calls.clone() {
+                let Some(first) = argument(call, 0) else { continue };
+                let hook = self.hook(call);
+                let reducer = match hook {
+                    Some("createContext") => {
+                        self.flow(first, call);
+                        if let Some(decl) = call.parent().filter(|n| n.kind() == K::VariableDeclaration) {
+                            for (base, value) in self.providers.clone() {
+                                if self.resolve(base) == decl {
+                                    self.flow(value, call);
+                                }
+                            }
+                        }
+                        if let Some(&ty) = call.type_arguments().first() {
+                            self.annotated.push((call, ty));
+                        }
+                        continue;
+                    }
+                    Some("useContext") => {
+                        self.flow(first, call);
+                        continue;
+                    }
+                    Some("useState") => false,
+                    Some("useReducer") => true,
+                    _ if !handled.contains(&call) && matches!(member(target), Some((_, "reduce" | "reduceRight"))) => true,
+                    _ => continue,
+                };
+                let (state, setter) = if hook.is_some() {
+                    let Some(pair) = call
+                        .parent()
+                        .filter(|n| n.kind() == K::VariableDeclaration)
+                        .and_then(|n| n.name())
+                        .filter(|n| n.kind() == K::ArrayBindingPattern)
+                    else {
+                        continue;
+                    };
+                    let cells = pair.as_binding_pattern().elements.nodes();
+                    let Some(&state) = cells.first() else { continue };
+                    (state, cells.get(1).copied())
+                } else {
+                    (call, None)
+                };
+                let mut action = None;
+                if reducer {
+                    let callback = self.resolve(first);
+                    let Some(function) = self.function(callback) else { continue };
+                    let Some(&param) = function.parameters().first() else { continue };
+                    self.flow(state, param);
+                    self.flow(function, state);
+                    if let Some(initial) = argument(call, 1) {
+                        if let Some(init) = argument(call, 2).filter(|_| hook.is_some()) {
+                            let init = self.resolve(init);
+                            if let Some(initialize) = self.function(init)
+                                && let Some(&arg) = initialize.parameters().first()
+                            {
+                                self.flow(initial, arg);
+                            }
+                            self.flow(init, state);
+                        } else {
+                            self.flow(initial, state);
+                        }
+                    }
+                    action = function.parameters().get(1).copied();
+                } else {
+                    self.flow(first, state);
+                }
+                if let Some(&ty) = call.type_arguments().first() {
+                    self.annotated.push((state, ty));
+                }
+                let Some(setter) = setter else { continue };
+                let mut work = vec![setter];
+                let mut visited = HashSet::new();
+                while let Some(binding) = work.pop() {
+                    if !visited.insert(binding) {
+                        continue;
+                    }
+                    for &set in invocations.get(&binding).into_iter().flatten() {
+                        let Some(value) = argument(set, 0) else { continue };
+                        if !reducer {
+                            self.flow(value, state);
+                            let resolved = self.resolve(value);
+                            if let Some(&param) = self.function(resolved).and_then(|f| f.parameters().first()) {
+                                self.flow(state, param);
+                            }
+                        } else if let Some(action) = action {
+                            self.flow(value, action);
+                        }
+                        self.event(state, set, UseRole::Invoke, "update");
+                    }
+                    work.extend(self.flows.get(&binding).into_iter().flatten().copied());
+                }
+            }
+        }
+
         fn link(mut self) -> MachineIndex {
             let mut calls = self.calls.clone();
             let mut handled = HashSet::new();
@@ -2590,6 +2733,7 @@ mod participants {
                     self.annotated.push((binding, ty));
                 }
             }
+            self.reductions(&handled);
             for (binding, ty) in std::mem::take(&mut self.annotated) {
                 self.annotate(binding, ty);
             }
@@ -2701,6 +2845,19 @@ mod participants {
                     let mut aliases = HashSet::new();
                     while arg.kind() == K::Identifier && aliases.insert(arg) {
                         let decl = self.resolve(arg);
+                        // An inline initializer can receive a literal argument even
+                        // without installed declarations for the surrounding hook.
+                        if decl.kind() == K::Parameter
+                            && get_containing_function(decl).and_then(|f| f.parent()).is_some_and(|n| n.kind() == K::CallExpression)
+                            && let Some([input]) = self.inputs.get(&decl).map(Vec::as_slice)
+                            && matches!(
+                                input.kind(),
+                                K::StringLiteral | K::NumericLiteral | K::TrueKeyword | K::FalseKeyword | K::NullKeyword
+                            )
+                        {
+                            arg = *input;
+                            break;
+                        }
                         if decl.kind() != K::VariableDeclaration {
                             break;
                         }
