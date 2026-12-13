@@ -60,9 +60,6 @@ function pressed(node, value) {
 
 // Local line icons use the wordmark's SVG namespace. No fonts or external sprites.
 const strokes = {
-  System: 'M3 4H21V16H3ZM12 16V20M8 20H16',
-  Light: 'M12 2V4M12 20V22M2 12H4M20 12H22M5 5L6.5 6.5M17.5 17.5L19 19M5 19L6.5 17.5M17.5 6.5L19 5M17 12a5 5 0 1 1-10 0a5 5 0 1 1 10 0',
-  Dark: 'M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z',
   search: 'M16.5 16.5 21 21M18 10.5a7.5 7.5 0 1 1-15 0a7.5 7.5 0 1 1 15 0',
   problems: 'M12 7V13M12 16V16.2M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0',
   plan: 'M5 18V6M19 18V15Q19 11 15 11H9Q5 11 5 7M15 5H21M18 2V8M2 21H8V16H2ZM16 21H22V16H16Z',
@@ -104,41 +101,9 @@ function named(node, name) {
   return node;
 }
 
-const appearances = Array.from(byId('theme').children);
-function appearance(mode) {
-  document.documentElement.dataset.theme = mode;
-  byId('appearance-trigger').replaceChildren(icon(mode));
-  for (const item of appearances) pressed(item, item.textContent === mode);
-}
-function preferences() {
-  try {
-    const saved = window.localStorage.getItem('slopzero.theme');
-    return appearances.some(item => item.textContent === saved) ? saved : 'System';
-  } catch {
-    // File origins can deny persistent storage.
-    return 'System';
-  }
-}
-function selectTheme(event) {
-  const item = event.currentTarget;
-  if (!(item instanceof HTMLButtonElement)) return;
-  const mode = item.textContent;
-  appearance(mode);
-  closeMenu(byId('appearance'));
-  try {
-    localStorage.setItem('slopzero.theme', mode);
-  } catch {
-    // A private window can reject writes.
-    document.documentElement.dataset.preference = 'temporary';
-  }
-}
-for (const item of appearances) {
-  item.prepend(icon(item.textContent));
-  item.onclick = selectTheme;
-}
 byId('search').prepend(icon('search'));
 byId('options').firstElementChild.append(icon('filter'));
-byId('summary').querySelector('summary').append(icon('info'));
+byId('summary').querySelector('summary').append(icon(embedded ? 'menu' : 'info'));
 byId('utilities').prepend(byId('summary'));
 
 function closeMenu(menu) {
@@ -177,7 +142,6 @@ document.addEventListener('keydown', event => {
     else q.focus();
   }
 });
-appearance(preferences());
 const identity = byId('identity');
 identity.classList.toggle('long', identity.textContent.length > 10);
 
@@ -1116,8 +1080,17 @@ function catalog() {
 }
 const {entries,routes} = catalog();
 
-if (extra.childElementCount) nav.append(related);
-nav.hidden = nav.childElementCount === 1;
+if (embedded) {
+  const summary = byId('summary');
+  const sectionsMenu = summary.querySelector('.panel');
+  if (extra.childElementCount) {
+    extra.className = 'view-links';
+    sectionsMenu.prepend(extra);
+    named(summary.querySelector('summary'),'More views and run details');
+  }
+  byId('utilities').before(nav);
+} else if (extra.childElementCount) nav.append(related);
+nav.hidden = nav.childElementCount === 1 && (!embedded || problems.length <= 1);
 const rules = Array.from(new Set(visible.map(f => f.rule))).sort((a,b) => a.localeCompare(b));
 for (const id of rules) rule.append(el('option','',id));
 lane.hidden = new Set(visible.map(f => f.lane)).size < 2;
@@ -1127,7 +1100,7 @@ byId('options').hidden = lane.hidden && priority.hidden && rule.hidden;
 const aside = document.querySelector('aside');
 const filters = byId('filters');
 filters.hidden = problems.length < 2 && groups.length < 2 && combined.length < 2 && targets.length < 2;
-aside.hidden = nav.hidden && filters.hidden;
+aside.hidden = (embedded || nav.hidden) && filters.hidden;
 document.body.classList.toggle('focused',problems.length <= 1 && aside.hidden);
 
 // The frame shares the conversation's scroll. Keep a short index and one
@@ -1143,7 +1116,7 @@ if (compactFilters) {
 function toggleSearch(open) {
   filters.hidden = !open;
   searchToggle.setAttribute(expanded,String(open));
-  aside.hidden = nav.hidden && filters.hidden;
+  aside.hidden = (embedded || nav.hidden) && filters.hidden;
   if (open) q.focus({preventScroll:true});
 }
 
@@ -1157,9 +1130,6 @@ reader.all = false;
 function directions(subject,previous,next) {
   function arrow(glyph,label,action) {
     const node = iconButton(glyph,label+' '+subject,action);
-    const word = el('span','direction',label);
-    if (glyph === 'left') node.append(word);
-    else node.prepend(word);
     node.disabled = !action;
     return node;
   }
@@ -1188,11 +1158,12 @@ function issueText(f) {
     'non-null-assertion':'Non-null assertion',
     'type-assertion':'Unchecked cast',
     'unsafe-type-assertion':'Unsafe cast',
-    'unsafe-any-leak':'Unchecked `any`',
+    'unsafe-any-leak':'Unchecked any',
     'unnecessary-condition':'Redundant check',
     'floating-promise':'Unhandled promise',
   };
   if (Object.hasOwn(names,f.rule) && subject) return [names[f.rule],subject];
+  if (f.rule === 'redundant-array-pass') return [f.message,subject];
   const message = headline(f).split('; ')[0].replace(trailingPeriod,'');
   const title = message.charAt(0).toUpperCase()+message.slice(1);
   if (f.rule === 'cognitive-complexity') {
@@ -1202,21 +1173,63 @@ function issueText(f) {
   return [title];
 }
 
-function overviewRow(row) {
-  const f = selectedReading(row);
+function groupTitle(label,priority) {
   const title = el('span','issue-title');
-  const [label,code] = issueText(f);
   for (const [i,part] of label.split('`').entries()) title.append(i%2 ? el('code','',part) : part);
-  if (code) title.append(el('code','sample',code));
-  const path = el('bdi','issue-path',shortPath(f.path));
-  const location = el('span','issue-location',path,':'+f.span.line);
-  const item = link(row.id,el('span','issue-label',title,location));
-  item.className = 'issue';
-  item.prepend(badge(f.priority));
-  item.append(icon('right'));
-  item.title = f.message+'\n'+f.path+':'+f.span.line+':'+f.span.column;
+  return el('div','issue-heading',badge(priority),title);
+}
+
+function overviewRow(entry, sharedFile) {
+  const {f,row,code} = entry;
+  const line = String(f.span.line);
+  const snippet = el('code','sample',code);
+  const where = el('span','issue-location');
+  if (sharedFile) where.append(line);
+  else where.append(el('bdi','issue-path',shortPath(f.path)),':'+line);
+  const item = link(row.id,sharedFile ? where : snippet);
+  item.className = sharedFile ? 'issue numbered' : 'issue';
+  item.append(sharedFile ? snippet : where,icon('right'));
+  const position = f.path+':'+line+':'+f.span.column;
+  item.title = f.message+'\n'+position;
+  item.setAttribute(ariaLabel,[f.priority,entry.label,code,position].join(' '));
   if (row.id === reader.returnTo) item.setAttribute('aria-current','true');
   return item;
+}
+
+// A page retains impact order. Only consecutive, matching labels share a heading.
+function overviewGroups(rows) {
+  const groups = [];
+  let current = [];
+  let previous;
+  for (const row of rows) {
+    const f = selectedReading(row);
+    const [label,code] = issueText(f);
+    const key = JSON.stringify([f.priority,f.rule,label]);
+    if (previous !== key) {
+      current = [];
+      groups.push(current);
+    }
+    current.push({row,f,code,label});
+    previous = code ? key : null;
+  }
+  return groups;
+}
+
+function overviewGroup(group) {
+  const [{f,label,code}] = group;
+  const title = groupTitle(label,f.priority);
+  const shared = group.length > 1 && group.every(e => e.f.path === f.path);
+  if (shared) title.append(el('bdi','issue-path',shortPath(f.path)));
+  const block = el('div','issue-group',title);
+  for (const entry of group) {
+    const item = overviewRow(entry,shared);
+    if (!code) {
+      item.querySelector('.sample').replaceWith(title);
+      item.classList.add('direct');
+    }
+    block.append(item);
+  }
+  return block;
 }
 
 function overview(start) {
@@ -1225,17 +1238,17 @@ function overview(start) {
   const first = reader.all ? 0 : start;
   const end = reader.all ? filtered.length : Math.min(start+pageSize,filtered.length);
   const list = el('div',reader.all ? 'overview expanded' : 'overview');
-  for (const row of filtered.slice(first,end)) list.append(overviewRow(row));
+  for (const group of overviewGroups(filtered.slice(first,end))) list.append(overviewGroup(group));
   host.replaceChildren(list);
   if (filtered.length <= pageSize) return;
-  const toggle = button(reader.all ? 'Use pages' : 'Show all '+filtered.length,() => {
+  const toggle = button(reader.all ? 'Use pages' : 'Show all',() => {
     reader.all = !reader.all;
     changePage(start);
   });
   const tools = el('div','browse',toggle);
   if (reader.all) host.prepend(tools);
   else {
-    tools.append(pager((start+1)+'–'+end+' of '+filtered.length,
+    tools.append(pager((start+1)+'–'+end+' / '+filtered.length,
       start ? () => changePage(start-pageSize) : null,
       end < filtered.length ? () => changePage(end) : null));
     host.append(tools);
@@ -1271,26 +1284,30 @@ function readFinding(index) {
   back.prepend(icon('list'));
   back.className = 'back';
   const bar = el('div','reader-bar',back);
-  if (filtered.length>1) bar.append(pager((index+1)+' of '+filtered.length,
+  if (filtered.length>1) bar.append(pager((index+1)+' / '+filtered.length,
     index ? () => stepFinding(index-1) : null,
     index+1<filtered.length ? () => stepFinding(index+1) : null));
   const card = finding(f,true);
   card.id = row.id;
   card.tabIndex = -1;
   aside.hidden = true;
+  nav.hidden = true;
   searchToggle.hidden = true;
-  host.replaceChildren(bar,card);
+  byId('utilities').before(bar);
+  host.replaceChildren(card);
 }
 
 function stepFinding(index) {
   const forward = index > reader.reading;
   lazy.disconnect();
   pending.clear();
+  document.querySelector('.reader-bar')?.remove();
   readFinding(index);
   const f = selectedReading(reader.filtered[index]);
   feedback.textContent = 'Finding '+(index+1)+' of '+reader.filtered.length+'. '+headline(f);
-  const action = reader.host.querySelector(forward ? '.pager button:last-child' : '.pager button:first-child');
-  (action.disabled ? reader.host.querySelector('.pager button:enabled') : action).focus({preventScroll:true});
+  const action = document.querySelector(forward ? '.pager button:last-child' : '.pager button:first-child');
+  const selected = action?.disabled ? document.querySelector('.pager button:enabled') : action;
+  selected?.focus({preventScroll:true});
   window.scrollTo(0,0);
 }
 
@@ -1306,7 +1323,7 @@ document.addEventListener('keydown', event => {
   }
   const action = event.key === 'ArrowLeft' ? 'first-child' : event.key === 'ArrowRight' ? 'last-child' : null;
   if (!action) return;
-  const target = reader.host.querySelector('.pager button:'+action);
+  const target = document.querySelector('.pager button:'+action);
   if (!target || target.disabled) return;
   event.preventDefault();
   target.click();
@@ -1465,7 +1482,9 @@ function viewFor(id) {
 
 function draw(id,saved) {
   reader.reading = -1;
-  aside.hidden = nav.hidden && filters.hidden;
+  document.querySelector('.reader-bar')?.remove();
+  nav.hidden = nav.childElementCount === 1 && (!embedded || problems.length <= 1);
+  aside.hidden = (embedded || nav.hidden) && filters.hidden;
   searchToggle.hidden = false;
   lazy.disconnect();
   pending.clear();

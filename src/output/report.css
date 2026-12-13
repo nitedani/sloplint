@@ -25,8 +25,6 @@
   --curve:cubic-bezier(.22,1,.36,1);
   --gutter:clamp(16px,5vw,64px);
 }
-:root[data-theme="Light"] { color-scheme:light }
-:root[data-theme="Dark"] { color-scheme:dark }
 * { box-sizing:border-box; min-width:0 }
 [hidden] { display:none!important }
 body {
@@ -88,9 +86,7 @@ header bdi::before { content:""; height:18px; width:1px; flex:none; background:v
   background:var(--bg); padding:4px; max-height:360px; overflow:auto;
 }
 .panel :is(button,a) { width:100%; justify-content:start; color:var(--ink); gap:12px; font-size:14px; border-radius:8px; padding:8px 12px }
-#theme { min-width:156px }
-#theme [aria-pressed=true]::after { content:""; width:5px; height:10px; border:solid var(--accent); border-width:0 2px 2px 0; transform:rotate(45deg); margin-left:auto }
-#summary .panel { width:312px; right:-44px; padding:16px; font-size:14px; color:var(--muted) }
+#summary .panel { width:312px; right:0; padding:16px; font-size:14px; color:var(--muted) }
 #summary h3 { margin-bottom:12px; color:var(--ink) }
 #summary dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px 16px; margin:0; line-height:20px }
 #summary dd { margin:0; text-align:right; color:var(--ink); font-variant-numeric:tabular-nums }
@@ -307,7 +303,7 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 @media (prefers-reduced-motion:no-preference) {
   summary::before { transition:transform .2s var(--curve) }
   button,a,summary { transition:color .2s var(--curve),background-color .2s var(--curve) }
-  .panel,.editable .changes { animation:enter .2s var(--curve) }
+  .editable .changes { animation:enter .2s var(--curve) }
   @keyframes enter { from { opacity:0; transform:translateY(-3px) } }
 }
 @media (forced-colors:active) {
@@ -315,11 +311,11 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
   mark { text-decoration:underline }
 }
 @media (scripting:none) {
-  #appearance,#filters { display:none }
+  #filters { display:none }
   #summary .menu > summary::before { content:"Run details" }
 }
 @media print {
-  :root[data-theme],:root { color-scheme:light }
+  :root { color-scheme:light }
   aside,button:not(.path button),#utilities,.more,.skip,.meta a,dialog,.review { display:none }
   article,figure { break-inside:avoid }
   .changes { overflow:visible }
@@ -327,98 +323,108 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 }
 
 
-/* A host such as T3 Code supplies its own gutters and sizes the frame to its content. */
+/* Embedded reports share the host's type, gutters and surrounding canvas. */
+.embedded {
+  --sans:var(--font-sans,Geist),system-ui,sans-serif;
+  --mono:var(--font-mono,GeistMono),ui-monospace,monospace;
+  --ink:var(--foreground,light-dark(#222,#e5e5e5));
+  --muted:light-dark(#68686d,#a0a0a5);
+  --surface:light-dark(#f6f6f7,#101010);
+  --line:color-mix(in srgb,var(--ink) 7%,transparent);
+  --hover:color-mix(in srgb,var(--ink) 6%,transparent);
+  --paper:light-dark(#fafafa,#1c1c1d);
+  --bg:light-dark(white,#181819);
+}
 .embedded body,.embedded body.focused { background:transparent; padding:0 }
-.embedded main,.embedded .focused main { margin-top:16px }
-/* The host draws its fullscreen button over the frame's upper-right corner. */
-.embedded header { padding-top:0; padding-right:52px }
-.embedded #utilities { position:relative }
-.embedded header .menu { position:static }
-.embedded #theme { width:160px }
-.embedded .finding:first-child { padding-bottom:8px }
-.embedded #utilities,.embedded .finding > .meta { margin-right:0 }
-.embedded #summary .panel { right:-44px; max-width:calc(100vi - 16px) }
-.embedded header .menu > summary:focus-visible { outline-offset:-2px }
-@media (max-width:380px) {
-  .embedded header { gap:0 8px }
-  .embedded header bdi { gap:8px }
+.embedded header { padding:0 52px 6px 6px; gap:9px; border:0 }
+.embedded h1 { font-size:0; gap:0; flex:none }
+.embedded h1 svg { width:19px; height:19px }
+.embedded header bdi,.embedded header bdi.long {
+  font:570 14px/20px var(--sans); letter-spacing:-.02em; color:var(--ink);
+  padding:0; flex:0 1 auto; white-space:nowrap; display:block; text-overflow:ellipsis; overflow:hidden; order:0
 }
-.embedded #layout { padding-bottom:4px }
-.embedded .menu:has(.panel):is([open]) .panel { max-height:220px }
-.embedded:has(header .menu[open]) body { min-height:304px }
-.embedded:has(aside .menu[open]) body { min-height:460px }
-
-/* Embedded findings use a compact index. Selecting one replaces the index. */
-.embedded main:has(.overview),.embedded main:has(.reader-bar) { margin-top:0 }
-.overview { display:grid }
-.issue {
-  display:flex; text-align:left; justify-content:start; align-items:center;
-  padding:12px 4px; gap:12px; color:var(--ink); border-bottom:1px solid var(--line);
-}
-.issue .badge { align-self:flex-start; margin-top:1px }
-.issue .icon { width:16px; height:16px; color:var(--muted) }
-.issue-label { display:grid; gap:3px; flex:1 }
-.issue-title {
-  font:520 15px/21px var(--sans); letter-spacing:-.018em;
-  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
-}
-.issue-title code { font:510 13px/20px var(--mono); letter-spacing:-.035em }
-.issue-location { display:flex; font:400 12px/18px var(--mono); color:var(--muted) }
-.issue-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.issue:hover,.issue[aria-current] { background:var(--paper); color:var(--ink) }
-.issue:hover .icon,.issue[aria-current] .icon { color:var(--accent) }
-.reader-bar,.pager { display:flex; align-items:center; justify-content:space-between }
-.reader-bar { border-bottom:1px solid var(--line); margin-bottom:12px }
-.reader-bar .back { padding-inline:4px 8px; gap:8px }
-.browse { display:flex; align-items:center; justify-content:space-between; margin-top:4px }
-.browse > button { color:var(--muted); font-size:13px; padding:6px }
-.browse > button:hover { color:var(--ink) }
-.overview.expanded .issue { content-visibility:auto; contain-intrinsic-block-size:auto 50px }
-.pager { flex:none; justify-content:center; gap:4px; color:var(--muted) }
-.pager .position { white-space:nowrap; min-width:max-content; text-align:center; font:450 13px/20px var(--sans); font-variant-numeric:tabular-nums }
-.pager button { min-width:44px; padding:8px; color:var(--ink) }
-.trace .direction { display:none }
-.pager .direction { font-size:13px }
-.embedded .reader-bar + .finding { padding:0 0 8px; border-bottom:0 }
-.embedded .reader-bar + .finding h2 { font-size:20px; line-height:28px; margin-top:4px }
-.embedded :is(.issue,.pager button,.back):focus-visible { outline-offset:-2px }
-.embedded #problems:focus,.embedded .reader-bar + .finding:focus { outline:none }
-@media (min-width:600px) {
-  .issue-label { grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:20px }
-  .issue-location { max-width:192px; justify-self:end }
-  .issue .badge { align-self:center; margin:0 }
-  .issue { min-height:56px; padding-block:10px }
-}
-.embedded aside:has(#filters[hidden]) { padding-block:0 }
-.embedded #sections > a[aria-current=page]::after { bottom:0 }
-.embedded #utilities > button { color:var(--muted); padding:8px }
+.embedded header bdi::before,.embedded nav a::after { display:none }
+.embedded #sections { flex:0 1 auto; gap:6px; margin-left:12px; flex-wrap:nowrap }
+.embedded #sections a { font:470 13px/18px var(--sans); gap:6px; padding:0 9px; white-space:nowrap; letter-spacing:-.01em }
+.embedded #sections a[aria-current=page] { font-weight:580 }
+.embedded #sections a:hover { color:var(--ink) }
+.embedded .total { font:450 12px/18px var(--sans); font-variant-numeric:tabular-nums }
+.embedded #utilities { position:relative; margin:0 0 0 auto }
+.embedded #utilities > button,.embedded #summary summary { color:var(--muted); padding:8px }
 .embedded #utilities > button:is([aria-expanded=true],.applied) { color:var(--accent) }
-.embedded .issue-title .sample { display:block; line-height:19px; font-size:12px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
-@media (min-width:600px) {
-  .embedded .issue-title:has(.sample) { display:flex; align-items:baseline; gap:12px; white-space:nowrap }
-  .embedded .issue-title .sample { display:inline; font-size:13px }
-  .embedded aside { padding-block:0; gap:8px }
-  .embedded #sections { gap:24px; flex-basis:auto; flex:1 }
-  .embedded #filters { flex:auto; flex-basis:100%; padding-bottom:8px }
+.embedded header .menu { position:static }
+.embedded #summary .panel { right:-48px; max-width:calc(100vi - 24px) }
+.embedded .view-links { display:grid; margin:-8px -8px 12px; padding-bottom:6px; border-bottom:1px solid var(--line) }
+.embedded .view-links a { justify-content:space-between; padding-inline:8px }
+.embedded #summary summary .icon { stroke-width:3 }
+.embedded aside { border:0; padding:4px 0 8px }
+.embedded #filters { flex:1; position:relative }
+.embedded #search { flex:1 }
+.embedded .menu .panel { max-height:260px }
+.embedded:has(header .menu[open]) body { min-height:344px }
+.embedded:has(aside .menu[open]) body { min-height:432px }
+.embedded #layout { padding-bottom:14px }
+.embedded main,.embedded .focused main { margin:0 }
+.embedded main > section:not(:empty) {
+  background:var(--surface); padding:16px; border-radius:calc(var(--radius,8px) + 8px);
+  box-shadow:inset 0 0 0 1px var(--line),0 2px 6px rgb(0 0 0 / .035);
 }
-@media (max-width:599px) {
-  .pager .direction { display:none }
-  .embedded .issue-title:has(.sample) { display:block }
-  .embedded .issue-title .sample { color:var(--ink); margin-top:1px }
-  .embedded .issue { gap:10px; padding:10px 0 }
-  .issue-label { gap:2px }
+.embedded main > section:focus,.embedded article:focus { outline:none }
+.embedded .finding:first-child { padding:0 }
+.embedded .finding > .meta { margin:-8px -8px 0 0 }
+.embedded .finding h2,.embedded .focused .finding h2 { font:560 18px/25px var(--sans); letter-spacing:-.025em; margin:6px 0 16px }
+.embedded .help { padding-top:12px; font-size:14px; line-height:21px }
+.embedded .source,.embedded figure { border:none }
+.embedded .badge { background:none; padding:0; font:550 12px/20px var(--sans); font-variant-numeric:tabular-nums }
+.overview { display:grid; gap:14px }
+.issue-heading,.issue,.reader-bar,.browse,.pager,.issue-location { display:flex; align-items:center }
+.issue-heading { gap:12px; min-height:22px; padding:0 6px; font:560 14px/20px var(--sans); letter-spacing:-.016em }
+.issue-heading .badge { flex:none; width:20px }
+.issue-heading .issue-path { margin-left:auto; font:420 12px/18px var(--mono); color:var(--muted) }
+.issue-title code { font-size:13px }
+.issue { justify-content:flex-start; border-radius:8px; padding:4px 6px 4px 38px; gap:14px; color:var(--muted) }
+.issue .sample { color:var(--ink); font:430 13px/20px var(--mono); letter-spacing:-.02em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 }
+.issue-location { font:410 12px/18px var(--mono); white-space:nowrap; font-variant-numeric:tabular-nums }
+.issue-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.issue .icon { width:14px; height:14px; opacity:.52 }
+.issue.numbered { padding-left:6px; gap:12px }
+.issue.numbered .issue-location { width:4ch; flex:none; justify-content:flex-end }
+.issue.direct { padding-left:0 }
+.issue.direct .issue-heading { flex:1; color:var(--ink) }
+.issue:hover,.issue[aria-current] { background:var(--hover); color:var(--ink) }
+.issue:hover .icon,.issue[aria-current] .icon { opacity:1 }
+.reader-bar { flex:1; justify-content:space-between; margin-left:8px }
+.reader-bar .back,.browse button { font:490 13px/20px var(--sans); padding-inline:8px }
+.browse { justify-content:space-between; margin:6px -6px -10px; color:var(--muted) }
+.pager { gap:2px; color:var(--muted); flex:none }
+.pager .position { white-space:nowrap; min-width:max-content; text-align:center; font:450 12px/20px var(--sans); font-variant-numeric:tabular-nums }
+.pager button { min-width:44px; padding:8px; color:var(--ink) }
+.pager .icon { width:16px; height:16px }
+@media (max-width:620px) {
+  .embedded header { flex-wrap:wrap; gap:0 8px; padding-right:0 }
+  .embedded #utilities { margin-right:52px }
+  .embedded header bdi,.embedded header bdi.long { flex:1 }
+  .embedded #sections,.reader-bar { flex-basis:100%; order:3; margin:0; justify-content:space-between }
+  .embedded #sections a { padding-inline:4px; gap:5px }
+  .embedded #sections .total { display:inline }
+}
+@media (max-width:520px) {
+  .issue:not(.numbered) { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:1px 6px; padding-block:8px }
+  .issue .icon { grid-column:2; grid-row:1/3 }
+  .issue.direct .issue-location { padding-left:38px }
+  .issue .sample { font-size:12px }
   .issue-location { font-size:11px }
-  .embedded #sections { gap:12px }
+  .issue-heading { padding-inline:0; gap:8px }
+  .issue:not(.direct,.numbered) { padding-left:28px }
+  .issue.numbered { padding-inline:0 }
+  .issue-heading .issue-path { max-width:42% }
 }
-@media (max-width:400px) {
-  .embedded header h1 { font-size:0; gap:0; flex:none }
-  .embedded header bdi::before { display:none }
-  .embedded header bdi { font-size:14px; color:var(--ink); font-weight:550 }
-  .embedded #sections { gap:8px }
-  .embedded .reader-bar .back { gap:6px; padding-inline:0 }
-  .embedded .pager { gap:0 }
-  .embedded .reader-bar:has(.position) .back { font-size:13px }
-  .embedded .reader-bar .back svg { width:16px }
-  .embedded .reader-bar:has(.pager) { flex-wrap:wrap }
-  .embedded .browse { flex-wrap:wrap }
-}
+.embedded #sections a[aria-current=page] .total { color:var(--ink); opacity:.72 }
+.embedded .view-links a[aria-current=page] { background:var(--hover) }
+.embedded .panel { border:0; box-shadow:inset 0 0 0 1px var(--line),0 8px 36px rgb(0 0 0 / .18) }
+.embedded .browse:has(+ .overview) { margin:-10px -6px 4px }
+.embedded .issue-heading .issue-title { text-wrap:pretty }
+.embedded .source { box-shadow:inset 0 0 0 1px var(--line) }
+.embedded main > section>article:not(.finding) { padding-block:6px; border-bottom:0 }
+.embedded .issue:focus-visible { outline-offset:0 }
+.embedded .reader-bar .back { gap:6px; white-space:nowrap }

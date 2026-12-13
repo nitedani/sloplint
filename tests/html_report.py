@@ -179,48 +179,54 @@ def embedded_review(page, binary, root):
         fit_frame(page, frame)
         assert frame.locator(".issue").count() == 5
         assert not frame.locator("main article, main .patch").count()
-        assert frame.locator(".position").inner_text() == "1–5 of 7"
+        assert frame.locator(".position").inner_text() == "1–5 / 7"
         page.mouse.move(width // 2, 160)
         page.mouse.wheel(0, 100)
         fit_frame(page, frame)
         host = page.get_by_role("button", name="Open full screen").bounding_box()
-        for menu in ("#appearance", "#summary"):
-            trigger = frame.locator(menu + " summary")
-            bounds = trigger.bounding_box()
-            assert bounds["x"] + bounds["width"] <= host["x"] - 4, (width, bounds, host)
-            trigger.click()
-            fit_frame(page, frame)
-            panel = frame.locator(menu + " .panel")
-            panel.wait_for()
-            assert panel.evaluate("""p => {
-                const r = p.getBoundingClientRect();
-                return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
-                    p.scrollWidth <= p.clientWidth && document.documentElement.scrollWidth <= innerWidth;
-            }"""), (width, menu, panel.bounding_box())
-            page.keyboard.press("Escape")
-            assert trigger.evaluate("el => el === document.activeElement && !el.parentNode.open")
+        assert frame.locator("#appearance, #theme").count() == 0
+        for scheme in ("light", "dark"):
+            page.emulate_media(color_scheme=scheme)
+            assert frame.locator("html").evaluate(
+                "(n, scheme) => matchMedia('(prefers-color-scheme: ' + scheme + ')').matches", scheme
+            )
+        menu = "#summary"
+        trigger = frame.locator(menu + " summary")
+        bounds = trigger.bounding_box()
+        assert bounds["x"] + bounds["width"] <= host["x"] - 4, (width, bounds, host)
+        trigger.click()
+        fit_frame(page, frame)
+        panel = frame.locator(menu + " .panel")
+        panel.wait_for()
+        assert panel.evaluate("""p => {
+            const r = p.getBoundingClientRect();
+            return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
+                p.scrollWidth <= p.clientWidth && document.documentElement.scrollWidth <= innerWidth;
+        }"""), (width, menu, panel.bounding_box())
+        page.keyboard.press("Escape")
+        assert trigger.evaluate("el => el === document.activeElement && !el.parentNode.open")
         frame.locator(".issue").first.click()
         fit_frame(page, frame)
         assert frame.get_by_role("button", name="Previous finding").is_disabled()
         frame.get_by_role("button", name="Next finding").click()
         fit_frame(page, frame)
-        assert frame.locator(".position").inner_text() == "2 of 7"
+        assert frame.locator(".position").inner_text() == "2 / 7"
         assert frame.locator(".position").evaluate("n => n.clientHeight <= 21")
         assert frame.locator("main article").count() == 1
         page.keyboard.press("ArrowLeft")
-        assert frame.locator(".position").inner_text() == "1 of 7"
+        assert frame.locator(".position").inner_text() == "1 / 7"
         page.keyboard.press("Escape")
         assert frame.locator(".issue").first.evaluate("n => n === document.activeElement")
         frame.get_by_role("button", name="Next page").click()
         fit_frame(page, frame)
-        assert frame.locator(".position").inner_text() == "6–7 of 7"
+        assert frame.locator(".position").inner_text() == "6–7 / 7"
         frame.locator(".issue").last.click()
         assert frame.get_by_role("button", name="Next finding").is_disabled()
         frame.get_by_role("button", name="All findings").click()
         assert frame.locator(".issue").last.evaluate("n => n === document.activeElement")
         frame.get_by_role("button", name="Previous page").click()
     page.set_viewport_size({"width":360, "height":680})
-    frame.get_by_role("button", name="Show all 7").click()
+    frame.get_by_role("button", name="Show all").click()
     assert frame.locator(".issue").count() == 7
     frame.get_by_role("button", name="Use pages").click()
     frame.get_by_role("button", name="Search and filter").click()
