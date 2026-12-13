@@ -3,11 +3,13 @@
 //! findings. Nothing here names the parser's or the type checker's types: `front` lowers the syntax
 //! into `FlowBody`s, this reads them.
 
+pub mod arrays;
 pub mod context;
 pub mod dump;
 pub mod effects;
 pub mod interp;
 pub mod numeric;
+pub mod observation;
 pub mod platform;
 pub mod presence;
 pub mod promises;

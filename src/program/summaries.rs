@@ -4,9 +4,9 @@
 use super::calls;
 use super::places::{Body, Site};
 use crate::finding::Finding;
-use crate::flow::query;
 use crate::flow::{EffectsDomain, interp};
-use crate::model::{CalleeRef, Effects, FunctionId, MutationKind, Op, Pending, Program, Summary, Term, Throws, Trust, TyTag, Unless};
+use crate::flow::{observation, query};
+use crate::model::{Effects, FunctionId, MutationKind, Op, Pending, Program, Summary, Term, Throws, Trust, Unless};
 use rayon::prelude::*;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -144,28 +144,23 @@ fn stands(cx: &interp::Cx, pending: &Pending) -> Verdict {
                 let throws =
                     matches!(summary.throws, Throws::May { sync: true, .. }) || cx.program.calls.semantics.may_throw.contains(&site);
                 let blocked = match unless {
-                    Unless::Impure { .. } => impure || throws || summary.throws.may(),
+                    Unless::Impure { .. } => impure || throws || summary.throws.may() || !observation::harmless(cx, site.op),
                     Unless::Throws { .. } => throws,
                 };
                 if blocked { Verdict::Refuted } else { Verdict::Stands }
             }
-            interp::Target::Platform(row) => match unless {
-                Unless::Throws { .. } if row.throws => Verdict::Refuted,
-                Unless::Impure { .. } if !row.effects.is_pure() || row.receiver != MutationKind::None || row.writes_arg.is_some() => {
+            interp::Target::Platform(row) if matches!(unless, Unless::Throws { .. }) && row.now == 0 => {
+                let Op::Call { args, .. } = &cx.body.ops[site.op as usize] else { return Verdict::Open };
+                if row.throws {
                     Verdict::Refuted
-                }
-                Unless::Impure { .. } => callback_effects(cx, site.op),
-                _ => Verdict::Stands,
-            },
-            interp::Target::Unknown => {
-                let Op::Call { this, callee, .. } = &cx.body.ops[site.op as usize] else { return Verdict::Open };
-                let native = this.is_some_and(|v| matches!(cx.body.locals[v as usize].tag, TyTag::String | TyTag::Array));
-                if matches!(unless, Unless::Impure { .. }) && native && !matches!(callee, CalleeRef::Value(_)) {
-                    callback_effects(cx, site.op)
+                } else if observation::valid_arguments(cx, site.op, row, args) {
+                    Verdict::Stands
                 } else {
                     Verdict::Open
                 }
             }
+            _ if observation::harmless(cx, site.op) => Verdict::Stands,
+            _ => Verdict::Open,
         };
         match answer {
             Verdict::Refuted => return Verdict::Refuted,
@@ -174,25 +169,6 @@ fn stands(cx: &interp::Cx, pending: &Pending) -> Verdict {
         }
     }
     result
-}
-
-fn callback_effects(cx: &interp::Cx, at: u32) -> Verdict {
-    let Op::Call { args, .. } = &cx.body.ops[at as usize] else { return Verdict::Open };
-    for arg in args {
-        let Some(def) = cx.definition(arg.value, at) else {
-            if cx.body.locals[arg.value as usize].tag == TyTag::Function {
-                return Verdict::Open;
-            }
-            continue;
-        };
-        if let Op::Closure { function, .. } = cx.body.ops[def as usize] {
-            let callback = &cx.summaries[cx.program.functions_of(cx.file).start + function];
-            if !callback.effects.is_pure() || callback.throws.may() {
-                return Verdict::Refuted;
-            }
-        }
-    }
-    Verdict::Stands
 }
 
 /// Finish the syntax rules after linking, with one obligation per actual lowered call.

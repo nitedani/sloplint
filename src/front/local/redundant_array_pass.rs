@@ -2,16 +2,15 @@
 //! be flattened. `some` stops at the first match, so it replaces `filter` only when the callback does
 //! nothing but compute its answer. `filter-first` reports `items.filter(f)[0]`; `rewrites` covers it.
 
-use super::{Cx, callee_chain};
-use crate::finding::Finding;
-use crate::model::FileFacts;
+use super::Cx;
+use crate::finding::{Finding, RuleId};
+use crate::flow::arrays;
+use crate::front::fingerprint;
+use crate::model::{ArrayPass, ArrayUse as Pass, FileFacts, FileKind, Program};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
-use oxc_ast::ast::{
-    Argument, AssignmentTarget, BinaryExpression, BinaryOperator, CallExpression, ComputedMemberExpression, Expression,
-    IdentifierReference, SimpleAssignmentTarget, UnaryOperator,
-};
+use oxc_ast::ast::{Argument, BinaryExpression, BinaryOperator, CallExpression, ComputedMemberExpression, Expression, UnaryOperator};
 use oxc_semantic::{NodeId, Semantic};
 use oxc_span::{GetSpan, Span};
 use std::collections::BTreeMap;
@@ -27,84 +26,51 @@ pub static RULE: Rule = Rule {
     shadows: &[],
     suppressible: true,
     max: None,
-    run: Run::Local(check),
+    run: Run::Program(check),
     rewitness: None,
 };
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pass {
-    Find,
-    Some,
-    NoneOf,
-    FlatMap,
-}
 
 /// An expression that reads one thing from the array a `filter` or `map` call builds.
 struct Hit {
     pass: Pass,
     call: Span,
+    receiver: Span,
     /// The `filter` or `map` property name.
     method: Span,
 }
 
-/// Methods a callback may call without changing anything: they read their receiver and arguments.
-const PURE_METHODS: &[&str] = &[
-    "includes",
-    "startsWith",
-    "endsWith",
-    "indexOf",
-    "lastIndexOf",
-    "test",
-    "has",
-    "get",
-    "some",
-    "every",
-    "find",
-    "findIndex",
-    "toLowerCase",
-    "toUpperCase",
-    "toLocaleLowerCase",
-    "trim",
-    "trimStart",
-    "trimEnd",
-    "match",
-    "localeCompare",
-    "isArray",
-    "isInteger",
-    "isFinite",
-    "isNaN",
-    "hasOwn",
-    "hasOwnProperty",
-    "keys",
-    "values",
-    "entries",
-    "charAt",
-    "charCodeAt",
-    "slice",
-    "at",
-    "getTime",
-    "valueOf",
-    "toString",
-];
-const PURE_FUNCTIONS: &[&str] = &["Boolean", "String", "Number", "isNaN", "isFinite", "parseInt", "parseFloat"];
-/// Receivers whose `filter` is not `Array.prototype.filter`.
-const FOREIGN_ROOTS: &[&str] = &["$", "jQuery", "cy", "_"];
-
-fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
-        let Some(hit) = hit(cx, node.id()).filter(|h| h.pass != Pass::Find) else { continue };
-        let message = match hit.pass {
-            Pass::FlatMap => "Use `flatMap` to skip the intermediate array",
-            _ => "Use `some` to stop at the first match",
-        };
-        out.push(cx.finding(&RULE, node.id(), message.to_string()));
+fn check(program: &Program, out: &mut Vec<Finding>) {
+    for (file, facts) in program.files.iter().enumerate() {
+        if facts.kind == FileKind::Generated {
+            continue;
+        }
+        for pass in facts.rewrites.values() {
+            if pass.usage == Pass::Find || !arrays::equivalent(program, file, pass) {
+                continue;
+            }
+            let message = match pass.usage {
+                Pass::FlatMap => "Use `flatMap` to skip the intermediate array",
+                _ => "Use `some` to stop at the first match",
+            };
+            out.push(Finding {
+                rule: RuleId::of(&RULE),
+                path: facts.path.clone(),
+                span: pass.span,
+                anchor: pass.anchor.clone(),
+                content: pass.content,
+                measure: 1,
+                message: message.to_string(),
+                witness: Vec::new(),
+                evidence: Default::default(),
+                trace: Vec::new(),
+            });
+        }
     }
 }
 
-/// By span, the replacement of each expression this rule or `filter-first` reports where the
-/// callback only computes its answer: `find`, `some`, `!…some` or `flatMap` with the receiver and
-/// arguments as written.
-pub fn candidates(cx: &Cx) -> BTreeMap<(u32, u32), String> {
+/// Keep potential edits in the source cache. The checker verifies the first
+/// index and the linked pass proves safety before either rule can report.
+pub fn candidates(cx: &Cx) -> BTreeMap<(u32, u32), ArrayPass> {
     let text = cx.text();
     let mut found = BTreeMap::new();
     for node in cx.nodes() {
@@ -119,7 +85,16 @@ pub fn candidates(cx: &Cx) -> BTreeMap<(u32, u32), String> {
         let span = node.kind().span();
         found.insert(
             (span.start, span.end),
-            format!("{not}{}{name}{}", piece(hit.call.start, hit.method.start), piece(hit.method.end, hit.call.end)),
+            ArrayPass {
+                usage: hit.pass,
+                span: cx.span(span.start, span.end),
+                owner: cx.index().owner(node.id()),
+                receiver: (hit.receiver.start, hit.receiver.end),
+                call: (hit.call.start, hit.call.end),
+                replacement: format!("{not}{}{name}{}", piece(hit.call.start, hit.method.start), piece(hit.method.end, hit.call.end)),
+                anchor: fingerprint::anchor(cx.semantic, node.id()),
+                content: fingerprint::content(cx.semantic, node.id()),
+            },
         );
     }
     found
@@ -131,7 +106,7 @@ pub fn rewrites(file: &FileFacts, text: &str, spans: &[(u32, u32)]) -> Vec<Optio
     spans
         .iter()
         .map(|&(start, end)| {
-            let replaced = file.rewrites.get(&(start, end))?;
+            let replaced = &file.rewrites.get(&(start, end))?.replacement;
             let edited = format!("{}{replaced}{}", &text[..start as usize], &text[end as usize..]);
             super::super::parse(&Allocator::default(), &file.path, &edited).diagnostics.is_empty().then(|| replaced.clone())
         })
@@ -142,7 +117,7 @@ fn hit(cx: &Cx, node: NodeId) -> Option<Hit> {
     let (pass, inner, outer) = match cx.semantic.nodes().kind(node) {
         AstKind::ComputedMemberExpression(m) => (Pass::Find, first_index(m)?, m.span),
         AstKind::CallExpression(c) => {
-            let (pass, inner) = call_reads(c)?;
+            let (pass, inner) = call_reads(cx, c)?;
             (pass, inner, c.span)
         }
         AstKind::BinaryExpression(b) => (compared(b)?, length_of(&b.left)?, b.span),
@@ -152,24 +127,30 @@ fn hit(cx: &Cx, node: NodeId) -> Option<Hit> {
     let Expression::StaticMemberExpression(callee) = &inner.callee else { return None };
     let wanted = if pass == Pass::FlatMap { "map" } else { "filter" };
     let plain = !inner.optional && !callee.optional && inner.type_arguments.is_none() && !optional_chain(&callee.object);
-    let foreign = callee_chain(&callee.object).first().is_some_and(|root| FOREIGN_ROOTS.contains(root));
-    if callee.property.name != wanted || !plain || foreign {
+    if callee.property.name != wanted
+        || !plain
+        || !(1..=2).contains(&inner.arguments.len())
+        || inner.arguments.iter().any(|a| a.as_expression().is_none())
+    {
         return None;
     }
-    let callback = match (pass, inner.arguments.as_slice()) {
-        (Pass::FlatMap, [callback] | [callback, _]) => callback.as_expression()?,
-        (_, [callback]) => callback.as_expression()?,
-        _ => return None,
-    };
-    if pass != Pass::FlatMap && !answers_only(cx, callback) {
-        return None;
-    }
-    read_as_value(cx.semantic, node, outer).then_some(Hit { pass, call: inner.span, method: callee.property.span })
+    read_as_value(cx.semantic, node, outer).then_some(Hit {
+        pass,
+        call: inner.span,
+        method: callee.property.span,
+        receiver: callee.object.span(),
+    })
+}
+
+/// Only the TypeScript check can establish a named constant's value.
+/// Never discard an expression that might perform work while computing zero.
+fn index_candidate(e: &Expression) -> bool {
+    matches!(e, Expression::Identifier(_) | Expression::StringLiteral(_)) || matches!(e, Expression::NumericLiteral(n) if n.value == 0.)
 }
 
 /// `x.filter(f)[0]`.
 fn first_index<'b, 'a>(m: &'b ComputedMemberExpression<'a>) -> Option<&'b CallExpression<'a>> {
-    let zero = matches!(&m.expression, Expression::NumericLiteral(n) if n.value == 0.0);
+    let zero = index_candidate(&m.expression);
     match &m.object {
         Expression::CallExpression(c) if zero && !m.optional => Some(c),
         _ => None,
@@ -177,11 +158,11 @@ fn first_index<'b, 'a>(m: &'b ComputedMemberExpression<'a>) -> Option<&'b CallEx
 }
 
 /// `x.filter(f).at(0)`, `Boolean(x.filter(f).length)`, `x.map(f).flat()` and `.flat(1)`.
-fn call_reads<'b, 'a>(c: &'b CallExpression<'a>) -> Option<(Pass, &'b CallExpression<'a>)> {
+fn call_reads<'b, 'a>(cx: &Cx, c: &'b CallExpression<'a>) -> Option<(Pass, &'b CallExpression<'a>)> {
     if c.optional {
         return None;
     }
-    if matches!(&c.callee, Expression::Identifier(id) if id.name == "Boolean") {
+    if matches!(&c.callee, Expression::Identifier(id) if id.name == "Boolean" && cx.index().is_global(id)) {
         let [argument] = c.arguments.as_slice() else { return None };
         return Some((Pass::Some, length_of(argument.as_expression()?)?));
     }
@@ -189,7 +170,9 @@ fn call_reads<'b, 'a>(c: &'b CallExpression<'a>) -> Option<(Pass, &'b CallExpres
     let Expression::CallExpression(inner) = &m.object else { return None };
     let only = |value: f64| matches!(c.arguments.as_slice(), [Argument::NumericLiteral(n)] if n.value == value);
     match m.property.name.as_str() {
-        "at" if only(0.0) && !m.optional => Some((Pass::Find, inner)),
+        "at" if !m.optional && matches!(c.arguments.as_slice(), [arg] if arg.as_expression().is_some_and(index_candidate)) => {
+            Some((Pass::Find, inner))
+        }
         "flat" if (c.arguments.is_empty() || only(1.0)) && !m.optional => Some((Pass::FlatMap, inner)),
         _ => None,
     }
@@ -224,43 +207,6 @@ fn optional_chain(e: &Expression) -> bool {
         Expression::StaticMemberExpression(m) => m.optional || optional_chain(&m.object),
         Expression::ComputedMemberExpression(m) => m.optional || optional_chain(&m.object),
         Expression::CallExpression(c) => c.optional || optional_chain(&c.callee),
-        _ => false,
-    }
-}
-
-/// `Boolean`, or a synchronous function literal that only computes its answer: no write outside
-/// itself, no `await`, `yield`, `throw`, `new` or `delete`, and only calls that read.
-fn answers_only(cx: &Cx, callback: &Expression) -> bool {
-    let span = match callback.get_inner_expression() {
-        Expression::Identifier(id) => return id.name == "Boolean",
-        Expression::ArrowFunctionExpression(f) if !f.r#async => f.span,
-        Expression::FunctionExpression(f) if !f.r#async && !f.generator => f.span,
-        _ => return false,
-    };
-    let scoping = cx.semantic.scoping();
-    let local = |id: &IdentifierReference| {
-        let symbol = cx.index().symbol(id);
-        symbol.is_some_and(|s| span.contains_inclusive(scoping.symbol_span(s)))
-    };
-    !cx.nodes().filter(|n| span.contains_inclusive(n.kind().span())).any(|n| match n.kind() {
-        AstKind::AwaitExpression(_)
-        | AstKind::YieldExpression(_)
-        | AstKind::ThrowStatement(_)
-        | AstKind::TaggedTemplateExpression(_)
-        | AstKind::ImportExpression(_)
-        | AstKind::NewExpression(_) => true,
-        AstKind::UnaryExpression(u) => u.operator == UnaryOperator::Delete,
-        AstKind::AssignmentExpression(a) => !matches!(&a.left, AssignmentTarget::AssignmentTargetIdentifier(id) if local(id)),
-        AstKind::UpdateExpression(u) => !matches!(&u.argument, SimpleAssignmentTarget::AssignmentTargetIdentifier(id) if local(id)),
-        AstKind::CallExpression(c) => !reads_only(c),
-        _ => false,
-    })
-}
-
-fn reads_only(c: &CallExpression) -> bool {
-    match c.callee.get_inner_expression() {
-        Expression::Identifier(id) => PURE_FUNCTIONS.contains(&id.name.as_str()),
-        Expression::StaticMemberExpression(m) => PURE_METHODS.contains(&m.property.name.as_str()),
         _ => false,
     }
 }

@@ -29,12 +29,14 @@ static RECHECKS: &[(&str, Recheck)] = &[
     ("duplicate-type-shape", removed),
     ("duplicate-union", removed),
     ("exclusive-optional-fields", united),
+    ("filter-first", array_pass),
     ("god-module", god_module),
     ("impossible-states", united),
     ("low-cohesion-module", low_cohesion_module),
     ("module-cycle", module_cycle),
     ("package-cycle", package_cycle),
     ("phantom-option-member", removed),
+    ("redundant-array-pass", array_pass),
     ("redundant-state-flag", united),
     ("speculative-option", removed),
     ("state-explosion", united),
@@ -267,6 +269,19 @@ fn unused_file(board: &Board, finding: &Finding, _: &Policy) -> Verdict {
     let mut decls = decls_of(program, file).peekable();
     let gone = decls.peek().is_some() && decls.all(|d| deleted.contains(&d));
     verdict(finding.measure, (!gone).then_some(finding.measure))
+}
+
+/// Only credit the precise edit whose receiver and callback were checked.
+/// The linked judge verifies the result again on the resulting snapshot.
+fn array_pass(board: &Board, finding: &Finding, _: &Policy) -> Verdict {
+    let program = board.program();
+    if let Some(file) = program.file(&finding.path)
+        && let Some(pass) = program.files[file].rewrites.get(&(finding.span.start, finding.span.end))
+        && rewrites(board, finding).any(|(span, text)| span == pass.span && text == pass.replacement)
+    {
+        return Verdict::Cleared;
+    }
+    Verdict::Stays(finding.measure)
 }
 
 /// A graph estimate only. A change to the subject queues it for the full program judge.

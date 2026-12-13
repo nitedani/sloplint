@@ -931,6 +931,15 @@ fn findings(program: &Program, root: &str, out: Vec<Frame>) -> Result<Vec<Findin
         let lines = LineIndex::new(text);
         for (rule, frame) in frames {
             let range = frame.range.unwrap_or(Range { pos: 0, end: 0 });
+            if std::ptr::eq(rule, &FILTER_FIRST)
+                && !file.is_some_and(|file| {
+                    program.files[file].rewrites.get(&(range.pos, range.end)).is_some_and(|pass| {
+                        pass.usage == crate::model::ArrayUse::Find && crate::flow::arrays::equivalent(program, file, pass)
+                    })
+                })
+            {
+                continue;
+            }
             let node = innermost(&semantic, range);
             if std::ptr::eq(rule, &UNNECESSARY_CONDITION)
                 && node.is_some_and(|n| file.is_none_or(|file| narrowing::blind_spot(program, file, &semantic, n, &frame.message.id)))

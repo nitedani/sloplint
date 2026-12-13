@@ -353,7 +353,7 @@ fn inferred(root: &str, fs: &dyn FS, roots: Vec<String>) -> tsrs_tsoptions::Pars
         strict: Tristate::True,
         module: ModuleKind::ES_NEXT,
         module_resolution: ModuleResolutionKind::BUNDLER,
-        target: ScriptTarget::ES2022,
+        target: ScriptTarget::ES_NEXT,
         jsx: JsxEmit::REACT_JSX,
         allow_importing_ts_extensions: Tristate::True,
         es_module_interop: Tristate::True,

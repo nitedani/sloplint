@@ -300,9 +300,28 @@ pub struct SourceFacts {
     pub references: ModuleReferences,
     /// Code lines, blank and comment-only lines aside, and the subset that holds literal data only.
     pub lines: (usize, usize),
-    /// By byte span, the text that replaces an expression `redundant-array-pass` or `filter-first`
-    /// reports, when the callback only computes its answer.
-    pub rewrites: BTreeMap<(u32, u32), String>,
+    /// Syntax only. Resolve the receiver and callback afresh in each linked revision.
+    pub rewrites: BTreeMap<(u32, u32), ArrayPass>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArrayUse {
+    Find,
+    Some,
+    NoneOf,
+    FlatMap,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArrayPass {
+    pub usage: ArrayUse,
+    pub span: Span,
+    pub owner: Option<usize>,
+    pub receiver: (u32, u32),
+    pub call: (u32, u32),
+    pub replacement: String,
+    pub anchor: String,
+    pub content: u64,
 }
 
 #[derive(Clone, Debug, Default)]

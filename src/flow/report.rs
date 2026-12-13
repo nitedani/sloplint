@@ -84,6 +84,7 @@ pub fn oracle_queries(program: &Program) -> Queries {
                     .filter(|(op, _)| matches!(op, Op::Call { .. } | Op::Load { .. } | Op::Await { .. } | Op::Assert { .. }));
                 params.chain(reads.map(|(_, span)| *span)).filter(|span| span.end > span.start).map(|span| (span.start, span.end))
             })
+            .chain(facts.rewrites.values().map(|pass| pass.receiver))
             .collect::<Vec<_>>();
         if !spans.is_empty() {
             queries.insert(file, spans);
