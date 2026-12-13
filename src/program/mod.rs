@@ -146,12 +146,25 @@ fn build_from(
     profile.mark("link");
     program.installed = externals::load(&program, policy, previous.map(|(base, _)| base));
     profile.mark("libraries");
-    let checks = front::oracle::enrich(&mut program, policy, previous.map(|(base, _)| base))?;
-    profile.mark("checker-projects");
-    let solution = semantics::solve(&program, previous.map(|(base, _)| base));
+    let (checks, solution) = match previous {
+        Some((base, _)) => {
+            let checks = front::oracle::enrich(&mut program, policy, Some(base))?;
+            profile.mark("checker-projects");
+            let solution = semantics::solve(&program, Some(base));
+            (checks, solution)
+        }
+        None => {
+            let (batch, solution) = std::thread::scope(|scope| {
+                let checker = scope.spawn(|| front::oracle::analyze(&program, policy, None));
+                let solution = semantics::solve(&program, None);
+                (checker.join().expect("checker coordinator"), solution)
+            });
+            (batch?.attach(&mut program), solution)
+        }
+    };
     program.summaries = solution.summaries;
     program.calls.semantics = solution.semantics;
-    profile.mark("summaries");
+    profile.mark(if previous.is_none() { "checker-and-summaries" } else { "summaries" });
     program.flow = crate::flow::report::report(&program);
     let linked = semantics::findings(&program, &mut findings);
     // Replace a local explanation once, before appending every distinct proven caller.

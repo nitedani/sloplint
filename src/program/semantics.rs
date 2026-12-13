@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     pub body: Body,
     pub entry: Option<Site>,
@@ -24,6 +24,28 @@ pub struct Context {
     pub phase: Phase,
     pub args: BTreeMap<Local, Value>,
     pub heap: Heap,
+}
+
+impl Ord for Context {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if std::ptr::eq(self, other) {
+            return std::cmp::Ordering::Equal;
+        }
+        (self.body, self.entry, self.enclosing, self.phase, &self.args, &self.heap).cmp(&(
+            other.body,
+            other.entry,
+            other.enclosing,
+            other.phase,
+            &other.args,
+            &other.heap,
+        ))
+    }
+}
+
+impl PartialOrd for Context {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Context {
@@ -158,33 +180,111 @@ struct Solver<'p> {
     model: Semantics,
     work: VecDeque<Arc<Context>>,
     queued: BTreeSet<Arc<Context>>,
-    readers: BTreeMap<Arc<Context>, BTreeSet<Arc<Context>>>,
+    readers: Readers,
     functions: BTreeMap<Place, FunctionId>,
     /// Many contexts make precisely the same read at a site. Keep one representative
     /// per operation and share it only on a full value and version match.
     accesses: BTreeMap<Body, Vec<Option<Arc<Access>>>>,
 }
 
+/// Keep readers ordered by their full inputs for deterministic wakeups, while
+/// following dense indices when checking cycles in the growing dependency graph.
+#[derive(Default)]
+struct Readers {
+    ids: BTreeMap<Arc<Context>, usize>,
+    callers: Vec<BTreeMap<Arc<Context>, usize>>,
+}
+
+impl Readers {
+    fn id(&mut self, context: &Arc<Context>) -> usize {
+        *self.ids.entry(context.clone()).or_insert_with(|| {
+            self.callers.push(BTreeMap::new());
+            self.callers.len() - 1
+        })
+    }
+
+    fn subscribe(&mut self, callee: &Arc<Context>, caller: &Arc<Context>) {
+        let callee = self.id(callee);
+        let caller_id = self.id(caller);
+        self.callers[callee].insert(caller.clone(), caller_id);
+    }
+
+    fn of(&self, callee: &Arc<Context>) -> impl Iterator<Item = &Arc<Context>> {
+        self.ids.get(callee).into_iter().flat_map(|&id| self.callers[id].keys())
+    }
+
+    /// Closure, getter and module edges can close a component during solving.
+    fn recursive(&self, context: &Arc<Context>) -> bool {
+        let Some(&start) = self.ids.get(context) else { return false };
+        let mut work: Vec<_> = self.callers[start].values().copied().collect();
+        let mut seen = vec![false; self.callers.len()];
+        while let Some(caller) = work.pop() {
+            if caller == start {
+                return true;
+            }
+            if !seen[caller] {
+                seen[caller] = true;
+                work.extend(self.callers[caller].values().copied());
+            }
+        }
+        false
+    }
+}
+
 pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
-    let mut dirty = previous.and_then(|old| Dependencies::changes(program, old));
-    if let Some(old) = previous
-        && dirty.as_ref().is_some_and(BTreeSet::is_empty)
+    let mut changes = previous.and_then(|old| Dependencies::changes(program, old));
+    if let (Some(old), Some(ch)) = (previous, &changes)
+        && ch.map.identity
+        && ch.dirty.is_empty()
     {
         return Solution { semantics: old.calls.semantics.clone(), summaries: old.summaries.clone() };
     }
     let dependencies = Dependencies::new(program);
     let needs = demand::backward(program);
-    if let (Some(old), Some(files)) = (previous, &mut dirty) {
-        dependencies.invalidate(program, old, &needs, files);
+    if let (Some(old), Some(ch)) = (previous, &mut changes) {
+        dependencies.invalidate(program, old, &needs, ch);
     }
-    let dirty = dirty.unwrap_or_else(|| (0..program.files.len()).collect());
-    let summaries = summaries::update(program, previous, &dirty);
+    let dirty = changes.as_ref().map_or_else(|| (0..program.files.len()).collect(), |ch| ch.dirty.clone());
+    let new_to_old_fn = changes.as_ref().map(|ch| ch.map.new_to_old_fn.as_slice());
+    let summaries = summaries::update(program, previous, &dirty, new_to_old_fn);
     let mut model = Semantics { dependencies, needs, ..Semantics::default() };
-    if let Some(old) = previous.filter(|_| dirty.len() < program.files.len()) {
-        // The entire projected context is the key. A changed input therefore misses,
-        // and the reachability pass below withdraws the obsolete context.
-        model.cases = old.calls.semantics.cases.clone();
-        model.cases.retain(|context, _| !dirty.contains(&context.body.file(program)));
+    if let (Some(old), Some(ch)) = (previous, &changes)
+        && dirty.len() < program.files.len()
+    {
+        if ch.map.identity {
+            // The entire projected context is the key. A changed input therefore misses,
+            // and the reachability pass below withdraws the obsolete context.
+            model.cases = old.calls.semantics.cases.clone();
+            model.cases.retain(|context, _| !dirty.contains(&context.body.file(program)));
+        } else {
+            let mut ctx_cache: BTreeMap<usize, Arc<Context>> = BTreeMap::new();
+            let mut extra_dirty = BTreeSet::new();
+            for (old_ctx, old_case) in &old.calls.semantics.cases {
+                let Some(new_body) = ch.map.body(old_ctx.body) else { continue };
+                let file = new_body.file(program);
+                if dirty.contains(&file) {
+                    continue;
+                }
+                let ptr = Arc::as_ptr(old_ctx) as usize;
+                let mapped_ctx = if let Some(cached) = ctx_cache.get(&ptr) {
+                    Some(cached.clone())
+                } else {
+                    ch.map.context(old_ctx).map(|c| {
+                        let arc = Arc::new(c);
+                        ctx_cache.insert(ptr, arc.clone());
+                        arc
+                    })
+                };
+                if let (Some(new_ctx), Some(new_case)) = (mapped_ctx, ch.map.case(old_case, &mut ctx_cache)) {
+                    model.cases.insert(new_ctx, Arc::new(new_case));
+                } else {
+                    extra_dirty.insert(file);
+                }
+            }
+            if !extra_dirty.is_empty() {
+                model.cases.retain(|context, _| !extra_dirty.contains(&context.body.file(program)));
+            }
+        }
     }
     let mut roots = BTreeSet::new();
     let mut functions = BTreeMap::new();
@@ -217,7 +317,7 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         work: queued.iter().cloned().collect(),
         queued,
         model,
-        readers: BTreeMap::new(),
+        readers: Readers::default(),
         functions,
         accesses: BTreeMap::new(),
     };
@@ -232,14 +332,14 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         if let Some(old) = previous
             && (old.result.is_some() || old.thrown.is_some())
             && !next.same_output(old)
-            && solver.recursive(&context)
+            && solver.readers.recursive(&context)
         {
             next.widen(old);
         }
         // A first visit stalled at a callee still has no exit to publish. Waking all
         // its callers here would replay their prefixes without any new evidence.
         if previous.map_or(next.result.is_some() || next.thrown.is_some(), |old| !next.same_output(old)) {
-            for reader in solver.readers.get(&context).into_iter().flatten() {
+            for reader in solver.readers.of(&context) {
                 if solver.queued.insert(reader.clone()) {
                     solver.work.push_back(reader.clone());
                 }
@@ -464,21 +564,6 @@ impl Solver<'_> {
         case.accesses.insert(site, shared);
     }
 
-    /// Discovered closure, getter and module edges can close a component during solving.
-    fn recursive(&self, context: &Arc<Context>) -> bool {
-        let mut work: Vec<_> = self.readers.get(context).into_iter().flatten().collect();
-        let mut seen = BTreeSet::new();
-        while let Some(caller) = work.pop() {
-            if caller == context {
-                return true;
-            }
-            if seen.insert(caller) {
-                work.extend(self.readers.get(caller).into_iter().flatten());
-            }
-        }
-        false
-    }
-
     fn evaluate(&mut self, context: &Arc<Context>, cx: Option<&interp::Cx>) -> Case {
         let body = context.body.flow(self.program).expect("reachable body");
         let mut case = Case::default();
@@ -662,7 +747,7 @@ impl Solver<'_> {
                         && !(self.model.needs.reassigned.contains(&place) && (context.entry.is_none() || context.phase == Phase::Later))
                     {
                         let module = Arc::new(Context::root(Body::Module(source)));
-                        self.readers.entry(module.clone()).or_default().insert(context.clone());
+                        self.readers.subscribe(&module, context);
                         if let Some(answer) = self.model.cases.get(&module) {
                             value = answer.heap.read(&place);
                             if let Some(version) = answer.heap.0.get(&place) {
@@ -1178,7 +1263,7 @@ impl Solver<'_> {
             .cloned()
             .unwrap_or_else(|| Arc::new(input));
         case.calls.insert((site, context.clone()));
-        self.readers.entry(context.clone()).or_default().insert(parent.clone());
+        self.readers.subscribe(&context, parent);
         if call.later {
             case.events.insert(Site { continuation: Edge::Suspend, ..site });
         }

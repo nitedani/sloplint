@@ -111,7 +111,12 @@ pub fn compute_reached(program: &Program, roots: &BTreeSet<FunctionId>) -> Vec<S
     summaries
 }
 
-pub fn update(program: &Program, previous: Option<&Program>, dirty: &BTreeSet<usize>) -> Vec<Summary> {
+pub fn update(
+    program: &Program,
+    previous: Option<&Program>,
+    dirty: &BTreeSet<usize>,
+    new_to_old_fn: Option<&[Option<FunctionId>]>,
+) -> Vec<Summary> {
     let graph = &program.calls;
     let named = calls::named(&program.files, graph);
     let edges = edges(program);
@@ -143,11 +148,15 @@ pub fn update(program: &Program, previous: Option<&Program>, dirty: &BTreeSet<us
         .functions
         .iter()
         .enumerate()
-        .map(
-            |(id, (file, _))| {
-                if dirty.contains(file) { Summary::default() } else { previous.expect("reusable component").summaries[id].clone() }
-            },
-        )
+        .map(|(id, (file, _))| {
+            if dirty.contains(file) {
+                Summary::default()
+            } else {
+                let prev = previous.expect("reusable component");
+                let old_id = new_to_old_fn.and_then(|m| m[id]).unwrap_or(id);
+                prev.summaries[old_id].clone()
+            }
+        })
         .collect();
     for components_here in levels {
         let (single, cyclic): (Vec<usize>, Vec<usize>) = components_here

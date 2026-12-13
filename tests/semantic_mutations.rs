@@ -34,8 +34,16 @@ fn scheduling_file_order_and_declaration_order_preserve_diagnostics() {
         assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
         out.stdout
     };
+    let strip_timing = |bytes: &[u8]| -> serde_json::Value {
+        let mut v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        if let Some(b) = v.pointer_mut("/plan/budget") {
+            b["analysis_ms"] = serde_json::json!(0);
+            b["planning_ms"] = serde_json::json!(0);
+        }
+        v
+    };
     let one = scan("1");
-    assert_eq!(one, scan("3"));
+    assert_eq!(strip_timing(&one), strip_timing(&scan("3")));
     let diagnostics = |bytes: &[u8]| {
         let report: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         let mut findings: Vec<_> = report["findings"]

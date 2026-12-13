@@ -304,8 +304,8 @@ impl BatchState<'_, '_> {
         if ids.is_empty() {
             return true;
         }
-        let admitted =
-            self.trials.escrow.admits_trial(self.verified.len(), !self.verified.is_empty()) || (allow_if_empty && self.verified.is_empty());
+        let admitted = self.trials.escrow.admits_trial(self.verified.len(), !self.verified.is_empty())
+            || (allow_if_empty && self.trials.escrow.judge_runs() == 0);
         if !admitted {
             self.not_reached.extend(ids.iter().copied());
             return false;
@@ -357,8 +357,19 @@ impl BatchState<'_, '_> {
             }
         }
         let mid = ids.len() / 2;
-        self.verify_batch(&ids[..mid], allow_if_empty);
-        self.verify_batch(&ids[mid..], allow_if_empty);
+        if !self.trials.escrow.admits_trial(self.verified.len(), !self.verified.is_empty()) {
+            // Budget expired after the batch failed: try at most the single top-ranked move once
+            // if nothing is verified yet, instead of running an unbounded bisection cascade.
+            if allow_if_empty && self.verified.is_empty() && self.trials.escrow.judge_runs() <= 1 {
+                self.verify_batch(&ids[..1], false);
+                self.not_reached.extend(ids[1..].iter().copied());
+            } else {
+                self.not_reached.extend(ids.iter().copied());
+            }
+            return false;
+        }
+        self.verify_batch(&ids[..mid], false);
+        self.verify_batch(&ids[mid..], false);
         false
     }
 }
@@ -425,7 +436,11 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         verified_batches: Vec::new(),
     };
     let mut remaining = standalone_queue;
-    let mut target_batch: usize = 8;
+    let mut target_batch: usize = if cx.budget.expired() || cx.budget.left().is_some_and(|l| l < std::time::Duration::from_secs(3)) {
+        1
+    } else {
+        8
+    };
     let mut consecutive_passes: u32 = 0;
     let mut first_batch = true;
     while !remaining.is_empty() {
