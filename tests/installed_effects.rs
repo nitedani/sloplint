@@ -178,3 +178,18 @@ fn package_imports_follow_the_real_symlink_target_and_finite_lazy_alternatives()
     assert!(result.contains(&format!("entry src/app.ts linked run -> {real}/impl.js run")), "{result}");
     assert_eq!(result.matches("summary work #0 Exact params [writes]").count(), 2, "{result}");
 }
+
+#[test]
+fn shared_captures_survive_distinct_host_graphs_without_collapsing_conditional_exports() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write(root, "app.ts", "import {same} from 'shared';import {variant} from 'dual';export function run(){variant();return same()}");
+    package(root, "node_modules/shared", "let state;export function same(){return state}");
+    write(root, "node_modules/dual/package.json", r#"{"exports":{"browser":"./browser.js","node":"./node.js"}}"#);
+    write(root, "node_modules/dual/browser.js", "export function variant(){throw Error()}");
+    write(root, "node_modules/dual/node.js", "export function variant(){return 1}");
+    let result = dump(root);
+    assert!(result.contains("entry app.ts shared same -> node_modules/shared/index.js same"), "{result}");
+    assert!(!result.contains("entry app.ts dual variant"), "{result}");
+    assert_eq!(result.matches("summary variant ").count(), 2, "{result}");
+}

@@ -72,6 +72,8 @@ impl Completeness {
 pub struct Report {
     pub stats: Stats,
     pub answers: BTreeMap<DemandKey, Completeness>,
+    /// Index into library.summaries for each host-specific proof, even when the hosts disagree.
+    pub targets: BTreeMap<DemandKey, usize>,
     pub library: LibrarySummaries,
     pub boundaries: BTreeMap<Runtime, Arc<boundaries::Index>>,
 }
@@ -220,6 +222,7 @@ impl Program {
                 let summary = &solved[target];
                 let completeness = Completeness::of(summary);
                 report.answers.insert(key.clone(), completeness);
+                report.targets.insert(key.clone(), id);
                 if summary.trust == Trust::Exact {
                     answered.insert((path.clone(), key.specifier.clone(), name.clone()));
                     installed.insert((package, disk.manifests.get(&path).unwrap_or(&path).clone()));
@@ -238,7 +241,14 @@ impl Program {
             }
             for &id in ids.keys() {
                 let mut summary = std::mem::take(&mut solved[id]);
-                summary.forwards_to = summary.forwards_to.and_then(|to| ids.get(&to).map(|id| self.calls.functions.len() + id));
+                summary.forwards_to = summary.forwards_to.map(|to| {
+                    let (file, index) = joined.calls.functions[to];
+                    if let Some(lib) = ids.get(&to) {
+                        self.calls.functions.len() + lib
+                    } else {
+                        self.functions_of(self.file(&joined.files[file].path).unwrap()).start + index
+                    }
+                });
                 for fact in &mut summary.outer {
                     fact.file =
                         files.get(&fact.file).map_or_else(|| self.file(&joined.files[fact.file].path).unwrap(), |f| self.files.len() + f);
@@ -255,11 +265,7 @@ impl Program {
         for ((file, import, name), targets) in entries {
             let mut targets = targets.into_iter();
             let Some(first) = targets.next() else { continue };
-            let same = targets.all(|i| {
-                let (f, ix) = lib.functions[i];
-                let (g, jx) = lib.functions[first];
-                ix == jx && lib.files[f].path == lib.files[g].path && lib.summaries[i] == lib.summaries[first]
-            });
+            let same = targets.all(|i| same_summary(self, lib, first, i));
             // The unqualified projection is safe only when every applicable host proved it.
             if same && observed[&(file, import, name.clone())].len() == Runtime::of(self.files[file].path.as_str()).len() {
                 lib.entries.entry((file, import)).or_default().insert(name, first);
@@ -275,6 +281,35 @@ impl Program {
         report.stats.reached = lib.files.iter().flat_map(|f| f.flows.iter().flatten()).count();
         report
     }
+}
+
+/// Each host has its own file and function indices. Compare references by declaration
+/// identity without merging either host's state or allocating a common module instance.
+fn same_summary(user: &Program, lib: &LibrarySummaries, left: usize, right: usize) -> bool {
+    let declaration = |i: usize| {
+        let (file, index) = lib.functions[i];
+        (&lib.files[file].path, index)
+    };
+    if declaration(left) != declaration(right) {
+        return false;
+    }
+    let mut other = lib.summaries[right].clone();
+    let first = &lib.summaries[left];
+    let functions = user.calls.functions.len();
+    if let (Some(a), Some(b)) = (first.forwards_to, other.forwards_to)
+        && a >= functions
+        && b >= functions
+        && declaration(a - functions) == declaration(b - functions)
+    {
+        other.forwards_to = Some(a);
+    }
+    let files = user.files.len();
+    for (a, b) in first.outer.iter().zip(&mut other.outer) {
+        if a.file >= files && b.file >= files && lib.files[a.file - files].path == lib.files[b.file - files].path {
+            b.file = a.file;
+        }
+    }
+    first == &other
 }
 
 fn demand(program: &Program) -> BTreeMap<DemandKey, Vec<(FileId, usize)>> {
