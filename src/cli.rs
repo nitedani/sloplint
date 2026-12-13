@@ -258,7 +258,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     }
 
     let targets = targets::synthesize(&reported, &extents, &head_snapshot);
-    let plan = plan::run(&program, &reported, &targets);
+    let plan = plan::run(&program, &policy, &reported, &targets);
     let report = Report {
         reported: &reported,
         targets: &targets,

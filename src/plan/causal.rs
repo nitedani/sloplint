@@ -33,9 +33,15 @@ pub fn links(board: &Board, cx: &PlanCx) -> Vec<Link> {
             }
         };
         let text = program.snapshot.text(&finding.path).map_or("", AsRef::as_ref);
-        link(Relation::On, decls.around(file, finding.span));
+        let on = decls.around(file, finding.span);
+        link(Relation::On, on);
         for (relation, root) in witnessed(&decls, finding, file) {
             link(relation, Some(root));
+        }
+        // Each declaration a flow finding's trace passes through, from its source to its sink.
+        for step in &finding.trace {
+            let passes = program.file(&step.path).and_then(|f| decls.around(f, step.span)).filter(|d| Some(*d) != on);
+            link(Relation::Flows, passes);
         }
         let category = finding.rule.rule().category;
         // A finding on the module itself: on an import, or on the whole file.
@@ -217,34 +223,34 @@ impl<'p> Decls<'p> {
         }
         let facts = &self.program.files[file];
         let import = facts.imports.iter().position(|i| matches!(&i.uses, Uses::Names(names) if names.iter().any(|n| n.name == name)))?;
-        self.imported(file, import, name, 0)
+        self.imported(file, import, name, &mut BTreeSet::new())
     }
 
     fn type_ref(&self, file: FileId, reference: &TypeRef) -> Option<DeclId> {
         match &reference.import {
-            Some((import, name)) => self.imported(file, *import, name, 0),
+            Some((import, name)) => self.imported(file, *import, name, &mut BTreeSet::new()),
             None => self.of(file).find(|d| self.decl(*d).names.contains(&reference.name)),
         }
     }
 
-    /// The declaration that import `import` of `file` names as `name`, through re-exports.
-    fn imported(&self, file: FileId, import: usize, name: &str, depth: usize) -> Option<DeclId> {
-        const MAX_DEPTH: usize = 8;
+    /// The declaration that import `import` of `file` names as `name`, through re-exports; `seen`
+    /// holds the exports already followed, so a chain that loops ends.
+    fn imported(&self, file: FileId, import: usize, name: &str, seen: &mut BTreeSet<(FileId, String)>) -> Option<DeclId> {
         let Resolution::File(path) = self.program.resolutions[file].get(import)? else { return None };
         let target = self.program.file(path)?;
-        (depth < MAX_DEPTH).then(|| self.exported(target, name, depth + 1)).flatten()
+        seen.insert((target, name.to_string())).then(|| self.exported(target, name, seen)).flatten()
     }
 
-    fn exported(&self, file: FileId, name: &str, depth: usize) -> Option<DeclId> {
+    fn exported(&self, file: FileId, name: &str, seen: &mut BTreeSet<(FileId, String)>) -> Option<DeclId> {
         let facts: &FileFacts = &self.program.files[file];
         if let Some((index, export)) = facts.exports.iter().enumerate().find(|(_, e)| e.name == name) {
             return match &export.source {
                 ExportSource::Local { .. } => self.of(file).find(|d| self.decl(*d).exports.contains(&index)),
-                ExportSource::Reexport { import, name } => self.imported(file, *import, name, depth),
+                ExportSource::Reexport { import, name } => self.imported(file, *import, name, seen),
                 ExportSource::Namespace { .. } => None,
             };
         }
-        facts.stars.iter().find_map(|star| self.imported(file, *star, name, depth))
+        facts.stars.iter().find_map(|star| self.imported(file, *star, name, seen))
     }
 
     /// The declaration a function is, or is written in.
@@ -282,7 +288,8 @@ mod tests {
 
     fn graph(program: &Program, reported: &[Reported]) -> (Vec<Link>, Vec<Cluster>) {
         let targets = Targets { list: Vec::new(), of: Vec::new(), health: None };
-        let cx = PlanCx { program, reported, targets: &targets };
+        let policy = Policy::load(&program.snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let cx = PlanCx { program, policy: &policy, reported, targets: &targets };
         let links = links(&Board::new(program), &cx);
         let clusters = clusters(&cx, &links);
         (links, clusters)
@@ -370,6 +377,28 @@ mod tests {
         );
         let (program, reads) = analyze(&[flags, box_, ("src/use.ts", user)], "non-null-assertion");
         assert_eq!(rooted(&graph(&program, &reads).0, Relation::ReadsField), [(0, decl(&program, "src/box.ts", "Box"))]);
+    }
+
+    #[test]
+    fn flow_findings_whose_traces_pass_one_helper_cluster_at_the_helper() {
+        let parse = (
+            "src/parse.ts",
+            "const PARAMETER = /;\\s*([^;=\\s]+)\\s*=\\s*([^\";]*?)\\s*(?=;|$)/g\n\n\
+            export function parse(value: string) {\n  return [...value.matchAll(PARAMETER)].length\n}\n",
+        );
+        let route = |path: &str| {
+            format!(
+                "import express from 'express'\nimport {{ parse }} from './parse'\n\nconst app = express()\n\
+                app.get('/{path}', (req, res) => {{\n  res.send(String(parse(String(req.query.type))))\n}})\n"
+            )
+        };
+        let (a, b, c) = (route("a"), route("b"), route("c"));
+        let (program, reported) = analyze(&[parse, ("src/a.ts", &a), ("src/b.ts", &b), ("src/c.ts", &c)], "catastrophic-regex");
+        let helper = decl(&program, "src/parse.ts", "parse");
+        let (links, clusters) = graph(&program, &reported);
+        assert_eq!(rooted(&links, Relation::Flows), [(0, helper), (1, helper), (2, helper)]);
+        let flows = clusters.iter().filter(|c| c.relation == Relation::Flows).map(shape).collect::<Vec<_>>();
+        assert_eq!(flows, [(helper, Relation::Flows, vec![0, 1, 2], 3)]);
     }
 
     #[test]

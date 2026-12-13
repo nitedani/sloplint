@@ -254,7 +254,8 @@ pub struct FileFacts {
     pub flows: Vec<Option<FlowBody>>,
     /// The strings `Atom`s index: names, keys, string literals, template pieces.
     pub atoms: Vec<String>,
-    /// Regex literals, in source order; `AllocKind::Regex` indexes them.
+    /// Regex literals of function bodies, in source order, which `AllocKind::Regex` indexes; then
+    /// those module-level `const`s hold.
     #[allow(dead_code, reason = "read by the Wave-5 streams")]
     pub regexes: Vec<RegexLiteral>,
     /// Findings a syntax pack cannot decide without summaries.

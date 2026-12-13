@@ -15,6 +15,7 @@
 
 use super::context::{self, Html, Part, Url};
 use super::interp::Cx;
+use super::regex::{Growth, Regex};
 use crate::finding::{Span, TraceStep};
 use crate::model::{
     AllocKind, BinOp, Callee, CalleeRef, Claim, Const, FileKind, FlowFinding, FlowKind, FunctionId, Key, Local, Op, Piece, Program, Slot,
@@ -22,6 +23,7 @@ use crate::model::{
 };
 use rayon::prelude::*;
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 // Source kinds: the grammar of the text.
 const URL: u8 = TaintSet::URL.0;
@@ -378,6 +380,11 @@ enum Sink {
     },
     /// A hole of built HTML.
     Markup(Html),
+    /// The subject of a regex that backtracks polynomially: regex literal `regex` of file `file`.
+    Backtracks {
+        file: usize,
+        regex: u32,
+    },
 }
 
 /// A parameter that reaches a sink inside the function or a callee.
@@ -407,46 +414,13 @@ const MAX_DEPTH: usize = 3;
 const ROUNDS: usize = 6;
 const VISITS_PER_BLOCK: usize = 24;
 
-/// A rule Engine 2 upgrades: its own check reads one expression; these findings reach it through
-/// variables and calls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Upgrade {
-    CommandInjection,
-    UnsafeHtmlSink,
-    PrototypePollutionKey,
-    RawSql,
-    ImpliedEval,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Out {
-    Flow(FlowKind),
-    Upgrade(Upgrade),
-}
-
 #[derive(Clone, Debug)]
 struct Found {
-    out: Out,
+    kind: FlowKind,
     function: FunctionId,
     span: Span,
     message: String,
     trace: Trace,
-}
-
-/// A finding of a rule Engine 2 upgrades.
-#[derive(Clone, Debug)]
-pub struct Upgraded {
-    pub rule: Upgrade,
-    pub function: FunctionId,
-    pub span: Span,
-    pub message: String,
-    pub trace: Trace,
-}
-
-/// Everything Engine 2 proves about a program.
-pub struct Analysis {
-    pub flow: Vec<FlowFinding>,
-    pub upgraded: Vec<Upgraded>,
 }
 
 /// Request handlers and message listeners: the functions whose parameters are sources by their
@@ -456,14 +430,37 @@ struct Roots {
     request: Vec<u8>,
 }
 
+/// Per file, per regex literal: the input on which a failing match backtracks polynomially, worked
+/// out on the first use of the regex on text from outside or on a parameter.
+struct Backtracking(Vec<Vec<OnceLock<Option<String>>>>);
+
+impl Backtracking {
+    fn new(program: &Program) -> Self {
+        Backtracking(program.files.iter().map(|f| f.regexes.iter().map(|_| OnceLock::new()).collect()).collect())
+    }
+
+    /// The attack string, for a regex whose backtracking grows polynomially; an exponential one is
+    /// `catastrophic-regex`'s on any input.
+    fn attack<'b>(&'b self, program: &Program, file: usize, regex: u32) -> Option<&'b str> {
+        let literal = &program.files[file].regexes[regex as usize];
+        let attack = self.0[file][regex as usize].get_or_init(|| {
+            let attack = Regex::parse(&literal.pattern, &literal.flags)?.attack()?;
+            matches!(attack.growth, Growth::Polynomial(_)).then(|| attack.input())
+        });
+        attack.as_deref()
+    }
+}
+
 /// Methods that register a route handler when the first argument is a path.
 const ROUTES: &[&str] = &["get", "post", "put", "patch", "delete", "all", "use", "options", "head", "route", "on"];
 /// The names a module exports a fetch-style request handler under.
 const HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
-pub fn analyze(program: &Program) -> Analysis {
+/// Everything Engine 2 proves about a program.
+pub fn analyze(program: &Program) -> Vec<FlowFinding> {
     let count = program.calls.functions.len();
     let roots = Roots::find(program);
+    let backtracking = Backtracking::new(program);
     let callers = callers(program);
     let mut table = vec![Summary::default(); count];
     let mut found: Vec<Vec<Found>> = vec![Vec::new(); count];
@@ -473,7 +470,7 @@ pub fn analyze(program: &Program) -> Analysis {
             break;
         }
         let done: Vec<(FunctionId, Summary, Vec<Found>)> =
-            dirty.par_iter().filter_map(|&id| walk(program, &table, &roots, id).map(|(s, f)| (id, s, f))).collect();
+            dirty.par_iter().filter_map(|&id| walk(program, &table, &roots, &backtracking, id).map(|(s, f)| (id, s, f))).collect();
         let mut next = BTreeSet::new();
         for (id, summary, findings) in done {
             if summary != table[id] {
@@ -485,18 +482,9 @@ pub fn analyze(program: &Program) -> Analysis {
         dirty = next.into_iter().collect();
     }
     let mut seen = BTreeSet::new();
-    let (mut flow, mut upgraded) = (Vec::new(), Vec::new());
-    for f in found.into_iter().flatten() {
-        if program.files[program.calls.functions[f.function].0].kind != FileKind::Source || !seen.insert((f.out, f.function, f.span.start))
-        {
-            continue;
-        }
-        match f.out {
-            Out::Flow(kind) => flow.push(FlowFinding { kind, function: f.function, span: f.span, message: f.message, trace: f.trace }),
-            Out::Upgrade(rule) => upgraded.push(Upgraded { rule, function: f.function, span: f.span, message: f.message, trace: f.trace }),
-        }
-    }
-    Analysis { flow, upgraded }
+    let source = |f: &Found| program.files[program.calls.functions[f.function].0].kind == FileKind::Source;
+    let found = found.into_iter().flatten().filter(|f| source(f) && seen.insert((f.kind, f.function, f.span.start)));
+    found.map(|f| FlowFinding { kind: f.kind, function: f.function, span: f.span, message: f.message, trace: f.trace }).collect()
 }
 
 /// Per function, the functions that call it, through the call graph or a closure they call.
@@ -609,6 +597,19 @@ fn regex_of<'p>(cx: &Cx<'p>, local: Local) -> Option<&'p str> {
     }
 }
 
+/// The index in the file's `regexes` of the literal a local holds, written in the function or held
+/// by a module-level `const`.
+fn literal_of(cx: &Cx, local: Local) -> Option<u32> {
+    match cx.defs[local as usize].map(|d| &cx.body.ops[d as usize]) {
+        Some(Op::Alloc { kind: AllocKind::Regex(index), .. }) => Some(*index),
+        Some(Op::Copy { from, .. }) => literal_of(cx, *from),
+        Some(Op::LoadOuter { slot: Slot::Module(name), .. }) => {
+            cx.facts.regexes.iter().position(|r| r.module.as_deref() == Some(cx.atom(*name))).map(|i| i as u32)
+        }
+        _ => None,
+    }
+}
+
 /// What a call reaches.
 #[derive(Clone, Copy)]
 enum Target<'p> {
@@ -622,6 +623,7 @@ enum Target<'p> {
 struct Walk<'p, 'c> {
     cx: &'c Cx<'p>,
     table: &'c [Summary],
+    backtracking: &'c Backtracking,
     entry: Vec<Val>,
     hits: Vec<Hit>,
     found: Vec<Found>,
@@ -638,7 +640,7 @@ struct Walk<'p, 'c> {
     reporting: bool,
 }
 
-fn walk(program: &Program, table: &[Summary], roots: &Roots, id: FunctionId) -> Option<(Summary, Vec<Found>)> {
+fn walk(program: &Program, table: &[Summary], roots: &Roots, backtracking: &Backtracking, id: FunctionId) -> Option<(Summary, Vec<Found>)> {
     let cx = Cx::new(program, &program.summaries, id)?;
     if cx.body.opaque || cx.body.blocks.is_empty() {
         return None;
@@ -657,6 +659,7 @@ fn walk(program: &Program, table: &[Summary], roots: &Roots, id: FunctionId) -> 
     let mut walk = Walk {
         cx: &cx,
         table,
+        backtracking,
         entry,
         hits: Vec::new(),
         found: Vec::new(),
@@ -771,7 +774,7 @@ impl<'p> Walk<'p, '_> {
     }
 
     /// Records a finding at `at`, with the value's source as the first step of its trace.
-    fn report(&mut self, out: Out, at: u32, v: Val, message: String, input: Option<&str>, sink_note: &'static str) {
+    fn report(&mut self, kind: FlowKind, at: u32, v: Val, message: String, input: Option<&str>, sink_note: &'static str) {
         if !self.reporting {
             return;
         }
@@ -782,13 +785,16 @@ impl<'p> Walk<'p, '_> {
         }
         steps.push(TraceStep { path: path.clone(), span: self.span(at), note: sink_note.to_string() });
         let trace = Trace { steps, input: input.map(str::to_string) };
-        self.found.push(Found { out, function: self.cx.id, span: self.span(at), message, trace });
+        self.found.push(Found { kind, function: self.cx.id, span: self.span(at), message, trace });
     }
 
     /// The sink `sink` receives `v` at `at`: report what it proves, and record which parameters reach it.
     fn sink(&mut self, at: u32, sink: Sink, v: Val) {
-        if let Some((out, message, input)) = verdict(sink, v) {
-            self.report(out, at, v, message, input, sink_note(sink));
+        if let Some((kind, message, input)) = verdict(sink, v) {
+            self.report(kind, at, v, message, input, sink_note(sink));
+        }
+        if let Some((message, input)) = self.backtracks(sink, v) {
+            self.report(FlowKind::CatastrophicRegex, at, v, message, Some(&input), sink_note(sink));
         }
         if self.reporting {
             let auth = v.auth_params;
@@ -798,6 +804,25 @@ impl<'p> Walk<'p, '_> {
                 self.add_hit(hit);
             }
         }
+    }
+
+    /// What a polynomially backtracking regex run on `v` proves: only unchecked text from a request,
+    /// a URL, a file or a response is an attack; a parameter's is reported where a caller passes such text.
+    fn backtracks(&self, sink: Sink, v: Val) -> Option<(String, String)> {
+        let Sink::Backtracks { file, regex } = sink else { return None };
+        if v.kinds & (REQUEST | URL | TEXT) == 0 || v.clean & clean::CHECKED != 0 || v.constant() {
+            return None;
+        }
+        let program = self.cx.program;
+        let input = self.backtracking.attack(program, file, regex)?;
+        let literal = &program.files[file].regexes[regex as usize];
+        let message = format!(
+            "`/{}/{}` backtracks polynomially on {}: a failing match on `{input}` takes over a million steps",
+            literal.pattern,
+            literal.flags,
+            kind_name(v.kinds)
+        );
+        Some((message, input.to_string()))
     }
 
     fn add_hit(&mut self, hit: Hit) {
@@ -1015,7 +1040,7 @@ impl<'p> Walk<'p, '_> {
             Some("dangerouslySetInnerHTML") if v.may & may::HTML != 0 => self.sink(at, Sink::Html, v),
             Some("href" | "src" | "action" | "formAction") if script_url(const_text(self.cx, from)) => {
                 let message = "a `javascript:` URL runs its text as code when followed".to_string();
-                self.report(Out::Flow(FlowKind::EvalOrScriptUrl), at, v, message, None, "the script URL is set here");
+                self.report(FlowKind::EvalOrScriptUrl, at, v, message, None, "the script URL is set here");
             }
             Some("href") if b.ident == Ident::Location => {
                 self.url_args.insert(from);
@@ -1030,7 +1055,7 @@ impl<'p> Walk<'p, '_> {
         }
         if b.may & may::DEEP != 0 {
             let message = "a write into an object reached through an unchecked key of another object: with the key `__proto__` that object is `Object.prototype`".to_string();
-            self.report(Out::Upgrade(Upgrade::PrototypePollutionKey), at, b, message, Some("__proto__"), "written here");
+            self.report(FlowKind::PrototypePollutionKey, at, b, message, Some("__proto__"), "written here");
         }
         if let Key::Dynamic(_) = key
             && self.reporting
@@ -1100,7 +1125,7 @@ impl<'p> Walk<'p, '_> {
             let message =
                 "a secret digest is compared with `===`, which returns at the first differing byte: the time it takes leaks the secret"
                     .to_string();
-            self.report(Out::Flow(FlowKind::TimingUnsafeSecretCompare), at, secret, message, None, "compared here");
+            self.report(FlowKind::TimingUnsafeSecretCompare, at, secret, message, None, "compared here");
         }
     }
 
@@ -1253,7 +1278,7 @@ impl<'p> Walk<'p, '_> {
                 Sink::Key { .. } => {
                     if v.may & may::DEEP != 0 {
                         let message = "an object reached through an unchecked key of another object is passed to a call that writes keys into it: with the key `__proto__` that object is `Object.prototype`".to_string();
-                        self.report_through(Out::Upgrade(Upgrade::PrototypePollutionKey), at, v, message, Some("__proto__"), &hit);
+                        self.report_through(FlowKind::PrototypePollutionKey, at, v, message, Some("__proto__"), &hit);
                     }
                     if self.reporting && v.params != 0 && v.may & may::DEEP == 0 && hit.steps.len() < MAX_DEPTH {
                         let mut steps = vec![(self.cx.id, self.span(at), "passed to the call here")];
@@ -1267,8 +1292,11 @@ impl<'p> Walk<'p, '_> {
                 Sink::Html => continue,
                 sink => sink,
             };
-            if let Some((out, message, input)) = verdict(sink, v) {
-                self.report_through(out, at, v, message, input, &hit);
+            if let Some((kind, message, input)) = verdict(sink, v) {
+                self.report_through(kind, at, v, message, input, &hit);
+            }
+            if let Some((message, input)) = self.backtracks(sink, v) {
+                self.report_through(FlowKind::CatastrophicRegex, at, v, message, Some(&input), &hit);
             }
             if self.reporting && v.params != 0 && hit.steps.len() < MAX_DEPTH {
                 let mut steps = vec![(self.cx.id, self.span(at), "passed to the call here")];
@@ -1317,7 +1345,7 @@ impl<'p> Walk<'p, '_> {
     }
 
     /// A finding at a call whose callee carries the value on to a sink.
-    fn report_through(&mut self, out: Out, at: u32, v: Val, message: String, input: Option<&str>, hit: &Hit) {
+    fn report_through(&mut self, kind: FlowKind, at: u32, v: Val, message: String, input: Option<&str>, hit: &Hit) {
         if !self.reporting {
             return;
         }
@@ -1333,7 +1361,7 @@ impl<'p> Walk<'p, '_> {
         }
         steps.truncate(Trace::MAX_STEPS);
         let trace = Trace { steps, input: input.map(str::to_string) };
-        self.found.push(Found { out, function: self.cx.id, span: self.span(at), message, trace });
+        self.found.push(Found { kind, function: self.cx.id, span: self.span(at), message, trace });
     }
 
     fn api(&mut self, at: u32, api: Api, args: &[crate::model::Arg], state: &mut [Val], caught: bool) -> Val {
@@ -1493,6 +1521,16 @@ impl<'p> Walk<'p, '_> {
         let local = |i: usize| args.get(i).filter(|a| !a.spread).map(|a| a.value);
         let val = |state: &[Val], i: usize| local(i).map_or(Val::SILENT, |a| state[a as usize]);
         let first = val(state, 0);
+        let (regex, subject) = match name {
+            "test" | "exec" => (Some(this), local(0)),
+            "match" | "matchAll" | "replace" | "replaceAll" | "split" | "search" => (local(0), Some(this)),
+            _ => (None, None),
+        };
+        if let (Some(regex), Some(subject)) = (regex.and_then(|r| literal_of(self.cx, r)), subject)
+            && self.backtracking.attack(self.cx.program, self.cx.file, regex).is_some()
+        {
+            self.sink(at, Sink::Backtracks { file: self.cx.file, regex }, state[subject as usize]);
+        }
         match name {
             "json" | "text" | "arrayBuffer" | "blob" | "formData" | "bytes" if r.may & may::RESPONSE != 0 => {
                 if r.may & may::FED != 0 && self.reporting {
@@ -1577,7 +1615,7 @@ impl<'p> Walk<'p, '_> {
                     let message =
                         "`postMessage` to another window with target origin `'*'`: any page that framed or opened this one reads the data"
                             .to_string();
-                    self.report(Out::Flow(FlowKind::UnvalidatedPostmessageOrigin), at, first, message, None, "posted here");
+                    self.report(FlowKind::UnvalidatedPostmessageOrigin, at, first, message, None, "posted here");
                 }
                 return Val::SILENT;
             }
@@ -1624,12 +1662,12 @@ impl<'p> Walk<'p, '_> {
         if read("data") && !read("origin") && !read("source") {
             let message =
                 "this `message` listener reads `event.data` without checking `event.origin`: any page can post to this window".to_string();
-            self.report(Out::Flow(FlowKind::UnvalidatedPostmessageOrigin), at, Val::SILENT, message, None, "the listener is added here");
+            self.report(FlowKind::UnvalidatedPostmessageOrigin, at, Val::SILENT, message, None, "the listener is added here");
         }
     }
 
     fn weak(&mut self, at: u32, v: Val, message: &str) {
-        self.report(Out::Flow(FlowKind::WeakCrypto), at, v, message.to_string(), None, "configured here");
+        self.report(FlowKind::WeakCrypto, at, v, message.to_string(), None, "configured here");
     }
 
     /// Narrows on a branch: a guard clears what it proves on the edge where it holds.
@@ -1697,7 +1735,7 @@ impl<'p> Walk<'p, '_> {
                     "`{check}` lets other hosts through as this check's host: `evil-example.com` or `example.com.evil.net` pass it"
                 );
                 self.report(
-                    Out::Flow(FlowKind::IncompleteUrlHostCheck),
+                    FlowKind::IncompleteUrlHostCheck,
                     at,
                     Val::SILENT,
                     message,
@@ -1717,7 +1755,7 @@ impl<'p> Walk<'p, '_> {
                 let message = format!(
                     "`{name}()` reads the body of a `fetch` whose URL path takes a parameter, and nothing reads `ok` or `status`: an error page for an unknown value is read as data"
                 );
-                self.report(Out::Flow(FlowKind::UncheckedFetchStatus), at, r, message, None, "the body is read here");
+                self.report(FlowKind::UncheckedFetchStatus, at, r, message, None, "the body is read here");
             }
         }
         let prefixes = std::mem::take(&mut self.prefix_checks);
@@ -1733,7 +1771,7 @@ impl<'p> Walk<'p, '_> {
                 let message =
                     "`startsWith(dir)` with no separator after `dir`: `/srv/data-other` passes a check for `/srv/data`".to_string();
                 self.report(
-                    Out::Flow(FlowKind::PrefixContainmentWithoutBoundary),
+                    FlowKind::PrefixContainmentWithoutBoundary,
                     at,
                     Val::SILENT,
                     message,
@@ -1868,59 +1906,59 @@ fn regex_escape(text: &str) -> String {
 }
 
 /// What a sink receiving `v` proves, if anything.
-fn verdict(sink: Sink, v: Val) -> Option<(Out, String, Option<&'static str>)> {
+fn verdict(sink: Sink, v: Val) -> Option<(FlowKind, String, Option<&'static str>)> {
     let named = kind_name(v.kinds);
     Some(match sink {
         Sink::Shell if v.may & may::BUILT != 0 && !v.constant() || v.tainted() => (
-            Out::Upgrade(Upgrade::CommandInjection),
+            FlowKind::CommandInjection,
             "this command line, built from values, runs through a shell: a value holding `;` or `$(…)` runs commands of its own".to_string(),
             Some("; id"),
         ),
         Sink::Code if v.tainted() => {
-            (Out::Flow(FlowKind::EvalOrScriptUrl), format!("{named} runs as code here"), Some("alert(document.domain)"))
+            (FlowKind::EvalOrScriptUrl, format!("{named} runs as code here"), Some("alert(document.domain)"))
         }
         Sink::CodeString if v.must & must::STR != 0 && !v.tainted() => (
-            Out::Upgrade(Upgrade::ImpliedEval),
+            FlowKind::ImpliedEval,
             "a string reaches a parameter the callee runs as code (`setTimeout(string)` or `new Function`)".to_string(),
             None,
         ),
         Sink::Html if (v.tainted() || v.params != 0 && v.may & may::MADE == 0) && v.clean & clean::LT == 0 && !v.constant() => (
-            Out::Upgrade(Upgrade::UnsafeHtmlSink),
+            FlowKind::UnsafeHtmlSink,
             "markup built from a value its caller or the network controls is written into the page with no escaper on its way".to_string(),
             Some("<img src=x onerror=alert(1)>"),
         ),
         Sink::Sql { unescaped, bound } if v.may & may::BUILT != 0 && (unescaped || v.may & may::SQL != 0) && !(bound && v.may & may::PLACEHOLDER != 0) => (
-            Out::Upgrade(Upgrade::RawSql),
+            FlowKind::RawSql,
             "SQL built from values reaches a call that runs it as written".to_string(),
             Some("' OR 1=1 --"),
         ),
         Sink::FsPath if v.kinds & (REQUEST | URL) != 0 && v.clean & (clean::BASENAME | clean::CONTAINED) == 0 => (
-            Out::Flow(FlowKind::PathTraversalFsSink),
+            FlowKind::PathTraversalFsSink,
             format!("a file path built from {named} reaches the file system with no `basename` or containment check"),
             Some("../../etc/passwd"),
         ),
         Sink::Fetch if v.auth & REQUEST != 0 => (
-            Out::Flow(FlowKind::RequestForgery),
+            FlowKind::RequestForgery,
             "the host of this server-side request comes from the incoming request: the caller picks which server this one calls".to_string(),
             Some("http://169.254.169.254/"),
         ),
         Sink::UrlUse if v.may & may::AUTH_HOLE != 0 => (
-            Out::Flow(FlowKind::UrlAuthorityInjection),
+            FlowKind::UrlAuthorityInjection,
             "a value appended right after a URL's host can change the host: it is not proved to start with `/`".to_string(),
             Some("@evil.example/"),
         ),
         Sink::Pattern if v.kinds & (REQUEST | URL | TEXT) != 0 && v.clean & (clean::REGEX | clean::CHECKED) == 0 => (
-            Out::Flow(FlowKind::UnsafeDynamicRegexp),
+            FlowKind::UnsafeDynamicRegexp,
             format!("{named} becomes a regex pattern with no escaper: its text runs as pattern syntax"),
             Some("(a+)+$"),
         ),
         Sink::Glob if v.kinds & PATH != 0 && v.clean & clean::GLOB == 0 => (
-            Out::Flow(FlowKind::GlobPatternInjection),
+            FlowKind::GlobPatternInjection,
             "a file name read from the disk or the command line is used as a glob pattern: its `*` and `[` match files nobody named".to_string(),
             Some("*"),
         ),
         Sink::Throws { new_url } if v.kinds & EXTERNAL != 0 && v.clean & clean::URI == 0 && !(new_url && v.must & must::WELLFORMED != 0) => (
-            Out::Flow(FlowKind::PartialFunctionOnExternalText),
+            FlowKind::PartialFunctionOnExternalText,
             format!(
                 "{named} reaches {} outside any `try`: malformed input throws here",
                 if new_url { "`new URL()` with no base" } else { "a decoder that throws on malformed input" }
@@ -1928,7 +1966,7 @@ fn verdict(sink: Sink, v: Val) -> Option<(Out, String, Option<&'static str>)> {
             Some(if new_url { "not a url" } else { "%" }),
         ),
         Sink::Markup(Html::Script) if (v.may & may::JSON != 0 || v.tainted()) && v.clean & clean::LT == 0 => (
-            Out::Flow(FlowKind::UnescapedTemplateContext),
+            FlowKind::UnescapedTemplateContext,
             "a value inside `<script>` with `<` left in it: a `</script>` in the value ends the script and the rest runs as HTML".to_string(),
             Some("</script><img src=x onerror=alert(1)>"),
         ),
@@ -1936,13 +1974,13 @@ fn verdict(sink: Sink, v: Val) -> Option<(Out, String, Option<&'static str>)> {
             if v.may & may::JSON != 0 && v.clean & quote_bit(quote) == 0 || v.tainted() && v.clean & quote_bit(quote) == 0 =>
         {
             (
-                Out::Flow(FlowKind::UnescapedTemplateContext),
+                FlowKind::UnescapedTemplateContext,
                 "a value inside a quoted attribute with its quote character left in it ends the attribute early".to_string(),
                 Some("\" onmouseover=\"alert(1)"),
             )
         }
         Sink::Markup(Html::Unquoted { .. }) if v.may & may::JSON != 0 || v.tainted() => (
-            Out::Flow(FlowKind::UnescapedTemplateContext),
+            FlowKind::UnescapedTemplateContext,
             "a value in an attribute with no quotes, where `JSON.stringify` is no escaper: its `\\\"` does not end an attribute, and a space starts a new one".to_string(),
             Some("x onmouseover=alert(1)"),
         ),
@@ -1990,6 +2028,7 @@ fn sink_note(sink: Sink) -> &'static str {
         Sink::Fetch => "requested here",
         Sink::UrlUse => "used as a URL here",
         Sink::Pattern | Sink::Glob => "compiled as a pattern here",
+        Sink::Backtracks { .. } => "matched against the regex here",
         Sink::Key { .. } => "the key is written here",
         Sink::Throws { .. } => "parsed here",
         Sink::Markup(_) => "placed in the markup here",
@@ -2005,13 +2044,12 @@ mod tests {
         let program = crate::flow::interp::tests::program(
             "export function esc(s: string) {\n  return s.replace(/</g, '\\\\u003c').replace(/&/g, '&amp;')\n}\n",
         );
-        let analysis = analyze(&program);
-        assert!(analysis.flow.is_empty());
+        assert!(analyze(&program).is_empty());
         let id = (0..program.calls.functions.len()).find(|id| program.function(*id).name.as_deref() == Some("esc")).unwrap();
         let cx = Cx::new(&program, &program.summaries, id).unwrap();
         let roots = Roots::find(&program);
         let table = vec![Summary::default(); program.calls.functions.len()];
-        let (summary, _) = walk(&program, &table, &roots, cx.id).unwrap();
+        let (summary, _) = walk(&program, &table, &roots, &Backtracking::new(&program), cx.id).unwrap();
         let ret = summary.ret.unwrap();
         assert_eq!(ret.params, 1);
         assert_eq!(ret.clean & (clean::LT | clean::AMP), clean::LT | clean::AMP);

@@ -434,6 +434,8 @@ pub struct RegexLiteral {
     pub pattern: String,
     pub flags: String,
     pub span: Span,
+    /// The module-level `const` that holds it, for a literal outside every function.
+    pub module: Option<String>,
 }
 
 /// What the TypeScript checker infers for one expression or binding.
@@ -903,6 +905,15 @@ pub enum FlowKind {
     InvalidDomEventUsage,
     StaleStateInDeferredCallback,
     UnstableDepEffectLoop,
+    // Engine 2's proofs for rules whose own check reads one expression: they reach its sink through
+    // variables and calls.
+    CommandInjection,
+    UnsafeHtmlSink,
+    PrototypePollutionKey,
+    RawSql,
+    ImpliedEval,
+    /// A regex that backtracks polynomially, run on text from outside the program.
+    CatastrophicRegex,
     // Engine 4: regex automata.
     BrokenRegex,
     StatefulRegexLastindex,

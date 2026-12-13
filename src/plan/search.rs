@@ -107,7 +107,7 @@ pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx
             clears.insert(i);
             continue;
         }
-        match (recheck::recheck(&before.board, &r.finding), recheck::recheck(&after.board, &r.finding)) {
+        match (recheck::recheck(&before.board, &r.finding, cx.policy), recheck::recheck(&after.board, &r.finding, cx.policy)) {
             (Some(was), Some(Verdict::Cleared)) if was != Verdict::Cleared => {
                 clears.insert(i);
             }

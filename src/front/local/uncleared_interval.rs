@@ -5,7 +5,7 @@ use oxc_ast::AstKind;
 
 pub static RULE: Rule = Rule {
     id: "uncleared-interval",
-    summary: "`setInterval(..)` whose handle is thrown away, so nothing can ever stop it",
+    summary: "`setInterval(..)` whose handle is thrown away, directly or by a wrapper that hands it back (`unrefTimer(setInterval(…))`), so nothing can ever stop it",
     help: "keep the handle and `clearInterval` it when its owner goes away",
     profile: None,
     priority: Priority::P1,
@@ -14,7 +14,7 @@ pub static RULE: Rule = Rule {
     shadows: &[],
     suppressible: true,
     max: None,
-    run: Run::Local(check),
+    run: Run::LocalAndProgram(check, crate::rules::uncleared_interval::wrapped),
     rewitness: None,
 };
 

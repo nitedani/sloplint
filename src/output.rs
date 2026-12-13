@@ -700,6 +700,23 @@ fn measures(report: &Report, mut line: impl FnMut(&str, String)) {
             ),
         );
     }
+    let library = &report.program.library;
+    if library.packages_demanded > 0 {
+        line(
+            "libraries",
+            match library.files_loaded {
+                0 => "not installed, 0 summarized".to_string(),
+                files => format!(
+                    "{} of {} packages summarized ({} of {} exports, {files} files read{})",
+                    library.packages_summarized,
+                    library.packages_demanded,
+                    library.summarized,
+                    library.demanded,
+                    if library.truncated { ", truncated" } else { "" }
+                ),
+            },
+        );
+    }
     let history = &report.head.history;
     line(
         "history",

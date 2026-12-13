@@ -137,7 +137,12 @@ mod tests {
             .map(|finding| Reported { finding, priority: Priority::P3, status: Status::New, base_measure: 0 })
             .collect();
         let targets = Targets { list: Vec::new(), of: Vec::new(), health: None };
-        let moves = SynthesizeUnion.seeds(&PlanCx { program: &program, reported: &reported, targets: &targets });
+        let moves = SynthesizeUnion.seeds(&PlanCx {
+            program: &program,
+            policy: &Policy::load(&program.snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap(),
+            reported: &reported,
+            targets: &targets,
+        });
         assert_eq!(moves.len(), 1);
         assert_eq!(
             moves[0].text.as_deref(),

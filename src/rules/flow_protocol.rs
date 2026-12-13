@@ -2,55 +2,12 @@
 //! state that outlives a suspension. Each rule reports what one check of `flow::{protocol, settle,
 //! tick}` proves, with its trace.
 
-use super::{Rule, Run};
-use crate::finding::Finding;
-use crate::flow::{protocol, settle, tick};
-use crate::model::{FlowFinding, Program, Trace};
+use super::flow_rule;
 
-/// A rule of Engine 3: it reports the findings `$check` proves over the program.
-macro_rules! engine_rule {
-    ($name:ident, $id:literal, $check:path, $priority:ident, $category:ident, $lane:ident, $summary:literal, $help:literal) => {
-        pub static $name: Rule = Rule {
-            id: $id,
-            summary: $summary,
-            help: $help,
-            profile: None,
-            priority: super::Priority::$priority,
-            category: super::Category::$category,
-            lane: super::Lane::$lane,
-            shadows: &[],
-            suppressible: true,
-            max: None,
-            run: Run::Program({
-                fn run(program: &Program, out: &mut Vec<Finding>) {
-                    emit(program, $check(program), &$name, out);
-                }
-                run
-            }),
-            rewitness: None,
-        };
-    };
-}
-
-/// A `finally` is lowered once per way into it, so one source line can be found once per copy.
-fn emit(program: &Program, found: Vec<FlowFinding>, rule: &'static Rule, out: &mut Vec<Finding>) {
-    let mut seen = std::collections::BTreeSet::new();
-    for found in found {
-        if !seen.insert((found.function, found.span.start, found.message.clone())) {
-            continue;
-        }
-        let function = program.function(found.function);
-        let path = program.function_path(found.function);
-        let mut finding = Finding::new(rule, path, found.span, &function.anchor, &found.message, found.message.clone());
-        finding.trace = found.trace.steps.into_iter().take(Trace::MAX_STEPS).collect();
-        out.push(finding);
-    }
-}
-
-engine_rule!(
+flow_rule!(
     RESOURCE_LEAK_ON_ERROR_PATH,
     "resource-leak-on-error-path",
-    protocol::resource_leaks,
+    ResourceLeakOnErrorPath,
     P2,
     Lifecycle,
     Local,
@@ -58,10 +15,10 @@ engine_rule!(
     "release in `finally`, or with `using`"
 );
 
-engine_rule!(
+flow_rule!(
     USE_AFTER_CLOSE,
     "use-after-close",
-    protocol::uses_after_close,
+    UseAfterClose,
     P1,
     Lifecycle,
     Local,
@@ -69,10 +26,10 @@ engine_rule!(
     "read the body once and keep the value, or return after ending the response"
 );
 
-engine_rule!(
+flow_rule!(
     UNCHECKED_FETCH_STATUS,
     "unchecked-fetch-status",
-    protocol::unchecked_fetch_statuses,
+    UncheckedFetchStatus,
     P2,
     Errors,
     Local,
@@ -80,10 +37,10 @@ engine_rule!(
     "check `response.ok` (or the status) before reading the body"
 );
 
-engine_rule!(
+flow_rule!(
     DROPPED_DISPOSER,
     "dropped-disposer",
-    protocol::dropped_disposers,
+    DroppedDisposer,
     P2,
     Lifecycle,
     Local,
@@ -91,10 +48,10 @@ engine_rule!(
     "keep the returned function and call it when the subscriber goes away"
 );
 
-engine_rule!(
+flow_rule!(
     STREAM_PIPE_UNHANDLED_ERROR,
     "stream-pipe-unhandled-error",
-    protocol::unhandled_pipes,
+    StreamPipeUnhandledError,
     P3,
     Errors,
     Local,
@@ -102,10 +59,10 @@ engine_rule!(
     "use `pipeline(readable, writable, callback)` from `node:stream`"
 );
 
-engine_rule!(
+flow_rule!(
     REENTRANT_ACQUIRE,
     "reentrant-acquire",
-    protocol::reentrant_acquires,
+    ReentrantAcquire,
     P1,
     Async,
     Local,
@@ -113,10 +70,10 @@ engine_rule!(
     "release the lock before the call, or pass the held lock down"
 );
 
-engine_rule!(
+flow_rule!(
     UNBOUNDED_RETENTION_CHAIN,
     "unbounded-retention-chain",
-    protocol::retention_chains,
+    UnboundedRetentionChain,
     P3,
     Lifecycle,
     Local,
@@ -124,10 +81,10 @@ engine_rule!(
     "clear the old link (`prev.next = null`), or keep a bounded window"
 );
 
-engine_rule!(
+flow_rule!(
     UNHANDLED_NODE_CALLBACK_ERROR,
     "unhandled-node-callback-error",
-    protocol::unread_callback_errors,
+    UnhandledNodeCallbackError,
     P2,
     Errors,
     Local,
@@ -135,10 +92,10 @@ engine_rule!(
     "handle `err` first: `if (err) return done(err)`"
 );
 
-engine_rule!(
+flow_rule!(
     SYNC_IO_IN_ASYNC_HANDLER,
     "sync-io-in-async-handler",
-    protocol::blocking_calls,
+    SyncIoInAsyncHandler,
     P3,
     Async,
     Local,
@@ -146,10 +103,10 @@ engine_rule!(
     "use the promise form (`fs.promises.readFile`, `execFile` with `promisify`)"
 );
 
-engine_rule!(
+flow_rule!(
     UNSETTLED_PROMISE,
     "unsettled-promise",
-    settle::unsettled_promises,
+    UnsettledPromise,
     P1,
     Async,
     Local,
@@ -157,10 +114,10 @@ engine_rule!(
     "settle on every path: `reject` in the `catch`, or settle in `finally`"
 );
 
-engine_rule!(
+flow_rule!(
     DELAYED_REJECTION,
     "delayed-rejection",
-    settle::delayed_rejections,
+    DelayedRejection,
     P2,
     Async,
     Local,
@@ -168,10 +125,10 @@ engine_rule!(
     "await both together (`Promise.all`), or attach `.catch` to `p` before the first `await`"
 );
 
-engine_rule!(
+flow_rule!(
     DROPPED_CALLBACK_PROMISE,
     "dropped-callback-promise",
-    settle::dropped_callback_promises,
+    DroppedCallbackPromise,
     P2,
     Async,
     Local,
@@ -179,10 +136,10 @@ engine_rule!(
     "catch inside the callback, or pass a function that returns nothing"
 );
 
-engine_rule!(
+flow_rule!(
     AMBIENT_STATE_ACROSS_AWAIT,
     "ambient-state-across-await",
-    tick::ambient_states,
+    AmbientStateAcrossAwait,
     P1,
     Async,
     Local,

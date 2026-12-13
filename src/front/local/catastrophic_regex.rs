@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 pub static RULE: Rule = Rule {
     id: "catastrophic-regex",
-    summary: "`(a+)+$`, `(\\w+\\s?)*$`, `(\\w|\\d)+!`, `(a|aa)+b`: a regex with an input on which a failing match takes over a million steps, exponential in its length, or polynomial of degree 3 or more when the regex reads a parameter's text",
+    summary: "`(a+)+$`, `(\\w+\\s?)*$`, `(\\w|\\d)+!`, `(a|aa)+b`: a regex with an input on which a failing match takes over a million steps, exponential in its length; or polynomial, when the regex runs on text from a request, a URL, a file or a response, or of degree 3 or more on a parameter's text",
     help: "remove the inner repetition (`a+` for `(a+)+`), or make the alternatives exclusive, so each character can be matched one way only",
     profile: None,
     priority: Priority::P2,

@@ -629,7 +629,7 @@ mod tests {
         let analysis = crate::program::analyze(&snapshot, &policy).unwrap();
         let reported = crate::diff::full_scan(&analysis.program, analysis.findings, &policy);
         let targets = Targets { list: Vec::new(), of: vec![None; reported.len()], health: None };
-        let cx = PlanCx { program: &analysis.program, reported: &reported, targets: &targets };
+        let cx = PlanCx { program: &analysis.program, policy: &policy, reported: &reported, targets: &targets };
         let moves = [Demand.seeds(&cx), Demand.on(&Board::new(&analysis.program), &cx)].concat();
         let rules = reported.iter().map(|r| r.finding.rule.name().to_string()).collect();
         (analysis.program, rules, moves)

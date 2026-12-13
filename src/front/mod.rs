@@ -132,7 +132,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
     let mut findings = Vec::new();
     if cx.kind != FileKind::Generated {
         for rule in RULES {
-            if let Run::Local(check) | Run::LocalAndMarkdown(check, _) = rule.run {
+            if let Run::Local(check) | Run::LocalAndMarkdown(check, _) | Run::LocalAndProgram(check, _) = rule.run {
                 check(&cx, &mut findings);
             }
         }

@@ -58,7 +58,25 @@ pub fn lower(cx: &Cx, functions: &[Function], bindings: &ImportBindings) -> Lowe
             Some(body)
         })
         .collect();
+    regexes.extend(module_regexes(cx));
     Lowered { flows, atoms: atoms.strings, regexes }
+}
+
+/// The regex literals module-level `const`s hold: a function reads them by name.
+fn module_regexes<'c>(cx: &'c Cx) -> impl Iterator<Item = RegexLiteral> + 'c {
+    use oxc_ast::AstKind;
+    use oxc_ast::ast::{Expression, VariableDeclarationKind};
+    let scoping = cx.semantic.scoping();
+    cx.nodes().filter_map(move |node| {
+        let AstKind::VariableDeclarator(d) = node.kind() else { return None };
+        let Some(Expression::RegExpLiteral(r)) = d.init.as_ref().map(|e| e.get_inner_expression()) else { return None };
+        let constant = matches!(cx.parent(node.id()).1, AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const);
+        let id = d.id.get_binding_identifier().filter(|_| constant)?;
+        let symbol = id.symbol_id.get().filter(|s| scoping.symbol_scope_id(*s) == scoping.root_scope_id())?;
+        let span = cx.span(r.span.start, r.span.end);
+        let (pattern, flags) = (r.regex.pattern.text.to_string(), r.regex.flags.to_string());
+        Some(RegexLiteral { pattern, flags, span, module: Some(scoping.symbol_name(symbol).to_string()) })
+    })
 }
 
 /// Per function: its variables, each with the local the lowering gives it.

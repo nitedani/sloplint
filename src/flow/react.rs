@@ -7,46 +7,28 @@
 
 use super::interp::{self, Cx, Domain, State, Target};
 use super::platform::{self, Returns};
-use crate::finding::{Finding, Span, TraceStep};
+use crate::finding::{Span, TraceStep};
 use crate::model::{
     AllocKind, BinOp, CalleeRef, Component, Effects, FileFacts, FileId, FileKind, FlowFinding, FlowKind, FunctionId, Key, Local,
     MutationKind, Op, Origin, Piece, Program, Slot, Term, Trace, TyTag, UnOp,
 };
-use crate::rules::Rule;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The findings of `kind`, as `rule`'s.
-pub fn emit(program: &Program, kind: FlowKind, rule: &'static Rule, out: &mut Vec<Finding>) {
-    for found in report(program, kind) {
-        let function = program.function(found.function);
-        let path = program.function_path(found.function);
-        let mut finding = Finding::new(rule, path, found.span, &function.anchor, &found.message, found.message.clone());
-        finding.trace = found.trace.steps;
-        out.push(finding);
-    }
-}
-
-/// What the program's components (for `InvalidDomEventUsage`, all its functions) prove of `kind`.
-pub fn report(program: &Program, kind: FlowKind) -> Vec<FlowFinding> {
+/// What the program's components prove, and of DOM event misuse, all its functions.
+pub fn findings(program: &Program) -> Vec<FlowFinding> {
     let mut out = Vec::new();
     for (file, facts) in program.files.iter().enumerate().filter(|(_, f)| f.kind == FileKind::Source) {
-        if kind == FlowKind::InvalidDomEventUsage {
-            dom_events(program, file, &mut out);
-            continue;
-        }
+        dom_events(program, file, &mut out);
         for component in &facts.components {
             let tree = Tree::new(program, file, component);
-            match kind {
-                FlowKind::DirectStateOrPropMutation => tree.mutations(&mut out),
-                FlowKind::RenderPhaseImpurityOrRefAccess => tree.impurities(&mut out),
-                FlowKind::StaleStateInDeferredCallback => tree.stale_reads(&mut out),
-                FlowKind::UnstableDepEffectLoop => tree.effect_loops(&mut out),
-                _ => {}
-            }
+            tree.mutations(&mut out);
+            tree.impurities(&mut out);
+            tree.stale_reads(&mut out);
+            tree.effect_loops(&mut out);
         }
     }
     let mut seen = BTreeSet::new();
-    out.retain(|f| seen.insert((f.function, f.span.start, f.span.end, f.message.clone())));
+    out.retain(|f| seen.insert((f.kind, f.function, f.span.start, f.span.end, f.message.clone())));
     out
 }
 

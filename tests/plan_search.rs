@@ -78,7 +78,7 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
 
 impl Fixture {
     fn cx(&self) -> PlanCx<'_> {
-        PlanCx { program: &self.program, reported: &self.reported, targets: &self.targets }
+        PlanCx { program: &self.program, policy: &self.policy, reported: &self.reported, targets: &self.targets }
     }
 
     fn file(&self, path: &str) -> FileId {
@@ -412,6 +412,26 @@ fn a_rewrite_uses_only_what_the_tsconfig_targets() {
     assert_eq!(checked(&unknown, &rewrite(&unknown)), None);
 }
 
+#[test]
+fn a_rewrite_that_adds_a_throw_is_a_blunder() {
+    let text = "export function main(items: number[]) {\n  return items.filter((x) => x > 1).at(-1)\n}\n";
+    let fx = fixture(&[PACKAGE, ("src/main.ts", text)]);
+    let old = "items.filter((x) => x > 1).at(-1)";
+    let start = text.find(old).unwrap() as u32;
+    let span = Span { start, end: start + old.len() as u32, line: 2, column: 10 };
+    let rewrite = |new: &str| Move {
+        kind: MoveKind::ReplaceChunk,
+        edits: vec![Edit::Rewrite { file: fx.file("src/main.ts"), span, text: new.to_string() }],
+        aims: Vec::new(),
+        proof: Proof::OrderKept,
+        steps: Vec::new(),
+        text: None,
+    };
+    let throws = rewrite("items.findLast((x) => { if (Number.isNaN(x)) throw new RangeError('NaN'); return x > 1 })");
+    assert_eq!(checked(&fx, &throws), Some(Blunder::BehaviorChanged { name: "main".to_string(), what: "throws" }));
+    assert_eq!(checked(&fx, &rewrite("items.findLast((x) => x > 1)")), None);
+}
+
 const P2: &str = "export function p2(a: unknown, b: unknown) {\n  return a == b\n}\n";
 const P3: &str = "export function p3(c: boolean, d: boolean) {\n  return c ? (d ? 1 : 2) : 3\n}\n";
 const P4: &str = "export function p4() {\n  console.log('x')\n}\n";
@@ -519,7 +539,7 @@ fn delete_in(decls: Vec<DeclId>) -> Move {
 #[test]
 fn the_shipped_generators_run_through_plan_run() {
     let fx = streams();
-    let plan = plan::run(&fx.program, &fx.reported, &fx.targets);
+    let plan = plan::run(&fx.program, &fx.policy, &fx.reported, &fx.targets);
     assert_eq!((plan.best.len(), plan.blocked.len()), (fx.targets.list.len(), fx.targets.list.len()));
     assert!(plan.lines.iter().flat_map(|l| &l.moves).chain(plan.best.iter().flatten()).all(|&m| m < plan.moves.len()));
 }

@@ -180,6 +180,22 @@ fn type_aware_rules_read_the_types_of_installed_packages() {
 }
 
 #[test]
+fn the_summary_says_whether_the_packages_the_code_calls_were_summarized() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/main.ts", "import { save } from 'store'\nexport function main() {\n  return save()\n}\n");
+    let libraries = |dir: &Path| {
+        let out = slopzero(dir, &["--format", "text"]);
+        String::from_utf8(out.stdout).unwrap().lines().find(|l| l.starts_with("libraries: ")).map(str::to_string)
+    };
+    assert_eq!(libraries(td.path()).as_deref(), Some("libraries: not installed, 0 summarized"));
+    write(td.path(), "node_modules/store/package.json", "{\"name\":\"store\",\"type\":\"module\",\"main\":\"index.js\"}\n");
+    write(td.path(), "node_modules/store/index.js", "export function save() {\n  return 1\n}\n");
+    assert_eq!(libraries(td.path()).as_deref(), Some("libraries: 1 of 1 packages summarized (1 of 1 exports, 1 files read)"));
+    write(td.path(), "src/main.ts", CLEAN);
+    assert_eq!(libraries(td.path()), None);
+}
+
+#[test]
 fn each_snapshot_is_type_checked_as_committed() {
     let caller = "import { save } from './api'\nexport function run() {\n  save()\n}\n";
     let td = repo(&[("src/api.ts", "export function save(): void {}\n"), ("src/run.ts", caller)]);

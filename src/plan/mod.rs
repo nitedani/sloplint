@@ -15,6 +15,7 @@ pub mod search;
 mod split;
 mod states;
 
+use crate::config::Policy;
 use crate::diff::Reported;
 use crate::finding::Span;
 use crate::model::{DeclId, FileId, Program};
@@ -41,6 +42,8 @@ pub trait Generator: Sync {
 #[allow(dead_code, reason = "the v4 streams read it")]
 pub struct PlanCx<'a> {
     pub program: &'a Program,
+    /// The run's: a rule run again on edited text applies the same configuration.
+    pub policy: &'a Policy,
     pub reported: &'a [Reported],
     pub targets: &'a Targets,
 }
@@ -50,9 +53,9 @@ pub static GENERATORS: &[&dyn Generator] =
     &[&cycle::BreakCycle, &split::SplitModule, &states::SynthesizeUnion, &demand::Demand, &chunks::ReplaceChunk];
 
 /// The moves for the reported findings, the best lines through them and the clusters they form.
-pub fn run(program: &Program, reported: &[Reported], targets: &Targets) -> Plan {
+pub fn run(program: &Program, policy: &Policy, reported: &[Reported], targets: &Targets) -> Plan {
     let board = Board::new(program);
-    let cx = PlanCx { program, reported, targets };
+    let cx = PlanCx { program, policy, reported, targets };
     let links = causal::links(&board, &cx);
     let clusters = causal::clusters(&cx, &links);
     search::search(board, &cx, GENERATORS, links, clusters)
@@ -187,6 +190,8 @@ pub enum Relation {
     SameShape,
     InCycle,
     CoChange,
+    /// A flow finding's trace passes through it.
+    Flows,
 }
 
 impl Relation {
@@ -201,6 +206,7 @@ impl Relation {
             Relation::SameShape => "same-shape",
             Relation::InCycle => "in-cycle",
             Relation::CoChange => "co-change",
+            Relation::Flows => "flows",
         }
     }
 }

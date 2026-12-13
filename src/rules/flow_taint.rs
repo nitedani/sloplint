@@ -3,10 +3,9 @@
 
 use super::{Rule, Run, flow_rule};
 use crate::finding::Finding;
-use crate::flow::taint::{self, Upgrade};
-use crate::front::local::{command_injection, prototype_pollution_key, raw_sql, unsafe_html_sink};
+use crate::front::local::{catastrophic_regex, command_injection, prototype_pollution_key, raw_sql, unsafe_html_sink};
 use crate::front::typecheck::IMPLIED_EVAL;
-use crate::model::{FlowKind, Program, Trace};
+use crate::model::{FlowKind, Program};
 use std::collections::BTreeSet;
 
 flow_rule!(
@@ -129,27 +128,25 @@ fn upgraded(program: &Program, findings: &[Finding], out: &mut Vec<Finding>) {
         .filter(|f| f.rule.name() == prototype_pollution_key::RULE.id)
         .map(|f| (f.path.as_str(), f.anchor.as_str()))
         .collect();
-    for found in taint::analyze(program).upgraded {
-        let rule = match found.rule {
-            Upgrade::CommandInjection => &command_injection::RULE,
-            Upgrade::UnsafeHtmlSink => &unsafe_html_sink::RULE,
-            Upgrade::PrototypePollutionKey => &prototype_pollution_key::RULE,
-            Upgrade::RawSql => &raw_sql::RULE,
-            Upgrade::ImpliedEval => &IMPLIED_EVAL,
-        };
-        let path = program.function_path(found.function);
-        if reported.contains(&(rule.id, path.as_str(), found.span.line))
-            || (found.rule == Upgrade::RawSql && raw_sql::reasoned(program, path, found.span.line))
-        {
-            continue;
+    let upgrades = [
+        (FlowKind::CommandInjection, &command_injection::RULE),
+        (FlowKind::UnsafeHtmlSink, &unsafe_html_sink::RULE),
+        (FlowKind::PrototypePollutionKey, &prototype_pollution_key::RULE),
+        (FlowKind::RawSql, &raw_sql::RULE),
+        (FlowKind::ImpliedEval, &IMPLIED_EVAL),
+        (FlowKind::CatastrophicRegex, &catastrophic_regex::RULE),
+    ];
+    for (kind, rule) in upgrades {
+        for finding in crate::flow::report::findings(program, kind, rule) {
+            let (path, line) = (finding.path.as_str(), finding.span.line);
+            let merged = kind == FlowKind::PrototypePollutionKey && merges.contains(&(path, finding.anchor.as_str()));
+            if !reported.contains(&(rule.id, path, line))
+                && !(kind == FlowKind::RawSql && raw_sql::reasoned(program, &finding.path, line))
+                && !merged
+            {
+                out.push(finding);
+            }
         }
-        let function = program.function(found.function);
-        if found.rule == Upgrade::PrototypePollutionKey && merges.contains(&(path.as_str(), function.anchor.as_str())) {
-            continue;
-        }
-        let mut finding = Finding::new(rule, path, found.span, &function.anchor, &found.message, found.message.clone());
-        finding.trace = found.trace.steps.into_iter().take(Trace::MAX_STEPS).collect();
-        out.push(finding);
     }
 }
 

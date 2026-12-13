@@ -253,6 +253,15 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
         self.blocks[self.current as usize].ops.push((op, span));
     }
 
+    /// A statement that lowered to no op since `emitted` (`x = x`, `const {} = y`, `x;`) still reads
+    /// `value`: a copy into an unread temporary keeps the read, and the statement, in the body.
+    fn keep_read(&mut self, emitted: usize, value: Local, span: Span) {
+        if self.ops == emitted {
+            let to = self.temp(TyTag::Unknown);
+            self.emit(Op::Copy { to, from: value }, span);
+        }
+    }
+
     /// Ends the current block; what follows goes to a block nothing reaches until a jump does.
     fn terminate(&mut self, term: Term, span: Span) {
         let block = &mut self.blocks[self.current as usize];
@@ -369,7 +378,11 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
         let span = self.at(statement.span());
         match statement {
             Statement::BlockStatement(block) => self.labeled_block(label, |b| b.statements(&block.body), span),
-            Statement::ExpressionStatement(s) => _ = self.expr(&s.expression),
+            Statement::ExpressionStatement(s) => {
+                let emitted = self.ops;
+                let value = self.expr(&s.expression);
+                self.keep_read(emitted, value, span);
+            }
             Statement::VariableDeclaration(d) => self.variable_declaration(d),
             Statement::FunctionDeclaration(_) => {}
             Statement::ClassDeclaration(class) => {
@@ -674,8 +687,10 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             let span = self.at(declarator.span);
             match &declarator.init {
                 Some(init) => {
+                    let emitted = self.ops;
                     let value = self.expr(init);
                     self.bind(&declarator.id, value);
+                    self.keep_read(emitted, value, span);
                 }
                 None if d.kind != VariableDeclarationKind::Var => {
                     let value = self.constant(Const::Undefined, span);
@@ -1144,7 +1159,8 @@ impl<'b, 's, 'a> Builder<'b, 's, 'a> {
             }
             Expression::RegExpLiteral(r) => {
                 let index = self.regexes.len() as u32;
-                self.regexes.push(RegexLiteral { pattern: r.regex.pattern.text.to_string(), flags: r.regex.flags.to_string(), span });
+                let (pattern, flags) = (r.regex.pattern.text.to_string(), r.regex.flags.to_string());
+                self.regexes.push(RegexLiteral { pattern, flags, span, module: None });
                 let to = self.temp(TyTag::Regex);
                 self.emit(Op::Alloc { to, kind: AllocKind::Regex(index), site: r.span.start }, span);
                 to

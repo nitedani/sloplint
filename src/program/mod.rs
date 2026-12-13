@@ -115,7 +115,7 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
     program.frontier = frontier::find(&program);
     findings.extend(front::typecheck::check(&program, policy)?);
     for rule in RULES {
-        if let Run::Program(run) = rule.run {
+        if let Run::Program(run) | Run::LocalAndProgram(_, run) = rule.run {
             run(&program, &mut findings);
         }
     }

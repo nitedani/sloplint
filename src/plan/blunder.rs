@@ -1,8 +1,9 @@
 //! The blunder filter: a candidate is dropped when the position after it is worse on any check.
 
 use super::search::{Outcome, Position};
-use super::{Edit, ModuleId, Move, MoveKind, PlanCx};
-use crate::model::{DeclId, Init, Program, RepoPath};
+use super::{Edit, ModuleId, Move, MoveKind, PlanCx, legality, recheck};
+use crate::finding::Span;
+use crate::model::{Callee, DeclId, FileFacts, Program, RepoPath};
 use crate::workspace::{join, parent, parse_jsonc};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,8 +21,10 @@ pub enum Blunder {
     LoadOrder { name: String },
     /// A rewrite needs an API the package's targets lack.
     Environment { api: &'static str },
-    /// No new part of a split is imported from outside its siblings.
+    /// A split's code stays reached from its module alone: it relocates, `legality::relocates`.
     Satellite,
+    /// A rewrite changes what a function it edits throws, awaits, returns or writes.
+    BehaviorChanged { name: String, what: &'static str },
 }
 
 impl Blunder {
@@ -34,6 +37,7 @@ impl Blunder {
             Blunder::LoadOrder { .. } => "load-order",
             Blunder::Environment { .. } => "environment",
             Blunder::Satellite => "satellite",
+            Blunder::BehaviorChanged { .. } => "behavior-changed",
         }
     }
 
@@ -47,6 +51,7 @@ impl Blunder {
             Blunder::LoadOrder { .. } => "may change load order",
             Blunder::Environment { .. } => "need an API the target lacks",
             Blunder::Satellite => "split off a satellite",
+            Blunder::BehaviorChanged { .. } => "change what a function does",
         }
     }
 
@@ -59,7 +64,8 @@ impl Blunder {
             Blunder::Widens { name } => format!("it would export `{name}` from an entry point"),
             Blunder::LoadOrder { name } => format!("it moves `{name}`, which runs code at load that another module reads at load"),
             Blunder::Environment { api } => format!("it needs `{api}`, which the package's tsconfig target or lib lacks"),
-            Blunder::Satellite => "nothing outside the split imports its new modules".to_string(),
+            Blunder::Satellite => "nine tenths of the split's code is still reached only from the module it came from".to_string(),
+            Blunder::BehaviorChanged { name, what } => format!("it changes what `{name}` {what}"),
         }
     }
 }
@@ -75,6 +81,7 @@ pub fn check(before: &Position, after: &Position, candidate: &Move, outcome: &Ou
         .or_else(|| load_order(after, &moved, program))
         .or_else(|| environment(candidate, program))
         .or_else(|| satellite(after, candidate, program))
+        .or_else(|| behavior_kept(candidate, cx))
 }
 
 /// Declarations the move re-homes, in order.
@@ -137,17 +144,17 @@ fn widens(after: &Position, candidate: &Move, program: &Program) -> Option<Blund
     })
 }
 
-/// B5: a moved `const` or `let` whose initializer runs code, read at load by a module other than
-/// its new home. An inert initializer, or a call the effect pass proves pure (`Init::Creates`), is safe.
+/// B5: a moved declaration whose value depends on when its module loads, read at load by a module
+/// other than its new home (`legality::load_order_blocks`, which the solvers prune by).
 fn load_order(after: &Position, moved: &[DeclId], program: &Program) -> Option<Blunder> {
     let symbols = &program.symbols;
     let board = &after.board;
     moved.iter().find_map(|&d| {
         let (file, index) = symbols.decls[d];
         let decl = &program.files[file].decls[index];
-        let read_at_load = |u: DeclId| symbols.uses[u].iter().any(|r| r.target == Some(d) && r.value && r.at_load);
-        let elsewhere = symbols.users[d].iter().any(|&u| board.home(u) != board.home(d) && read_at_load(u));
-        (decl.init == Init::Effect && elsewhere).then(|| Blunder::LoadOrder { name: name(&decl.names) })
+        let blocks = |u: DeclId| symbols.uses[u].iter().any(|r| r.target == Some(d) && legality::load_order_blocks(decl, r));
+        let elsewhere = symbols.users[d].iter().any(|&u| board.home(u) != board.home(d) && blocks(u));
+        elsewhere.then(|| Blunder::LoadOrder { name: name(&decl.names) })
     })
 }
 
@@ -209,32 +216,90 @@ fn year(name: &str) -> Option<u16> {
     }
 }
 
-/// B7: a split none of whose new modules a module outside the split uses.
+/// B7: a split whose new modules, but for a tenth of its lines, only the module they came from and
+/// each other reach: it relocates the code (`legality::relocates`, the split solver's own audit).
 fn satellite(after: &Position, candidate: &Move, program: &Program) -> Option<Blunder> {
     if candidate.kind != MoveKind::SplitModule {
         return None;
     }
     let board = &after.board;
     let files = program.files.len();
-    let mut siblings: BTreeSet<ModuleId> = BTreeSet::new();
+    let mut members: BTreeSet<ModuleId> = BTreeSet::new();
     let mut parts: BTreeSet<ModuleId> = BTreeSet::new();
     for edit in &candidate.edits {
         if let Edit::Move { from, to, .. } = edit {
-            siblings.extend([*from, *to]);
+            members.insert(*from);
             if *to >= files {
                 parts.insert(*to);
             }
         }
     }
     let symbols = &program.symbols;
-    let members: BTreeSet<DeclId> = parts.iter().flat_map(|&p| board.members(p)).collect();
-    let by_decl = members.iter().any(|&d| symbols.users[d].iter().any(|&u| !siblings.contains(&board.home(u))));
-    let by_file = symbols
-        .file_uses
-        .iter()
-        .enumerate()
-        .any(|(f, uses)| !siblings.contains(&f) && uses.iter().any(|u| u.target.is_some_and(|t| members.contains(&t))));
-    (!parts.is_empty() && !by_decl && !by_file).then_some(Blunder::Satellite)
+    // A part another module reaches: a declaration outside the members uses it, or a file's own code does.
+    let reached = |part: ModuleId, members: &BTreeSet<ModuleId>| {
+        let decls = board.members(part);
+        let by_decl = decls.iter().any(|&d| symbols.users[d].iter().any(|&u| !members.contains(&board.home(u))));
+        let by_file = symbols
+            .file_uses
+            .iter()
+            .enumerate()
+            .any(|(f, uses)| !members.contains(&f) && uses.iter().any(|u| u.target.is_some_and(|t| decls.binary_search(&t).is_ok())));
+        by_decl || by_file
+    };
+    let siblings: BTreeSet<ModuleId> = members.union(&parts).copied().collect();
+    loop {
+        let joined: Vec<ModuleId> = parts.iter().copied().filter(|p| !members.contains(p) && !reached(*p, &members)).collect();
+        if joined.is_empty() {
+            break;
+        }
+        members.extend(joined);
+    }
+    let lines = |m: &ModuleId| board.members(*m).iter().map(|d| board.lines(*d)).sum::<u32>();
+    let (kept, total) = (members.iter().map(lines).sum(), siblings.iter().map(lines).sum());
+    (!parts.is_empty() && legality::relocates(kept, total)).then_some(Blunder::Satellite)
+}
+
+/// B8: a rewrite that changes what a function it edits throws, awaits, returns or writes, read
+/// from the lowered bodies before and after it and the summaries of the functions they call.
+fn behavior_kept(candidate: &Move, cx: &PlanCx) -> Option<Blunder> {
+    let program = cx.program;
+    candidate.edits.iter().find_map(|edit| {
+        let Edit::Rewrite { file, span, text } = edit else { return None };
+        let facts = &program.files[*file];
+        let index = legality::around(facts, *span)?;
+        let first = program.functions_of(*file).start;
+        let before =
+            legality::behavior(program, facts, index, |f, site| program.calls.targets[first + f].get(site as usize).copied().flatten())?;
+        let source = program.snapshot.text(&facts.path)?;
+        let edited = format!("{}{text}{}", &source[..span.start as usize], &source[span.end as usize..]);
+        let analysis = recheck::analyze_as(program, cx.policy, *file, &edited);
+        let written = Span { end: span.start + text.len() as u32, ..*span };
+        let new = &analysis.facts;
+        let index_after = legality::around(new, written)?;
+        // A call keeps the callee of the call it was before the rewrite: the same name, calling the same way.
+        let callee = |f: usize, site: u32| {
+            let call = &new.functions[f].calls[site as usize];
+            let old = (first..program.functions_of(*file).end).find_map(|id| {
+                let calls = &facts.functions[id - first].calls;
+                let at = calls.iter().position(|c| c.name == call.name && same_callee(facts, &c.callee, new, &call.callee))?;
+                Some(program.calls.targets[id].get(at).copied().flatten())
+            });
+            old.flatten()
+        };
+        let after = legality::behavior(program, new, index_after, callee)?;
+        let what = before.changed(&after)?;
+        let name = facts.functions[index].name.clone().unwrap_or_else(|| "the function".to_string());
+        Some(Blunder::BehaviorChanged { name, what })
+    })
+}
+
+/// Two calls' static callees, of a file before and after a rewrite, are one: the same kind, and a
+/// local function of the same name.
+fn same_callee(before: &FileFacts, a: &Callee, after: &FileFacts, b: &Callee) -> bool {
+    match (a, b) {
+        (Callee::Local(x), Callee::Local(y)) => before.functions[*x].name == after.functions[*y].name,
+        (a, b) => a == b,
+    }
 }
 
 fn name(names: &[String]) -> String {

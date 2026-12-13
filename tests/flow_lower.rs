@@ -167,6 +167,13 @@ fn patterns_defaults_spreads_and_rest() {
 }
 
 #[test]
+fn a_statement_that_only_reads_its_own_variable_keeps_an_op() {
+    let f = body("src/a.ts", "export function f(x: number, y: object) {\n  x = x;\n  const {} = y;\n  x;\n  return x\n}\n", "f");
+    assert_eq!(f.matches(" = %0\n").count(), 2, "{f}");
+    assert_eq!(f.matches(" = %1\n").count(), 1, "{f}");
+}
+
+#[test]
 fn templates_and_string_concatenation() {
     let f = body(
         "src/a.ts",

@@ -934,18 +934,18 @@ mod tests {
     use crate::snapshot::Snapshot;
     use crate::targets::{self, Extents};
 
-    fn analyzed(files: &[(&str, &str)]) -> (Program, Vec<Reported>) {
+    fn analyzed(files: &[(&str, &str)]) -> (Program, Policy, Vec<Reported>) {
         let snapshot = Snapshot::from_texts(files);
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
         let analysis = crate::program::analyze(&snapshot, &policy).unwrap();
         let reported = crate::diff::full_scan(&analysis.program, analysis.findings, &policy);
-        (analysis.program, reported)
+        (analysis.program, policy, reported)
     }
 
     fn moves(files: &[(&str, &str)]) -> Vec<Move> {
-        let (program, reported) = analyzed(files);
+        let (program, policy, reported) = analyzed(files);
         let targets = targets::synthesize(&reported, &Extents::default(), &program.snapshot);
-        BreakCycle.on(&Board::new(&program), &PlanCx { program: &program, reported: &reported, targets: &targets })
+        BreakCycle.on(&Board::new(&program), &PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets })
     }
 
     fn steps(m: &Move) -> Vec<&str> {
@@ -1057,7 +1057,7 @@ mod tests {
 
     #[test]
     fn code_that_runs_at_load_and_is_read_at_load_does_not_move() {
-        let (program, _) = analyzed(&LOAD_ORDER);
+        let (program, _, _) = analyzed(&LOAD_ORDER);
         let registry = decl(&program, "registry");
         let moves = moves(&LOAD_ORDER);
         assert_eq!(steps(&moves[0]), ["move `format` (1 declaration, 3 lines) from src/x.ts to src/g.ts, which uses them"]);
@@ -1084,7 +1084,7 @@ mod tests {
 
     #[test]
     fn an_essential_cycle_names_its_knot_and_inverts_the_edge_that_leaves_the_purer_module() {
-        let (program, _) = analyzed(&KNOT);
+        let (program, _, _) = analyzed(&KNOT);
         let (a, b) = (decl(&program, "a"), decl(&program, "b"));
         let moves = moves(&KNOT);
         let steps = steps(&moves[0]);
@@ -1205,7 +1205,7 @@ mod tests {
             ("src/b.ts", "import { A2 } from './a'\n\nexport function B() {\n  return A2() + 'b'\n}\n"),
         ];
         for files in [&HOST[..], &LOAD_ORDER, &KNOT, &MICRO, &spokes, &barrel] {
-            let (program, _) = analyzed(files);
+            let (program, _, _) = analyzed(files);
             let board = Board::new(&program);
             for component in board.components() {
                 let mut search = Search::new(&board, &component);
@@ -1223,7 +1223,7 @@ mod tests {
         let spokes = spokes();
         let spokes: Vec<(&str, &str)> = spokes.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
         for files in [&HOST[..], &LOAD_ORDER, &KNOT, &MICRO, &spokes] {
-            let (program, _) = analyzed(files);
+            let (program, _, _) = analyzed(files);
             let moves = moves(files);
             assert!(!moves.is_empty(), "{files:?}");
             for m in moves {

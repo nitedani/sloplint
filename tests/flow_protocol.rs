@@ -176,3 +176,20 @@ fn one_page_has_one_user() {
     let found = run("ambient-state-across-await", &[("context.ts", &server)]);
     assert_eq!(lines(&found), [8], "{found:?}");
 }
+
+#[test]
+fn an_interval_a_wrapper_hands_back_is_still_lost() {
+    let unref = "function unrefTimer<T>(timer: T): T {\n  ;(timer as { unref?: () => void }).unref?.()\n  return timer\n}\n";
+    let keep = "const timers: unknown[] = []\nfunction track<T>(timer: T): T {\n  timers.push(timer)\n  return timer\n}\n";
+    let class = |wrapper: &str| {
+        format!("export class Scanner {{\n  start() {{\n    {wrapper}(setInterval(() => this.scan(), 1000))\n  }}\n  scan() {{}}\n}}\n")
+    };
+    let found = |text: String| {
+        let td = TempDir::new().unwrap();
+        write(td.path(), "src/a.ts", &text);
+        let (_, report) = json(td.path(), &["--only", "uncleared-interval", "--fail-on", "none"]);
+        report["findings"].as_array().unwrap().iter().map(|f| f["span"]["line"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(found(format!("{unref}{}", class("unrefTimer"))), [7]);
+    assert_eq!(found(format!("{keep}{}", class("track"))), Vec::<u64>::new());
+}

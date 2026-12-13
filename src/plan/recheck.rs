@@ -2,10 +2,10 @@
 
 use super::board::ModuleId;
 use super::{Board, Edit};
-use crate::config::{Filters, Policy};
+use crate::config::Policy;
 use crate::finding::{Finding, Span};
 use crate::front::local::low_cohesion_module::module_lines;
-use crate::front::{self, FilePolicy};
+use crate::front::{self, FileAnalysis, FilePolicy};
 use crate::model::{DeclId, FileId, FileKind, ImportKind, JsxRuntime, Program, RefTarget, Resolution};
 use crate::rules::{Run, module_cycle};
 use std::collections::BTreeSet;
@@ -18,7 +18,7 @@ pub enum Verdict {
     Worse(u32),
 }
 
-type Recheck = fn(&Board, &Finding) -> Verdict;
+type Recheck = fn(&Board, &Finding, &Policy) -> Verdict;
 
 /// One entry per rule whose measure the Board can compute.
 static RECHECKS: &[(&str, Recheck)] = &[
@@ -43,17 +43,16 @@ static RECHECKS: &[(&str, Recheck)] = &[
 ];
 
 /// `Cleared` when the move deletes the declaration around the finding; else the rule's entry, or
-/// for a rule that reads one file's syntax, the rule run again on a rewritten span. `None` for any
-/// other rule: a move clears its finding only by deleting the finding's code.
-#[allow(dead_code, reason = "the v4 streams read it")]
-pub fn recheck(board: &Board, finding: &Finding) -> Option<Verdict> {
+/// for a rule that reads one file's syntax, the rule run again on a rewritten span under `policy`,
+/// the run's. `None` for any other rule: a move clears its finding only by deleting the finding's code.
+pub fn recheck(board: &Board, finding: &Finding, policy: &Policy) -> Option<Verdict> {
     if enclosing_deleted(board, finding) {
         return Some(Verdict::Cleared);
     }
     if let Some((_, recheck)) = RECHECKS.iter().find(|(rule, _)| *rule == finding.rule.name()) {
-        return Some(recheck(board, finding));
+        return Some(recheck(board, finding, policy));
     }
-    matches!(finding.rule.rule().run, Run::Local(_) | Run::LocalAndMarkdown(..) | Run::Pack(_)).then(|| rewritten(board, finding))
+    matches!(finding.rule.rule().run, Run::Local(_) | Run::LocalAndMarkdown(..) | Run::Pack(_)).then(|| rewritten(board, finding, policy))
 }
 
 fn verdict(before: u32, after: Option<u32>) -> Verdict {
@@ -105,7 +104,7 @@ fn cycles(edges: &[Vec<ModuleId>]) -> Vec<(Vec<ModuleId>, u32)> {
 }
 
 /// Imports between the modules that hold the cycle's code, after the move.
-fn module_cycle(board: &Board, finding: &Finding) -> Verdict {
+fn module_cycle(board: &Board, finding: &Finding, _: &Policy) -> Verdict {
     let program = board.program();
     let Some(file) = program.file(&finding.path) else { return Verdict::Stays(finding.measure) };
     let before: Vec<Vec<ModuleId>> = program.runtime_edges.iter().map(|e| e.iter().map(|e| e.to).collect()).collect();
@@ -117,7 +116,7 @@ fn module_cycle(board: &Board, finding: &Finding) -> Verdict {
 }
 
 /// Packages in the cycle with the finding's package, after the move.
-fn package_cycle(board: &Board, finding: &Finding) -> Verdict {
+fn package_cycle(board: &Board, finding: &Finding, _: &Policy) -> Verdict {
     let program = board.program();
     let package = |file: FileId| {
         let package = program.workspace.package_of(&program.files[file].path)?;
@@ -175,7 +174,7 @@ fn package_components(
 
 /// Code lines of the largest module that holds the file's code and still has the size of a god
 /// module, by the rule's measure.
-fn god_module(board: &Board, finding: &Finding) -> Verdict {
+fn god_module(board: &Board, finding: &Finding, _: &Policy) -> Verdict {
     const LINES: usize = 600;
     let program = board.program();
     let Some(file) = program.file(&finding.path) else { return Verdict::Stays(finding.measure) };
@@ -187,11 +186,10 @@ fn god_module(board: &Board, finding: &Finding) -> Verdict {
 }
 
 /// The rule run again on each module that holds the file's code.
-fn low_cohesion_module(board: &Board, finding: &Finding) -> Verdict {
+fn low_cohesion_module(board: &Board, finding: &Finding, policy: &Policy) -> Verdict {
     let program = board.program();
     let Some(file) = program.file(&finding.path) else { return Verdict::Stays(finding.measure) };
-    let Some(policy) = policy(program) else { return Verdict::Stays(finding.measure) };
-    let found = holding(board, [file]).into_iter().flat_map(|m| rerun(program, &policy, file, &module_text(board, m), finding, None));
+    let found = holding(board, [file]).into_iter().flat_map(|m| rerun(program, policy, file, &module_text(board, m), finding, None));
     verdict(finding.measure, found.reduce(|a, b| a.max(b)))
 }
 
@@ -259,7 +257,7 @@ fn import_statement(text: &str, specifier: Span) -> &str {
 }
 
 /// Every declaration of the file is deleted; a file of re-exports alone keeps its finding.
-fn unused_file(board: &Board, finding: &Finding) -> Verdict {
+fn unused_file(board: &Board, finding: &Finding, _: &Policy) -> Verdict {
     let program = board.program();
     let Some(file) = program.file(&finding.path) else { return Verdict::Stays(finding.measure) };
     let deleted = deleted(board);
@@ -269,7 +267,7 @@ fn unused_file(board: &Board, finding: &Finding) -> Verdict {
 }
 
 /// The finding's code is gone: a rewrite around it no longer holds its text.
-fn removed(board: &Board, finding: &Finding) -> Verdict {
+fn removed(board: &Board, finding: &Finding, _: &Policy) -> Verdict {
     let program = board.program();
     let original = program.snapshot.text(&finding.path).and_then(|t| t.get(finding.span.start as usize..finding.span.end as usize));
     let rewritten = rewrites(board, finding).any(|(span, text)| span.contains(finding.span) && original.is_some_and(|o| !text.contains(o)));
@@ -278,7 +276,7 @@ fn removed(board: &Board, finding: &Finding) -> Verdict {
 
 /// A union over slots of the machine the finding is about: `state-explosion` counts the slots it
 /// replaces; for the other rules, the states it describes can no longer be written.
-fn united(board: &Board, finding: &Finding) -> Verdict {
+fn united(board: &Board, finding: &Finding, policy: &Policy) -> Verdict {
     let program = board.program();
     let Some(file) = program.file(&finding.path) else { return Verdict::Stays(finding.measure) };
     let machines = &program.files[file].machines;
@@ -293,29 +291,30 @@ fn united(board: &Board, finding: &Finding) -> Verdict {
         .collect();
     if merged.is_empty() {
         return match finding.rule.rule().run {
-            Run::Local(_) | Run::Pack(_) => rewritten(board, finding),
+            Run::Local(_) | Run::Pack(_) => rewritten(board, finding, policy),
             _ => Verdict::Stays(finding.measure),
         };
     }
-    let Some(max) = finding.rule.rule().max else { return Verdict::Cleared };
+    if finding.rule.rule().max.is_none() {
+        return Verdict::Cleared;
+    }
     let left = finding.measure.saturating_sub(merged.iter().sum());
-    let max = policy(program).map_or(max, |p| p.max(finding.rule.rule(), &finding.path));
+    let max = policy.max(finding.rule.rule(), &finding.path);
     verdict(finding.measure, (left >= max).then_some(left))
 }
 
 /// The rule run again on the file's text with a rewrite around the finding applied: its findings
 /// inside the rewritten span.
-fn rewritten(board: &Board, finding: &Finding) -> Verdict {
+fn rewritten(board: &Board, finding: &Finding, policy: &Policy) -> Verdict {
     let program = board.program();
     let Some(file) = program.file(&finding.path) else { return Verdict::Stays(finding.measure) };
     let Some((span, replacement)) = rewrites(board, finding).find(|(span, _)| span.contains(finding.span)) else {
         return Verdict::Stays(finding.measure);
     };
-    let Some(policy) = policy(program) else { return Verdict::Stays(finding.measure) };
     let text = program.snapshot.text(&finding.path).map_or("", AsRef::as_ref);
     let edited = format!("{}{replacement}{}", &text[..span.start as usize], &text[span.end as usize..]);
     let region = span.start..span.start + replacement.len() as u32;
-    verdict(finding.measure, rerun(program, &policy, file, &edited, finding, Some(region)).into_iter().reduce(|a, b| a + b))
+    verdict(finding.measure, rerun(program, policy, file, &edited, finding, Some(region)).into_iter().reduce(|a, b| a + b))
 }
 
 /// The rewrites of the finding's file, in order.
@@ -336,18 +335,19 @@ fn rerun(
     finding: &Finding,
     region: Option<std::ops::Range<u32>>,
 ) -> Vec<u32> {
-    let facts = &program.files[file];
-    let package = program.workspace.package_of(&facts.path);
-    let jsx = package.map_or(JsxRuntime::Unknown, |p| p.jsx);
-    let released = package.is_some_and(|p| p.released());
-    let analysis = front::analyze_file(&facts.path, text, &FilePolicy { kind: facts.kind, jsx, released, policy });
+    let analysis = analyze_as(program, policy, file, text);
     let rule = finding.rule;
     let inside = |span: Span| region.as_ref().is_none_or(|r| span.start < r.end && r.start < span.end.max(span.start + 1));
     analysis.findings.into_iter().filter(|f| f.rule == rule && inside(f.span)).map(|f| f.measure).collect()
 }
 
-fn policy(program: &Program) -> Option<Policy> {
-    Policy::load(&program.snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).ok()
+/// `text` analyzed as the text of `file`.
+pub fn analyze_as(program: &Program, policy: &Policy, file: FileId, text: &str) -> FileAnalysis {
+    let facts = &program.files[file];
+    let package = program.workspace.package_of(&facts.path);
+    let jsx = package.map_or(JsxRuntime::Unknown, |p| p.jsx);
+    let released = package.is_some_and(|p| p.released());
+    front::analyze_file(&facts.path, text, &FilePolicy { kind: facts.kind, jsx, released, policy })
 }
 
 #[cfg(test)]
@@ -368,6 +368,11 @@ mod tests {
         (analysis.program, findings)
     }
 
+    /// The policy a run without flags loads.
+    fn policy(program: &Program) -> Policy {
+        Policy::load(&program.snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap()
+    }
+
     fn file(program: &Program, path: &str) -> FileId {
         program.file(&RepoPath::new(path)).unwrap()
     }
@@ -385,7 +390,7 @@ mod tests {
     fn after(program: &Program, finding: &Finding, edits: Vec<Edit>) -> Option<Verdict> {
         let mut board = Board::new(program);
         edits.into_iter().for_each(|e| board.apply(e));
-        recheck(&board, finding)
+        recheck(&board, finding, &policy(program))
     }
 
     const MAIN: (&str, &str) = ("src/main.ts", "import { x } from './a'\nimport { live } from './live'\n\nconsole.log(x(), live)\n");
@@ -428,7 +433,7 @@ mod tests {
             let (program, findings) = analyze(&files, rule);
             assert!(!findings.is_empty(), "{rule} reports nothing on the fixture");
             for finding in &findings {
-                assert_eq!(recheck(&Board::new(&program), finding), Some(Verdict::Stays(finding.measure)), "{rule}");
+                assert_eq!(recheck(&Board::new(&program), finding, &policy(&program)), Some(Verdict::Stays(finding.measure)), "{rule}");
             }
         }
         assert!(RECHECKS.windows(2).all(|w| w[0].0 < w[1].0), "the table is sorted by rule id");

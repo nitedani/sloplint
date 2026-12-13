@@ -629,11 +629,9 @@ impl<'p> ValueDomain<'p> {
         let Op::Call { args, new, .. } = &cx.body.ops[at as usize] else { return AbsVal::UNKNOWN };
         let arg = |i: usize| args.get(i).filter(|a| !a.spread).map(|a| self.value_at(cx, state, a.value, depth));
         if let Target::Function { id, summary } = interp::resolve(cx, at) {
-            let text = (id < cx.program.calls.functions.len())
-                .then(|| cx.program.snapshot.text(cx.program.function_path(id)))
-                .flatten()
-                .map(|t| &**t)
-                .unwrap_or("");
+            // A library function is numbered after the program's, and its text is not in the snapshot.
+            let path = (id < cx.program.calls.functions.len()).then(|| cx.program.function_path(id));
+            let text = path.and_then(|p| cx.program.snapshot.text(p)).map_or("", |t| &**t);
             // Set on purpose: the callee returns the literal, not whatever an optional chain gave.
             let literal = |span: Span| {
                 let written = text.get(span.start as usize..span.end as usize).unwrap_or("").trim();

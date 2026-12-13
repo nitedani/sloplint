@@ -89,6 +89,7 @@ mod test_without_assertion;
 mod toctou_across_await;
 mod type_widening_regression;
 mod uncleaned_resource;
+pub mod uncleared_interval;
 mod unit_mismatch;
 mod unnecessary_export_hop;
 mod unpassed_prop;
@@ -234,6 +235,8 @@ pub enum Run {
     LocalAndMarkdown(front::LocalCheck, markdown::Check),
     /// Reads the linked program of one snapshot.
     Program(fn(&Program, &mut Vec<Finding>)),
+    /// A `Local` check on each source file, and a `Program` check for what one file's syntax cannot decide.
+    LocalAndProgram(front::LocalCheck, fn(&Program, &mut Vec<Finding>)),
     /// Reads the linked program and what the other rules found in it that the policy keeps, after
     /// shadowing and before suppressions.
     Findings(fn(&Program, &[Finding], &mut Vec<Finding>)),

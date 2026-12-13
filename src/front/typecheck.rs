@@ -877,6 +877,9 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
             if std::ptr::eq(rule, &REJECT_NON_ERROR) && outermost_call(&semantic, range).is_some_and(|c| rejects_caught(&semantic, c)) {
                 continue;
             }
+            if std::ptr::eq(rule, &MISUSED_SPREAD) && node.is_some_and(|n| excluded_by_includes(&semantic, n)) {
+                continue;
+            }
             let message = if std::ptr::eq(rule, &FLOATING_PROMISE) {
                 floating_message(&semantic, range, &frame.message.id)
             } else {
@@ -979,6 +982,56 @@ fn rejection_handled(semantic: &Semantic, node: NodeId) -> bool {
         matches!(e.get_inner_expression(), Expression::CallExpression(c)
         if matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
             if m.property.name == "catch" && !c.arguments.is_empty() || m.property.name == "then" && c.arguments.len() >= 2))
+    })
+}
+
+/// `[...s]` where `s` is an element of `xs`, after `if (xs.includes('all')) return`: the element
+/// spread is not that string, a narrowing TypeScript does not make.
+fn excluded_by_includes(semantic: &Semantic, node: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let scoping = semantic.scoping();
+    let spread = std::iter::once(node).chain(nodes.ancestor_ids(node)).find(|id| matches!(nodes.kind(*id), AstKind::SpreadElement(_)));
+    let Some(AstKind::SpreadElement(element)) = spread.map(|id| nodes.kind(id)) else { return false };
+    let symbol_of = |e: &Expression| match e.get_inner_expression() {
+        Expression::Identifier(r) => r.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()),
+        _ => None,
+    };
+    let Some(symbol) = symbol_of(&element.argument) else { return false };
+    // The array `s` comes from: a callback's parameter of `xs.flatMap(…)` and the like, or `for (const s of xs)`.
+    let declared = scoping.symbol_declaration(symbol);
+    let array = nodes.ancestor_ids(declared).find_map(|id| match nodes.kind(id) {
+        AstKind::CallExpression(call) => match call.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(m) => Some(symbol_of(&m.object)),
+            _ => Some(None),
+        },
+        AstKind::ForOfStatement(f) => Some(symbol_of(&f.right)),
+        AstKind::Function(_) | AstKind::Program(_) => Some(None),
+        _ => None,
+    });
+    let Some(Some(array)) = array else { return false };
+    let guards = |test: &Expression| {
+        matches!(test.get_inner_expression(), Expression::CallExpression(c)
+            if c.arguments.len() == 1
+                && matches!(c.arguments[0], Argument::StringLiteral(_))
+                && matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
+                    if m.property.name == "includes" && symbol_of(&m.object) == Some(array)))
+    };
+    let exits = |s: &Statement| match s {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => matches!(b.body.last(), Some(Statement::ReturnStatement(_) | Statement::ThrowStatement(_))),
+        _ => false,
+    };
+    let at = nodes.kind(node).span().start;
+    nodes.ancestor_ids(node).any(|id| {
+        let statements = match nodes.kind(id) {
+            AstKind::FunctionBody(b) => &b.statements,
+            AstKind::BlockStatement(b) => &b.body,
+            _ => return false,
+        };
+        statements
+            .iter()
+            .take_while(|s| s.span().end <= at)
+            .any(|s| matches!(s, Statement::IfStatement(i) if guards(&i.test) && exits(&i.consequent)))
     })
 }
 
@@ -1237,6 +1290,18 @@ mod tests {
         let strict = rules_found(&[("tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#), ("src/a.ts", code)]);
         assert_eq!(strict, [("useless-default-assignment".to_string(), "src/a.ts".to_string(), 1)]);
         assert_eq!(rules_found(&[("tsconfig.json", r#"{"compilerOptions":{"strict":false}}"#), ("src/a.ts", code)]), []);
+    }
+
+    #[test]
+    fn a_spread_after_an_includes_guard_spreads_no_string() {
+        let code = |guard: &str| {
+            format!(
+                "type TableSet = 'all' | Set<string>\nexport function union(sets: TableSet[]): TableSet {{\n  {guard}\n  return new Set(sets.flatMap((s) => [...s]))\n}}\n"
+            )
+        };
+        let found = |guard: &str| rules_found(&[("tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#), ("src/a.ts", &code(guard))]);
+        assert_eq!(found("if (sets.includes('all')) return 'all'"), []);
+        assert_eq!(found("if (sets.length === 0) return 'all'"), [("misused-spread".to_string(), "src/a.ts".to_string(), 4)]);
     }
 
     #[test]

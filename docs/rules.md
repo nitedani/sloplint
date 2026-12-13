@@ -29,14 +29,14 @@ What one file's syntax, scopes and control flow show.
 | `tautological-assertion` | P1 | local | tests | An assertion that cannot fail: `expect(x).toBe(x)`, `assert.equal(a, a)`, a literal against an equal literal (or an unequal one under `.not`), `expect(true).toBeTruthy()` |
 | `test-mode-branch` | P1 | local | integrity | Production code reading `NODE_ENV === 'test'`, `VITEST`, `JEST_WORKER_ID`, `PLAYWRIGHT`, `CYPRESS` or `IS_TEST` |
 | `unawaited-async-assertion` | P1 | local | tests | `expect(…).resolves`, `expect(…).rejects` or `assert.rejects(…)` as a bare statement in a test: it never fails the test |
-| `uncleared-interval` | P1 | local | lifecycle | `setInterval(..)` whose handle is thrown away |
+| `uncleared-interval` | P1 | local | lifecycle | `setInterval(..)` whose handle is thrown away, directly or by a wrapper that hands it back (`unrefTimer(setInterval(…))`) |
 | `unreachable-code` | P1 | local | correctness | Statements after a `return`, `throw`, `break` or `continue` that always leaves the block; hoisted functions, types and a closing `break` aside |
 | `unsafe-html-sink` | P1 | local | correctness | `el.innerHTML`, `document.write`, `insertAdjacentHTML` or `dangerouslySetInnerHTML` given markup from a parameter, a prop, `location` or a response body that no `sanitize*` or `escape*` function passed; tests aside |
 | `unsafe-negation` | P1 | local | correctness | `!key in object`, `!value instanceof Class`: the `!` negates the left operand only |
 | `any-type` | P2 | local | types | `any` outside tests, except a `catch` parameter, `T extends (...args: any[]) => any` or `Record<string, any>`, and overload implementations |
 | `assert-never-throws` | P2 | shape | contracts | An `assert*` function (or an `ensure*` declared `asserts x`) that never throws; `*Warning`, `*Info` and `*Log` aside |
 | `boolean-state-soup` | P2 | local | types | Three or more boolean states that always change together, one at a time true: one state spread over several flags |
-| `catastrophic-regex` | P2 | local | correctness | `(a+)+`, `(\w+\s?)*`, `(\d\|\w)+`, `(a\|aa)+` in a regex literal or `new RegExp('…')`: a repeated group that can match the same text in many ways, so a failing match takes exponential time |
+| `catastrophic-regex` | P2 | local | correctness | `(a+)+$`, `(\w+\s?)*$`, `(\w\|\d)+!`, `(a\|aa)+b` in a regex literal or `new RegExp('…')`: an input on which a failing match takes over a million steps, exponential in its length; or polynomial, when the regex runs on text from a request, a URL, a file or a response (followed through calls), or of degree 3 or more on a parameter's text |
 | `cognitive-complexity` | P2 | shape | readability | Cognitive complexity (branches, loops and handlers, weighted by nesting) over `max` (20), each function, arrow and callback scored alone |
 | `compat-shim` | P2 | shape | architecture | `legacy`/`compat`/`shim` names, files and comments; `export const old = current`; `@deprecated` before 1.0; one function taking two argument orders |
 | `derived-state-effect` | P2 | local | lifecycle | A `useEffect` that only computes a value and stores it with a state setter |
