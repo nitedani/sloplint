@@ -107,10 +107,8 @@ fn unchecked_cast(cx: &Cx, local: Local, before: u32) -> Option<u32> {
     let Op::Assert { from, claim: crate::model::Claim::As(_), .. } = cx.body.ops[at as usize] else { return None };
     let span = if from < cx.body.this() && !cx.body.ops.iter().any(|op| op.defines() == Some(from)) {
         cx.body.locals[from as usize].span
-    } else if let Some(input) = cx.defs[from as usize] {
-        cx.body.spans[input as usize]
     } else {
-        return None;
+        cx.body.spans[cx.defs[from as usize]? as usize]
     };
     cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|ty| ty.is_any || ty.is_unknown).then_some(assignment.end)
 }
