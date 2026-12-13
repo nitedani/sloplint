@@ -20,7 +20,7 @@ fn list(items: impl Iterator<Item = String>) -> String {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Group {
     pub slots: Vec<usize>,
     pub raw: Count,
@@ -188,6 +188,15 @@ impl MachineIndex {
     }
 
     pub fn groups(&self, program: &Program, owner: Owner) -> Vec<Group> {
+        if let Some(cached) = self.groups_cache.read().unwrap().get(&owner) {
+            return cached.clone();
+        }
+        let computed = self.compute_groups(program, owner);
+        self.groups_cache.write().unwrap().insert(owner, computed.clone());
+        computed
+    }
+
+    fn compute_groups(&self, program: &Program, owner: Owner) -> Vec<Group> {
         let (file, m) = owner;
         let machine = &program.files[file].machines[m];
         let mut open: Vec<_> = machine.slots.iter().map(|s| s.open).collect();

@@ -503,7 +503,7 @@ impl Machine {
 }
 
 use crate::finding::Span;
-use crate::model::{FileId, SlotValue};
+use crate::model::{FileId, RepoPath, SlotValue};
 
 pub type Owner = (FileId, usize);
 
@@ -515,7 +515,7 @@ pub struct Participant {
     pub field: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Family {
     /// End of the declared name and start of the first member, including common payload fields.
     pub header: Option<(u32, u32)>,
@@ -524,6 +524,7 @@ pub struct Family {
     pub states: Vec<(FileId, Vec<SlotValue>)>,
 }
 
+#[derive(Clone)]
 pub struct Protocol {
     pub owner: String,
     pub at: Participant,
@@ -535,6 +536,11 @@ pub struct Protocol {
 pub struct MachineIndex {
     pub families: BTreeMap<Owner, Family>,
     pub protocols: Vec<Protocol>,
+    pub(crate) built: bool,
+    pub(crate) relevant_paths: BTreeSet<RepoPath>,
+    pub(crate) extra_paths: BTreeSet<RepoPath>,
+    pub(crate) alias_map: BTreeMap<String, Option<RepoPath>>,
+    pub(crate) groups_cache: std::sync::RwLock<BTreeMap<Owner, Vec<super::machines::Group>>>,
 }
 
 /// Replay A, replacement B and late completion A. For a different key the lookup still selects A.

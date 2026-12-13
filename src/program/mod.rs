@@ -157,7 +157,7 @@ fn build_from(
     profile.mark("geometry");
     findings.extend(checks.finish(&program)?);
     profile.mark("typecheck");
-    program.machines = relations::MachineIndex::build(&program);
+    program.machines = relations::MachineIndex::build_from(&program, previous.map(|(base, _)| base));
     profile.mark("state-participants");
     for rule in RULES {
         if let Run::Program(run) | Run::LocalAndProgram(_, run) = rule.run {

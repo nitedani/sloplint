@@ -1952,23 +1952,189 @@ mod participants {
         errors
     }
 
+    fn included(f: &crate::model::FileFacts) -> bool {
+        f.parsed && matches!(f.kind, FileKind::Source | FileKind::Test | FileKind::Story)
+    }
+
+    fn has_trigger(f: &crate::model::FileFacts) -> bool {
+        !f.machines.is_empty() || !f.names.mutated.is_empty() || f.atoms.iter().any(|s| s == "globalThis" || s == "finally")
+    }
+
+    /// Files owning state machines or protocol triggers, plus their transitive importers and imports.
+    fn relevant_paths(program: &Program, triggers: &[FileId]) -> BTreeSet<crate::model::RepoPath> {
+        let mut rev: Vec<Vec<FileId>> = vec![Vec::new(); program.files.len()];
+        for (from, facts) in program.files.iter().enumerate() {
+            if !included(facts) {
+                continue;
+            }
+            for (_, to, _) in program.imports.of(from) {
+                rev[to].push(from);
+            }
+            for &(to, _) in &program.imports.globs[from] {
+                rev[to].push(from);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<FileId> = triggers.to_vec();
+        while let Some(file) = stack.pop() {
+            if !seen.insert(file) {
+                continue;
+            }
+            for &importer in &rev[file] {
+                if !seen.contains(&importer) {
+                    stack.push(importer);
+                }
+            }
+        }
+        let mut forward: Vec<FileId> = seen.iter().copied().collect();
+        while let Some(file) = forward.pop() {
+            for (_, to, _) in program.imports.of(file) {
+                if included(&program.files[to]) && seen.insert(to) {
+                    forward.push(to);
+                }
+            }
+            for &(to, _) in &program.imports.globs[file] {
+                if included(&program.files[to]) && seen.insert(to) {
+                    forward.push(to);
+                }
+            }
+        }
+        seen.into_iter().map(|f| program.files[f].path.clone()).collect()
+    }
+
+    /// Snapshot of bare-specifier alias targets used by `relevant`, capturing cross-project collisions.
+    fn bare_aliases(program: &Program, relevant: &BTreeSet<crate::model::RepoPath>) -> BTreeMap<String, Option<crate::model::RepoPath>> {
+        let mut needed = BTreeSet::new();
+        for path in relevant {
+            let Some(file) = program.file(path) else { continue };
+            for import in &program.files[file].imports {
+                if !import.specifier.starts_with(['.', '/']) {
+                    needed.insert(import.specifier.as_str());
+                }
+            }
+        }
+        if needed.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut targets: BTreeMap<String, Option<crate::model::RepoPath>> = BTreeMap::new();
+        for (file, facts) in program.files.iter().enumerate() {
+            if !included(facts) {
+                continue;
+            }
+            for (import, resolution) in facts.imports.iter().zip(&program.resolutions[file]) {
+                let key = import.specifier.as_str();
+                if !needed.contains(key) {
+                    continue;
+                }
+                let target = match resolution {
+                    crate::model::Resolution::File(path) => Some(path.clone()),
+                    _ => None,
+                };
+                match targets.get_mut(key) {
+                    Some(previous) => {
+                        if *previous != target {
+                            *previous = None;
+                        }
+                    }
+                    None => {
+                        targets.insert(key.to_owned(), target);
+                    }
+                }
+            }
+        }
+        targets
+    }
+
+    fn remap_if_unchanged(
+        program: &Program,
+        prev: &Program,
+        relevant: &BTreeSet<crate::model::RepoPath>,
+    ) -> Option<MachineIndex> {
+        for path in relevant.iter().chain(&prev.machines.extra_paths) {
+            let old_f = prev.file(path)?;
+            let new_f = program.file(path)?;
+            if included(&prev.files[old_f]) != included(&program.files[new_f])
+                || !std::ptr::eq(&*prev.files[old_f], &*program.files[new_f])
+                || prev.liveness[old_f] != program.liveness[new_f]
+                || prev.resolutions[old_f] != program.resolutions[new_f]
+            {
+                return None;
+            }
+        }
+        let remap_file = |old_f: FileId| program.file(&prev.files[old_f].path);
+        let remap_participant = |p: &Participant| -> Option<Participant> {
+            Some(Participant { file: remap_file(p.file)?, span: p.span, role: p.role, field: p.field.clone() })
+        };
+        let mut families = BTreeMap::new();
+        for (&(old_file, m), family) in &prev.machines.families {
+            let new_file = remap_file(old_file)?;
+            let mut uses = BTreeSet::new();
+            for p in &family.uses {
+                uses.insert(remap_participant(p)?);
+            }
+            let mut states = Vec::with_capacity(family.states.len());
+            for (f, state) in &family.states {
+                states.push((remap_file(*f)?, state.clone()));
+            }
+            families.insert(
+                (new_file, m),
+                crate::program::relations::Family { header: family.header, guards: family.guards.clone(), uses, states },
+            );
+        }
+        let mut protocols = Vec::with_capacity(prev.machines.protocols.len());
+        for protocol in &prev.machines.protocols {
+            let at = remap_participant(&protocol.at)?;
+            let mut observations = Vec::with_capacity(protocol.observations.len());
+            for obs in &protocol.observations {
+                observations.push(remap_participant(obs)?);
+            }
+            protocols.push(Protocol {
+                owner: protocol.owner.clone(),
+                at,
+                observations,
+                conclusions: protocol.conclusions.clone(),
+            });
+        }
+        Some(MachineIndex {
+            families,
+            protocols,
+            built: true,
+            relevant_paths: relevant.clone(),
+            extra_paths: prev.machines.extra_paths.clone(),
+            alias_map: prev.machines.alias_map.clone(),
+            groups_cache: Default::default(),
+        })
+    }
+
     impl MachineIndex {
         pub fn build(program: &Program) -> Self {
+            Self::build_from(program, None)
+        }
+
+        pub fn build_from(program: &Program, previous: Option<&Program>) -> Self {
             let paths: BTreeMap<_, _> = program
                 .files
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.parsed && matches!(f.kind, FileKind::Source | FileKind::Test | FileKind::Story))
+                .filter(|(_, f)| included(f))
                 .map(|(i, f)| (format!("/{}", f.path), i))
                 .collect();
-            if paths.is_empty()
-                || !program.files.iter().any(|f| {
-                    !f.machines.is_empty() || !f.names.mutated.is_empty() || f.atoms.iter().any(|s| s == "globalThis" || s == "finally")
-                })
-            {
-                return Self::default();
+            let triggers: Vec<FileId> =
+                program.files.iter().enumerate().filter(|(_, f)| has_trigger(f)).map(|(i, _)| i).collect();
+            if paths.is_empty() || triggers.is_empty() {
+                return Self { built: true, ..Self::default() };
             }
-            typecheck::on_checker_thread(|| {
+            let relevant = relevant_paths(program, &triggers);
+            let alias_map = bare_aliases(program, &relevant);
+            if let Some(prev) = previous
+                && prev.machines.built
+                && prev.machines.relevant_paths == relevant
+                && prev.machines.alias_map == alias_map
+                && let Some(reused) = remap_if_unchanged(program, prev, &relevant)
+            {
+                return reused;
+            }
+            let mut index = typecheck::on_checker_thread(|| {
                 let region = tsrs_core::arena::Region::new_scratch(1 << 20);
                 let _entered = region.enter();
                 let texts = paths
@@ -1997,7 +2163,34 @@ mod participants {
                 drop(loaders);
                 index
             })
-            .expect("resolve state participants")
+            .expect("resolve state participants");
+            let mut extra_paths = BTreeSet::new();
+            let mut note = |file: FileId| {
+                let path = &program.files[file].path;
+                if !relevant.contains(path) {
+                    extra_paths.insert(path.clone());
+                }
+            };
+            for (&(file, _), family) in &index.families {
+                note(file);
+                for p in &family.uses {
+                    note(p.file);
+                }
+                for &(f, _) in &family.states {
+                    note(f);
+                }
+            }
+            for protocol in &index.protocols {
+                note(protocol.at.file);
+                for obs in &protocol.observations {
+                    note(obs.file);
+                }
+            }
+            index.built = true;
+            index.relevant_paths = relevant;
+            index.extra_paths = extra_paths;
+            index.alias_map = alias_map;
+            index
         }
 
         /// Compare the actual edits with the same project before narrowing, under both optional-property modes.
