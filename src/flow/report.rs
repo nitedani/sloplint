@@ -35,11 +35,30 @@ pub fn report(program: &Program) -> FlowResults {
     let (lowered, opaque) = bodies.fold((0u32, 0u32), |(lowered, opaque), body| (lowered + 1, opaque + u32::from(body.opaque)));
     let found: Vec<Vec<FlowFinding>> = ENGINES.par_iter().map(|engine| engine(program)).collect();
     let mut findings = Vec::new();
-    let mut copies = BTreeSet::new();
-    for f in found.into_iter().flatten() {
-        if copies.insert((f.kind, f.function, f.span, f.message.clone())) {
-            findings.push(f);
+    let mut proved = BTreeSet::new();
+    for engine in found {
+        let mut copies = BTreeSet::new();
+        let mut operations = Vec::new();
+        for f in engine {
+            // Different engines can name the source or the sink as the primary location.
+            // Compare the traced operation and its origin, preserving independent sources.
+            let endpoints = f
+                .trace
+                .steps
+                .first()
+                .zip(f.trace.steps.last())
+                .map(|(from, to)| (from.path.clone(), from.span.start, to.path.clone(), to.span));
+            let site = endpoints.unwrap_or_else(|| {
+                let path = program.function_path(f.function);
+                (path.clone(), f.span.start, path.clone(), f.span)
+            });
+            let key = (f.kind, f.function, site);
+            if !proved.contains(&key) && copies.insert((key.clone(), f.span, f.message.clone())) {
+                operations.push(key);
+                findings.push(f);
+            }
         }
+        proved.extend(operations);
     }
     FlowResults { findings, lowered, opaque }
 }

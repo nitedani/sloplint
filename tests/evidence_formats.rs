@@ -99,3 +99,16 @@ fn patch_bytes_apply_and_match_sarif_and_html() {
     fixed.replace_range(start..end, replacement["insertedContent"]["text"].as_str().unwrap());
     assert_eq!(fixed, after);
 }
+
+#[test]
+fn separate_operations_on_one_line_each_keep_the_more_specific_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let source =
+        "export function read() { return [decodeURIComponent(location.hash.slice(1)), atob(localStorage.getItem('token') ?? '')] }\n";
+    support::write(dir.path(), "src/read.ts", source);
+    let (_, report) = support::json(dir.path(), &["--only", "partial-function-on-external-text"]);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2);
+    assert_ne!(findings[0]["span"]["start"], findings[1]["span"]["start"]);
+    assert!(findings.iter().all(|f| f["traceInput"] == "%" && f["message"].as_str().unwrap().contains("(breaks on")));
+}
