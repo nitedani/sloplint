@@ -32,7 +32,8 @@ use crate::workspace::{self, Workspace};
 use globset::GlobBuilder;
 use rayon::prelude::*;
 pub(crate) use reuse::Local;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub struct Analysis {
     pub program: Program,
@@ -86,7 +87,8 @@ fn build_from(
         .map(|(path, error)| Finding::at_file(&PARSE_ERROR, path, format!("this manifest does not parse: {error}")))
         .collect();
     findings.extend(local.iter().flat_map(|run| run.findings.iter().cloned()));
-    let docs = read_docs(snapshot, policy, &mut findings);
+    let (docs, doc_findings) = read_docs(snapshot, policy, previous.map(|(base, _)| base));
+    findings.extend(doc_findings);
     profile.mark("extract");
     let resolutions: Vec<Vec<Resolution>> =
         files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve_import(&f.path, i)).collect()).collect();
@@ -171,19 +173,70 @@ fn build_from(
     Ok((program, findings))
 }
 
-/// Runs the `Markdown` checks on each Markdown file the policy does not exclude.
-fn read_docs(snapshot: &Snapshot, policy: &Policy, findings: &mut Vec<Finding>) -> Vec<Doc> {
-    let mut docs = Vec::new();
-    for (path, text) in snapshot.texts().filter(|(path, _)| markdown::is_doc(path) && !policy.is_excluded(path)) {
-        let doc = Markdown::parse(path, text);
-        for rule in RULES {
-            if let Run::Markdown(check) | Run::LocalAndMarkdown(_, check) = rule.run {
-                check(&doc, findings);
-            }
-        }
-        docs.push(Doc { path: path.clone(), suppressions: doc.directives() });
+type DocCache = BTreeMap<(RepoPath, usize), (Weak<str>, Arc<[Finding]>)>;
+
+fn doc_cache() -> &'static Mutex<DocCache> {
+    static CACHE: OnceLock<Mutex<DocCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn doc_key(path: &RepoPath, text: &Arc<str>) -> (RepoPath, usize) {
+    (path.clone(), Arc::as_ptr(text).cast::<u8>() as usize)
+}
+
+fn lookup_doc_findings(path: &RepoPath, text: &Arc<str>) -> Option<Arc<[Finding]>> {
+    let cache = doc_cache().lock().unwrap();
+    let (weak, findings) = cache.get(&doc_key(path, text))?;
+    let live = weak.upgrade()?;
+    Arc::ptr_eq(&live, text).then(|| Arc::clone(findings))
+}
+
+fn store_doc_findings(path: &RepoPath, text: &Arc<str>, findings: Arc<[Finding]>) {
+    let mut cache = doc_cache().lock().unwrap();
+    if cache.len() >= 256 {
+        cache.retain(|_, (weak, _)| weak.strong_count() > 0);
     }
-    docs
+    cache.insert(doc_key(path, text), (Arc::downgrade(text), findings));
+}
+
+/// Runs the `Markdown` checks on each Markdown file the policy does not exclude, reusing unchanged
+/// docs and findings from `previous`.
+fn read_docs(snapshot: &Snapshot, policy: &Policy, previous: Option<&Program>) -> (Vec<Doc>, Vec<Finding>) {
+    let inputs: Vec<(&RepoPath, &Arc<str>)> =
+        snapshot.texts().filter(|(path, _)| markdown::is_doc(path) && !policy.is_excluded(path)).collect();
+    let entries: Vec<(Doc, Arc<[Finding]>)> = inputs
+        .par_iter()
+        .map(|&(path, text)| {
+            if let Some(prev) = previous
+                && let Some(old_text) = prev.snapshot.text(path)
+                && (Arc::ptr_eq(old_text, text) || old_text == text)
+                && let Ok(idx) = prev.docs.binary_search_by(|d| d.path.cmp(path))
+                && let Some(cached) = lookup_doc_findings(path, old_text)
+            {
+                if !Arc::ptr_eq(old_text, text) {
+                    store_doc_findings(path, text, Arc::clone(&cached));
+                }
+                return (Doc { path: path.clone(), suppressions: prev.docs[idx].suppressions.clone() }, cached);
+            }
+            let doc = Markdown::parse(path, text);
+            let mut out = Vec::new();
+            for rule in RULES {
+                if let Run::Markdown(check) | Run::LocalAndMarkdown(_, check) = rule.run {
+                    check(&doc, &mut out);
+                }
+            }
+            let shared: Arc<[Finding]> = out.into();
+            store_doc_findings(path, text, Arc::clone(&shared));
+            (Doc { path: path.clone(), suppressions: doc.directives() }, shared)
+        })
+        .collect();
+    let mut docs = Vec::with_capacity(entries.len());
+    let mut findings = Vec::new();
+    for (doc, batch) in entries {
+        docs.push(doc);
+        findings.extend(batch.iter().cloned());
+    }
+    (docs, findings)
 }
 
 /// The files each `import.meta.glob` pattern matches: relative to the importer, or to the
