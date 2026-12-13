@@ -52,8 +52,10 @@ fn together(base: &Program, patches: &[Patch], ids: &[usize]) -> Result<Patch, B
     let mut patch = loop {
         let (ready, later): (Vec<_>, Vec<_>) =
             pending.into_iter().partition(|&id| patches[id].files.iter().all(|f| snapshot.text(&f.path) == f.before.as_ref()));
-        if ready.is_empty() && !later.is_empty() {
-            return Err(Blocker::Unsupported("no applicable prerequisite snapshot".into()));
+        if ready.is_empty()
+            && let Some(file) = later.iter().flat_map(|&id| &patches[id].files).find(|f| snapshot.text(&f.path) != f.before.as_ref())
+        {
+            return Err(Blocker::Source(file.path.clone()));
         }
         let ops = ready.iter().flat_map(|&id| patches[id].ops.iter().cloned()).collect();
         let delta = Patch::from_ops(&snapshot, ops)?;
@@ -328,6 +330,38 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     }
 }
 
+/// A stuck preimage depends only on its connected writers. Follow each
+/// selected multi-file patch to the files that gate its applicability. An
+/// unselected writer of any of those files remains a possible repair.
+fn writer_conflict(plan: &Plan, base: &Program, ids: &[usize], failure: &Blocker) -> Option<(dag::Conflict, Vec<usize>)> {
+    let (Blocker::Source(path) | Blocker::Overlap(path)) = failure else {
+        return None;
+    };
+    let mut paths = BTreeSet::from([path]);
+    let mut all = BTreeSet::new();
+    loop {
+        let n = all.len();
+        for &id in ids {
+            let patch = &plan.patches[id];
+            if patch.files.iter().any(|f| paths.contains(&f.path)) && all.insert(id) {
+                paths.extend(patch.files.iter().map(|f| &f.path));
+            }
+        }
+        if n == all.len() {
+            break;
+        }
+    }
+    let absent =
+        (0..plan.patches.len()).filter(|id| !all.contains(id) && plan.patches[*id].files.iter().any(|f| paths.contains(&f.path))).collect();
+    let all: Vec<_> = ids.iter().copied().filter(|i| all.contains(i)).collect();
+    let fails = |trial: &[usize]| together(base, &plan.patches, trial).is_err_and(|e| e == *failure);
+    if all.is_empty() || !fails(&all) {
+        return None;
+    }
+    let minimal = dag::isolate(all.clone(), |trial| !plan.dag.layers(trial).is_empty() && fails(trial));
+    Some((dag::Conflict { all, absent }, minimal))
+}
+
 /// A diagnostic reproduced by re-parsing just one file can only be
 /// repaired by changing that file. Keep every alternate writer eligible.
 /// For a whole-program failure there is no such frame: use the exact set.
@@ -399,7 +433,9 @@ fn choose(plan: &mut Plan, cx: &PlanCx, judge: &Judge, start: &Position, after_f
             }
             Err(failure) => {
                 let why = failure.reason();
-                if let Some((exact, relevant)) = local_conflict(plan, cx, ids, &failure) {
+                if let Some((exact, relevant)) =
+                    writer_conflict(plan, cx.program, ids, &failure).or_else(|| local_conflict(plan, cx, ids, &failure))
+                {
                     exclusions.extend(relevant.into_iter().map(|id| (id, why.clone())));
                     plan.dag.forbidden.push(exact);
                     continue;
@@ -625,6 +661,32 @@ mod tests {
     use crate::config::{Filters, Policy};
     use crate::plan::{MoveKind, Proof};
     use crate::snapshot::Snapshot;
+
+    #[test]
+    fn preimage_conflict_keeps_alternate_writers_and_ignores_unrelated_files() {
+        let snapshot = Snapshot::from_texts(&[("a.ts", "xyz"), ("other.ts", "abc")]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let base = crate::program::analyze(&snapshot, &policy).unwrap().program;
+        let edit = |s: &Snapshot, path: &str, i, replacement: &str| {
+            Patch::from_ops(s, vec![FileOp::Replace(RepoPath::new(path), i..i + 1, replacement.into())]).unwrap()
+        };
+        let first = edit(&snapshot, "a.ts", 0, "X");
+        let later = edit(&first.apply(&snapshot).unwrap(), "a.ts", 1, "Y");
+        let patches =
+            vec![first, later, edit(&snapshot, "a.ts", 2, "Z"), edit(&snapshot, "other.ts", 0, "A"), edit(&snapshot, "a.ts", 2, "Q")];
+        let mut plan = Plan { patches, ..Default::default() };
+        plan.dag.nodes = (0..5).map(|id| dag::DagNode { id, move_index: id, ..Default::default() }).collect();
+        plan.dag.record(BTreeMap::from([(1, vec![vec![0]])]));
+        assert!(together(&base, &plan.patches, &[0, 1, 3]).is_ok());
+        let chosen = [0, 2, 3, 1];
+        let failure = together(&base, &plan.patches, &chosen).unwrap_err();
+        let (conflict, minimal) = writer_conflict(&plan, &base, &chosen, &failure).unwrap();
+        assert_eq!(minimal, [0, 2, 1]);
+        assert_eq!(conflict.absent, [4]);
+        assert!(conflict.excludes(&BTreeSet::from([0, 1, 2])));
+        assert!(conflict.excludes(&BTreeSet::from(chosen)));
+        assert!(!conflict.excludes(&BTreeSet::from([0, 1, 3])));
+    }
 
     #[test]
     fn unrelated_sibling_cannot_earn_another_moves_credit() {
