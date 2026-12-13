@@ -1,5 +1,5 @@
-//! What the output shows first: refactor targets before local findings, one rule unable to fill the
-//! screen, and the history and health lines that say what the run covered.
+//! What the output shows first: refactor targets before local findings, every finding unless `--top`
+//! asks for fewer, and the history and health lines that say what the run covered.
 
 mod support;
 
@@ -41,7 +41,8 @@ fn a_refactor_target_prints_before_local_findings_and_holds_the_ones_inside_it()
         out.find("== Local: 2 finding(s) (P1: 1, P3: 1); 5 more inside the refactor targets above ==").unwrap_or_else(|| panic!("{out}"));
     assert!(out.starts_with("P1 blockers: 1 (finally-overrides-error: 1); slopzero --only finally-overrides-error\n"), "{out}");
     assert!(shape < local && local < out.find("P1[finally-overrides-error]").unwrap(), "{out}");
-    assert!(out.contains("P2 target  src/big.ts  `route`  7 line(s)\n   cognitive-complexity  :1  "), "{out}");
+    assert!(out.contains("P2 target  src/big.ts  `route`  7 line(s), impact "), "{out}");
+    assert!(out.contains("\n   cognitive-complexity  :1  "), "{out}");
     assert!(out.contains("   also inside: 5 local finding(s) (fix the shape above first; slopzero --lane local src)\n"), "{out}");
     assert!(!out.contains("loose-equality"), "a local finding inside a target is folded into it: {out}");
 
@@ -72,9 +73,15 @@ fn a_refactor_target_prints_before_local_findings_and_holds_the_ones_inside_it()
 fn json_schema_4_carries_lanes_targets_history_health_and_the_plan() {
     let td = targets_fixture();
     let (_, report) = json(td.path(), &[]);
-    assert_eq!(report["schema"], 5);
-    let plan = serde_json::json!({ "lines": [], "stats": { "positions": 0, "blunders": 0, "rejected": {}, "capped": false } });
-    assert_eq!((&report["moves"], &report["plan"], &report["clusters"]), (&serde_json::json!([]), &plan, &serde_json::json!([])));
+    assert_eq!(report["schema"], 6);
+    let plan = &report["plan"];
+    assert_eq!(
+        (&report["moves"], &plan["lines"], &plan["groups"], &plan["advice"]),
+        (&serde_json::json!([]), &serde_json::json!([]), &serde_json::json!([]), &serde_json::json!([]))
+    );
+    assert_eq!(plan["stats"], serde_json::json!({ "positions": 0, "blunders": 0, "rejected": {}, "capped": false }));
+    assert_eq!(plan["dag"], serde_json::json!({ "nodes": [], "roots": [], "waves": [], "unplayed": 0 }));
+    assert_eq!(report["clusters"], serde_json::json!([]));
     for t in report["targets"].as_array().unwrap() {
         assert!(t["move"].is_null(), "{t}");
     }
@@ -121,20 +128,20 @@ fn noisy_fixture() -> TempDir {
 }
 
 #[test]
-fn one_rule_cannot_fill_the_top_or_the_page() {
+fn no_finding_is_hidden_without_top() {
     let td = noisy_fixture();
     let dir = td.path();
     let heads =
         |out: &str| out.lines().filter(|l| l.starts_with("P3[")).map(|l| l[3..l.find(']').unwrap()].to_string()).collect::<Vec<_>>();
-    assert_eq!(heads(&text(dir, &["--top", "4"])), ["boolean-naming", "nested-ternary", "swallowed-error", "throw-non-error"]);
-
-    let out = text(dir, &[]);
-    assert_eq!(heads(&out).iter().filter(|r| *r == "boolean-naming").count(), 5, "{out}");
-    assert!(out.contains("… 495 more boolean-naming (slopzero --only boolean-naming)\n"), "{out}");
-    for args in [&["--only", "boolean-naming"][..], &["--sort", "path"]] {
-        assert_eq!(heads(&text(dir, args)).iter().filter(|r| *r == "boolean-naming").count(), 500, "{args:?}");
+    for args in [&[][..], &["--only", "boolean-naming"], &["--sort", "path"]] {
+        let out = text(dir, args);
+        assert_eq!(heads(&out).iter().filter(|r| *r == "boolean-naming").count(), 500, "{args:?}");
+        assert!(!out.contains("more boolean-naming"), "{out}");
     }
-    let (_, report) = json(dir, &[]);
+    let out = text(dir, &["--top", "4"]);
+    assert_eq!(heads(&out).len(), 4, "{out}");
+    assert!(out.contains("showing 4 of 503 finding(s)"), "{out}");
+    let (_, report) = json(dir, &["--top", "4"]);
     assert_eq!(report["findings"].as_array().unwrap().len(), 503, "JSON is never capped");
 }
 

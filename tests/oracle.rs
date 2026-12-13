@@ -25,6 +25,8 @@ mod gate;
 mod graph;
 #[path = "../src/history.rs"]
 mod history;
+#[path = "../src/impact.rs"]
+mod impact;
 #[path = "../src/markdown.rs"]
 mod markdown;
 #[path = "../src/model.rs"]

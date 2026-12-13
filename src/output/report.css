@@ -58,13 +58,14 @@ header, h1, .priorities, dt, .filters, summary { display: flex; align-items: cen
 header { justify-content: space-between }
 header span, .revision { font: 12px/1.5 var(--mono); color: var(--muted) }
 .revision { display: block; border-top: 1px solid var(--line); padding-top: 16px; margin-top: 16px }
+.revision code { font-size: 12px; color: var(--ink) }
 aside {
   background: var(--paper);
-  min-height: 100dvh;
   position: sticky;
   top: 0;
   align-self: start;
-  max-height: 100dvh;
+  min-height: 100vh;
+  max-height: 100vh;
   overflow-y: auto;
   padding: 32px clamp(16px, 2vw, 32px);
   border-right: 1px solid var(--line);
@@ -226,8 +227,81 @@ th:nth-child(2) { width: 23% }
 th:nth-child(3) { width: 25% }
 td:last-child { padding-right: 0 }
 td .help { margin-top: 4px }
-footer { margin-top: 32px }
+footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--line) }
+footer > p { margin-bottom: 4px }
 footer pre { white-space: pre-wrap }
+
+/* Refactors */
+.lede { color: var(--muted); margin: -12px 0 16px }
+.endstate { padding: 14px 16px; border-radius: 8px; background: color-mix(in srgb, var(--p3) 9%, var(--bg)); border: 1px solid color-mix(in srgb, var(--p3) 28%, var(--line)) }
+.endstate b { display: block; font-weight: 650; margin-bottom: 2px }
+.refactor > header { display: flex; align-items: baseline; gap: 12px; justify-content: flex-start }
+.refactor > header h3 { flex: 1; min-width: 0 }
+.refactor > header h3 code { margin: 0; color: var(--ink); font-size: 16px }
+.index { font: 600 14px/24px var(--mono); color: var(--accent) }
+.impact { font: 600 13px/20px var(--mono); color: var(--muted); padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; white-space: nowrap }
+.impact::before { content: "impact "; font-weight: 400 }
+.refactor .result { margin: 4px 0 16px; color: var(--muted) }
+.steps { color: var(--muted); font-size: 14px; padding-left: 18px; margin: 8px 0 0 }
+.steps li + li { margin-top: 4px }
+.follow { margin-left: 24px; border-top: 0; border-left: 2px solid var(--line); padding-left: 16px }
+.follow.d2 { margin-left: 48px }
+.follow.d3 { margin-left: 72px }
+.follow.alt { border-left-style: dashed }
+.follow > summary { gap: 8px }
+.rel { font: 600 12px/16px var(--sans); text-transform: uppercase; letter-spacing: .06em; color: var(--accent) }
+.alt .rel { color: var(--muted) }
+.delta { flex-basis: 100%; color: var(--muted); padding-left: 15px }
+.follow .move { margin-top: 4px }
+h2.sub { font-size: 24px; margin-top: 40px }
+h2.sub span { color: var(--muted); font-weight: 500 }
+
+/* Before / after */
+.diff { margin: 16px 0 8px }
+.diff figcaption { justify-content: flex-start }
+.diff .where { color: var(--muted); font: 13px var(--mono); margin-right: auto }
+.tools { display: flex; gap: 6px; margin-left: auto }
+.tools button { padding: 2px 10px; min-height: 30px; font-size: 13px }
+.sides { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) }
+.sides pre { overflow-x: auto; padding: 8px 0 }
+.sides pre + pre { border-left: 1px solid var(--line) }
+.unified .sides { grid-template-columns: minmax(0, 1fr) }
+.unified .sides pre + pre { border-left: 0; border-top: 1px dashed var(--line) }
+del, ins { display: block; min-width: max-content; text-decoration: none; padding: 0 12px 0 0; color: var(--ink) }
+del { background: color-mix(in srgb, var(--p1) 9%, transparent) }
+ins { background: color-mix(in srgb, #1f9d55 12%, transparent) }
+.unified del::before, .unified ins::before { display: inline-block; width: 1.5ch; margin-left: 6px; font-weight: 600 }
+.unified del::before { content: "−"; color: var(--p1) }
+.unified ins::before { content: "+"; color: #1f9d55 }
+del i, ins i { margin-left: 4px }
+pre.after { padding: 12px }
+
+/* Trace */
+.trace { margin: 12px 0; border: 1px solid var(--line); border-radius: 8px; overflow: clip }
+.trace-bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; background: var(--paper); border-bottom: 1px solid var(--line); font-size: 14px }
+.trace-n { color: var(--muted); font: 13px var(--mono); margin-right: auto }
+.trace-bar button { min-height: 30px; padding: 2px 10px; font-size: 13px }
+.trace ol { margin: 0 }
+.trace ol > li { display: none; padding: 12px; margin: 0 }
+.trace ol > li.on { display: block }
+.trace ol > li::before, .trace ol > li::after { display: none }
+.trace pre { margin-top: 8px; padding: 10px 12px; border-radius: 4px; overflow-x: auto }
+
+/* Local findings */
+.finding { border-top: 1px solid var(--line) }
+.finding > summary { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 4px 12px; font-size: 15px }
+.finding > summary::before { display: none }
+.finding .rule { color: var(--muted); font-size: 13px }
+.finding .msg code { background: var(--paper); padding: 1px 4px; border-radius: 3px }
+.finding .where { grid-column: 3; color: var(--muted); font-size: 13px }
+.finding .where code { font-size: 13px }
+.finding .body { padding: 0 0 4px 0 }
+.finding .body > pre { padding: 10px 12px; border-radius: 4px; margin-bottom: 8px }
+.finding .help, .finding .meta { color: var(--muted); font-size: 14px; margin-top: 6px }
+.finding .meta { font: 12px var(--mono) }
+#more { display: block; margin: 16px auto 0 }
+.notes li.long { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer }
+#empty:not([hidden]) + #findings { display: none }
 
 @container (max-width: 780px) {
   table, tbody, td { display: block }
@@ -243,7 +317,7 @@ footer pre { white-space: pre-wrap }
 }
 @media (max-width: 760px) {
   body { display: block }
-  aside { position: static; min-height: auto; max-height: none; border: 0; border-bottom: 1px solid var(--line); padding: 16px }
+  aside { position: static; min-height: 0; max-height: none; border: 0; border-bottom: 1px solid var(--line); padding: 16px }
   main { padding: 24px 16px }
   h2 { font-size: 30px }
   #summary { display: grid; grid-template-columns: auto 1fr; gap: 12px; margin-top: 16px }
@@ -269,14 +343,20 @@ footer pre { white-space: pre-wrap }
   .cluster summary span { width: 100%; padding-left: 30px }
   .cluster > p { margin-left: 0; flex-wrap: wrap }
   .cluster ul { margin-left: 12px }
+  .sides { grid-template-columns: minmax(0, 1fr) }
+  .sides pre + pre { border-left: 0; border-top: 1px dashed var(--line) }
+  .follow, .follow.d2, .follow.d3 { margin-left: 0 }
+  .finding > summary { grid-template-columns: auto minmax(0, 1fr) }
+  .finding .rule { grid-column: 2 }
+  .finding .msg, .finding .where { grid-column: 1/-1 }
   .search span { border: 0; padding: 0; margin: 0; display: block }
 }
 
 @media print {
   body { display: block }
-  aside { position: static; max-height: none; min-height: auto; padding: 0; border: 0 }
+  aside { position: static; min-height: 0; max-height: none; padding: 0; border: 0 }
   main { padding: 16px 0 }
   main section[hidden] { display: block; margin-top: 24px }
-  nav, .copy, .filters { display: none }
+  nav, .copy, .mode, .filters, #more { display: none }
   figure, tr { break-inside: avoid }
 }

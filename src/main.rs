@@ -11,6 +11,7 @@ mod front;
 mod gate;
 mod graph;
 mod history;
+mod impact;
 mod markdown;
 mod model;
 mod output;

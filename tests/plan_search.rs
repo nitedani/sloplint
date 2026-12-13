@@ -25,6 +25,8 @@ mod gate;
 mod graph;
 #[path = "../src/history.rs"]
 mod history;
+#[path = "../src/impact.rs"]
+mod impact;
 #[path = "../src/markdown.rs"]
 mod markdown;
 #[path = "../src/model.rs"]
@@ -63,6 +65,7 @@ struct Fixture {
     program: Program,
     policy: Policy,
     reported: Vec<Reported>,
+    impacts: Vec<u64>,
     targets: Targets,
 }
 
@@ -71,9 +74,11 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
     let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
     let analysis = program::analyze(&snapshot, &policy).unwrap();
     let mut reported = diff::full_scan(&analysis.program, analysis.findings, &policy);
-    view::arrange(&mut reported, Sort::Priority);
-    let targets = targets::synthesize(&reported, &Extents::of(&analysis.program, |_| true), &snapshot);
-    Fixture { program: analysis.program, policy, reported, targets }
+    let model = impact::Model::new(&analysis.program);
+    view::arrange(&mut reported, Sort::Priority, &model);
+    let impacts: Vec<u64> = reported.iter().map(|r| model.impact(r)).collect();
+    let targets = targets::synthesize(&reported, &impacts, &Extents::of(&analysis.program, |_| true), &snapshot);
+    Fixture { program: analysis.program, policy, reported, impacts, targets }
 }
 
 impl Fixture {
@@ -106,12 +111,16 @@ impl Fixture {
     fn report<'a>(&'a self, plan: &'a plan::Plan) -> Report<'a> {
         Report {
             reported: &self.reported,
+            impacts: &self.impacts,
+            rank: impact::rank(plan, &self.impacts),
             targets: &self.targets,
             plan,
             program: &self.program,
             inherited: 0,
             head: &self.program.snapshot,
             commit: None,
+            repo: "app".to_string(),
+            branch: None,
             base: None,
             policy: &self.policy,
             files: FileCounts { analyzed: self.program.files.len(), generated: 0, unparsed: 0, skipped: Vec::new() },
@@ -124,7 +133,6 @@ impl Fixture {
             sort: Sort::Priority,
             top: None,
             lane: view::LaneFilter::All,
-            rule_cap: true,
             summary: false,
             blobs_read: 0,
             blobs_skipped: 0,
@@ -261,18 +269,21 @@ fn the_plan_prints_by_default_in_text_json_and_html() {
     let report = fx.report(&plan);
     let text = output::render(Format::Text, &report);
     for line in [
-        "== Plan: 1 best line(s) of 3 position(s); 1 move(s) rejected (1 would grow a cycle) ==\n",
-        "\n1. src/react.ts: clears 3 finding(s) (P2 ×3), 2 file(s) leave a cycle, carries 1 finding(s) with the code\n",
-        "\n     a. break-cycle: move `isReact` from src/stream.ts into src/react.ts   cycle 2 → 0 files (1 positions, exhaustive)\n",
-        "\n     b. split-module: split `render` off src/stream.ts and delete `equal`   2 parts, the largest 10 lines, 1 names cross\n",
-        "\n   move: break-cycle: move `isReact` from src/stream.ts into src/react.ts   cycle 2 → 0 files (1 positions, exhaustive)\n",
+        "== Refactors: 1 independent group(s); apply in any order or in parallel ==\n",
+        "\n1. src/react.ts: ",
+        "\n   break-cycle: move `isReact` from src/stream.ts into src/react.ts   cycle 2 → 0 files\n",
+        "\n      Unlocks: src/react.ts: ",
+        "\n        split-module: split `render` off src/stream.ts and delete `equal`   2 parts, the largest 10 lines, 1 names cross\n",
+        "\nnot offered: 1 would grow a cycle\n",
+        "\n   move: break-cycle: move `isReact` from src/stream.ts into src/react.ts   cycle 2 → 0 files\n",
     ] {
         assert!(text.contains(line), "{line:?} in:\n{text}");
     }
-    assert!(text.find("== Plan").unwrap() < text.find("== Shape").unwrap(), "{text}");
+    assert_eq!(text.matches("split `render` off src/stream.ts").count(), 1, "each move once in the plan: {text}");
+    assert!(text.find("== Refactors").unwrap() < text.find("== Shape").unwrap(), "{text}");
 
     let json: serde_json::Value = serde_json::from_str(&output::render(Format::Json, &report)).unwrap();
-    assert_eq!(json["schema"], 5);
+    assert_eq!(json["schema"], 6);
     assert_eq!(json["moves"][0]["kind"], "break-cycle");
     assert_eq!(json["moves"][1]["clears"].as_array().unwrap().len(), 2);
     assert_eq!(json["plan"]["lines"][0]["moves"], serde_json::json!([0, 1]));
@@ -283,6 +294,8 @@ fn the_plan_prints_by_default_in_text_json_and_html() {
     );
     let react = json["targets"].as_array().unwrap().iter().find(|t| t["path"] == "src/react.ts").unwrap();
     assert_eq!(react["move"], 0);
+    assert_eq!(json["plan"]["dag"]["nodes"][1]["requires"], serde_json::json!([0]));
+    assert_eq!(json["plan"]["groups"][0][1]["relation"], "then");
 
     let html = output::render(Format::Html, &report);
     for part in ["<section id=\"plan\">", "<b>break-cycle</b>", "<b>split-module</b>", "<h3>Move</h3>"] {
@@ -297,7 +310,7 @@ fn a_target_whose_only_candidate_is_a_blunder_says_why() {
     let report = fx.report(&plan);
     let text = output::render(Format::Text, &report);
     assert!(text.contains("\n   move: none yet: it would grow a runtime cycle from 2 to 3 files\n"), "{text}");
-    assert!(text.contains("== Plan: 0 best line(s) of 1 position(s); 1 move(s) rejected (1 would grow a cycle) =="), "{text}");
+    assert!(text.starts_with("not offered: 1 would grow a cycle\n") && !text.contains("== Refactors"), "{text}");
     let json: serde_json::Value = serde_json::from_str(&output::render(Format::Json, &report)).unwrap();
     let react = json["targets"].as_array().unwrap().iter().find(|t| t["path"] == "src/react.ts").unwrap();
     assert_eq!(react["move"]["blocked_by"]["kind"], "cycle-grows");
@@ -579,7 +592,7 @@ fn a_trace_prints_in_every_format_and_only_when_present() {
     assert_eq!(steps[1]["location"]["physicalLocation"]["region"]["startLine"], 2);
 
     let html = output::render(Format::Html, &report);
-    assert!(html.contains("<ol class=\"notes trace\"><li><code>src/main.ts:1:3</code>"), "{html}");
+    assert!(html.contains(r#"[["src/main.ts",1,"`a` enters","export function main(a: unknown, b: unknown) {"],["src/main.ts",2,"compared loosely","  return a == b"]]"#), "{html}");
 }
 
 /// Moves aimed at the finding of `rule`.

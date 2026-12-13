@@ -18,6 +18,8 @@ pub struct RefactorTarget {
     pub subject: String,
     /// The best priority among its causes.
     pub priority: Priority,
+    /// `Σ impact` of its causes and the local findings inside it.
+    pub score: u64,
     pub lines: u32,
     /// Its shape findings, by index into the reported findings.
     pub causes: Vec<usize>,
@@ -34,7 +36,7 @@ impl RefactorTarget {
 }
 
 pub struct Targets {
-    /// The most urgent first.
+    /// The highest score first.
     pub list: Vec<RefactorTarget>,
     /// Per reported finding, the target it causes or sits inside, by index into `list`.
     pub of: Vec<Option<usize>>,
@@ -80,7 +82,7 @@ fn span_lines(text: &str, span: Span) -> u32 {
 }
 
 /// Groups the shape findings into targets and folds the local findings inside each into it.
-pub fn synthesize(reported: &[Reported], extents: &Extents, head: &Snapshot) -> Targets {
+pub fn synthesize(reported: &[Reported], impacts: &[u64], extents: &Extents, head: &Snapshot) -> Targets {
     let mut groups: BTreeMap<(&RepoPath, &str), Vec<usize>> = BTreeMap::new();
     for (i, r) in reported.iter().enumerate().filter(|(_, r)| lane(r) == Lane::Shape) {
         groups.entry((&r.finding.path, subject(&r.finding.anchor))).or_default().push(i);
@@ -88,7 +90,7 @@ pub fn synthesize(reported: &[Reported], extents: &Extents, head: &Snapshot) -> 
     let mut list: Vec<RefactorTarget> = groups
         .into_iter()
         .map(|((path, subject), mut causes)| {
-            causes.sort_by_key(|&i| (reported[i].priority, reported[i].finding.rule, reported[i].finding.span));
+            causes.sort_by_key(|&i| (reported[i].priority, Reverse(impacts[i]), reported[i].finding.rule, reported[i].finding.span));
             let mut help: Vec<&'static str> = Vec::new();
             for &i in &causes {
                 let text = reported[i].finding.rule.rule().help;
@@ -109,6 +111,7 @@ pub fn synthesize(reported: &[Reported], extents: &Extents, head: &Snapshot) -> 
                 path: path.clone(),
                 subject: subject.to_string(),
                 priority: causes.iter().map(|&i| reported[i].priority).min().expect("a target has a cause"),
+                score: causes.iter().map(|&i| impacts[i]).sum(),
                 lines,
                 causes,
                 inside_local: BTreeMap::new(),
@@ -121,9 +124,10 @@ pub fn synthesize(reported: &[Reported], extents: &Extents, head: &Snapshot) -> 
         list.iter().enumerate().map(|(t, target)| ((target.path.clone(), target.subject.clone()), t)).collect()
     };
     let at = index(&list);
-    for r in reported.iter().filter(|r| lane(r) == Lane::Local) {
+    for (i, r) in reported.iter().enumerate().filter(|(_, r)| lane(r) == Lane::Local) {
         if let Some(t) = target_of(&at, r) {
             *list[t].inside_local.entry(r.finding.rule.name()).or_default() += 1;
+            list[t].score += impacts[i];
         }
     }
     list.sort_by(|a, b| order(a).cmp(&order(b)));
@@ -134,7 +138,7 @@ pub fn synthesize(reported: &[Reported], extents: &Extents, head: &Snapshot) -> 
 }
 
 fn order(t: &RefactorTarget) -> impl Ord + '_ {
-    (t.priority, Reverse(t.causes.len()), Reverse(t.inside_total()), Reverse(t.lines), &t.path, &t.subject)
+    (Reverse(t.score), &t.path, &t.subject)
 }
 
 /// The target a finding causes, or the one it sits inside: its declaration's, else its file's.

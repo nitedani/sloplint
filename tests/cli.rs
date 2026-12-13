@@ -470,7 +470,8 @@ fn findings_sort_by_priority_and_top_caps_only_the_text() {
     write(td.path(), "src/c.ts", LOST_ERROR);
     let (exit, report) = json(td.path(), &[]);
     assert_eq!(exit, 1);
-    assert_eq!(rules(&report), ["finally-overrides-error", "floating-promise", "nested-ternary"]);
+    // Both P1: the type checker's verdict (proof 3) outranks a syntax check's (proof 2).
+    assert_eq!(rules(&report), ["floating-promise", "finally-overrides-error", "nested-ternary"]);
     assert_eq!(report["summary"]["total"], 3);
     assert_eq!(report["summary"]["by_priority"], serde_json::json!({ "P1": 2, "P2": 0, "P3": 1, "P4": 0 }));
     assert_eq!((report["findings"][2]["priority"].as_str(), report["findings"][2]["rank"].as_f64()), (Some("P3"), Some(50.0)));
@@ -482,12 +483,10 @@ fn findings_sort_by_priority_and_top_caps_only_the_text() {
     let blockers =
         "P1 blockers: 2 (finally-overrides-error: 1, floating-promise: 1); slopzero --only finally-overrides-error,floating-promise\n\n";
     assert!(
-        text.starts_with(&format!(
-            "{blockers}== Local: 3 finding(s) (P1: 2, P3: 1) ==\n\n-- P1 critical (2) --\n\nP1[finally-overrides-error]: "
-        )),
+        text.starts_with(&format!("{blockers}== Local: 3 finding(s) (P1: 2, P3: 1) ==\n\n-- P1 critical (2) --\n\nP1[floating-promise]: ")),
         "{text}"
     );
-    assert!(text.contains("showing 1 of 3 finding(s)") && !text.contains("P1[floating-promise]"), "{text}");
+    assert!(text.contains("showing 1 of 3 finding(s)") && !text.contains("P1[finally-overrides-error]"), "{text}");
     assert!(text.contains("slopzero: 3 finding(s) (P1: 2, P2: 0, P3: 1, P4: 0)"), "{text}");
     let text = String::from_utf8_lossy(&slopzero(td.path(), &[]).stdout).to_string();
     assert_eq!(text.matches("-- P1 critical").count(), 1, "{text}");
@@ -1045,10 +1044,11 @@ fn html_is_one_self_contained_page_with_every_text_escaped() {
         "<meter ",
         "<section id=\"targets\">",
         "<details class=\"target\"><summary><span class=\"badge p3\">P3</span> <code>src/&lt;img src=x onerror=alert(1)&gt;.ts</code>",
-        "<details class=\"inside\"><summary>1 local finding(s) inside</summary>",
+        "<summary>1 local finding inside</summary>",
         "<section id=\"local\">",
         "<input type=\"search\" id=\"q\"",
-        "<tr data-priority=\"P1\" data-rule=\"finally-overrides-error\">",
+        "<script type=\"application/json\" id=\"slopzero-data\">",
+        r#"["P1","finally-overrides-error","src/load.ts","#,
         "P1 blockers: 1 (finally-overrides-error: 1)",
     ] {
         assert!(html.contains(part), "{part} in {html}");

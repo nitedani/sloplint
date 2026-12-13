@@ -158,7 +158,7 @@ fn diff_output_carries_schema_4_and_is_byte_identical() {
     write(td.path(), "src/run.ts", &run_with("void save()"));
     commit(td.path(), "mask");
     let (_, report) = json(td.path(), &["--diff", "main"]);
-    assert_eq!(report["schema"], 5);
+    assert_eq!(report["schema"], 6);
     for field in ["functions", "closed_functions", "calls", "resolved_calls", "types", "closed_types"] {
         assert!(report["summary"]["coverage"][field].is_u64(), "{field}: {report}");
     }

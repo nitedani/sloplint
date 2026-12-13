@@ -1,6 +1,10 @@
 //! Renders a run for a person (`text`, or `html` as one self-contained page), an agent loop
 //! (`json`) or code scanning (`sarif`).
 
+#[path = "output/html.rs"]
+mod html;
+#[path = "output/refactors.rs"]
+mod refactors;
 #[path = "output/terminal.rs"]
 pub mod terminal;
 
@@ -9,8 +13,9 @@ use crate::config::Policy;
 use crate::diff::Reported;
 use crate::finding::{Span, Status};
 use crate::history::HistoryState;
+use crate::impact::Rank;
 use crate::model::{Coverage, DeclId, Program, RepoPath};
-use crate::plan::{Blunder, Cluster, Move, Payoff, Plan, Proof, Scored, search};
+use crate::plan::{Blunder, Cluster, Edit, Move, Payoff, Plan, Proof, Unproven};
 use crate::rules::{Lane, Priority, RULES};
 use crate::snapshot::Snapshot;
 use crate::targets::{RefactorTarget, Targets};
@@ -44,6 +49,10 @@ pub struct FileCounts {
 pub struct Report<'a> {
     /// New and worsened findings, in `view::arrange` order.
     pub reported: &'a [Reported],
+    /// Per reported finding, its impact.
+    pub impacts: &'a [u64],
+    /// Per plan move, its value, leverage and return on cost.
+    pub rank: Rank,
     pub targets: &'a Targets,
     pub plan: &'a Plan,
     /// The head program, for the declarations the plan names.
@@ -52,6 +61,9 @@ pub struct Report<'a> {
     pub head: &'a Snapshot,
     /// The commit `HEAD` names when the head is the worktree of a git repository.
     pub commit: Option<String>,
+    /// The repository's directory name and, in a git worktree on a branch, the branch.
+    pub repo: String,
+    pub branch: Option<String>,
     pub base: Option<&'a Snapshot>,
     pub policy: &'a Policy,
     pub files: FileCounts,
@@ -67,12 +79,10 @@ pub struct Report<'a> {
     /// Diff mode only: the base's and the head's totals.
     pub mass: Option<(Mass, Mass)>,
     pub sort: Sort,
-    /// How many refactor targets and findings the text output prints.
+    /// The highest-impact items of each list the text and HTML show; every item when `None`.
     pub top: Option<usize>,
     /// The lanes whose findings are printed; counts and the exit code keep both.
     pub lane: LaneFilter,
-    /// The text lists at most `view::RULE_CAP` local findings per rule and priority.
-    pub rule_cap: bool,
     /// The text prints only the overview.
     pub summary: bool,
     /// Old file versions the history pass read and skipped.
@@ -168,7 +178,6 @@ fn blockers(out: &mut String, report: &Report) {
 struct Listing {
     listed: Vec<usize>,
     targets: usize,
-    page: view::Page,
     shape_shown: usize,
     local_shown: usize,
 }
@@ -176,17 +185,16 @@ struct Listing {
 fn listing(report: &Report) -> Listing {
     let listed = local_listed(report);
     let targets = if report.lane.admits(Lane::Shape) { report.targets.list.len() } else { 0 };
-    let page = view::page(report.reported, listed.iter().copied(), report.rule_cap);
     let (shape_shown, local_shown) = match report.top {
-        Some(n) => view::split_top(n, targets, page.shown.len()),
-        None => (targets, page.shown.len()),
+        Some(n) => view::split_top(n, targets, listed.len()),
+        None => (targets, listed.len()),
     };
-    Listing { listed, targets, page, shape_shown, local_shown }
+    Listing { listed, targets, shape_shown, local_shown }
 }
 
 /// Shape first, as refactor targets, then the local findings outside them.
 fn by_lane(out: &mut String, report: &Report) {
-    let Listing { listed, targets, page, shape_shown, local_shown } = listing(report);
+    let Listing { listed, targets, shape_shown, local_shown } = listing(report);
     if shape_shown > 0 {
         shape_header(out, report);
         for (t, target) in report.targets.list[..shape_shown].iter().enumerate() {
@@ -197,31 +205,25 @@ fn by_lane(out: &mut String, report: &Report) {
     if local_shown > 0 {
         local_header(out, report, &listed);
         let mut group = None;
-        for &i in &page.shown[..local_shown] {
+        for &i in &listed[..local_shown] {
             let r = &report.reported[i];
             if group != Some(r.priority) {
-                if let Some(done) = group {
-                    capped(out, &page, done);
-                }
                 group = Some(r.priority);
                 let n = listed.iter().filter(|&&j| report.reported[j].priority == r.priority).count();
                 let _ = writeln!(out, "-- {} {} ({n}) --\n", r.priority.as_str(), r.priority.label());
             }
             finding(out, report, r);
         }
-        if let Some(done) = group {
-            capped(out, &page, done);
-        }
     }
-    if shape_shown < targets || local_shown < page.shown.len() {
+    if shape_shown < targets || local_shown < listed.len() {
         let rest = "rerun without --top or with --format json for all";
         match targets {
-            0 => _ = writeln!(out, "showing {local_shown} of {} finding(s); {rest}", page.shown.len()),
+            0 => _ = writeln!(out, "showing {local_shown} of {} finding(s); {rest}", listed.len()),
             _ => {
                 _ = writeln!(
                     out,
                     "showing {shape_shown} of {targets} refactor target(s) and {local_shown} of {} local finding(s); {rest}",
-                    page.shown.len()
+                    listed.len()
                 )
             }
         }
@@ -236,12 +238,6 @@ fn local_listed(report: &Report) -> Vec<usize> {
     }
     let folded = |i: usize| report.lane == LaneFilter::All && report.targets.of[i].is_some();
     (0..report.reported.len()).filter(|&i| view::lane(&report.reported[i]) == Lane::Local && !folded(i)).collect()
-}
-
-fn capped(out: &mut String, page: &view::Page, priority: Priority) {
-    for ((_, rule), n) in page.capped.iter().filter(|((p, _), _)| *p == priority) {
-        let _ = writeln!(out, "… {n} more {rule} (slopzero --only {rule})\n");
-    }
 }
 
 fn shape_header(out: &mut String, report: &Report) {
@@ -268,7 +264,8 @@ fn nonzero(counts: [usize; 4]) -> String {
 }
 
 fn target_block(out: &mut String, report: &Report, t: usize, target: &RefactorTarget) {
-    let _ = writeln!(out, "{} target  {}  `{}`  {} line(s)", target.priority.as_str(), target.path, target.subject, target.lines);
+    let (path, subject, lines, score) = (&target.path, &target.subject, target.lines, target.score);
+    let _ = writeln!(out, "{} target  {path}  `{subject}`  {lines} line(s), impact {score}", target.priority.as_str());
     let width = target.causes.iter().map(|&i| report.reported[i].finding.rule.name().len()).max().unwrap_or(0);
     for &i in &target.causes {
         let r = &report.reported[i];
@@ -300,47 +297,94 @@ fn worsened(r: &Reported) -> String {
     }
 }
 
-/// The Plan: the best lines through the moves, each move's steps and what it proves.
+/// The Plan: each independent refactor once, with what it unlocks and its alternatives under it,
+/// then the composed end state and the advice the Board could not prove.
 fn plan_section(out: &mut String, report: &Report) {
     let plan = report.plan;
-    if plan.lines.is_empty() && plan.stats.blunders.is_empty() || report.top == Some(0) {
+    if plan.moves.is_empty() && plan.advice.is_empty() && plan.stats.blunders.is_empty() || report.top == Some(0) {
         return;
     }
-    let _ = writeln!(out, "== Plan: {} ==\n", plan_headline(plan));
-    let cap = report.top.unwrap_or(10);
-    for (n, line) in plan.lines.iter().take(cap).enumerate() {
-        let first = &plan.moves[line.moves[0]].mv;
-        let _ = writeln!(out, "{}. {}: {}", n + 1, move_path(report, first), payoff_text(&line.payoff));
-        if !report.summary {
-            for (k, &m) in line.moves.iter().enumerate() {
-                let letter = char::from(b'a' + k as u8);
-                move_steps(out, &plan.moves[m].mv, &format!("     {letter}. "), "        ");
+    let groups = refactors::groups(report);
+    if !groups.is_empty() {
+        let _ = writeln!(out, "== Refactors: {} independent group(s); apply in any order or in parallel ==\n", groups.len());
+        if let Some(line) = refactors::endstate_line(report) {
+            let _ = writeln!(out, "{line}\n");
+        }
+        for (n, group) in groups.iter().enumerate() {
+            for entry in group {
+                let scored = &plan.moves[entry.mv];
+                let indent = "   ".repeat(entry.depth + 1);
+                match entry.relation {
+                    refactors::Relation::Root => {
+                        let _ = writeln!(out, "{}. {}: {}", n + 1, move_path(report, &scored.mv), payoff_text(&scored.payoff));
+                        let _ = writeln!(out, "   impact {}", move_value(report, entry.mv));
+                        move_steps(out, &scored.mv, "   ", "   ");
+                    }
+                    refactors::Relation::OrInstead => {
+                        let parent = &plan.moves[group[entry.parent.expect("an alternative has a parent")].mv];
+                        let delta = refactors::delta(&scored.payoff, &parent.payoff);
+                        let _ =
+                            writeln!(out, "{indent}Or instead: {} at {}: {delta}", scored.mv.kind.as_str(), move_path(report, &scored.mv));
+                        if !report.summary {
+                            for step in refactors::own_steps(&scored.mv, &parent.mv) {
+                                let _ = writeln!(out, "{indent}  {step}");
+                            }
+                        }
+                    }
+                    relation => {
+                        let _ = writeln!(
+                            out,
+                            "{indent}{}: {}: {}",
+                            relation.label(),
+                            move_path(report, &scored.mv),
+                            payoff_text(&scored.payoff)
+                        );
+                        if !report.summary {
+                            move_steps(out, &scored.mv, &format!("{indent}  "), &format!("{indent}  "));
+                        }
+                    }
+                }
             }
-        }
-        if let (Some(dimension), Some(next)) = (line.beats_next_on, plan.lines.get(n + 1)) {
-            let (ours, theirs) = beat_values(dimension, &line.payoff, &next.payoff);
-            let _ = writeln!(out, "     beats line {} on: {dimension} ({ours} against {theirs})", n + 2);
+            out.push('\n');
         }
     }
-    if plan.lines.len() > cap {
-        let _ = writeln!(out, "… {} more line(s) (--format html or --format json)", plan.lines.len() - cap);
+    let rejected = rejected(plan, Blunder::would);
+    if !rejected.is_empty() {
+        let parts: Vec<String> = rejected.iter().map(|(why, n)| format!("{n} {why}")).collect();
+        let _ = writeln!(out, "not offered: {}\n", parts.join(", "));
     }
-    out.push('\n');
+    advice_section(out, report);
 }
 
-/// `3 best line(s) of 412 positions; 9 move(s) rejected (4 would grow a cycle, …)`.
-fn plan_headline(plan: &Plan) -> String {
-    let stats = &plan.stats;
-    let mut head = format!("{} best line(s) of {} position(s)", plan.lines.len(), stats.positions);
-    let counts = rejected(plan, Blunder::would);
-    if !counts.is_empty() {
-        let parts: Vec<String> = counts.iter().map(|(why, n)| format!("{n} {why}")).collect();
-        let _ = write!(head, "; {} move(s) rejected ({})", stats.blunders.len(), parts.join(", "));
+/// `value + leverage` of a plan move, its worth in findings' impact.
+fn move_value(report: &Report, m: usize) -> u64 {
+    report.rank.value[m] + report.rank.leverage[m]
+}
+
+/// Recommendations without an edit the Board could prove, apart from the proven refactors.
+fn advice_section(out: &mut String, report: &Report) {
+    let advice = &report.plan.advice;
+    if advice.is_empty() {
+        return;
     }
-    if stats.capped {
-        head.push_str("; the search stopped at its position budget");
+    let _ = writeln!(out, "== Advice: {} suggestion(s) without a proven edit ==\n", advice.len());
+    for (n, a) in advice.iter().enumerate().take(report.top.unwrap_or(usize::MAX)) {
+        let path = a.aims.first().map_or(".", |&i| report.reported[i].finding.path.as_str());
+        let why = match a.unproven {
+            Unproven::NoEdits => "no edit to check",
+            Unproven::NoGain => "clears nothing on its own",
+        };
+        let _ = writeln!(out, "{}. {}: {path} ({why})", n + 1, a.kind.as_str());
+        for step in &a.steps {
+            let _ = writeln!(out, "   {}", step.text);
+        }
+        if let Some(text) = &a.text {
+            for line in text.lines() {
+                let _ = writeln!(out, "     {line}");
+            }
+        }
     }
-    head
+    out.push('\n');
 }
 
 /// Rejected candidates counted by `name` of their blunder, the most frequent first.
@@ -352,12 +396,6 @@ fn rejected(plan: &Plan, name: fn(&Blunder) -> &'static str) -> Vec<(&'static st
     let mut ranked: Vec<(&'static str, usize)> = by_name.into_iter().collect();
     ranked.sort_by_key(|&(name, n)| (Reverse(n), name));
     ranked
-}
-
-/// The values two payoffs have on one dimension of the order, as printed.
-fn beat_values(dimension: &str, ours: &Payoff, theirs: &Payoff) -> (i128, i128) {
-    let value = |p: &Payoff| search::dimensions(p).iter().find(|d| d.0 == dimension).map_or(0, |d| d.2);
-    (value(ours), value(theirs))
 }
 
 /// What a payoff proves, in words: findings cleared by priority, files leaving cycles, states cut.
@@ -419,14 +457,12 @@ fn count(n: impl Into<u64>, noun: &str) -> String {
 /// What a move's proof shows: `cycle 2 → 0 files`, `states 256 → 96`.
 fn proof_text(proof: &Proof) -> String {
     match proof {
-        Proof::Acyclic { before, after, searched, exhaustive } => {
-            let how = if *exhaustive { "exhaustive" } else { "bounded" };
-            format!("cycle {before} → {after} files ({searched} positions, {how})")
-        }
+        Proof::Acyclic { before, after, .. } => format!("cycle {before} → {after} files"),
         Proof::Split { parts, largest_lines, crossing_names } => {
             format!("{parts} parts, the largest {largest_lines} lines, {crossing_names} names cross")
         }
         Proof::States { raw, reachable, variants } => format!("states {raw} → {reachable}, {variants} variants"),
+        Proof::Demand { sites: 0 } => "nothing uses it".to_string(),
         Proof::Demand { sites } => format!("{sites} site(s)"),
         Proof::OrderKept => "evaluation order kept".to_string(),
     }
@@ -443,7 +479,7 @@ fn move_path<'a>(report: &'a Report, mv: &Move) -> &'a str {
     }
 }
 
-/// A move's steps, the first with its kind and proof, then the text it synthesizes, at most 8 lines.
+/// A move's steps, the first with its kind and proof, then the text it synthesizes.
 fn move_steps(out: &mut String, mv: &Move, first: &str, rest: &str) {
     let mut steps = mv.steps.iter();
     let head = steps.next().map_or(String::new(), |s| format!(": {}", s.text));
@@ -452,17 +488,11 @@ fn move_steps(out: &mut String, mv: &Move, first: &str, rest: &str) {
         let _ = writeln!(out, "{rest}{}", step.text);
     }
     if let Some(text) = &mv.text {
-        for line in text.lines().take(TEXT_LINES) {
+        for line in text.lines() {
             let _ = writeln!(out, "{rest}  {line}");
-        }
-        if text.lines().count() > TEXT_LINES {
-            let _ = writeln!(out, "{rest}  … (slopzero --format json for the whole text)");
         }
     }
 }
-
-/// Lines of a move's synthesized text the text output prints.
-const TEXT_LINES: usize = 8;
 
 /// The refactor targets a move's aims cause or sit inside.
 fn targets_of(report: &Report, mv: &Move) -> Vec<usize> {
@@ -491,8 +521,8 @@ fn target_move(out: &mut String, report: &Report, t: usize) {
 
 fn blocked_reason(report: &Report, target: usize, blunder: &Blunder) -> String {
     let plan = report.plan;
-    let line = plan.lines.iter().position(|l| l.moves.iter().any(|&m| targets_of(report, &plan.moves[m].mv).contains(&target)));
-    let see = line.map_or(String::new(), |n| format!("; see Plan line {}", n + 1));
+    let group = refactors::groups(report).iter().position(|g| g.iter().any(|e| targets_of(report, &plan.moves[e.mv].mv).contains(&target)));
+    let see = group.map_or(String::new(), |n| format!("; see refactor {}", n + 1));
     format!("{}{see}", blunder.reason())
 }
 
@@ -515,13 +545,13 @@ fn clusters_section(out: &mut String, report: &Report) {
         return;
     }
     let _ = writeln!(out, "== Clusters: {} root declaration(s) joining findings across files ==\n", clusters.len());
-    for cluster in clusters {
+    for cluster in clusters.iter().take(report.top.unwrap_or(usize::MAX)) {
         let _ = writeln!(out, "{}", cluster_headline(report, cluster));
         if !report.summary {
             let rules = rule_counts(cluster.findings.iter().map(|&i| &report.reported[i]));
             let counts: Vec<String> = rules.iter().map(|(rule, n)| format!("{rule} {n}")).collect();
             let _ = writeln!(out, "   {}: {}", cluster.relation.as_str(), counts.join(", "));
-            for &i in representatives(report, cluster).iter() {
+            for &i in &cluster.findings {
                 let f = &report.reported[i].finding;
                 let _ = writeln!(out, "   = note: {}:{}: {}: {}", f.path, f.span.line, f.rule.name(), f.message);
             }
@@ -530,25 +560,16 @@ fn clusters_section(out: &mut String, report: &Report) {
     }
 }
 
-/// `P2 cluster  path  `name`  21 finding(s) in 13 file(s)`.
+/// `P2 cluster  path  `name`  21 finding(s) in 13 file(s), impact 4200`.
 fn cluster_headline(report: &Report, cluster: &Cluster) -> String {
     let (path, name) = declaration_name(report.program, cluster.root);
     let priority = cluster.findings.iter().map(|&i| report.reported[i].priority).min().unwrap_or(Priority::P4);
-    format!("{} cluster  {path}  `{name}`  {} finding(s) in {} file(s)", priority.as_str(), cluster.findings.len(), cluster.files)
+    let (n, files, score) = (cluster.findings.len(), cluster.files, cluster_score(report, cluster));
+    format!("{} cluster  {path}  `{name}`  {n} finding(s) in {files} file(s), impact {score}", priority.as_str())
 }
 
-/// The first finding of each of up to three files, in the cluster's order.
-fn representatives(report: &Report, cluster: &Cluster) -> Vec<usize> {
-    let mut files: Vec<&RepoPath> = Vec::new();
-    let mut out = Vec::new();
-    for &i in &cluster.findings {
-        let path = &report.reported[i].finding.path;
-        if files.len() < 3 && !files.contains(&path) {
-            files.push(path);
-            out.push(i);
-        }
-    }
-    out
+fn cluster_score(report: &Report, cluster: &Cluster) -> u64 {
+    cluster.findings.iter().map(|&i| report.impacts[i]).sum()
 }
 
 /// A root declaration's file and first name.
@@ -588,11 +609,11 @@ fn by_path(out: &mut String, report: &Report) {
 
 /// One screen: a line per target, the local findings' counts and their most frequent rules.
 fn summary(out: &mut String, report: &Report) {
-    const LINES: usize = 10;
+    let lines = report.top.unwrap_or(usize::MAX);
     let list = &report.targets.list;
     if report.lane.admits(Lane::Shape) && !list.is_empty() {
         shape_header(out, report);
-        for target in list.iter().take(LINES) {
+        for target in list.iter().take(lines) {
             let mut rules: Vec<&str> = Vec::new();
             for &i in &target.causes {
                 let rule = report.reported[i].finding.rule.name();
@@ -611,8 +632,8 @@ fn summary(out: &mut String, report: &Report) {
                 target.inside_total()
             );
         }
-        if list.len() > LINES {
-            let _ = writeln!(out, "… {} more refactor target(s) (slopzero --lane shape)", list.len() - LINES);
+        if list.len() > lines {
+            let _ = writeln!(out, "… {} more refactor target(s) (rerun without --top)", list.len() - lines);
         }
         out.push('\n');
     }
@@ -745,8 +766,6 @@ fn html(report: &Report) -> String {
     let mut out = String::from("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>slopzero report</title>\n");
     let _ = writeln!(out, "<style>{HTML_STYLE}</style>\n</head>\n<body>\n<aside><header>");
-    let head = rev_name(report.head);
-    let base = report.base.map_or(String::new(), |b| format!(" against {}", revision(rev_name(b))));
     let local = local_listed(report);
     let _ = writeln!(
         out,
@@ -757,23 +776,18 @@ M13 -47.24A49 49 0 0 1 13 47.24V24.37A27.6 27.6 0 0 0 13-24.37ZM-6.5-57H6.5V57H-
         env!("CARGO_PKG_VERSION")
     );
     html_summary(&mut out, report, local.len());
-    let commit = report
-        .commit
-        .as_deref()
-        .filter(|&sha| report.base.and_then(|b| b.rev.as_deref()) != Some(sha))
-        .map_or(String::new(), |sha| format!(" at {}", revision(sha)));
     let mut blockers_text = String::new();
     blockers(&mut blockers_text, report);
     if !blockers_text.is_empty() {
         let _ = writeln!(out, "<details class=\"blockers\"><summary>P1 blockers</summary>{}</details>", esc(blockers_text.trim_end()));
     }
-    let _ = writeln!(out, "<code class=\"revision\">{}{base}{commit}</code></aside>\n<main>", revision(head));
+    let _ = writeln!(out, "<p class=\"revision\">{}</p></aside>\n<main>", origin(report));
     if report.reported.is_empty() && report.base.is_none() {
         out.push_str("<h2>No findings</h2>\n");
-    } else if report.listed().next().is_none() && report.closures.is_none() && report.plan.lines.is_empty() {
+    } else if report.listed().next().is_none() && report.closures.is_none() && report.plan.moves.is_empty() {
         out.push_str("<h2>No findings in this lane</h2>\n");
     }
-    html_plan(&mut out, report);
+    html::plan(&mut out, report);
     if report.lane.admits(Lane::Shape) {
         html_clusters(&mut out, report);
         html_targets(&mut out, report);
@@ -811,10 +825,33 @@ M13 -47.24A49 49 0 0 1 13 47.24V24.37A27.6 27.6 0 0 0 13-24.37ZM-6.5-57H6.5V57H-
     footer(&mut footer_text, report);
     let _ = writeln!(
         out,
-        "<footer><details><summary>Run details</summary><pre>{}</pre></details></footer>\n</main>\n<script>{HTML_SCRIPT}</script>\n</body>\n</html>",
+        "<footer><p>{} · slopzero {}</p><details><summary>Run details</summary><pre>{}</pre></details></footer>\n</main>",
+        origin(report),
+        env!("CARGO_PKG_VERSION"),
         esc(&footer_text)
     );
+    let _ = writeln!(
+        out,
+        "<script type=\"application/json\" id=\"slopzero-data\">{}</script>\n<script>{HTML_SCRIPT}</script>\n</body>\n</html>",
+        html::data(report, &local)
+    );
     out
+}
+
+/// `vike @ main (3f2a9c1)`, or the revisions a diff compares.
+fn origin(report: &Report) -> String {
+    let repo = esc(&report.repo);
+    let short = |sha: &str| revision(sha);
+    let head = match (&report.head.rev, &report.branch, &report.commit) {
+        (Some(rev), _, _) => short(rev),
+        (None, Some(branch), Some(sha)) => format!("{} ({})", esc(branch), short(sha)),
+        (None, None, Some(sha)) => short(sha),
+        (None, _, None) => "working tree".to_string(),
+    };
+    match report.base {
+        Some(base) => format!("{repo} · {} → {head}", short(rev_name(base))),
+        None => format!("{repo} @ {head}"),
+    }
 }
 
 /// Text for HTML content and attribute values.
@@ -835,7 +872,7 @@ fn esc(text: &str) -> String {
 
 fn revision(value: &str) -> String {
     if value.len() == 40 && value.bytes().all(|c| c.is_ascii_hexdigit()) {
-        format!("<span title=\"{value}\">{}</span>", &value[..10])
+        format!("<code title=\"{value}\">{}</code>", &value[..7])
     } else {
         esc(value)
     }
@@ -863,7 +900,7 @@ fn html_summary(out: &mut String, report: &Report, local_shown: usize) {
     let shape_shown = report.lane.admits(Lane::Shape);
     out.push_str("</dl><nav aria-label=\"Report sections\">\n");
     for (id, label, n, visible) in [
-        ("plan", "Move plan", plan.lines.len(), !plan.lines.is_empty() || !plan.stats.blunders.is_empty()),
+        ("plan", "Refactors", refactors::groups(report).len(), !plan.moves.is_empty() || !plan.advice.is_empty()),
         ("clusters", "Clusters", plan.clusters.len(), shape_shown && !plan.clusters.is_empty()),
         ("targets", "Refactor targets", report.targets.list.len(), shape_shown && !report.targets.list.is_empty()),
         ("audit", "Closure audit", report.closures.map_or(0, <[_]>::len), report.closures.is_some()),
@@ -909,92 +946,6 @@ fn prose(text: &str) -> String {
     html
 }
 
-fn html_plan(out: &mut String, report: &Report) {
-    let plan = report.plan;
-    if plan.lines.is_empty() && plan.stats.blunders.is_empty() {
-        return;
-    }
-    let stats = &plan.stats;
-    let cap = if stats.capped { " (budget reached)" } else { "" };
-    let _ = writeln!(
-        out,
-        r#"<section id="plan">
-<h2>Move plan</h2><p class="search">{} searched{cap} <span>{} rejected</span></p>"#,
-        count(stats.positions, "position"),
-        count(stats.blunders.len() as u32, "move")
-    );
-    for (why, count) in rejected(plan, Blunder::would) {
-        let _ = writeln!(out, "<p class=\"blocked\">{count} {why}</p>");
-    }
-    for (n, line) in plan.lines.iter().enumerate() {
-        let first = &plan.moves[line.moves[0]].mv;
-        let _ = writeln!(
-            out,
-            r#"<article><h3>Line {} <code>{}</code></h3><p class="result">{}</p><ol>"#,
-            n + 1,
-            esc(move_path(report, first)),
-            esc(&payoff_summary(&line.payoff))
-        );
-        for &m in &line.moves {
-            out.push_str("<li>");
-            html_move(out, report, &plan.moves[m]);
-            out.push_str("</li>\n");
-        }
-        out.push_str("</ol>\n");
-        if let (Some(dimension), Some(next)) = (line.beats_next_on, plan.lines.get(n + 1)) {
-            let (ours, theirs) = beat_values(dimension, &line.payoff, &next.payoff);
-            let _ = writeln!(out, "<p class=\"beats\">Beats line {} on {} ({ours} against {theirs})</p>", n + 2, esc(dimension));
-        }
-        out.push_str("</article>\n");
-    }
-    out.push_str("</section>\n");
-}
-
-/// A move's kind, proof, steps and synthesized text.
-fn html_move(out: &mut String, report: &Report, scored: &Scored) {
-    let mv = &scored.mv;
-    let _ =
-        write!(out, r#"<div class="move"><p><b>{}</b><span class="proof">{}</span></p>"#, mv.kind.as_str(), esc(&proof_text(&mv.proof)));
-    if let Some((step, conditions)) = mv.steps.split_first() {
-        let _ = write!(out, "<p>{}</p>", prose(&step.text));
-        for condition in conditions {
-            let _ = write!(out, "<p class=\"condition\">{}</p>", prose(&condition.text));
-        }
-    }
-    out.push_str("<div class=\"code\">");
-    if let Some((file, span)) = mv.steps.iter().find_map(|s| s.at) {
-        let path = &report.program.files[file].path;
-        if let Some(source) = report.head.text(path) {
-            let _ = write!(out, "<figure><figcaption><code>{}:{}</code></figcaption><pre>", esc(path.as_str()), span.line);
-            let start = span.line.saturating_sub(2) as usize;
-            let mut context: Vec<_> = source.lines().enumerate().skip(start).take(if mv.text.is_some() { 5 } else { 3 }).collect();
-            while context.last().is_some_and(|(_, line)| line.is_empty()) {
-                context.pop();
-            }
-            for (index, line) in context.into_iter().skip_while(|(_, line)| line.is_empty()) {
-                let tag = if index + 1 == span.line as usize { "mark" } else { "span" };
-                let _ = write!(out, "<{tag}><i>{}</i>{}</{tag}>", index + 1, esc(line));
-            }
-            out.push_str("</pre></figure>");
-        }
-    }
-    if let Some(text) = &mv.text {
-        let _ = write!(
-            out,
-            r#"<figure><figcaption>Replacement <button type="button" class="copy" aria-live="polite">Copy</button></figcaption><pre>{}</pre></figure>"#,
-            esc(text)
-        );
-    }
-    let names = rules_of(report, &scored.clears);
-    out.push_str("</div></div>");
-    if names.is_empty() || scored.payoff.carried != 0 {
-        let _ = write!(out, "<p class=\"payoff\">{}</p>", esc(&payoff_summary(&scored.payoff)));
-    }
-    if !names.is_empty() {
-        let _ = write!(out, "<p class=\"cleared\">Clears <code>{}</code></p>", esc(&names.join(", ")));
-    }
-}
-
 fn html_clusters(out: &mut String, report: &Report) {
     let clusters = &report.plan.clusters;
     if clusters.is_empty() {
@@ -1008,12 +959,13 @@ fn html_clusters(out: &mut String, report: &Report) {
         let open = if index == 0 { " open" } else { "" };
         let _ = write!(
             out,
-            r#"<details class="cluster"{open}><summary><code>{}</code> <code>{}</code> <span>{} in {}</span></summary>
+            r#"<details class="cluster"{open}><summary><code>{}</code> {} <span>{} in {}, impact {}</span></summary>
 <p><code class="proof">{}</code> <code>{}</code></p><ul>"#,
             esc(name),
-            esc(path),
+            html::short_path(path),
             count(cluster.findings.len() as u32, "finding"),
             count(cluster.files, "file"),
+            cluster_score(report, cluster),
             cluster.relation.as_str(),
             esc(&counts.join(", "))
         );
@@ -1021,9 +973,9 @@ fn html_clusters(out: &mut String, report: &Report) {
             let f = &report.reported[i].finding;
             let _ = write!(
                 out,
-                "<li><p>{} <code>{}:{}</code> <code>{}</code></p><p>{}</p>",
+                "<li><p>{} {}<span>:{}</span> <code>{}</code></p><p>{}</p>",
                 badge(report.reported[i].priority),
-                esc(f.path.as_str()),
+                html::short_path(f.path.as_str()),
                 f.span.line,
                 f.rule.name(),
                 prose(&f.message)
@@ -1044,45 +996,39 @@ fn html_targets(out: &mut String, report: &Report) {
         return;
     }
     let _ = writeln!(out, "<section id=\"targets\">\n<h2>Refactor targets ({})</h2>", list.len());
-    let mut folded = vec![Vec::new(); list.len()];
-    if report.lane.admits(Lane::Local) {
-        for (i, r) in report.reported.iter().enumerate() {
-            if let Some(t) = report.targets.of[i]
-                && view::lane(r) == Lane::Local
-            {
-                folded[t].push(i);
-            }
-        }
-    }
-    for (t, target) in list.iter().enumerate() {
+    for (t, target) in list.iter().enumerate().take(report.top.unwrap_or(usize::MAX)) {
         let _ = write!(
             out,
-            "<details class=\"target\"><summary>{} <code>{}</code> <code>{}</code> {}</summary><ul class=\"causes\">",
+            "<details class=\"target\"><summary>{} {} <code>{}</code> <span>{}, impact {}</span></summary><ul class=\"causes\">",
             badge(target.priority),
-            esc(target.path.as_str()),
+            html::short_path(target.path.as_str()),
             esc(&target.subject),
-            count(target.lines, "line")
+            count(target.lines, "line"),
+            target.score
         );
         for &i in &target.causes {
             let r = &report.reported[i];
             let f = &r.finding;
             let _ = write!(out, "<li><code>{}</code> :{} {}{}", f.rule.name(), f.span.line, prose(&f.message), esc(&worsened(r)));
             html_witness(out, f);
+            html::trace(out, report, f);
             out.push_str("</li>");
         }
         out.push_str("</ul>");
         let plan = report.plan;
         if let Some(m) = plan.best.get(t).copied().flatten() {
             out.push_str("<h3>Move</h3>");
-            html_move(out, report, &plan.moves[m]);
+            html::html_move(out, report, &plan.moves[m]);
         } else if let Some(Some(blunder)) = plan.blocked.get(t) {
             let _ = write!(out, "<p class=\"blocked\">move: none yet: {}</p>", esc(&blocked_reason(report, t, blunder)));
         }
-        let inside = &folded[t];
-        if !inside.is_empty() {
-            let _ = write!(out, "<details class=\"inside\"><summary>{} local finding(s) inside</summary>", inside.len());
-            html_table(out, report, inside, "");
-            out.push_str("</details>");
+        let inside = target.inside_total();
+        if inside > 0 && report.lane.admits(Lane::Local) {
+            let _ = write!(
+                out,
+                "<details class=\"inside\" data-target=\"{t}\"><summary>{} inside</summary><div class=\"rows\"></div></details>",
+                count(inside as u32, "local finding")
+            );
         }
         out.push_str("<ul class=\"help\">");
         for help in &target.help {
@@ -1101,17 +1047,10 @@ fn html_witness(out: &mut String, f: &crate::finding::Finding) {
         }
         out.push_str("</ul>");
     }
-    // The path that proves a flow finding, step by step.
-    if !f.trace.is_empty() {
-        out.push_str("<ol class=\"notes trace\">");
-        for t in &f.trace {
-            let _ = write!(out, "<li><code>{}:{}:{}</code> {}</li>", esc(t.path.as_str()), t.span.line, t.span.column, prose(&t.note));
-        }
-        out.push_str("</ol>");
-    }
 }
 
-/// The local findings outside the targets, with a search box and priority and rule filters.
+/// The local findings outside the targets: a search box and filters over rows the page renders
+/// from the embedded data, a page at a time.
 fn html_local(out: &mut String, report: &Report, listed: &[usize]) {
     if listed.is_empty() {
         return;
@@ -1134,61 +1073,110 @@ fn html_local(out: &mut String, report: &Report, listed: &[usize]) {
         let _ = write!(out, "<option>{rule}</option>");
     }
     out.push_str("</select>\n<button type=\"button\" id=\"reset\" disabled>Reset</button>\n</div>\n<p id=\"empty\" hidden>No findings match these filters.</p>\n");
-    html_table(out, report, listed, " id=\"findings\"");
-    out.push_str("</section>\n");
-}
-
-fn html_table(out: &mut String, report: &Report, findings: &[usize], id: &str) {
-    let _ = write!(out, "<table{id}><thead><tr><th>Priority</th><th>Rule</th><th>Where</th><th>Message</th></tr></thead><tbody>");
-    for &i in findings {
-        let r = &report.reported[i];
-        let f = &r.finding;
-        let _ = write!(
-            out,
-            "<tr data-priority=\"{}\" data-rule=\"{}\"><td>{}</td><td><code>{}</code></td><td><code>{}:{}:{}</code></td><td>{}{}",
-            r.priority.as_str(),
-            f.rule.name(),
-            badge(r.priority),
-            f.rule.name(),
-            esc(f.path.as_str()),
-            f.span.line,
-            f.span.column,
-            prose(&f.message),
-            esc(&worsened(r))
-        );
-        html_witness(out, f);
-        let _ = writeln!(out, "<div class=\"help\">{}</div></td></tr>", prose(f.rule.rule().help));
-    }
-    out.push_str("</tbody></table>\n");
+    out.push_str("<div id=\"findings\"></div><button type=\"button\" id=\"more\" hidden>Show more</button>\n</section>\n");
 }
 
 const HTML_STYLE: &str = include_str!("output/report.css");
 
-const HTML_SCRIPT: &str = r"
-const words = /(\b(?:interface|type|export|const|let|function|return|true|false|number|boolean|string|null|undefined)\b)/;
+const HTML_SCRIPT: &str = r#"
+const data = JSON.parse(document.getElementById('slopzero-data').textContent);
+const PAGE = 100;
 
-function showCopyResult(button, label) {
-  button.textContent = label;
-  setTimeout(() => { button.textContent = 'Copy'; }, 1800);
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === 'class') node.className = v; else node.setAttribute(k, v);
+  }
+  for (const child of children) if (child != null) node.append(child);
+  return node;
 }
 
-function copyReplacement(button) {
-  const code = button.closest('figure').querySelector('pre');
-  const select = () => {
-    window.getSelection().selectAllChildren(code);
-    showCopyResult(button, 'Selected');
-  };
-  if (!navigator.clipboard) {
-    select();
-    return;
+function shortPath(path) {
+  const parts = path.split('/');
+  const code = el('code', {}, parts.length > 3 ? '…/' + parts.slice(-2).join('/') : path);
+  if (parts.length > 3) code.title = path;
+  return code;
+}
+
+function prose(text) {
+  const out = document.createDocumentFragment();
+  text.split('`').forEach((part, i) => out.append(i % 2 ? el('code', {}, part) : part));
+  return out;
+}
+
+function stepper(steps) {
+  const box = el('div', { class: 'trace' });
+  const n = el('span', { class: 'trace-n' });
+  const prev = el('button', { type: 'button', class: 'prev' }, 'Previous');
+  const next = el('button', { type: 'button', class: 'next' }, 'Next');
+  box.append(el('div', { class: 'trace-bar' }, el('b', {}, 'Trace'), n, prev, next));
+  const list = el('ol');
+  for (const [path, line, note, source] of steps) {
+    list.append(el('li', {}, el('p', {}, shortPath(path), el('span', {}, ':' + line), ' ', prose(note)), el('pre', {}, el('i', {}, String(line)), source)));
   }
-  navigator.clipboard.writeText(code.textContent).then(() => showCopyResult(button, 'Copied'), select);
+  box.append(list);
+  wireTrace(box);
+  return box;
+}
+
+function wireTrace(box) {
+  const items = Array.from(box.querySelectorAll('ol > li'));
+  const n = box.querySelector('.trace-n');
+  const prev = box.querySelector('.prev');
+  const next = box.querySelector('.next');
+  let at = 0;
+  const show = () => {
+    items.forEach((item, i) => item.classList.toggle('on', i === at));
+    n.textContent = (at + 1) + ' / ' + items.length;
+    prev.disabled = at === 0;
+    next.disabled = at === items.length - 1;
+  };
+  prev.onclick = () => { at = Math.max(0, at - 1); show(); };
+  next.onclick = () => { at = Math.min(items.length - 1, at + 1); show(); };
+  show();
+}
+
+function row(r) {
+  const [priority, rule, path, line, column, message, help, , impact, source, notes, steps] = r;
+  const open = priority === 'P1' || priority === 'P2';
+  const item = el('details', { class: 'finding' });
+  item.open = open;
+  item.append(el('summary', {},
+    el('span', { class: 'badge ' + priority.toLowerCase() }, priority),
+    el('code', { class: 'rule' }, rule),
+    el('span', { class: 'msg' }, prose(message)),
+    el('span', { class: 'where' }, shortPath(path), ':' + line)));
+  const body = el('div', { class: 'body' });
+  if (source) body.append(el('pre', {}, el('i', {}, String(line)), source));
+  if (notes.length) {
+    const ul = el('ul', { class: 'notes' });
+    for (const [p, l, note] of notes) {
+      const li = el('li', {}, shortPath(p), el('span', {}, ':' + l), ' ', prose(note));
+      if (note.length > 240) {
+        li.className = 'long';
+        li.title = 'Click to show all';
+        li.onclick = () => li.classList.toggle('long');
+      }
+      ul.append(li);
+    }
+    body.append(ul);
+  }
+  if (steps.length) body.append(stepper(steps));
+  body.append(el('p', { class: 'help' }, prose(data.help[help])), el('p', { class: 'meta' }, 'impact ' + impact + ' · ' + path + ':' + line + ':' + column));
+  item.append(body);
+  return item;
+}
+
+function copyText(button) {
+  const figure = button.closest('figure');
+  const source = figure.querySelector('textarea') || figure.querySelector('pre.after') || figure.querySelector('pre');
+  const text = source.value ?? source.textContent;
+  const done = label => { button.textContent = label; setTimeout(() => { button.textContent = 'Copy'; }, 1600); };
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done('Copied'), () => done('Copy failed'));
+  else done('Copy failed');
 }
 
 function openReport() {
-  if (matchMedia('(max-width: 760px)').matches) document.querySelector('.scope').open = false;
-  const target = document.querySelector('.target');
-  if (target) target.open = true;
   const links = Array.from(document.querySelectorAll('nav a'));
   const show = () => {
     const active = links.find(link => link.hash === location.hash) ?? links[0];
@@ -1198,59 +1186,66 @@ function openReport() {
       else link.removeAttribute('aria-current');
     }
   };
-  window.onhashchange = () => {
-    show();
-    document.querySelector('main').scrollIntoView();
-  };
-  show();
-  for (const node of document.querySelectorAll('figure pre, figure pre > span, figure pre > mark')) {
-    if (node.firstElementChild && node.firstElementChild.tagName !== 'I') continue;
-    const text = node.lastChild;
-    if (!text || text.nodeType !== Node.TEXT_NODE) continue;
-    const parts = text.data.split(words);
-    if (parts.length === 1) continue;
-    text.replaceWith(...parts.map((word, i) => {
-      if (i % 2 === 0) return word;
-      const keyword = document.createElement('strong');
-      keyword.textContent = word;
-      return keyword;
-    }));
+  window.onhashchange = () => { show(); document.querySelector('main').scrollIntoView(); };
+  if (links.length) show();
+  for (const button of document.querySelectorAll('.copy')) button.onclick = () => copyText(button);
+  for (const button of document.querySelectorAll('.mode')) {
+    button.onclick = () => {
+      const figure = button.closest('figure');
+      const unified = figure.classList.toggle('unified');
+      figure.classList.toggle('split', !unified);
+      button.setAttribute('aria-pressed', String(unified));
+      button.textContent = unified ? 'Side by side' : 'Unified';
+    };
   }
-  for (const button of document.querySelectorAll('.copy')) {
-    button.onclick = () => copyReplacement(button);
+  for (const box of document.querySelectorAll('.trace')) wireTrace(box);
+  for (const inside of document.querySelectorAll('details.inside')) {
+    inside.addEventListener('toggle', () => {
+      const rows = inside.querySelector('.rows');
+      if (!inside.open || rows.childElementCount) return;
+      const t = Number(inside.dataset.target);
+      for (const r of data.rows) if (r[7] === t) rows.append(row(r));
+    });
   }
+  const list = document.getElementById('findings');
+  if (!list) return;
+  const local = data.rows.filter(r => r[7] === null);
   const q = document.getElementById('q');
-  if (!q) return;
   const priority = document.getElementById('priority');
   const rule = document.getElementById('rule');
   const count = document.getElementById('count');
   const reset = document.getElementById('reset');
   const empty = document.getElementById('empty');
-  const rows = Array.from(document.querySelectorAll('#findings tbody tr'));
+  const more = document.getElementById('more');
+  let matches = local;
+  let shown = 0;
+  const page = () => {
+    const end = Math.min(matches.length, shown + PAGE);
+    const frag = document.createDocumentFragment();
+    for (; shown < end; shown++) frag.append(row(matches[shown]));
+    list.append(frag);
+    more.hidden = shown >= matches.length;
+    more.textContent = 'Show ' + Math.min(PAGE, matches.length - shown) + ' more of ' + (matches.length - shown);
+  };
   const apply = () => {
     const text = q.value.trim().toLowerCase();
-    let shown = 0;
-    for (const row of rows) {
-      const ok = (!priority.value || row.dataset.priority === priority.value)
-        && (!rule.value || row.dataset.rule === rule.value)
-        && (!text || row.textContent.toLowerCase().includes(text));
-      row.hidden = !ok;
-      if (ok) shown++;
-    }
+    matches = local.filter(r => (!priority.value || r[0] === priority.value)
+      && (!rule.value || r[1] === rule.value)
+      && (!text || (r[1] + ' ' + r[2] + ' ' + r[5]).toLowerCase().includes(text)));
+    list.replaceChildren();
+    shown = 0;
+    page();
     reset.disabled = !q.value && !priority.value && !rule.value;
-    empty.hidden = shown !== 0;
-    count.textContent = reset.disabled ? rows.length : shown + ' of ' + rows.length;
+    empty.hidden = matches.length !== 0;
+    count.textContent = reset.disabled ? local.length : matches.length + ' of ' + local.length;
   };
-  reset.addEventListener('click', () => {
-    q.value = priority.value = rule.value = '';
-    apply();
-    q.focus();
-  });
-  for (const el of [q, priority, rule]) el.addEventListener('input', apply);
+  more.onclick = page;
+  reset.addEventListener('click', () => { q.value = priority.value = rule.value = ''; apply(); q.focus(); });
+  for (const input of [q, priority, rule]) input.addEventListener('input', apply);
   apply();
 }
 openReport();
-";
+"#;
 
 fn position(span: Span) -> Value {
     json!({ "line": span.line, "column": span.column, "start": span.start, "end": span.end })
@@ -1288,6 +1283,7 @@ fn json_report(report: &Report) -> Value {
                 "help": rule.help,
                 "witness": witness,
                 "links": links.get(&i).cloned().unwrap_or_default(),
+                "impact": report.impacts[i],
             });
             if !f.trace.is_empty() {
                 let trace: Vec<Value> =
@@ -1316,6 +1312,7 @@ fn json_report(report: &Report) -> Value {
                 "subject": t.subject,
                 "priority": t.priority.as_str(),
                 "lines": t.lines,
+                "score": t.score,
                 "causes": causes,
                 "inside": t.inside_local,
                 "help": t.help,
@@ -1327,7 +1324,8 @@ fn json_report(report: &Report) -> Value {
     let moves: Vec<Value> = plan
         .moves
         .iter()
-        .map(|scored| {
+        .enumerate()
+        .map(|(index, scored)| {
             let m = &scored.mv;
             let steps: Vec<Value> = m
                 .steps
@@ -1341,7 +1339,11 @@ fn json_report(report: &Report) -> Value {
                 "kind": m.kind.as_str(),
                 "aims": keys(&m.aims),
                 "steps": steps,
+                "edits": m.edits.iter().map(|e| edit_json(report.program, e)).collect::<Vec<_>>(),
                 "text": m.text,
+                "value": report.rank.value[index],
+                "leverage": report.rank.leverage[index],
+                "roi": report.rank.roi[index],
                 "proof": proof_json(&m.proof),
                 "payoff": payoff_json(&scored.payoff),
                 "clears": keys(&scored.clears),
@@ -1369,6 +1371,7 @@ fn json_report(report: &Report) -> Value {
                 "priority": priority,
                 "findings": findings,
                 "files": c.files,
+                "score": cluster_score(report, c),
             })
         })
         .collect();
@@ -1385,7 +1388,7 @@ fn json_report(report: &Report) -> Value {
         HistoryState::Complete => "complete",
     };
     json!({
-        "schema": 5,
+        "schema": 6,
         "version": env!("CARGO_PKG_VERSION"),
         "base": report.base.map(rev_name),
         "head": report.head.rev.as_deref().or(report.commit.as_deref()).unwrap_or("worktree"),
@@ -1434,6 +1437,19 @@ fn json_report(report: &Report) -> Value {
         "moves": moves,
         "plan": {
             "lines": lines,
+            "dag": dag_json(plan),
+            "groups": refactors::groups(report).iter().map(|g| {
+                g.iter().map(|e| json!({ "move": e.mv, "parent": e.parent, "relation": format!("{:?}", e.relation).to_lowercase() })).collect::<Vec<_>>()
+            }).collect::<Vec<_>>(),
+            "endstate": endstate_json(plan),
+            "advice": plan.advice.iter().map(|a| json!({
+                "kind": a.kind.as_str(),
+                "aims": keys(&a.aims),
+                "steps": a.steps.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+                "edits": a.edits.iter().map(|e| edit_json(report.program, e)).collect::<Vec<_>>(),
+                "text": a.text,
+                "unproven": match a.unproven { Unproven::NoEdits => "no_edits", Unproven::NoGain => "no_gain" },
+            })).collect::<Vec<_>>(),
             "stats": {
                 "positions": plan.stats.positions,
                 "blunders": plan.stats.blunders.len(),
@@ -1442,7 +1458,61 @@ fn json_report(report: &Report) -> Value {
             },
         },
         "clusters": clusters,
+        "libraries": {
+            "packages_demanded": report.program.library.packages_demanded,
+            "packages_summarized": report.program.library.packages_summarized,
+            "exports_demanded": report.program.library.demanded,
+            "exports_summarized": report.program.library.summarized,
+        },
     })
+}
+
+fn dag_json(plan: &Plan) -> Value {
+    let nodes: Vec<Value> = plan
+        .dag
+        .nodes
+        .iter()
+        .map(|n| json!({ "id": n.id, "move": n.move_index, "conflicts": n.conflicts, "requires": n.requires, "unlocks": n.unlocks }))
+        .collect();
+    json!({ "nodes": nodes, "roots": plan.dag.roots, "waves": plan.dag.waves, "unplayed": plan.dag.unplayed })
+}
+
+fn endstate_json(plan: &Plan) -> Value {
+    let end = &plan.endstate;
+    let excluded: Vec<Value> = end.excluded_for_regression.iter().map(|(node, why)| json!({ "node": node, "reason": why })).collect();
+    json!({
+        "included": end.included,
+        "excluded": excluded,
+        "cyclic_files_before": end.cyclic_files_before,
+        "cyclic_files_after": end.cyclic_files_after,
+        "findings_cured": end.findings_cured,
+        "states_cut": end.states_cut,
+        "zero_regressions": end.verified_zero_regressions,
+        "greedy": end.greedy_fallback,
+    })
+}
+
+/// An edit as data, declarations by file and name.
+fn edit_json(program: &Program, edit: &Edit) -> Value {
+    let decls = |ids: &[DeclId]| -> Vec<Value> { ids.iter().map(|&d| declaration(program, d)).collect() };
+    let module = |m: usize| program.files.get(m).map_or_else(|| json!({ "new": m - program.files.len() + 1 }), |f| json!(f.path.as_str()));
+    match edit {
+        Edit::Move { decls: d, from, to } => json!({ "kind": "move", "decls": decls(d), "from": module(*from), "to": module(*to) }),
+        Edit::Retarget { importer, via, decls: d } => {
+            json!({ "kind": "retarget", "importer": module(*importer), "via": module(*via), "decls": decls(d) })
+        }
+        Edit::Invert { user, target } => {
+            json!({ "kind": "invert", "user": declaration(program, *user), "target": declaration(program, *target) })
+        }
+        Edit::CutImport { file, import } => json!({ "kind": "cut_import", "path": program.files[*file].path.as_str(), "import": import }),
+        Edit::Delete { decls: d } => json!({ "kind": "delete", "decls": decls(d) }),
+        Edit::Unite { file, machine, slots, variants } => {
+            json!({ "kind": "unite", "path": program.files[*file].path.as_str(), "machine": machine, "slots": slots, "variants": variants })
+        }
+        Edit::Rewrite { file, span, text } => {
+            json!({ "kind": "rewrite", "path": program.files[*file].path.as_str(), "span": position(*span), "text": text })
+        }
+    }
 }
 
 /// A target's best move by index into `moves`, or the blunder that rejected its best candidate.
@@ -1520,6 +1590,35 @@ fn sarif(report: &Report) -> Value {
             }
         })
     };
+    let mut fixes: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+    for scored in &report.plan.moves {
+        let replacements: Vec<Value> = scored
+            .mv
+            .edits
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Rewrite { file, span, text } => Some((&report.program.files[*file].path, *span, text)),
+                _ => None,
+            })
+            .map(|(path, span, text)| {
+                json!({
+                    "artifactLocation": { "uri": path.as_str(), "uriBaseId": "%SRCROOT%" },
+                    "replacements": [{
+                        "deletedRegion": { "byteOffset": span.start, "byteLength": span.end - span.start },
+                        "insertedContent": { "text": text },
+                    }],
+                })
+            })
+            .collect();
+        if replacements.is_empty() {
+            continue;
+        }
+        let fix =
+            json!({ "description": { "text": scored.mv.steps.first().map_or("", |s| s.text.as_str()) }, "artifactChanges": replacements });
+        for &i in &scored.clears {
+            fixes.entry(i).or_default().push(fix.clone());
+        }
+    }
     let results: Vec<Value> = report
         .listed()
         .map(|(i, r)| {
@@ -1567,7 +1666,22 @@ fn sarif(report: &Report) -> Value {
                     })
                     .collect();
                 result["codeFlows"] = json!([{ "threadFlows": [{ "locations": steps }] }]);
+            } else if f.rule.name().ends_with("-cycle") && !f.witness.is_empty() {
+                let steps: Vec<Value> = f
+                    .witness
+                    .iter()
+                    .map(|w| {
+                        let mut l = location(&w.path, w.span);
+                        l["message"] = json!({ "text": w.note });
+                        json!({ "location": l })
+                    })
+                    .collect();
+                result["codeFlows"] = json!([{ "threadFlows": [{ "locations": steps }] }]);
             }
+            if let Some(fixes) = fixes.get(&i) {
+                result["fixes"] = json!(fixes);
+            }
+            result["properties"]["impact"] = json!(report.impacts[i]);
             result
         })
         .collect();
@@ -1582,6 +1696,7 @@ fn sarif(report: &Report) -> Value {
                 "rules": rules,
             } },
             "results": results,
+            "properties": { "endstate": endstate_json(report.plan), "dag": dag_json(report.plan) },
         }],
     })
 }

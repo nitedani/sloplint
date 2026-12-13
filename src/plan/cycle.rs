@@ -944,7 +944,7 @@ mod tests {
 
     fn moves(files: &[(&str, &str)]) -> Vec<Move> {
         let (program, policy, reported) = analyzed(files);
-        let targets = targets::synthesize(&reported, &Extents::default(), &program.snapshot);
+        let targets = targets::synthesize(&reported, &vec![1; reported.len()], &Extents::default(), &program.snapshot);
         BreakCycle.on(&Board::new(&program), &PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets })
     }
 

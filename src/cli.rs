@@ -8,6 +8,7 @@ use crate::finding::{RuleId, Status};
 use crate::front::PARSE_ERROR;
 use crate::gate;
 use crate::history;
+use crate::impact;
 use crate::model::{FileKind, Program, RepoPath};
 use crate::output::terminal::Terminal;
 use crate::output::{self, FileCounts, Format, Report, Sort};
@@ -20,6 +21,7 @@ use crate::update;
 use crate::view::{self, LaneFilter};
 use clap::Parser;
 use clap::builder::styling::{AnsiColor, Styles};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
@@ -83,11 +85,11 @@ struct Cli {
     #[arg(help_heading = "Rules and thresholds", value_name = "PATH", long, conflicts_with = "diff")]
     update_allow: Option<PathBuf>,
 
-    /// Order findings by priority and rule or by file
+    /// Order findings by priority and impact or by file
     #[arg(help_heading = "Report", value_name = "ORDER", long, value_enum, default_value_t = Sort::Priority)]
     sort: Sort,
 
-    /// Limit text to N items, reserving 60% for targets. Counts and exit status stay unchanged
+    /// Show only the N highest-impact items of each list in text and HTML. Counts and exit status stay unchanged
     #[arg(help_heading = "Report", value_name = "N", long)]
     top: Option<usize>,
 
@@ -248,7 +250,9 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         .filter(|r| r.status != Status::Inherited && shown(&r.finding.path))
         .filter(|r| !mutable(r) || !policy.allow.contains(r.finding.key().as_str()))
         .collect();
-    view::arrange(&mut reported, cli.sort);
+    let model = impact::Model::new(&program);
+    view::arrange(&mut reported, cli.sort, &model);
+    let impacts: Vec<u64> = reported.iter().map(|r| model.impact(r)).collect();
 
     if let Some(target) = &cli.update_allow {
         let keys: BTreeSet<String> = reported.iter().filter(|r| mutable(r)).map(|r| r.finding.key().as_str().to_string()).collect();
@@ -257,16 +261,21 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let targets = targets::synthesize(&reported, &extents, &head_snapshot);
-    let plan = plan::run(&program, &policy, &reported, &targets);
+    let targets = targets::synthesize(&reported, &impacts, &extents, &head_snapshot);
+    let mut plan = plan::run(&program, &policy, &reported, &targets);
+    plan.clusters.sort_by_cached_key(|c| (Reverse(c.findings.iter().map(|&i| impacts[i]).sum::<u64>()), c.root));
     let report = Report {
         reported: &reported,
+        impacts: &impacts,
+        rank: impact::rank(&plan, &impacts),
         targets: &targets,
         plan: &plan,
         program: &program,
         inherited,
         head: &head_snapshot,
         commit: head_commit(&location, &head_snapshot),
+        repo: location.root.file_name().map_or_else(|| ".".to_string(), |name| name.to_string_lossy().into_owned()),
+        branch: head_branch(&location, &head_snapshot),
         base: base_snapshot.as_ref(),
         policy: &policy,
         files,
@@ -279,7 +288,6 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         sort: cli.sort,
         top: cli.top,
         lane: cli.lane,
-        rule_cap: cli.only.is_empty() && cli.lane != LaneFilter::Local,
         summary: cli.summary,
         blobs_read,
         blobs_skipped,
@@ -306,6 +314,13 @@ fn head_commit(location: &snapshot::Location, head: &Snapshot) -> Option<String>
         .then(|| snapshot::git(&location.root, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok())
         .flatten()
         .map(|sha| sha.trim().to_string())
+}
+
+/// The branch `HEAD` is on when the head is the worktree of a git repository.
+fn head_branch(location: &snapshot::Location, head: &Snapshot) -> Option<String> {
+    let worktree = location.in_git && head.rev.is_none();
+    let name = worktree.then(|| snapshot::git(&location.root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()).flatten()?;
+    Some(name.trim().to_string()).filter(|name| !name.is_empty())
 }
 
 /// The rule's card: what it checks, its settings, and the lines that suppress or configure it.

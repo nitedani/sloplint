@@ -1,10 +1,8 @@
 //! Interactive text. Pipes and files keep the stable line-oriented report.
-use super::{
-    Listing, Report, Sort, beat_values, count, listing, move_path, nonzero, payoff_summary, proof_text, representatives, rules_of, worsened,
-};
+use super::{Listing, Report, Sort, count, listing, nonzero, proof_text, rules_of, worsened};
 use crate::diff::Reported;
 use crate::finding::Finding;
-use crate::plan::{Plan, Scored};
+use crate::plan::Scored;
 use crate::rules::{Lane, Priority};
 use std::io::{self, IsTerminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -119,45 +117,24 @@ impl Terminal {
             self.row(MUTED, "       │ ", &step.text);
         }
         if let Some(code) = &mv.text {
-            for line in code.lines().take(super::TEXT_LINES) {
+            for line in code.lines() {
                 self.styled(MUTED, "       │ ", INK, &line.replace('\t', "  "));
-            }
-            if code.lines().count() > super::TEXT_LINES {
-                self.row(MUTED, "       │ ", "… slopzero --format json for the complete replacement");
             }
         }
     }
 
     fn plan(&mut self, report: &Report) {
-        let Plan { stats, lines, moves, .. } = report.plan;
-        if lines.is_empty() && stats.blunders.is_empty() || report.top == Some(0) {
-            return;
-        }
-        let limit = if stats.capped { " (budget reached)" } else { "" };
-        self.heading(
-            "Plan",
-            &format!("{} searched{limit}, {} rejected", count(stats.positions, "position"), count(stats.blunders.len() as u32, "move")),
-        );
-        for (why, n) in super::rejected(report.plan, crate::plan::Blunder::would) {
-            self.row(MUTED, "    ", &format!("{n} {why}"));
-        }
-        let cap = report.top.unwrap_or(10);
-        for (index, line) in lines.iter().take(cap).enumerate() {
-            let path = move_path(report, &moves[line.moves[0]].mv);
-            self.row(INK, &format!("  {}. {path}  ", index + 1), &payoff_summary(&line.payoff));
-            if !report.summary {
-                for (i, &m) in line.moves.iter().enumerate() {
-                    let letter = char::from(b'a' + i as u8);
-                    self.play(&format!("    {letter}. move: "), &moves[m]);
+        let mut text = String::new();
+        super::plan_section(&mut text, report);
+        for line in text.lines() {
+            match line.strip_prefix("== ").and_then(|l| l.strip_suffix(" ==")) {
+                Some(title) => {
+                    let (name, detail) = title.split_once(": ").unwrap_or((title, ""));
+                    self.heading(name, detail);
                 }
+                None if line.is_empty() => {}
+                None => self.row(INK, "  ", line),
             }
-            if let (Some(dimension), Some(next)) = (line.beats_next_on, lines.get(index + 1)) {
-                let (ours, theirs) = beat_values(dimension, &line.payoff, &next.payoff);
-                self.row(MUTED, "    ", &format!("Beats line {} on {dimension} ({ours} against {theirs})", index + 2));
-            }
-        }
-        if lines.len() > cap {
-            self.row(MUTED, "  ", &format!("… {} more line(s) (--format html or --format json)", lines.len() - cap));
         }
     }
 
@@ -182,7 +159,7 @@ impl Terminal {
                     &format!("      {}  ", cluster.relation.as_str()),
                     &rules.iter().map(|(rule, n)| format!("{rule} ×{n}")).collect::<Vec<_>>().join(", "),
                 );
-                for i in representatives(report, cluster) {
+                for &i in &cluster.findings {
                     let f = &report.reported[i].finding;
                     self.row(INK, &format!("      │ {}:{}  ", f.path, f.span.line), &format!("{}  {}", f.rule, f.message));
                 }
@@ -242,24 +219,21 @@ impl Terminal {
 
     fn lanes(&mut self, report: &Report) {
         self.clusters(report);
-        let Listing { listed, targets, page, shape_shown, local_shown } = listing(report);
+        let Listing { listed, targets, shape_shown, local_shown } = listing(report);
         self.targets(report, shape_shown);
         if local_shown > 0 {
             self.heading("Local", &count(listed.len() as u32, "finding"));
-            for &i in &page.shown[..local_shown] {
+            for &i in &listed[..local_shown] {
                 self.finding(report, &report.reported[i]);
             }
-            for ((p, rule), n) in page.capped {
-                self.row(tone(p), "  … ", &format!("{n} more {rule} (slopzero --only {rule})"));
-            }
         }
-        if shape_shown < targets || local_shown < page.shown.len() {
+        if shape_shown < targets || local_shown < listed.len() {
             self.row(
                 MUTED,
                 "  ",
                 &format!(
                     "Showing {shape_shown} of {targets} targets and {local_shown} of {} local findings. Omit --top for more.",
-                    page.shown.len()
+                    listed.len()
                 ),
             );
         }
@@ -280,9 +254,10 @@ impl Terminal {
             self.clusters(report);
             if report.lane.admits(Lane::Shape) {
                 let n = report.targets.list.len();
-                self.targets(report, n.min(10));
-                if n > 10 {
-                    self.row(MUTED, "  … ", &format!("{} more targets (slopzero --lane shape)", n - 10));
+                let shown = n.min(report.top.unwrap_or(usize::MAX));
+                self.targets(report, shown);
+                if n > shown {
+                    self.row(MUTED, "  … ", &format!("{} more targets (rerun without --top)", n - shown));
                 }
             }
             let local = super::local_listed(report);
