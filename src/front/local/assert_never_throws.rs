@@ -37,6 +37,20 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             throws.insert(f);
         }
     }
+    // Propagate throwing/asserting inside inline callbacks (e.g. `items.forEach(() => assertUsage(...))`)
+    // up to their enclosing helper function before inter-function call propagation.
+    for node in cx.nodes() {
+        let kind = node.kind();
+        if !is_function(&kind) || throws.contains(&node.id()) {
+            continue;
+        }
+        let has_throwing_nested = cx.nodes().any(|n| {
+            is_function(&n.kind()) && n.id() != node.id() && kind.span().contains_inclusive(n.kind().span()) && throws.contains(&n.id())
+        });
+        if has_throwing_nested {
+            throws.insert(node.id());
+        }
+    }
     // A function of this file that calls one that throws checks through it: `assertX() { checkY() }`.
     loop {
         let throwing: std::collections::BTreeSet<&str> = throws.iter().filter_map(|f| cx.function_name(*f)).collect();

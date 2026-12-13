@@ -3,7 +3,7 @@
 
 use crate::config::Policy;
 use crate::front::{Entry, Resolver};
-use crate::model::{FileFacts, FileId, FileKind, RepoPath};
+use crate::model::{DeclKind, FileFacts, FileId, FileKind, RepoPath};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Package, Workspace};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -111,6 +111,7 @@ pub fn find(
     let mut roots = Builder { files, roots: BTreeSet::new() };
     roots.add_where(|facts| {
         matches!(facts.kind, FileKind::Config | FileKind::Declaration | FileKind::Generated)
+            || facts.decls.iter().any(|d| d.kind == DeclKind::Namespace && d.names.is_empty())
             || facts.path.as_str().split('/').rev().skip(1).any(|dir| dir.starts_with('.') || SCRIPT_DIRS.contains(&dir))
             || policy.entries.is_match(facts.path.as_str())
     });

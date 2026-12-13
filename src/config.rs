@@ -17,9 +17,6 @@ pub const ALLOW_FILE: &str = ".slopzero.allow";
 
 const BUILT_IN_EXCLUDES: &[&str] = &[
     "**/node_modules/**",
-    "**/dist/**",
-    "**/build/**",
-    "**/out/**",
     "**/target/**",
     "**/coverage/**",
     "**/.next/**",
@@ -32,6 +29,10 @@ const BUILT_IN_EXCLUDES: &[&str] = &[
     "**/storybook-static/**",
     "**/*.min.js",
 ];
+
+/// Output directories excluded only at repository root or directly under a `package.json`
+/// directory, never when nested inside source trees like `src/node/vite/plugins/build/`.
+const PACKAGE_OUTPUT_DIRS: &[&str] = &["dist", "build", "out"];
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -216,7 +217,21 @@ impl Policy {
             let globs: Vec<String> = layer.paths.iter().flat_map(|p| [p.clone(), format!("{p}/**")]).collect();
             layers.push(Layer { name: layer.name, paths: glob_set(&globs, &format!("{at} paths"))? });
         }
-        let excludes: Vec<String> = BUILT_IN_EXCLUDES.iter().map(|p| p.to_string()).chain(config.exclude).collect();
+        let mut package_output_excludes = Vec::new();
+        for dir in PACKAGE_OUTPUT_DIRS {
+            package_output_excludes.push(format!("{dir}/**"));
+        }
+        for path in snapshot.paths() {
+            if path.file_name() == "package.json"
+                && let Some((parent, _)) = path.as_str().rsplit_once('/')
+            {
+                for dir in PACKAGE_OUTPUT_DIRS {
+                    package_output_excludes.push(format!("{parent}/{dir}/**"));
+                }
+            }
+        }
+        let excludes: Vec<String> =
+            BUILT_IN_EXCLUDES.iter().map(|p| p.to_string()).chain(package_output_excludes).chain(config.exclude).collect();
         let exclude = glob_set(&excludes, "exclude")?;
         let entries = glob_set(&config.roots.entries, "[roots] entries")?;
         let only = rule_set(filters.only, "--only")?;
@@ -442,5 +457,22 @@ rules = { "monkey-patch" = "on" }
         )
         .unwrap();
         assert_eq!(a.digest, b.digest);
+    }
+
+    #[test]
+    fn nested_source_build_directories_are_not_excluded() {
+        let snap = Snapshot::from_texts(&[
+            ("package.json", r#"{ "name": "root", "private": true }"#),
+            ("packages/vike/package.json", r#"{ "name": "vike" }"#),
+        ]);
+        let p = Policy::load(&snap, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        assert!(!p.is_excluded(&RepoPath::new("packages/vike/src/node/vite/plugins/build/pluginBuildApp.ts")));
+        assert!(!p.is_excluded(&RepoPath::new("src/build/index.ts")));
+        assert!(!p.is_excluded(&RepoPath::new("src/out/format.ts")));
+        assert!(p.is_excluded(&RepoPath::new("dist/index.js")));
+        assert!(p.is_excluded(&RepoPath::new("build/index.js")));
+        assert!(p.is_excluded(&RepoPath::new("packages/vike/dist/index.js")));
+        assert!(p.is_excluded(&RepoPath::new("packages/vike/build/index.js")));
+        assert!(p.is_excluded(&RepoPath::new("packages/vike/out/index.js")));
     }
 }
