@@ -63,8 +63,13 @@ fn worker_count_does_not_change_findings_or_ids() {
         };
         let out = cmd.current_dir(dir.path()).args(["--format", "json", "--fail-on", "none"]).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(!rules(&serde_json::from_slice(&out.stdout).unwrap()).is_empty());
-        out.stdout
+        let mut parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!rules(&parsed).is_empty());
+        if let Some(budget) = parsed.pointer_mut("/plan/budget").and_then(serde_json::Value::as_object_mut) {
+            budget.remove("analysis_ms");
+            budget.remove("planning_ms");
+        }
+        parsed
     };
     let one = scan(Some("1"));
     assert_eq!(one, scan(Some("2")));
