@@ -178,6 +178,7 @@ fn summarize(
         workspace: Workspace::discover(&program.snapshot),
         files: lib_files,
         local: Vec::new(),
+        checker: Default::default(),
         machines: Default::default(),
         resolutions,
         imports,

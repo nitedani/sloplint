@@ -1,7 +1,7 @@
 //! TypeScript evidence for a snapshot. Only owned answers leave the checker pool.
 
 use super::typecheck;
-use crate::model::{FileId, Literal, Nullability, OracleType, Program, Resolution, TyTag};
+use crate::model::{FileId, Literal, Nullability, Program, Resolution, TyTag};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tsrs_ast::{Node, SourceFile};
@@ -10,15 +10,17 @@ use tsrs_compiler::{Context, ProgramOptions};
 use tsrs_core::collections::OrderedMap;
 use tsrs_core::{CompilerOptions, JsxEmit, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate, tspath};
 use tsrs_lint::engine::{ConfigHost, find_tsconfig};
-use tsrs_vfs::{FS, bundled, cachedvfs, osvfs};
+use tsrs_vfs::{FS, bundled, osvfs};
 
 /// Per file, the spans `[start, end)` to ask about.
 pub type Queries = BTreeMap<FileId, Vec<(u32, u32)>>;
 
+#[cfg(test)]
 /// Per file, by span, the type of each queried span the checker has a node for.
-pub type Types = BTreeMap<FileId, BTreeMap<(u32, u32), OracleType>>;
+pub type Types = BTreeMap<FileId, crate::model::SpanTypes>;
 
 pub use crate::model::{Completeness, OracleConfig as Config, TupleBounds, TypeEvidence};
+#[cfg(test)]
 pub type Evidence = Types;
 
 /// The implementation reached by a declaration, when its body belongs to this snapshot.
@@ -47,41 +49,61 @@ pub fn implementation(program: &Program, declaration: (FileId, u32)) -> Option<u
 /// The extensions the checker reads as code.
 const SCRIPTS: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 
-/// Fills each file's `oracle_types` with the types of its lowered bodies' parameters, calls, member and
-/// index reads and awaits, and of the spans the flow engines ask for.
-pub fn enrich(program: &mut Program, policy: &crate::config::Policy) -> Result<typecheck::Checks, String> {
+pub(super) mod projects;
+mod reads;
+pub(crate) use projects::Projects;
+use projects::{Answers, Batch, Request, with_projects};
+
+type SharedTypes = BTreeMap<FileId, Arc<crate::model::SpanTypes>>;
+
+/// The same project may be shared only when both consumers use the same
+/// filesystem. The inferred lint config intentionally differs from the Oracle.
+pub fn enrich(program: &mut Program, policy: &crate::config::Policy, previous: Option<&Program>) -> Result<typecheck::Checks, String> {
     let queries = crate::flow::report::oracle_queries(program);
     let mut checks = typecheck::Checks::schedule(program, policy);
-    // A project without a root config can use different inferred strictness for lint.
-    // In that case run each configuration independently.
-    let share = !checks.files.is_empty() && program.snapshot.text(&crate::model::RepoPath::new("tsconfig.json")).is_some();
-    let answers = if share {
-        collect(program, &queries, Some(&mut checks))?
-    } else {
-        checks.separate(program)?;
-        types(program, &queries)?
-    };
+    // Checker answers contain file ordinals. Never interpret them in another index.
+    let old = previous
+        .filter(|old| {
+            typecheck::root(old) == typecheck::root(program) && program.files.iter().map(|f| &f.path).eq(old.files.iter().map(|f| &f.path))
+        })
+        .map(|old| &old.checker);
+    let inferred = !checks.files.is_empty() && typecheck::default_tsconfig(program).is_some();
+    let mut projects = Projects::default();
+    if inferred {
+        projects.lint = checks.separate(program, old.map(|old| &old.lint))?;
+    }
+    let shared = (!inferred && !checks.files.is_empty()).then_some(&mut checks);
+    let (answers, batch) = collect(program, &queries, shared, old.map(|old| &old.oracle))?;
+    projects.oracle = batch;
+    program.checker = projects;
     for (file, types) in answers {
         program.files[file].oracle_types = types;
     }
     Ok(checks)
 }
 
+#[cfg(test)]
 pub fn types(program: &Program, queries: &Queries) -> Result<Types, String> {
     evidence(program, queries)
 }
 
-/// Group by the same solution, include globs and project references as the lint engine.
+#[cfg(test)]
 pub fn evidence(program: &Program, queries: &Queries) -> Result<Evidence, String> {
-    collect(program, queries, None)
+    let (answers, _) = collect(program, queries, None, None)?;
+    Ok(answers.into_iter().map(|(f, types)| (f, Arc::unwrap_or_clone(types))).collect())
 }
 
-fn collect(program: &Program, queries: &Queries, mut checks: Option<&mut typecheck::Checks>) -> Result<Evidence, String> {
+fn collect(
+    program: &Program,
+    queries: &Queries,
+    mut checks: Option<&mut typecheck::Checks>,
+    previous: Option<&Batch>,
+) -> Result<(SharedTypes, Batch), String> {
     let root = typecheck::root(program);
     let mut asked = queries.clone();
     asked.retain(|&file, spans| !spans.is_empty() && SCRIPTS.iter().any(|ext| program.files[file].path.as_str().ends_with(ext)));
     if asked.is_empty() && checks.is_none() {
-        return Ok(BTreeMap::new());
+        return Ok(Default::default());
     }
     for spans in asked.values_mut() {
         spans.sort_unstable();
@@ -97,9 +119,6 @@ fn collect(program: &Program, queries: &Queries, mut checks: Option<&mut typeche
             .flat_map(|(file, facts)| facts.functions.iter().map(move |f| ((file, f.span.end), f.span.start)))
             .collect(),
     };
-    let mut out = Evidence::new();
-    let selectors = Mutex::new(InitialFields::new());
-    let methods = Mutex::new(Implementations::new());
     let files_to_check = if let Some(batch) = checks.as_ref() {
         let mut group = batch.files.clone();
         group.extend(asked.keys().copied());
@@ -109,13 +128,17 @@ fn collect(program: &Program, queries: &Queries, mut checks: Option<&mut typeche
     } else {
         asked.keys().copied().collect()
     };
-    with_projects(program, files_to_check, false, |tsrs, sources, settings| {
-        if let Some(batch) = checks.as_deref_mut() {
-            batch.collect(tsrs, sources)?;
+    let request = Request { program, files: files_to_check, lint_only: false, checks: checks.as_deref(), queries: &asked };
+    let batch = with_projects(request, previous, |tsrs, sources, settings| {
+        let mut out = Answers::default();
+        let selectors = Mutex::new(InitialFields::new());
+        let methods = Mutex::new(Implementations::new());
+        if let Some(batch) = checks.as_deref() {
+            out.frames = batch.collect(tsrs, sources)?;
         }
         let sources: Vec<_> = sources.iter().copied().filter(|(id, _)| asked.contains_key(id)).collect();
         if sources.is_empty() {
-            return Ok(());
+            return Ok(out);
         }
         let list: Vec<_> = sources.iter().map(|&(_, source)| source).collect();
         let found: Vec<Mutex<BTreeMap<_, _>>> = sources.iter().map(|_| Mutex::default()).collect();
@@ -183,105 +206,16 @@ fn collect(program: &Program, queries: &Queries, mut checks: Option<&mut typeche
         });
         assert!(pooled, "a program tsrs_compiler creates has a checker pool");
         for (&(file, _), found) in sources.iter().zip(found) {
-            out.insert(file, found.into_inner().unwrap_or_else(|e| e.into_inner()));
+            out.types.insert(file, Arc::new(found.into_inner().unwrap_or_else(|e| e.into_inner())));
         }
-        Ok(())
+        out.selectors = selectors.into_inner().unwrap_or_else(|e| e.into_inner());
+        out.methods = methods.into_inner().unwrap_or_else(|e| e.into_inner());
+        Ok(out)
     })?;
-    let selectors = selectors.into_inner().unwrap_or_else(|e| e.into_inner());
-    let methods = methods.into_inner().unwrap_or_else(|e| e.into_inner());
-    if !selectors.is_empty() || !methods.is_empty() {
-        for answers in out.values_mut() {
-            for ty in answers.values_mut() {
-                ty.initial_state = ty.callee.and_then(|id| selectors.get(&id).copied());
-                if let Some(bodies) = ty.callee.and_then(|id| methods.get(&id)) {
-                    // External implementers remain possible. Keep candidates for consumers
-                    // that check every known body, without asserting a unique target.
-                    ty.callee = None;
-                    ty.callee_candidates.extend(bodies);
-                }
-            }
-        }
+    if let Some(checks) = &mut checks {
+        checks.append(&batch);
     }
-    Ok(out)
-}
-
-/// A file has exactly the same project, imports and dependency boundary for lint and flow.
-pub(super) fn with_projects(
-    program: &Program,
-    project_files: Vec<FileId>,
-    lint: bool,
-    mut visit: impl FnMut(&'static tsrs_compiler::Program, &[(FileId, P<SourceFile>)], &Arc<Config>) -> Result<(), String> + Send,
-) -> Result<(), String> {
-    let root = typecheck::root(program);
-    let absolute = |file: FileId| format!("{root}/{}", program.files[file].path);
-    let mut overrides = typecheck::sources(program, &root);
-    // Inferred index reads keep the element type. A possible miss travels separately.
-    if !lint && !program.snapshot.paths().iter().any(|p| p.as_str() == "tsconfig.json") {
-        overrides.remove(&format!("{root}/tsconfig.json"));
-    }
-    typecheck::on_checker_thread(|| {
-        let region = tsrs_core::arena::Region::new_scratch(1 << 20);
-        let _entered = region.enter();
-        let fs = filesystem(overrides, program.snapshot.root.as_ref().filter(|_| program.snapshot.rev.is_none()).map(|_| root.clone()));
-        let host = ConfigHost::new(Arc::clone(&fs), root.clone());
-        let mut configs = Default::default();
-        let mut groups = BTreeMap::<_, Vec<FileId>>::new();
-        for file in project_files {
-            groups.entry(find_tsconfig(&absolute(file), &host, &mut configs)).or_default().push(file);
-        }
-
-        for (path, group) in groups {
-            let group_region = tsrs_core::arena::Region::new_scratch(1 << 20);
-            let _group = group_region.enter();
-            let config = path.as_ref().and_then(|path| {
-                let key = tspath::to_path(path, &root, fs.use_case_sensitive_file_names());
-                configs.remove(&key).flatten()
-            });
-            let mut config = config.unwrap_or_else(|| inferred(&root, &*fs, group.iter().copied().map(absolute).collect()));
-            // A same-stem file of higher extension priority can hide a requested source.
-            let mut roots = config.file_names().to_vec();
-            let known: std::collections::BTreeSet<_> = config.file_names().iter().collect();
-            roots.extend(group.iter().copied().map(absolute).filter(|path| !known.contains(path)));
-            if roots.len() != config.file_names().len() {
-                config = config.with_file_names(roots);
-            }
-            let mut options = (*config.compiler_options().expect("a parsed config has compiler options")).clone();
-            if let Ok(threads) = std::env::var("RAYON_NUM_THREADS")
-                && let Ok(count) = threads.parse::<i64>()
-                && count > 0
-            {
-                options.checkers = Some(count);
-            }
-            let paths = Arc::make_mut(options.paths.get_or_insert_with(Default::default));
-            for (name, targets) in aliases(program, &root, &group) {
-                paths.entry(name).or_insert(targets);
-            }
-            let settings = Arc::new(Config {
-                path: path.as_deref().map(|p| p.strip_prefix(&root).unwrap_or(p).trim_start_matches('/').to_owned()),
-                strict_null_checks: options.get_strict_option_value(options.strict_null_checks),
-                no_unchecked_indexed_access: options.no_unchecked_indexed_access.is_true(),
-                exact_optional_property_types: options.exact_optional_property_types.is_true(),
-            });
-            config.parsed_config.compiler_options = Some(P::new(options));
-            let directory = path.as_deref().map(tspath::get_directory_path).unwrap_or_else(|| root.clone());
-            let host = tsrs_compiler::new_compiler_host(&directory, Arc::clone(&fs), &bundled::default_lib_path(), None, None, None);
-            let mut options = ProgramOptions::new(P::new(config), host);
-            options.use_source_of_project_reference = true;
-            // The compiler's parallel loader and binder run on long-lived pool threads.
-            // Their arenas need the same lifetime as this program, including its teardown.
-            let loaders = Arc::new(tsrs_compiler::ProgramRegions::default());
-            options.regions = Some(Arc::clone(&loaders));
-            options.checker_regions = true;
-            let tsrs = tsrs_compiler::new_program(&Context::default(), options).expect("a program without cancellation is always created");
-            let owner = Owner { program: tsrs, _loaders: loaders };
-            let sources: Vec<_> = group.iter().filter_map(|&f| tsrs.get_source_file(&absolute(f)).map(|source| (f, source))).collect();
-            if sources.len() != group.len() {
-                return Err("a configured source is missing from its TypeScript project".into());
-            }
-            visit(owner.program, &sources, &settings)?;
-        }
-        Ok(())
-    })?
+    Ok((batch.link(), batch))
 }
 
 /// The pool must finish and release the program before its worker arenas are dropped.
@@ -410,10 +344,6 @@ impl FS for SnapshotFs {
     fn chtimes(&self, _: &str, _: std::time::SystemTime, _: std::time::SystemTime) -> Result<(), String> {
         Err("read-only snapshot".into())
     }
-}
-
-fn filesystem(files: BTreeMap<String, String>, installed: Option<String>) -> Arc<dyn FS> {
-    Arc::new(bundled::wrap_fs(cachedvfs::from(Arc::new(SnapshotFs { files, installed }))))
 }
 
 fn inferred(root: &str, fs: &dyn FS, roots: Vec<String>) -> tsrs_tsoptions::ParsedCommandLine {
@@ -1041,10 +971,10 @@ mod shared_project_tests {
         let call = source.find("fetchId()").unwrap() as u32;
         assert!(calls.contains_key(&(call, call + 9)), "module-level calls need the same evidence as function calls");
         for (f, facts) in types(&program, &crate::flow::report::oracle_queries(&program)).unwrap() {
-            assert_eq!(program.files[f].oracle_types, facts);
+            assert_eq!(*program.files[f].oracle_types, facts);
         }
         let mut separate = typecheck::Checks::schedule(&program, &policy);
-        separate.separate(&program).unwrap();
+        separate.separate(&program, None).unwrap();
         let messages = |items: &[crate::finding::Finding]| {
             items
                 .iter()

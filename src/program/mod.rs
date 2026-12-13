@@ -107,6 +107,7 @@ fn build_from(
         workspace,
         files,
         local,
+        checker: Default::default(),
         machines: Default::default(),
         resolutions,
         imports,
@@ -136,7 +137,7 @@ fn build_from(
     profile.mark("link");
     program.library = externals::load(&program, policy);
     profile.mark("libraries");
-    let checks = front::oracle::enrich(&mut program, policy)?;
+    let checks = front::oracle::enrich(&mut program, policy, previous.map(|(base, _)| base))?;
     profile.mark("checker-projects");
     let solution = semantics::solve(&program, previous.map(|(base, _)| base));
     program.summaries = solution.summaries;

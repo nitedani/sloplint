@@ -188,23 +188,25 @@ pub struct Doc {
     pub suppressions: Vec<Suppression>,
 }
 
+pub type SpanTypes = BTreeMap<(u32, u32), OracleType>;
+
 #[derive(Clone, Debug)]
 pub struct FileFacts {
     source: std::sync::Arc<SourceFacts>,
     /// By the span `[start, end)` of an expression or binding: what the TypeScript checker infers for it.
-    pub oracle_types: BTreeMap<(u32, u32), OracleType>,
+    pub oracle_types: std::sync::Arc<SpanTypes>,
 }
 
 impl From<SourceFacts> for FileFacts {
     fn from(source: SourceFacts) -> Self {
-        Self { source: source.into(), oracle_types: BTreeMap::new() }
+        Self { source: source.into(), oracle_types: Default::default() }
     }
 }
 
 impl FileFacts {
     /// A declaration in a different file can change a type without changing any source facts here.
     pub fn untyped(&self) -> Self {
-        Self { source: self.source.clone(), oracle_types: BTreeMap::new() }
+        Self { source: self.source.clone(), oracle_types: Default::default() }
     }
 }
 
@@ -1413,6 +1415,7 @@ pub struct Program {
     /// Sorted by path.
     pub files: Vec<FileFacts>,
     pub(crate) local: Vec<crate::program::Local>,
+    pub(crate) checker: crate::front::oracle::Projects,
     /// Distributed state participants resolved for these exact source and type bindings.
     pub machines: crate::program::relations::MachineIndex,
     /// Per file, per import, in the same order.

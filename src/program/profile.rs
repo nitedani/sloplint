@@ -101,6 +101,7 @@ fn repeated_judgments() {
 pub(super) fn program_size(program: &crate::model::Program, changed: Option<&std::collections::BTreeSet<crate::model::RepoPath>>) {
     let model = &program.calls.semantics;
     let cases = &model.cases;
+    let (projects, projects_reused) = program.checker.counts();
     let files = &program.files;
     let count = |f: fn(&super::semantics::Case) -> usize| cases.values().map(|c| f(c)).sum::<usize>();
     let mut hot = std::collections::BTreeMap::new();
@@ -118,7 +119,7 @@ pub(super) fn program_size(program: &crate::model::Program, changed: Option<&std
     eprintln!(
         "{}",
         serde_json::json!({
-            "stage":"program-size","files":files.len(),
+            "stage":"program-size","files":files.len(),"checker_projects":projects,"projects_reused":projects_reused,
             "bytes":program.snapshot.texts().map(|(_,text)|text.len()).sum::<usize>(),
             "functions":program.calls.functions.len(),"contexts":cases.len(),
             "contexts_reused":cases.values().filter(|case|std::sync::Arc::strong_count(case)>1).count(),

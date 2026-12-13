@@ -119,4 +119,75 @@ mod tests {
             assert!(!shared(&base, &warm, "index.ts"));
         }
     }
+
+    fn types(program: &Program, path: &str) -> std::sync::Arc<crate::model::SpanTypes> {
+        let file = program.file(&RepoPath::new(path)).unwrap();
+        let types = &program.files[file].oracle_types;
+        assert!(!types.is_empty(), "{path}");
+        types.clone()
+    }
+
+    #[test]
+    fn only_projects_that_observed_the_change_lose_checker_results() {
+        let inputs = |value| {
+            Snapshot::from_texts(&[
+                ("read/tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#),
+                ("read/main.ts", "import { get } from '../api/source'\nexport function read() { return get().length }"),
+                ("api/tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#),
+                ("api/source.ts", value),
+                ("other/tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#),
+                ("other/main.ts", "export function other(s: string) { return s.length }"),
+            ])
+        };
+        let original = inputs("export function get() { return 'OK' }");
+        let (base, _) = build(&original, &policy(&original)).unwrap();
+        let same_bytes = same_as_cold(&base, &original);
+        assert!(std::sync::Arc::ptr_eq(&types(&base, "read/main.ts"), &types(&same_bytes, "read/main.ts")));
+        let edited = inputs("export function get() { return null }");
+        let warm = same_as_cold(&base, &edited);
+        assert_ne!(types(&base, "read/main.ts"), types(&warm, "read/main.ts"));
+        assert!(std::sync::Arc::ptr_eq(&types(&base, "other/main.ts"), &types(&warm, "other/main.ts")));
+    }
+
+    #[test]
+    fn policy_and_config_recheck_the_diagnostics_of_unchanged_files() {
+        let code = ("a.ts", "async function save() {}\nsave()\nexport function test(s: string) { return s.length }");
+        let original = Snapshot::from_texts(&[code, ("tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#)]);
+        let (base, raw) = build(&original, &policy(&original)).unwrap();
+        assert!(raw.iter().any(|f| f.rule.name() == "floating-promise"));
+        let disabled = ["floating-promise".to_owned()];
+        let muted = Policy::load(&original, &Filters { strict: false, only: &[], ignore: &disabled, allow: None }).unwrap();
+        let (_, warm) = rebuild(&base, &original, &muted, &BTreeSet::new()).unwrap();
+        let (_, cold) = build(&original, &muted).unwrap();
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+        assert!(!warm.iter().any(|f| f.rule.name() == "floating-promise"));
+        let edited = Snapshot::from_texts(&[code, ("tsconfig.json", r#"{"compilerOptions":{"strict":false}}"#)]);
+        let warm = same_as_cold(&base, &edited);
+        assert_ne!(types(&base, "a.ts"), types(&warm, "a.ts"));
+    }
+
+    #[test]
+    fn installed_declarations_are_checked_even_after_a_negative_lookup() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("tsconfig.json"), r#"{"compilerOptions":{"strict":true,"moduleResolution":"bundler","module":"esnext"}}"#)
+            .unwrap();
+        fs::write(root.join("index.ts"), "import { get } from 'sample'\nexport function read() { return get().length }").unwrap();
+        let read = || Snapshot::from_worktree(&crate::snapshot::locate(root).unwrap()).unwrap();
+        let original = read();
+        let (base, _) = build(&original, &policy(&original)).unwrap();
+        let lib = root.join("node_modules/sample");
+        fs::create_dir_all(&lib).unwrap();
+        let file = lib.join("index.d.ts");
+        fs::write(&file, "export declare function get(): string").unwrap();
+        let added = same_as_cold(&base, &read());
+        assert_ne!(types(&base, "index.ts"), types(&added, "index.ts"));
+        fs::write(&file, "export declare function get(): number").unwrap();
+        let changed = same_as_cold(&added, &read());
+        assert_ne!(types(&added, "index.ts"), types(&changed, "index.ts"));
+        fs::remove_file(&file).unwrap();
+        let removed = same_as_cold(&changed, &read());
+        assert_eq!(types(&base, "index.ts"), types(&removed, "index.ts"));
+    }
 }

@@ -5,6 +5,7 @@
 
 pub use super::extract::exposed_types;
 use super::local::LineIndex;
+use super::oracle::projects::{Answers, Batch, Request, with_projects};
 use super::{fingerprint, narrowing};
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR, RuleId, Witness};
@@ -687,13 +688,18 @@ impl Checks {
         Self { files, configs, frames: Vec::new() }
     }
 
+    pub(super) fn rules(&self, files: &[FileId]) -> BTreeMap<FileId, Vec<String>> {
+        // options() is a pure function of the rule name.
+        files.iter().filter_map(|f| Some((*f, self.configs.get(f)?.iter().map(|r| r.name.clone()).collect()))).collect()
+    }
+
     pub(super) fn collect(
-        &mut self,
+        &self,
         project: &'static tsrs_compiler::Program,
         sources: &[(FileId, tsrs_core::P<tsrs_ast::SourceFile>)],
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Frame>, String> {
         let configs = &self.configs;
-        let frames = &mut self.frames;
+        let mut frames = Vec::new();
         project.bind_source_files();
         let list: Vec<_> = sources.iter().map(|&(_, source)| source).collect();
         let results: Vec<Mutex<Result<Vec<Frame>, String>>> = sources.iter().map(|_| Mutex::new(Ok(Vec::new()))).collect();
@@ -749,14 +755,25 @@ impl Checks {
         for output in results {
             frames.extend(output.into_inner().unwrap_or_else(|e| e.into_inner())?);
         }
-        Ok(())
+        Ok(frames)
     }
 
-    pub(super) fn separate(&mut self, program: &Program) -> Result<(), String> {
+    pub(super) fn append(&mut self, batch: &Batch) {
+        self.frames.extend(batch.frames().cloned());
+    }
+
+    pub(super) fn separate(&mut self, program: &Program, previous: Option<&Batch>) -> Result<Batch, String> {
         if self.files.is_empty() {
-            return Ok(());
+            return Ok(Batch::default());
         }
-        super::oracle::with_projects(program, self.files.clone(), true, |project, sources, _| self.collect(project, sources))
+        let request = Request { program, files: self.files.clone(), lint_only: true, checks: Some(self), queries: &BTreeMap::new() };
+        let batch = with_projects(request, previous, |project, sources, _| {
+            let mut answers = Answers::default();
+            answers.frames = self.collect(project, sources)?;
+            Ok(answers)
+        })?;
+        self.append(&batch);
+        Ok(batch)
     }
 
     pub fn finish(self, program: &Program) -> Result<Vec<Finding>, String> {
@@ -831,7 +848,7 @@ pub(super) fn sources(program: &Program, root: &str) -> BTreeMap<String, String>
 
 /// A strict root config that lists the TypeScript files no `tsconfig.json` above them governs, so
 /// nothing else on disk joins them; `None` when every file has a config.
-fn default_tsconfig(program: &Program) -> Option<String> {
+pub(super) fn default_tsconfig(program: &Program) -> Option<String> {
     let configs: Vec<&str> = program
         .snapshot
         .paths()
@@ -1510,7 +1527,7 @@ mod tests {
         let policy = Policy::load(&snapshot, &filters).unwrap();
         let analysis = crate::program::analyze(&snapshot, &policy).unwrap();
         let mut checks = Checks::schedule(&analysis.program, &policy);
-        checks.separate(&analysis.program).unwrap();
+        checks.separate(&analysis.program, None).unwrap();
         assert!(checks.finish(&analysis.program).unwrap().is_empty());
         assert!(!analysis.findings.iter().any(|f| f.rule.name() == "floating-promise"));
     }
