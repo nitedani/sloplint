@@ -823,7 +823,7 @@ mod tests {
             export function init() {\n  if (!cache) {\n    cache = new Map()\n  }\n}\n";
         let snapshot = Snapshot::from_texts(&[("src/a.ts", text)]);
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
-        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, policy: &policy };
+        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, bin: false, policy: &policy };
         let facts = crate::front::facts(&RepoPath::new("src/a.ts"), text, &file).unwrap();
         let guarded: Vec<(&str, Vec<bool>)> =
             facts.functions.iter().map(|f| (f.label(), f.writes.iter().map(|w| w.memo_guarded).collect())).collect();

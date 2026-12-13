@@ -76,7 +76,7 @@ mod tests {
     fn casts(text: &str) -> Vec<(Option<usize>, TypeRef)> {
         let snapshot = Snapshot::from_texts(&[("src/a.ts", text)]);
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
-        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, policy: &policy };
+        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, bin: false, policy: &policy };
         let facts = crate::front::facts(&RepoPath::new("src/a.ts"), text, &file).unwrap();
         facts.casts.into_iter().map(|c| (c.function, c.target)).collect()
     }

@@ -62,7 +62,7 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<FileFacts> 
     }
     let lines = LineIndex::new(text);
     let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
-    let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, policy };
+    let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, bin: false, policy };
     let cx = Cx::new(&semantic, path, &lines, FileKind::Source, &file);
     let mut module = extract::module(&cx);
     let required = requires(&cx, &module.imports);

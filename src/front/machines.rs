@@ -1636,7 +1636,7 @@ mod tests {
     fn machine(text: &str) -> StateMachine {
         let snapshot = Snapshot::from_texts(&[("src/a.ts", text)]);
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
-        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, policy: &policy };
+        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, bin: false, policy: &policy };
         let mut facts = crate::front::facts(&RepoPath::new("src/a.ts"), text, &file).unwrap();
         assert_eq!(facts.machines.len(), 1, "{:?}", facts.machines);
         facts.machines.remove(0)

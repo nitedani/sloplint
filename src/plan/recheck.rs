@@ -346,7 +346,11 @@ pub fn analyze_as(program: &Program, policy: &Policy, file: FileId, text: &str) 
     let package = program.workspace.package_of(&facts.path);
     let jsx = package.map_or(JsxRuntime::Unknown, |p| p.jsx);
     let released = package.is_some_and(|p| p.released());
-    front::analyze_file(&facts.path, text, &FilePolicy { kind: facts.kind, jsx, released, policy })
+    front::analyze_file(
+        &facts.path,
+        text,
+        &FilePolicy { kind: facts.kind, jsx, released, bin: program.workspace.is_bin(&facts.path), policy },
+    )
 }
 
 #[cfg(test)]

@@ -60,6 +60,8 @@ pub struct FilePolicy<'p> {
     pub jsx: JsxRuntime,
     /// The package is published at 1.0 or later, so it has users of old forms to migrate.
     pub released: bool,
+    /// A command-line entry, which owns the process: see `Workspace::is_bin`.
+    pub bin: bool,
     pub policy: &'p Policy,
 }
 

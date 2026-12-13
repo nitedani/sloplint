@@ -49,6 +49,8 @@ pub struct Workspace {
     generated_files: BTreeSet<RepoPath>,
     /// Manifests that do not parse, with the reason.
     pub errors: Vec<(RepoPath, String)>,
+    /// The source files a manifest's `bin` runs, which `with_bins` fills.
+    bins: BTreeSet<RepoPath>,
 }
 
 impl Workspace {
@@ -99,7 +101,25 @@ impl Workspace {
         }
         packages.sort_by(|a, b| a.dir.cmp(&b.dir));
         let (generated_globs, generated_files) = generated(snapshot);
-        Workspace { packages, generated_globs, generated_files, errors }
+        Workspace { packages, generated_globs, generated_files, errors, bins: BTreeSet::new() }
+    }
+
+    /// Records the source file of each manifest `bin` target, as `source_of` finds it.
+    pub fn with_bins(mut self, source_of: impl Fn(&Package, &str) -> Option<RepoPath>) -> Workspace {
+        let targets = self.packages.iter().flat_map(|p| {
+            let bin = &p.manifest["bin"];
+            bin.as_str()
+                .into_iter()
+                .chain(bin.as_object().into_iter().flat_map(|m| m.values().filter_map(|v| v.as_str())))
+                .map(move |t| (p, t))
+        });
+        self.bins = targets.filter_map(|(p, target)| source_of(p, target)).collect();
+        self
+    }
+
+    /// A command-line entry: a `cli` or `bin` file, a file under a `bin` directory, or a manifest's `bin` target.
+    pub fn is_bin(&self, path: &RepoPath) -> bool {
+        cli_path(path) || self.bins.contains(path)
     }
 
     /// The package whose directory is the nearest above `path`.

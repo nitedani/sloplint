@@ -41,6 +41,8 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
 /// The snapshot's program, and every finding its rules make before the policy picks.
 pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Finding>), String> {
     let workspace = Workspace::discover(snapshot);
+    let resolver = Resolver::new(snapshot, &workspace);
+    let workspace = workspace.with_bins(|package, target| resolver.source_of(package, target));
     let inputs: Vec<_> = snapshot.texts().filter(|(path, _)| workspace::is_source(path) && !policy.is_excluded(path)).collect();
     let analyses: Vec<FileAnalysis> = inputs
         .par_iter()
@@ -48,7 +50,11 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
             let package = workspace.package_of(path);
             let jsx = package.map_or(JsxRuntime::Unknown, |p| p.jsx);
             let released = package.is_some_and(|p| p.released());
-            front::analyze_file(path, text, &FilePolicy { kind: workspace.kind(path, text), jsx, released, policy })
+            front::analyze_file(
+                path,
+                text,
+                &FilePolicy { kind: workspace.kind(path, text), jsx, released, bin: workspace.is_bin(path), policy },
+            )
         })
         .collect();
     let mut files = Vec::with_capacity(analyses.len());
@@ -62,7 +68,6 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
         findings.extend(analysis.findings);
     }
     let docs = read_docs(snapshot, policy, &mut findings);
-    let resolver = Resolver::new(snapshot, &workspace);
     let resolutions: Vec<Vec<Resolution>> =
         files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve(&f.path, &i.specifier)).collect()).collect();
     let roots = roots::find(snapshot, &workspace, &resolver, &files, policy)?;

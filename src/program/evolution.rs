@@ -49,7 +49,7 @@ pub fn trace(program: &Program, policy: &Policy) -> Evolution {
             let package = program.workspace.package_of(path);
             let jsx = package.map_or(JsxRuntime::Unknown, |p| p.jsx);
             let released = package.is_some_and(|p| p.released());
-            let facts = front::facts(path, text, &FilePolicy { kind: FileKind::Source, jsx, released, policy })?;
+            let facts = front::facts(path, text, &FilePolicy { kind: FileKind::Source, jsx, released, bin: false, policy })?;
             Some((*blob, Reduced::of(&facts)))
         })
         .collect();

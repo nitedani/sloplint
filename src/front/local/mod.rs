@@ -217,6 +217,11 @@ impl<'s, 'a> Cx<'s, 'a> {
         self.policy.released
     }
 
+    /// A command-line entry, which owns the process: a manifest's `bin` target, a `cli` or `bin` file, or a hashbang script.
+    pub fn is_bin(&self) -> bool {
+        self.policy.bin || self.semantic.nodes().program().hashbang.is_some()
+    }
+
     pub fn is_test(&self) -> bool {
         self.kind == FileKind::Test
     }

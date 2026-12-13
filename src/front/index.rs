@@ -195,7 +195,7 @@ mod tests {
         let path = RepoPath::new("src/load.ts");
         let snapshot = Snapshot::from_texts(&[]);
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
-        let file_policy = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, policy: &policy };
+        let file_policy = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, bin: false, policy: &policy };
         let allocator = Allocator::default();
         let parsed = parse(&allocator, &path, SOURCE);
         let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;

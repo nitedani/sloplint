@@ -596,7 +596,7 @@ mod tests {
         let text = "// `loadConfig` reads; `loadConfig` again, and `MAX_SIZE`, not an unclosed `brokenName\nexport const x = 1\n";
         let snapshot = Snapshot::from_texts(&[("src/a.ts", text)]);
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
-        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, policy: &policy };
+        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, bin: false, policy: &policy };
         let facts = crate::front::facts(&RepoPath::new("src/a.ts"), text, &file).unwrap();
         let refs: Vec<(&str, u32, u32)> = facts.comment_refs.iter().map(|m| (m.name.as_str(), m.span.start, m.span.end)).collect();
         assert_eq!(refs, [("loadConfig", 3, 15), ("loadConfig", 23, 35), ("MAX_SIZE", 47, 57)]);
