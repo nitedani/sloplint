@@ -1,8 +1,25 @@
 # Rules
 
-Every rule slopzero runs, grouped by what it reads. `slopzero --list-rules` prints the same list. Priorities run from P1 (the program is or may be wrong) to P4 (polish); `[rules]` in `.slopzero.toml` can turn a rule off or give it another priority. The lane says where a fix lands: `shape` moves a boundary (a signature other code depends on, a state model, which module owns something), `local` stays inside one function body.
+Run `slopzero --list-rules` to list all 406 rules or `slopzero --explain floating-promise` for one example and its fix.
+
+P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
 `monkey-patch`, `unload-listener` and `weak-boundary-type` check libraries only, and `barrel-bloat` apps only. A package is a library when its manifest has `exports`, `main`, `module` or `bin` and is not `private`.
+
+| Category | Rules | For example |
+|---|---|---|
+| correctness | 115 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
+| async | 29 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
+| types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
+| tests | 24 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
+| architecture | 43 | `module-cycle`, `unused-export`, `layer-inversion` |
+| duplication | 8 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
+| contracts | 32 | `flag-parameter`, `optionality-regression`, `speculative-option` |
+| readability | 38 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
+| comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
+| integrity | 17 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
 
 ## Structural rules
 

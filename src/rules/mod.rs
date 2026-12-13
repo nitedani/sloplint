@@ -831,11 +831,13 @@ mod tests {
     }
 
     #[test]
-    fn readme_counts_rules_by_category() {
+    fn published_rule_counts_match_the_registry() {
         let readme = include_str!("../../README.md");
-        assert!(readme.contains(&format!("slopzero has {} rules", RULES.len())), "README.md must give the number of rules");
+        assert!(readme.contains(&format!("[{} rules](docs/rules.md)", RULES.len())));
+        let catalog = include_str!("../../docs/rules.md");
+        assert!(catalog.contains(&format!("all {} rules", RULES.len())));
         let mut counted = std::collections::BTreeMap::new();
-        for line in readme.lines() {
+        for line in catalog.lines() {
             let mut cells = line.split('|').map(str::trim).skip(1);
             let (Some(category), Some(Ok(count))) = (cells.next(), cells.next().map(str::parse::<usize>)) else { continue };
             counted.insert(category, count);
@@ -844,6 +846,6 @@ mod tests {
         for rule in RULES {
             *actual.entry(rule.category.as_str()).or_insert(0) += 1;
         }
-        assert_eq!(counted, actual, "README.md's rule count per category");
+        assert_eq!(counted, actual, "docs/rules.md's rule count per category");
     }
 }

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Syncs Cargo.toml, optionalDependencies and npm/slopzero/README.md to npm/slopzero/package.json's version.
 // Invoked by `npm/slopzero`'s `build` script during `@brillout/release-me`.
-import { copyFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { writePackageReadme } from './npm-readme.mjs'
 
 const CARGO_VERSION = /^version = "[^"]+"$/m
 
@@ -31,7 +32,7 @@ function main() {
     writeFileSync(cargoPath, nextCargo)
   }
 
-  copyFileSync(join(root, 'README.md'), join(root, 'npm/slopzero/README.md'))
+  writePackageReadme(join(root, 'npm/slopzero'), version)
 }
 
 main()

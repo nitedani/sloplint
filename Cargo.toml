@@ -3,10 +3,10 @@ name = "slopzero"
 version = "0.0.2"
 edition = "2024"
 rust-version = "1.100"
-description = "TypeScript anti-slop linter: scopes, control flow and the module graph, gating only what a PR adds"
+description = "A TypeScript and JavaScript linter that traces bugs across files and checks proposed refactors."
 license = "MIT"
 repository = "https://github.com/nitedani/slopzero"
-keywords = ["linter", "static-analysis", "anti-slop", "typescript", "oxc"]
+keywords = ["typescript", "javascript", "linter", "static-analysis", "refactoring"]
 categories = ["development-tools", "command-line-utilities"]
 
 [features]

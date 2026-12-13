@@ -6,6 +6,7 @@
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
+import { writePackageReadme } from './npm-readme.mjs'
 
 const ROOT = join(import.meta.dirname, '..')
 const PLATFORMS = [
@@ -34,6 +35,10 @@ const { values } = parseArgs({ options: { 'check-sync': { type: 'boolean' }, bin
 if (values['check-sync']) {
   const expected = Object.fromEntries(PLATFORMS.map((p) => [packageName(p), version]))
   if (launcher.version !== version) fail(`npm/slopzero/package.json has version ${launcher.version}, Cargo.toml ${version}`)
+  for (const field of ['description', 'keywords']) {
+    const value = cargo.match(new RegExp(`^${field} = (.+)$`, 'm'))?.[1] ?? fail(`no ${field} in Cargo.toml`)
+    if (JSON.stringify(launcher[field]) !== JSON.stringify(JSON.parse(value))) fail(`${field} differs between npm and Cargo`)
+  }
   if (JSON.stringify(launcher.optionalDependencies) !== JSON.stringify(expected)) {
     fail(`npm/slopzero/package.json must depend on exactly ${JSON.stringify(expected)}`)
   }
@@ -60,7 +65,7 @@ if (values['check-sync']) {
   mkdirSync(join(dir, 'bin'), { recursive: true })
   copyFileSync(join(ROOT, 'npm/slopzero/bin/slopzero.mjs'), join(dir, 'bin/slopzero.mjs'))
   chmodSync(join(dir, 'bin/slopzero.mjs'), 0o755)
-  copyFileSync(join(ROOT, 'README.md'), join(dir, 'README.md'))
+  writePackageReadme(dir, version)
   const optionalDependencies = Object.fromEntries(PLATFORMS.map((p) => [packageName(p), version]))
   writeJson(join(dir, 'package.json'), { ...launcher, version, optionalDependencies })
 }

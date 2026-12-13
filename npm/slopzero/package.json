@@ -1,7 +1,18 @@
 {
   "name": "slopzero",
   "version": "0.0.2",
-  "description": "State-of-the-art TypeScript anti-slop linter powered by oxc",
+  "description": "A TypeScript and JavaScript linter that traces bugs across files and checks proposed refactors.",
+  "keywords": [
+    "typescript",
+    "javascript",
+    "linter",
+    "static-analysis",
+    "refactoring"
+  ],
+  "homepage": "https://github.com/nitedani/slopzero#readme",
+  "bugs": {
+    "url": "https://github.com/nitedani/slopzero/issues"
+  },
   "license": "MIT",
   "type": "module",
   "bin": {

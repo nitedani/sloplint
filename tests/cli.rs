@@ -1004,7 +1004,16 @@ fn the_npm_launcher_runs_the_binary_and_passes_its_exit_code() {
     let meta = manifest("slopzero");
     assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(meta["optionalDependencies"]["@nitedani/slopzero-linux-arm64"], env!("CARGO_PKG_VERSION"));
-    assert!(td.path().join("dist/slopzero/README.md").is_file());
+    let readme = fs::read_to_string(td.path().join("dist/slopzero/README.md")).unwrap();
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    for theme in ["light", "dark"] {
+        assert!(readme.contains(&format!("https://raw.githubusercontent.com/nitedani/slopzero/{tag}/assets/wordmark-{theme}.png")));
+    }
+    for path in ["docs/cli.md#output", "docs/rules.md", ".github/workflows/slopzero.yml", "LICENSE"] {
+        assert!(readme.contains(&format!("](https://github.com/nitedani/slopzero/blob/{tag}/{path})")));
+    }
+    assert!(!readme.contains("\"assets/"));
+    assert!(readme.contains("](https://eslint.org/"));
 }
 
 #[test]
