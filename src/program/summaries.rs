@@ -11,8 +11,104 @@ use rayon::prelude::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn compute(program: &Program) -> Vec<Summary> {
-    update(program, None, &(0..program.files.len()).collect())
+/// Summarize only `roots` and the functions they transitively reach through calls and closures.
+/// Unreached slots stay `Summary::default()`.
+pub fn compute_reached(program: &Program, roots: &BTreeSet<FunctionId>) -> Vec<Summary> {
+    let graph = &program.calls;
+    let total = graph.functions.len();
+    if roots.is_empty() || total == 0 {
+        return vec![Summary::default(); total];
+    }
+    let mut first = vec![0usize; program.files.len()];
+    for (id, (file, index)) in graph.functions.iter().enumerate() {
+        if *index == 0 {
+            first[*file] = id;
+        }
+    }
+    let mut reached = BTreeSet::new();
+    let mut stack: Vec<FunctionId> = roots.iter().copied().collect();
+    let mut adj: BTreeMap<FunctionId, Vec<FunctionId>> = BTreeMap::new();
+    while let Some(id) = stack.pop() {
+        if !reached.insert(id) {
+            continue;
+        }
+        let (file, index) = graph.functions[id];
+        let mut out: Vec<FunctionId> = graph.targets[id].iter().flatten().copied().collect();
+        if let Some(Some(body)) = program.files[file].flows.get(index) {
+            out.extend(body.ops.iter().filter_map(|op| match op {
+                Op::Closure { function, .. } => Some(first[file] + *function),
+                _ => None,
+            }));
+        }
+        out.sort_unstable();
+        out.dedup();
+        for &target in &out {
+            if !reached.contains(&target) {
+                stack.push(target);
+            }
+        }
+        adj.insert(id, out);
+    }
+    let nodes: Vec<FunctionId> = reached.iter().copied().collect();
+    let mut dense = BTreeMap::new();
+    for (i, &id) in nodes.iter().enumerate() {
+        dense.insert(id, i);
+    }
+    let sub_edges: Vec<Vec<usize>> = nodes
+        .iter()
+        .map(|id| adj[id].iter().map(|t| dense[t]).collect())
+        .collect();
+    let components = crate::graph::scc(&sub_edges);
+    let mut component_of = vec![0usize; nodes.len()];
+    for (c, members) in components.iter().enumerate() {
+        for &m in members {
+            component_of[m] = c;
+        }
+    }
+    let mut level = vec![0usize; components.len()];
+    for (c, members) in components.iter().enumerate() {
+        level[c] = members
+            .iter()
+            .flat_map(|&m| &sub_edges[m])
+            .map(|&callee| component_of[callee])
+            .filter(|&d| d != c)
+            .map(|d| level[d] + 1)
+            .max()
+            .unwrap_or(0);
+    }
+    let mut levels: Vec<Vec<usize>> = vec![Vec::new(); level.iter().max().map_or(0, |l| l + 1)];
+    for (c, l) in level.iter().enumerate() {
+        levels[*l].push(c);
+    }
+    let named = calls::named(&program.files, graph);
+    let mut full_edges = vec![Vec::new(); total];
+    for (id, out) in adj {
+        full_edges[id] = out;
+    }
+    let mut summaries = vec![Summary::default(); total];
+    for components_here in levels {
+        let (single, cyclic): (Vec<usize>, Vec<usize>) = components_here
+            .into_iter()
+            .partition(|&c| components[c].len() == 1 && !sub_edges[components[c][0]].contains(&components[c][0]));
+        let done: Vec<(FunctionId, Summary)> = single
+            .par_iter()
+            .map(|&c| {
+                let id = nodes[components[c][0]];
+                (id, summarize(program, &summaries, id, named[id]))
+            })
+            .collect();
+        for (id, summary) in done {
+            summaries[id] = summary;
+        }
+        for c in cyclic {
+            let members: Vec<FunctionId> = components[c].iter().map(|&m| nodes[m]).collect();
+            iterate(program, &mut summaries, &members, &named, &full_edges);
+        }
+    }
+    for &id in &nodes {
+        summaries[id].forwards_to = calls::forwards_to(&program.files, graph, id);
+    }
+    summaries
 }
 
 pub fn update(program: &Program, previous: Option<&Program>, dirty: &BTreeSet<usize>) -> Vec<Summary> {

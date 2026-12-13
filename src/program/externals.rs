@@ -6,8 +6,8 @@ use crate::config::Policy;
 use crate::flow::platform;
 use crate::front::library::{self, Disk, Edge, Module, Runtime};
 use crate::model::{
-    ArgShape, Callee, Demand, Effects, Evolution, ExportSource, FileId, FlowResults, Frontier, Geometry, LibrarySummaries, Liveness,
-    MutationKind, Op, Origin, Program, RepoPath, Resolution, Slot, Summary, SymbolGraph, Trust, Uses,
+    ArgShape, Callee, CalleeRef, Demand, Effects, Evolution, ExportSource, FileId, FlowResults, Frontier, Geometry, LibrarySummaries,
+    Liveness, MutationKind, Op, Origin, Program, RepoPath, Resolution, Slot, Summary, SymbolGraph, Trust, Uses,
 };
 use crate::workspace::Workspace;
 use rayon::prelude::*;
@@ -36,7 +36,7 @@ pub struct DemandKey {
     pub capture_class: Vec<(usize, usize)>,
 }
 
-#[derive(Default, Debug, serde::Serialize)]
+#[derive(Clone, Default, Debug, serde::Serialize)]
 pub struct Stats {
     pub requested: usize,
     pub resolved: usize,
@@ -68,27 +68,167 @@ impl Completeness {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DemandSig {
+    importer: RepoPath,
+    specifier: String,
+    edge_kind: Edge,
+    conditions: Runtime,
+    export_path: Vec<String>,
+    operation: Operation,
+    argument_shape: Vec<String>,
+    capture_class: Vec<(RepoPath, usize)>,
+    imports: Vec<(usize, Resolution)>,
+}
+
+#[derive(Clone)]
+struct ReuseKey {
+    root: Option<PathBuf>,
+    rev: Option<String>,
+    demands: Vec<DemandSig>,
+    manifests: Vec<(RepoPath, u64)>,
+    disk_files: Vec<(PathBuf, u64)>,
+    unresolved: Vec<(RepoPath, String, Runtime, Edge)>,
+    has_higher_order: bool,
+    user_deps: BTreeSet<RepoPath>,
+    user_file_count: usize,
+    user_fn_count: usize,
+    entry_paths: Vec<(RepoPath, usize, String, usize)>,
+    has_user_refs: bool,
+}
+
 #[derive(Default)]
 pub struct Report {
     blobs: Blobs,
     pub stats: Stats,
-    pub answers: BTreeMap<DemandKey, Completeness>,
-    /// Index into library.summaries for each host-specific proof, even when the hosts disagree.
-    pub targets: BTreeMap<DemandKey, usize>,
     pub library: LibrarySummaries,
-    pub boundaries: BTreeMap<Runtime, Arc<boundaries::Index>>,
+    reuse: Option<ReuseKey>,
 }
 
 type Entry = (FileId, usize, String);
 
-/// Include unresolved requests even on a snapshot without an install. Every build
-/// re-resolves the demand graph, reusing extraction only after a byte-for-byte match.
-pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Report {
-    let mut report = Report::default();
+fn demand_sigs(program: &Program, demands: &BTreeMap<DemandKey, Vec<(FileId, usize)>>) -> Vec<DemandSig> {
+    demands
+        .iter()
+        .map(|(k, indices)| DemandSig {
+            importer: k.importer.clone(),
+            specifier: k.specifier.clone(),
+            edge_kind: k.edge_kind,
+            conditions: k.conditions,
+            export_path: k.export_path.clone(),
+            operation: k.operation.clone(),
+            argument_shape: k.argument_shape.clone(),
+            capture_class: k.capture_class.iter().map(|&(f, i)| (program.files[f].path.clone(), i)).collect(),
+            imports: indices.iter().map(|&(f, i)| (i, program.resolutions[f][i].clone())).collect(),
+        })
+        .collect()
+}
+
+fn snapshot_manifests(program: &Program) -> Vec<(RepoPath, u64)> {
+    program
+        .snapshot
+        .texts()
+        .filter(|(p, _)| matches!(p.file_name(), "package.json" | "pnpm-workspace.yaml"))
+        .map(|(p, t)| (p.clone(), xxh3_64(t.as_bytes())))
+        .collect()
+}
+
+fn try_reuse(program: &Program, prev: &Program, sigs: &[DemandSig], manifests: &[(RepoPath, u64)]) -> Option<Report> {
+    let key = prev.installed.reuse.as_ref()?;
+    if program.snapshot.root != key.root
+        || program.snapshot.rev != key.rev
+        || sigs != key.demands.as_slice()
+        || manifests != key.manifests.as_slice()
+    {
+        return None;
+    }
+    let same_counts = program.files.len() == key.user_file_count && program.calls.functions.len() == key.user_fn_count;
+    if key.has_user_refs && !same_counts {
+        return None;
+    }
+    if key.has_higher_order || key.has_user_refs {
+        for path in &key.user_deps {
+            let old_f = prev.file(path)?;
+            let new_f = program.file(path)?;
+            if !std::ptr::eq(&*prev.files[old_f], &*program.files[new_f]) {
+                return None;
+            }
+            if key.has_user_refs && old_f != new_f {
+                return None;
+            }
+        }
+    }
+    let disk_unchanged = key
+        .disk_files
+        .par_iter()
+        .all(|(path, expected)| std::fs::read(path).ok().is_some_and(|bytes| xxh3_64(&bytes) == *expected));
+    if !disk_unchanged {
+        return None;
+    }
+    if !key.unresolved.is_empty()
+        && program.snapshot.rev.is_none()
+        && let Some(root) = program.snapshot.root.as_ref()
+    {
+        let mut disk = Disk::new(&program.snapshot);
+        for (importer, specifier, host, edge_kind) in &key.unresolved {
+            if disk.resolve(&root.join(importer.as_str()), specifier, *host, *edge_kind).is_some() {
+                return None;
+            }
+        }
+    }
+    let prev_lib = &prev.installed.library;
+    let mut entries: BTreeMap<(FileId, usize), BTreeMap<String, usize>> = BTreeMap::new();
+    for (path, import_idx, name, target_idx) in &key.entry_paths {
+        let new_file = program.file(path)?;
+        entries.entry((new_file, *import_idx)).or_default().insert(name.clone(), *target_idx);
+    }
+    let mut summaries = prev_lib.summaries.clone();
+    if !same_counts {
+        let new_files = program.files.len();
+        let new_fns = program.calls.functions.len();
+        for summary in &mut summaries {
+            summary.forwards_to = summary.forwards_to.map(|to| new_fns + (to - key.user_fn_count));
+            for fact in &mut summary.outer {
+                fact.file = new_files + (fact.file - key.user_file_count);
+            }
+        }
+    }
+    let mut next_key = key.clone();
+    next_key.user_file_count = program.files.len();
+    next_key.user_fn_count = program.calls.functions.len();
+    Some(Report {
+        blobs: prev.installed.blobs.clone(),
+        stats: prev.installed.stats.clone(),
+        library: LibrarySummaries {
+            files: prev_lib.files.clone(),
+            functions: prev_lib.functions.clone(),
+            summaries,
+            entries,
+            demanded: prev_lib.demanded,
+            summarized: prev_lib.summarized,
+            packages_demanded: prev_lib.packages_demanded,
+            packages_summarized: prev_lib.packages_summarized,
+            files_loaded: prev_lib.files_loaded,
+            truncated: prev_lib.truncated,
+        },
+        reuse: Some(next_key),
+    })
+}
+
+/// Include unresolved requests even on a snapshot without an install. Reuses the previous
+/// report when external demands, manifests, and resolved on-disk library files are unchanged.
+pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> Report {
     let demands = demand(program);
+    let sigs = demand_sigs(program, &demands);
+    let manifests = snapshot_manifests(program);
+    if let Some(prev) = previous
+        && let Some(reused) = try_reuse(program, prev, &sigs, &manifests)
+    {
+        return reused;
+    }
+    let mut report = Report::default();
     let mut disk = Disk::new(&program.snapshot);
-    let mut cache = Cache { previous: previous.map(|report| &report.blobs), ..Cache::default() };
-    let mut local = None;
+    let mut cache = Cache { previous: previous.map(|p| &p.installed.blobs), ..Cache::default() };
     let mut entries = BTreeMap::<Entry, BTreeSet<usize>>::new();
     let mut observed = BTreeMap::<Entry, BTreeSet<Runtime>>::new();
     let mut graphs = Vec::new();
@@ -97,6 +237,7 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
     let mut packages = BTreeSet::new();
     let mut answered = BTreeSet::new();
     let mut installed = BTreeSet::new();
+    let mut unresolved = Vec::new();
     for host in [Runtime::Node, Runtime::Browser] {
         let mut queue = BTreeSet::new();
         let mut roots = BTreeMap::new();
@@ -130,6 +271,9 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
                 .as_ref()
                 .and_then(|root| disk.resolve(&root.join(key.importer.as_str()), &key.specifier, host, key.edge_kind));
             if key.edge_kind == Edge::Type {
+                if path.is_none() {
+                    unresolved.push((key.importer.clone(), key.specifier.clone(), host, key.edge_kind));
+                }
                 report.stats.resolved += usize::from(path.is_some());
                 report.stats.exact += usize::from(path.is_some());
                 report.stats.open += usize::from(path.is_none());
@@ -145,6 +289,7 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
                 packages.insert((package, disk.manifests.get(&identity).unwrap_or(&identity).clone()));
             }
             let Some(path) = path else {
+                unresolved.push((key.importer.clone(), key.specifier.clone(), host, key.edge_kind));
                 report.stats.open += 1;
                 continue;
             };
@@ -156,13 +301,6 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
             roots.insert(key, (path, package));
         }
         if roots.is_empty() {
-            let versions = graph.versions(&disk);
-            let index = if versions.is_empty() {
-                Arc::clone(local.get_or_insert_with(|| Arc::new(boundaries::Index::infer(program))))
-            } else {
-                Arc::new(boundaries::Index::installed(program, &versions))
-            };
-            report.boundaries.insert(host, index);
             continue;
         }
         let root = program.snapshot.root.as_deref().unwrap();
@@ -174,15 +312,18 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
         let (_, _, other) = graphs.pop().unwrap();
         graphs[0].2.extend(other);
     }
-    for (host, graph, roots) in graphs {
+    let mut user_deps = BTreeSet::new();
+    let mut has_higher_order = false;
+    let mut has_user_refs = false;
+    for (_, graph, roots) in graphs {
         let root = program.snapshot.root.as_deref().unwrap();
-        let mut joined = graph.program(program, &disk);
+        let (mut joined, joined_users) = graph.program(program, &disk);
+        user_deps.extend(joined_users);
         let contracts = boundaries::Index::installed(&joined, &graph.versions(&disk));
         contracts.connect(&mut joined);
-        let mut solved = summaries::compute(&joined);
-        contracts.transfer(&joined, &mut solved);
         let mut ids = BTreeMap::new();
         let mut files = BTreeMap::new();
+        let mut lib_roots = BTreeSet::new();
         for (f, facts) in joined.files.iter().enumerate() {
             if program.file(&facts.path).is_some() {
                 continue;
@@ -190,14 +331,20 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
             let lib = report.library.files.len() + files.len();
             files.insert(f, lib);
             for (i, id) in joined.functions_of(f).enumerate() {
+                if !has_higher_order
+                    && let Some(Some(body)) = facts.flows.get(i)
+                    && body.ops.iter().any(|op| matches!(op, Op::Call { callee: CalleeRef::Value(_), .. }))
+                {
+                    has_higher_order = true;
+                }
+                lib_roots.insert(id);
                 ids.insert(id, report.library.functions.len());
                 report.library.functions.push((lib, i));
             }
         }
-        let projected = Arc::new(contracts.project(program, &joined, &ids));
-        report.boundaries.insert(host, projected.clone());
+        let mut solved = summaries::compute_reached(&joined, &lib_roots);
+        contracts.transfer(&joined, &mut solved);
         for (key, (path, package)) in roots {
-            report.boundaries.entry(key.conditions).or_insert_with(|| projected.clone());
             let name = key.export_path.join(".");
             let Some(file) = joined.file(&repo_path(root, &path)) else {
                 report.stats.open += 1;
@@ -217,8 +364,6 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
             };
             let summary = &solved[target];
             let completeness = Completeness::of(summary);
-            report.answers.insert(key.clone(), completeness);
-            report.targets.insert(key.clone(), id);
             if summary.trust == Trust::Exact {
                 answered.insert((path.clone(), key.specifier.clone(), name.clone()));
                 installed.insert((package, disk.manifests.get(&path).unwrap_or(&path).clone()));
@@ -242,12 +387,18 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
                 if let Some(lib) = ids.get(&to) {
                     program.calls.functions.len() + lib
                 } else {
+                    has_user_refs = true;
                     program.functions_of(program.file(&joined.files[file].path).unwrap()).start + index
                 }
             });
             for fact in &mut summary.outer {
-                fact.file =
-                    files.get(&fact.file).map_or_else(|| program.file(&joined.files[fact.file].path).unwrap(), |f| program.files.len() + f);
+                fact.file = match files.get(&fact.file) {
+                    Some(f) => program.files.len() + f,
+                    None => {
+                        has_user_refs = true;
+                        program.file(&joined.files[fact.file].path).unwrap()
+                    }
+                };
             }
             report.library.summaries.push(summary);
         }
@@ -257,6 +408,7 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
             }
         }
     }
+    let mut entry_paths = Vec::new();
     let lib = &mut report.library;
     for ((file, import, name), targets) in entries {
         let mut targets = targets.into_iter();
@@ -264,6 +416,7 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
         let same = targets.all(|i| same_summary(program, lib, first, i));
         // The unqualified projection is safe only when every applicable host proved it.
         if same && observed[&(file, import, name.clone())].len() == Runtime::of(program.files[file].path.as_str()).len() {
+            entry_paths.push((program.files[file].path.clone(), import, name.clone(), first));
             lib.entries.entry((file, import)).or_default().insert(name, first);
         }
     }
@@ -275,7 +428,32 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Report>) -> Re
     report.stats.requested = demands.len();
     report.stats.parsed = cache.blobs.values().flatten().filter(|(_, m)| m.is_some()).count();
     report.stats.reached = lib.files.iter().flat_map(|f| f.flows.iter().flatten()).count();
+    let mut disk_paths: BTreeSet<PathBuf> = paths;
+    for manifest in disk.manifests.values() {
+        disk_paths.insert(manifest.clone());
+    }
+    let disk_files: Vec<(PathBuf, u64)> = disk_paths
+        .into_par_iter()
+        .filter_map(|p| {
+            let bytes = std::fs::read(&p).ok()?;
+            Some((p, xxh3_64(&bytes)))
+        })
+        .collect();
     report.blobs = cache.blobs;
+    report.reuse = Some(ReuseKey {
+        root: program.snapshot.root.clone(),
+        rev: program.snapshot.rev.clone(),
+        demands: sigs,
+        manifests,
+        disk_files,
+        unresolved,
+        has_higher_order,
+        user_deps,
+        user_file_count: program.files.len(),
+        user_fn_count: program.calls.functions.len(),
+        entry_paths,
+        has_user_refs,
+    });
     report
 }
 /// Each host has its own file and function indices. Compare references by declaration
@@ -572,7 +750,7 @@ impl Graph {
             }
         }
     }
-    fn program(&self, program: &Program, disk: &Disk) -> Program {
+    fn program(&self, program: &Program, disk: &Disk) -> (Program, BTreeSet<RepoPath>) {
         let root = program.snapshot.root.as_deref().unwrap();
         let mut lib_files = Vec::new();
         for (path, module) in &self.files {
@@ -580,17 +758,56 @@ impl Graph {
             if program.file(&path_in_repo).is_some() {
                 continue;
             }
+            let reached = &self.reached[path];
             let mut facts = module.facts.clone();
-            facts.path = path_in_repo;
-            for (index, flow) in facts.flows.iter_mut().enumerate() {
-                if !self.reached[path].contains(&index) {
-                    *flow = None;
+            let needs_path = facts.path != path_in_repo;
+            let needs_prune = facts.flows.iter().enumerate().any(|(i, flow)| flow.is_some() && !reached.contains(&i));
+            if needs_path || needs_prune {
+                if needs_path {
+                    facts.path = path_in_repo;
+                }
+                if needs_prune {
+                    for (index, flow) in facts.flows.iter_mut().enumerate() {
+                        if !reached.contains(&index) {
+                            *flow = None;
+                        }
+                    }
                 }
             }
             lib_files.push(facts);
         }
-        // Callback bodies live in their original file. Only this temporary graph joins the two namespaces.
-        lib_files.extend(program.files.iter().cloned());
+        // Only include user files that can reach or be reached from a library importer.
+        let mut rev: Vec<Vec<FileId>> = vec![Vec::new(); program.files.len()];
+        for from in 0..program.files.len() {
+            for (_, to, _) in program.imports.of(from) {
+                rev[to].push(from);
+            }
+        }
+        let mut connected = BTreeSet::new();
+        let mut stack: Vec<FileId> = self.links.keys().filter_map(|(path, _)| program.file(path)).collect();
+        while let Some(file) = stack.pop() {
+            if !connected.insert(file) {
+                continue;
+            }
+            for &importer in &rev[file] {
+                if !connected.contains(&importer) {
+                    stack.push(importer);
+                }
+            }
+        }
+        let mut forward: Vec<FileId> = connected.iter().copied().collect();
+        while let Some(file) = forward.pop() {
+            for (_, to, _) in program.imports.of(file) {
+                if connected.insert(to) {
+                    forward.push(to);
+                }
+            }
+        }
+        let mut user_deps = BTreeSet::new();
+        for file in connected {
+            user_deps.insert(program.files[file].path.clone());
+            lib_files.push(program.files[file].clone());
+        }
         lib_files.sort_by(|a, b| a.path.cmp(&b.path));
         let resolutions: Vec<Vec<_>> = lib_files
             .iter()
@@ -620,7 +837,7 @@ impl Graph {
         let count = lib_files.len();
         let imports = link::imports(&lib_files, &resolutions, vec![Vec::new(); count], |_| false);
         let calls = calls::graph(&lib_files, &link::Linker::new(&lib_files, &imports));
-        Program {
+        let joined = Program {
             workspace: Workspace::discover(&program.snapshot),
             files: lib_files,
             local: Vec::new(),
@@ -648,7 +865,8 @@ impl Graph {
             summaries: Vec::new(),
             installed: Report::default(),
             flow: FlowResults::default(),
-        }
+        };
+        (joined, user_deps)
     }
 }
 
@@ -756,8 +974,8 @@ mod tests {
 
     #[test]
     fn installed_wrappers_preserve_host_evidence_and_independent_effects() {
-        use crate::front::library::Runtime;
-        use crate::program::boundaries::Operation;
+        use super::Completeness;
+        use crate::model::Effects;
         let root = tempfile::tempdir().unwrap();
         let package = root.path().join("node_modules/bridge");
         fs::create_dir_all(&package).unwrap();
@@ -772,16 +990,15 @@ mod tests {
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
         let program = crate::program::analyze(&snapshot, &policy).unwrap().program;
         let report = &program.installed;
-        let index = &report.boundaries[&Runtime::Node];
-        let body = program.files[0].flows[0].as_ref().unwrap();
-        let slots: Vec<_> =
-            (0..body.ops.len()).flat_map(|at| index.at((0, at))).filter(|b| b.operation == Operation::OccupyOrderedSlot).collect();
-        assert_eq!(slots.len(), 1);
-        assert_eq!(slots[0].origin.0.as_str(), "node_modules/bridge/index.js");
-        let answer = report.answers.iter().find(|(k, _)| k.export_path == ["check"]).unwrap().1;
+        let entries = &report.library.entries[&(0, 0)];
+        let slot = &report.library.summaries[entries["slot"]];
+        let use_config = &report.library.summaries[entries["useConfig"]];
+        let check = &report.library.summaries[entries["check"]];
+        assert!(slot.effects.has(Effects::HOOKS));
+        assert!(!use_config.effects.has(Effects::HOOKS));
+        let answer = Completeness::of(check);
         assert!(answer.throws && !answer.result);
         assert_eq!(report.stats.partially_answered, 1);
-        assert_eq!(slots[0].version.as_deref(), Some("19.2.1"));
         assert_eq!(report.stats.parsed, 2);
     }
 }

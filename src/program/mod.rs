@@ -1,5 +1,6 @@
 //! Builds one snapshot's program and runs every rule that reads one snapshot on it. Knows nothing of diffs.
 
+#[allow(dead_code)] // boundaries::Index::project is unused after Report.boundaries removal
 pub mod boundaries;
 pub mod calls;
 pub mod clones;
@@ -138,7 +139,7 @@ fn build_from(
     program.demand = demand::index(&program);
     program.frontier = frontier::find(&program);
     profile.mark("link");
-    program.installed = externals::load(&program, policy, previous.map(|(base, _)| &base.installed));
+    program.installed = externals::load(&program, policy, previous.map(|(base, _)| base));
     profile.mark("libraries");
     let checks = front::oracle::enrich(&mut program, policy, previous.map(|(base, _)| base))?;
     profile.mark("checker-projects");
