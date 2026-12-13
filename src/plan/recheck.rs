@@ -400,11 +400,6 @@ fn counts(findings: &[Finding]) -> BTreeMap<Key, usize> {
 }
 
 impl<'a> Judge<'a> {
-    pub fn new(base: &'a Program, policy: &'a Policy) -> Result<Self, Blocker> {
-        let (_, raw) = program::build(&base.snapshot, policy).map_err(Blocker::Unsupported)?;
-        Ok(Self::at(base, policy, raw))
-    }
-
     pub fn at(base: &'a Program, policy: &'a Policy, raw: Vec<Finding>) -> Self {
         let keys = counts(&raw);
         let visible = gate::gate(base, raw, policy);

@@ -201,7 +201,8 @@ fn replay_delete_export_checks_the_entire_class() {
         ),
     ]);
     let aim = r.iter().position(|f| f.finding.rule.name() == "unused-export").unwrap();
-    let plan = plan::run(&p, &policy, &r, &targets());
+    let (_, raw) = program::build(&p.snapshot, &policy).unwrap();
+    let plan = plan::run(&p, &policy, &r, &targets(), raw);
     assert!(plan.moves.iter().all(|m| !m.clears.contains(&aim)));
     assert!(
         plan.advice.iter().any(|a| a.aims.contains(&aim) && a.classification == "real_regression" && a.reason.contains("long-comment")),
@@ -344,7 +345,8 @@ fn replay_keyword_removal_credits_the_export_outside_the_edit() {
         ("src/values.ts", "export const privateValue = 1\nexport function get() { return privateValue }\n"),
     ]);
     let aim = r.iter().position(|f| f.finding.rule.name() == "unused-export").unwrap();
-    let plan = plan::run(&p, &policy, &r, &targets());
+    let (_, raw) = program::build(&p.snapshot, &policy).unwrap();
+    let plan = plan::run(&p, &policy, &r, &targets(), raw);
     let id = plan.moves.iter().position(|m| m.clears.contains(&aim)).unwrap_or_else(|| panic!("{:?}", plan.advice));
     let [FileOp::Replace(_, range, _)] = &plan.patches[id].ops[..] else { panic!() };
     assert!(range.end < r[aim].finding.span.start as usize);

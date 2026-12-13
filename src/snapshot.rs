@@ -226,9 +226,8 @@ impl Snapshot {
     }
 
     /// Overlay checked regular files, preserving the original root, history and symlink targets.
-    pub(crate) fn with_changes(&self, changes: &BTreeMap<RepoPath, Option<Arc<str>>>) -> Self {
+    pub(crate) fn with_changes(&self, changes: &BTreeMap<RepoPath, Option<Arc<str>>>) -> Result<Self, String> {
         let mut next = self.clone();
-        next.rev = None;
         for (path, text) in changes {
             if let Some(text) = text {
                 next.paths.insert(path.clone());
@@ -239,7 +238,10 @@ impl Snapshot {
             }
         }
         next.skipped.retain(|p| !changes.contains_key(p));
-        next
+        if changes.keys().any(|p| p.as_str().ends_with(".json")) {
+            return next.finish();
+        }
+        Ok(next)
     }
 
     pub fn text(&self, path: &RepoPath) -> Option<&Arc<str>> {
@@ -421,4 +423,31 @@ fn history_reads_the_last_object_after_a_large_batch() {
     assert_eq!(texts[&large].len(), 2 << 20);
     assert_eq!(texts[&last], "export const last = 1");
     assert_eq!(texts.len(), 3);
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn overlays_keep_their_origin_and_recompute_inherited_options() {
+        let config = RepoPath::new("tsconfig.json");
+        let parent = RepoPath::new("settings/base.json");
+        let mut original = Snapshot::from_texts(&[
+            ("tsconfig.json", r#"{"extends":"./settings/base"}"#),
+            ("settings/base.json", r#"{"compilerOptions":{"strict":true}}"#),
+            ("entry.ts", "export const x = 1"),
+        ]);
+        original.rev = Some("historical".to_owned());
+        let next =
+            original.with_changes(&BTreeMap::from([(parent.clone(), Some(Arc::from(r#"{"compilerOptions":{"strict":false}}"#)))])).unwrap();
+        assert_eq!(next.rev, original.rev);
+        assert_eq!(original.configs.options[&config].get("strict"), true);
+        assert_eq!(next.configs.options[&config].get("strict"), false);
+        let removed = next.with_changes(&BTreeMap::from([(parent, None)])).unwrap();
+        assert!(removed.configs.options[&config].incomplete);
+        let source = original.with_changes(&BTreeMap::from([(RepoPath::new("entry.ts"), None)])).unwrap();
+        assert!(Arc::ptr_eq(&source.configs, &original.configs));
+        assert_eq!(source.rev, original.rev);
+    }
 }

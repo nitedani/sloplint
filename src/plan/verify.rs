@@ -156,23 +156,11 @@ fn describe(mv: &mut Scored, patch: &Patch, cx: &PlanCx, model: &Model, impacts:
     );
 }
 
-pub(super) fn finish(plan: &mut Plan, cx: &PlanCx) {
+pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Finding>) {
     if plan.moves.is_empty() {
         return;
     }
-    let judge = match Judge::new(cx.program, cx.policy) {
-        Ok(j) => j,
-        Err(e) => {
-            for m in std::mem::take(&mut plan.moves) {
-                reject(plan, &m.mv, e.clone());
-            }
-            plan.best.fill(None);
-            plan.lines.clear();
-            plan.dag = Default::default();
-            plan.endstate = Default::default();
-            return;
-        }
-    };
+    let judge = Judge::at(cx.program, cx.policy, raw);
     let mut proposals = Vec::<Scored>::new();
     let mut patches = Vec::new();
     let mut origin = Vec::new();
@@ -536,15 +524,15 @@ mod tests {
             ("src/values.ts", values),
         ]);
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
-        let a = crate::program::analyze(&snapshot, &policy).unwrap();
-        let reported = diff::full_scan(&a.program, a.findings, &policy);
+        let (program, raw) = crate::program::build(&snapshot, &policy).unwrap();
+        let reported = diff::full_scan(&program, crate::gate::gate(&program, raw.clone(), &policy), &policy);
         let mut exports = reported.iter().enumerate().filter(|(_, r)| r.finding.rule.name() == "unused-export");
         let (first, r) = exports.next().unwrap();
         let second = exports.next().unwrap().0;
-        let file = a.program.file(&r.finding.path).unwrap();
+        let file = program.file(&r.finding.path).unwrap();
         let start = values[..r.finding.span.start as usize].rfind("export ").unwrap();
         let targets = targets::Targets { list: vec![], of: vec![None; reported.len()], health: None };
-        let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets };
+        let cx = PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets };
         let proposal = |range, text: &str, aim| Scored {
             mv: Move {
                 kind: MoveKind::Delete,
@@ -565,7 +553,7 @@ mod tests {
             ..Default::default()
         };
         plan.dag.nodes = (0..2).map(|id| dag::DagNode { id, move_index: id, ..Default::default() }).collect();
-        finish(&mut plan, &cx);
+        finish(&mut plan, &cx, raw);
         assert!(plan.moves.iter().any(|m| m.clears.contains(&first)));
         assert!(plan.moves.iter().all(|m| !matches!(&m.mv.edits[..],[Edit::Rewrite{text,..}] if text=="\n")));
     }

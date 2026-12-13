@@ -71,7 +71,7 @@ impl Patch {
                 return Err(Blocker::Source(file.path.clone()));
             }
         }
-        Ok(base.with_changes(&changes))
+        base.with_changes(&changes).map_err(Blocker::Unsupported)
     }
 
     fn changes(&self, base: &Snapshot) -> Result<Changes, Blocker> {

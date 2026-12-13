@@ -552,7 +552,8 @@ fn delete_in(decls: Vec<DeclId>) -> Move {
 #[test]
 fn the_shipped_generators_run_through_plan_run() {
     let fx = streams();
-    let plan = plan::run(&fx.program, &fx.policy, &fx.reported, &fx.targets);
+    let (_, raw) = program::build(&fx.program.snapshot, &fx.policy).unwrap();
+    let plan = plan::run(&fx.program, &fx.policy, &fx.reported, &fx.targets, raw);
     assert_eq!((plan.best.len(), plan.blocked.len()), (fx.targets.list.len(), fx.targets.list.len()));
     assert!(plan.lines.iter().flat_map(|l| &l.moves).chain(plan.best.iter().flatten()).all(|&m| m < plan.moves.len()));
 }

@@ -55,13 +55,13 @@ pub static GENERATORS: &[&dyn Generator] =
     &[&cycle::BreakCycle, &split::SplitModule, &states::SynthesizeUnion, &demand::Demand, &chunks::ReplaceChunk];
 
 /// The moves for the reported findings, the best lines through them and the clusters they form.
-pub fn run(program: &Program, policy: &Policy, reported: &[Reported], targets: &Targets) -> Plan {
+pub fn run(program: &Program, policy: &Policy, reported: &[Reported], targets: &Targets, raw: Vec<crate::finding::Finding>) -> Plan {
     let board = Board::new(program);
     let cx = PlanCx { program, policy, reported, targets };
     let links = causal::links(&board, &cx);
     let clusters = causal::clusters(&cx, &links);
     let mut plan = search::search(board, &cx, GENERATORS, links, clusters);
-    verify::finish(&mut plan, &cx);
+    verify::finish(&mut plan, &cx, raw);
     plan
 }
 

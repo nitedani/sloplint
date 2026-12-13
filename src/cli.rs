@@ -220,6 +220,9 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         }
         None => program::build(&head_snapshot, &policy)?,
     };
+    // The verifier compares the unfiltered program with an overlay of that same program.
+    // Review-only deltas belong to the requested base and must stay out of this comparison.
+    let baseline = raw.clone();
     if let Some(base) = &base {
         raw.extend(diff::delta(&program, &base.program));
     }
@@ -275,7 +278,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
 
     let targets = targets::synthesize(&reported, &impacts, &extents, &head_snapshot);
     profile.mark("compare-rank");
-    let mut plan = plan::run(&program, &policy, &reported, &targets);
+    let mut plan = plan::run(&program, &policy, &reported, &targets, baseline);
     plan.clusters.sort_by_cached_key(|c| (Reverse(c.findings.iter().map(|&i| impacts[i]).sum::<u64>()), c.root));
     profile.mark("plan");
     let report = Report {

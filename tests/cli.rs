@@ -653,8 +653,10 @@ fn a_scarred_file_patched_again_and_again_is_reported() {
     let finding = &found[0];
     assert_eq!(finding["measure"], 6);
     let notes: Vec<&str> = finding["witness"].as_array().unwrap().iter().map(|w| w["note"].as_str().unwrap()).collect();
-    assert_eq!(notes.len(), 5);
-    assert!(notes[0].ends_with(" Handle the edge case of a BOM"), "{notes:?}");
+    assert_eq!(notes.len(), fixes.len());
+    for (note, subject) in notes.iter().zip(fixes.iter().rev()) {
+        assert!(note.ends_with(subject), "{note} should include {subject}");
+    }
 
     git(td.path(), &["checkout", "-q", "-b", "another-fix"]);
     write(td.path(), "src/load.ts", &format!("{SCARRED}// again\n"));
