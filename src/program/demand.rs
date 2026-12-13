@@ -67,7 +67,7 @@ impl<'p> Components<'p> {
 
 use super::places::{Body, Place, Root, Selector, Site};
 use crate::flow::query;
-use crate::model::{CalleeRef, Key, Local, Op, Term};
+use crate::model::{CalleeRef, Key, Local, Op, Slot, Term};
 use std::collections::{BTreeSet, VecDeque};
 
 /// A consumer of a call's result is a consumer of each return operand. Conversely, observing a
@@ -84,6 +84,8 @@ pub struct Needs {
     pub fields: BTreeMap<(Body, Local), BTreeSet<Selector>>,
     pub targets: BTreeMap<Site, FunctionId>,
     pub captured: BTreeMap<Body, Vec<Local>>,
+    /// Outer cells read or written by each closure or its nested consumers.
+    pub environments: BTreeMap<FunctionId, BTreeSet<(FunctionId, Local)>>,
     pub bindings: BTreeMap<Body, BTreeSet<Place>>,
 }
 
@@ -92,6 +94,7 @@ pub fn backward(program: &Program) -> Needs {
     let mut edges = BTreeMap::<Node, BTreeSet<Node>>::new();
     let mut work = VecDeque::new();
     let mut projections = BTreeMap::new();
+    let mut captures = VecDeque::new();
     for id in 0..program.calls.functions.len() {
         let body = Body::Function(id);
         let Some(flow) = body.flow(program).filter(|flow| !flow.opaque) else { continue };
@@ -130,6 +133,11 @@ pub fn backward(program: &Program) -> Needs {
             }
             for at in block.ops.clone() {
                 let op = &flow.ops[at as usize];
+                if let Op::LoadOuter { slot, .. } | Op::StoreOuter { slot, .. } = op
+                    && let Slot::Captured { function, local } = slot
+                {
+                    captures.push_back((id, (program.functions_of(file).start + function, *local)));
+                }
                 match op {
                     Op::LoadOuter { slot, .. } => {
                         if let Some(place @ Place(Root::Module(_) | Root::Global, _)) = Place::binding(program, file, slot, None) {
@@ -147,6 +155,25 @@ pub fn backward(program: &Program) -> Needs {
                         };
                         observe(*base, None);
                         projections.insert(local(*to), (local(*base), name));
+                    }
+                    Op::Store { base, key, .. } | Op::Delete { base, key, .. } => {
+                        // A named write needs its descriptor, not every other field
+                        // and method reachable from the receiver.
+                        match *key {
+                            Key::Static(atom) => {
+                                let name = program.files[file].atoms[atom as usize].as_str();
+                                observe(*base, Some(Selector::Field(name.into())));
+                                observe(*base, Some(Selector::Setter(name.into())));
+                            }
+                            Key::Index(i) => observe(*base, Some(Selector::Field(i.to_string().into()))),
+                            Key::Dynamic(v) => {
+                                observe(v, None);
+                                observe(*base, Some(Selector::Unknown));
+                            }
+                        }
+                        if let Op::Store { from, .. } = op {
+                            observe(*from, Some(Selector::Unknown));
+                        }
                     }
                     Op::Call { callee: CalleeRef::Site(site), to, args, this, .. }
                         if let Some(target) = program.calls.targets[id][*site as usize]
@@ -183,6 +210,18 @@ pub fn backward(program: &Program) -> Needs {
             if local < usize::from(flow.params) && (info.captured || flow.rest) {
                 observe(local as Local, Some(Selector::Unknown));
             }
+        }
+    }
+    // A closure needs the enclosing variables of the callbacks it creates and the
+    // siblings it invokes, up to the frame that declares each variable.
+    while let Some((id, cell)) = captures.pop_front() {
+        if id == cell.0 || !needs.environments.entry(id).or_default().insert(cell) {
+            continue;
+        }
+        let file = program.calls.functions[id].0;
+        if let Some(parent) = program.function(id).parent {
+            captures.push_back((program.functions_of(file).start + parent, cell));
+            captures.extend(program.demand.callers[id].iter().map(|&(caller, _)| (caller, cell)));
         }
     }
     let mut seen = BTreeSet::new();

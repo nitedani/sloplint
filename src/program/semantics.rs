@@ -45,7 +45,7 @@ pub struct Case {
     pub heap: Heap,
     pub thrown: Option<Heap>,
     pub events: BTreeSet<Site>,
-    pub accesses: BTreeMap<Site, Access>,
+    pub accesses: BTreeMap<Site, Arc<Access>>,
     pub calls: BTreeSet<(Site, Arc<Context>)>,
     pub reasons: BTreeMap<Site, Vec<Site>>,
     pub returned_by: Vec<Site>,
@@ -142,6 +142,9 @@ struct Solver<'p> {
     queued: BTreeSet<Arc<Context>>,
     readers: BTreeMap<Arc<Context>, BTreeSet<Arc<Context>>>,
     functions: BTreeMap<Place, FunctionId>,
+    /// Many contexts make precisely the same read at a site. Keep one representative
+    /// per operation and share it only on a full value and version match.
+    accesses: BTreeMap<Body, Vec<Option<Arc<Access>>>>,
 }
 
 pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
@@ -189,6 +192,7 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         model,
         readers: BTreeMap::new(),
         functions,
+        accesses: BTreeMap::new(),
     };
     while let Some(context) = solver.work.pop_front() {
         solver.queued.remove(&context);
@@ -205,7 +209,9 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         {
             next.widen(old);
         }
-        if previous.is_none_or(|old| !next.same_output(old)) {
+        // A first visit stalled at a callee still has no exit to publish. Waking all
+        // its callers here would replay their prefixes without any new evidence.
+        if previous.map_or(next.result.is_some() || next.thrown.is_some(), |old| !next.same_output(old)) {
             for reader in solver.readers.get(&context).into_iter().flatten() {
                 if solver.queued.insert(reader.clone()) {
                     solver.work.push_back(reader.clone());
@@ -214,17 +220,21 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         }
         solver.model.cases.insert(context, Arc::new(next));
     }
+    // The dependency worklist and its indices need not coexist with the frozen reverse index.
+    drop(interpreters);
+    let mut model = std::mem::take(&mut solver.model);
+    drop(solver);
     // A refinement can remove the only call to a context. It can no longer witness a fault.
     let mut reachable = BTreeSet::new();
     while let Some(context) = roots.pop_first() {
         if reachable.insert(context.clone())
-            && let Some(case) = solver.model.cases.get(&context)
+            && let Some(case) = model.cases.get(&context)
         {
             roots.extend(case.calls.iter().map(|(_, c)| c.clone()));
         }
     }
-    let mut model = solver.model;
     model.cases.retain(|c, _| reachable.contains(c));
+    drop(reachable);
     for case in model.cases.values() {
         for (site, child) in &case.calls {
             if model.cases.get(child).is_none_or(|case| case.result.is_none() && case.thrown.is_none()) {
@@ -392,6 +402,17 @@ fn enqueue(inputs: &mut [Option<State>], work: &mut BTreeSet<BlockId>, block: Bl
 }
 
 impl Solver<'_> {
+    fn record(&mut self, case: &mut Case, site: Site, access: Access) {
+        let rows = self.accesses.entry(site.body).or_insert_with(|| vec![None; site.body.flow(self.program).unwrap().ops.len()]);
+        let row = &mut rows[site.op as usize];
+        let shared = match row {
+            Some(existing) if **existing == access => existing.clone(),
+            Some(_) => Arc::new(access),
+            None => row.insert(Arc::new(access)).clone(),
+        };
+        case.accesses.insert(site, shared);
+    }
+
     /// Discovered closure, getter and module edges can close a component during solving.
     fn recursive(&self, context: &Arc<Context>) -> bool {
         let mut work: Vec<_> = self.readers.get(context).into_iter().flatten().collect();
@@ -568,15 +589,18 @@ impl Solver<'_> {
                         }
                     }
                 }
-                case.accesses
-                    .insert(site, Access { place: Some(place), receiver: Value::Unknown, version: version(value.clone()), write: false });
+                self.record(
+                    case,
+                    site,
+                    Access { place: Some(place), receiver: Value::Unknown, version: version(value.clone()), write: false },
+                );
                 value
             }
             Op::StoreOuter { slot, from } => {
                 if let Some(place) = Place::binding(self.program, file, slot, context.enclosing) {
                     let stored = version(state.get(*from));
                     state.heap.write(place.clone(), stored.clone());
-                    case.accesses.insert(site, Access { place: Some(place), receiver: Value::Unknown, version: stored, write: true });
+                    self.record(case, site, Access { place: Some(place), receiver: Value::Unknown, version: stored, write: true });
                 }
                 return step;
             }
@@ -588,7 +612,7 @@ impl Solver<'_> {
                 };
                 let read = place.as_ref().map_or(Value::Unknown, |p| state.heap.read(p));
                 let on = place.as_ref().and_then(|p| state.heap.0.get(p)).cloned().unwrap_or_else(|| version(read.clone()));
-                case.accesses.insert(site, Access { place, receiver: receiver.clone(), version: on, write: false });
+                self.record(case, site, Access { place, receiver: receiver.clone(), version: on, write: false });
                 why = state.reasons(*base);
                 if receiver.nullish() {
                     case.reasons.insert(site, why);
@@ -645,7 +669,7 @@ impl Solver<'_> {
                     }
                     let stored = version(value);
                     state.heap.write(place.clone(), stored.clone());
-                    case.accesses.insert(site, Access { place: Some(place), receiver, version: stored, write: true });
+                    self.record(case, site, Access { place: Some(place), receiver, version: stored, write: true });
                 }
                 Value::Unknown
             }
@@ -915,14 +939,17 @@ impl Solver<'_> {
                     roots.insert(root);
                 }
             }
-            args.insert(local, value);
+            if value != Value::Unknown {
+                args.insert(local, value);
+            }
         }
         let source = site.body.flow(self.program).expect("caller");
-        let carries_closure =
-            self.program.function(call.id).parent.is_some() || call.args.iter().any(|arg| matches!(arg, Value::Function(..)));
-        if carries_closure {
+        let captures = std::iter::once(call.id)
+            .chain(call.args.iter().filter_map(|arg| if let Value::Function(id, _) = arg { Some(*id) } else { None }))
+            .filter_map(|id| self.needs.environments.get(&id));
+        for cells in captures {
             if let Body::Function(caller) = site.body {
-                for &i in self.needs.captured.get(&site.body).into_iter().flatten() {
+                for &(_, i) in cells.range((caller, 0)..=(caller, Local::MAX)) {
                     let value = state.get(i);
                     let place = Place(Root::Closure(caller, parent.entry), Selector::Captured(i));
                     roots.extend(object(&value));
@@ -930,7 +957,9 @@ impl Solver<'_> {
                 }
             }
             for (place, version) in &state.heap.0 {
-                if matches!(place.0, Root::Closure(..)) {
+                if let Place(Root::Closure(owner, _), Selector::Captured(local)) = place
+                    && cells.contains(&(*owner, *local))
+                {
                     roots.extend(object(&version.value));
                     heap.0.entry(place.clone()).or_insert_with(|| version.clone());
                 }
@@ -956,13 +985,15 @@ impl Solver<'_> {
                         roots.insert(root.clone());
                     }
                     heap.0.insert(place, version.clone());
-                } else if matches!(place.1, Selector::Field(_)) {
+                } else if matches!(place.1, Selector::Field(_) | Selector::Setter(_)) {
                     let value = state.heap.read(&place);
                     if matches!(value, Value::Function(..)) {
                         roots.insert(root.clone());
                         continue;
                     }
-                    heap.0.insert(place, Version { value, definition: site, phase });
+                    if value != Value::Unknown && matches!(place.1, Selector::Field(_)) {
+                        heap.0.insert(place, Version { value, definition: site, phase });
+                    }
                 }
             }
             // Only a key whose absence was checked on the actual can be missing here.
@@ -972,7 +1003,14 @@ impl Solver<'_> {
         }
         heap.0.extend(state.heap.reachable(roots).0);
         let input = Context { body, entry: Some(site), enclosing: call.enclosing, args, heap, phase };
-        let context = self.model.cases.get_key_value(&input).map(|(key, _)| key.clone()).unwrap_or_else(|| Arc::new(input));
+        let context = self
+            .model
+            .cases
+            .get_key_value(&input)
+            .map(|(key, _)| key)
+            .or_else(|| self.queued.get(&input))
+            .cloned()
+            .unwrap_or_else(|| Arc::new(input));
         case.calls.insert((site, context.clone()));
         self.readers.entry(context.clone()).or_default().insert(parent.clone());
         if call.later {
@@ -998,7 +1036,7 @@ impl Solver<'_> {
         let mut step = Step::NORMAL;
         if !asynchronous && let Some(thrown) = &answer.thrown {
             step.throws = true;
-            if thrown != &context.heap {
+            if !thrown.0.is_empty() {
                 let mut exceptional = Box::new(state.clone());
                 exceptional.apply(&context, site, thrown, false);
                 step.exception = Some(exceptional);
@@ -1060,7 +1098,11 @@ fn output_heap(context: &Context, heap: &Heap, result: Option<&Value>) -> Heap {
             roots.insert(place.0.clone());
         }
     }
-    heap.reachable(roots)
+    // The input remains available on the context. Retaining it again on both normal
+    // and exceptional exits multiplies storage for every read-only helper.
+    let mut writes = heap.reachable(roots);
+    writes.0.retain(|place, version| context.heap.0.get(place) != Some(version));
+    writes
 }
 
 fn object(value: &Value) -> Option<Root> {
@@ -1128,5 +1170,29 @@ mod tests {
             assert!(Arc::ptr_eq(&previous.calls.semantics.cases[&key], &next.calls.semantics.cases[&key]));
             previous = next;
         }
+    }
+
+    #[test]
+    fn a_read_only_closure_stores_only_the_cells_it_can_observe_and_no_writeback() {
+        let locals = (0..40).map(|i| format!("const v{i} = {{ n: {i} }};")).collect::<String>();
+        let others = (0..39).map(|i| format!("v{i}")).collect::<Vec<_>>().join(",");
+        let caller = format!(
+            "function run() {{ {locals} function sibling() {{ return [{others}] }}
+             function finalCell() {{ return v39.n }} function readCell() {{ return finalCell() }}
+             return readCell() }} run()"
+        );
+        let (program, _) = build(&caller, "export {}", None);
+        let mut checked = BTreeSet::new();
+        for (context, case) in &program.calls.semantics.cases {
+            let Body::Function(id) = context.body else { continue };
+            let Some(name @ ("readCell" | "finalCell")) = program.function(id).name.as_deref() else { continue };
+            assert_eq!(case.result, Some(Value::Number(39f64.to_bits())));
+            // readCell also holds its sibling's function binding.
+            let data = context.heap.0.values().filter(|v| !matches!(v.value, Value::Function(..)));
+            assert_eq!(data.count(), 2);
+            assert!(case.heap.0.is_empty());
+            checked.insert(name);
+        }
+        assert_eq!(checked, BTreeSet::from(["finalCell", "readCell"]));
     }
 }
