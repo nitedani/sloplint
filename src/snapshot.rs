@@ -225,6 +225,23 @@ impl Snapshot {
         self.control_errors.get(path).copied()
     }
 
+    /// Overlay checked regular files, preserving the original root, history and symlink targets.
+    pub(crate) fn with_changes(&self, changes: &BTreeMap<RepoPath, Option<Arc<str>>>) -> Self {
+        let mut next = self.clone();
+        next.rev = None;
+        for (path, text) in changes {
+            if let Some(text) = text {
+                next.paths.insert(path.clone());
+                next.texts.insert(path.clone(), text.clone());
+            } else {
+                next.paths.remove(path);
+                next.texts.remove(path);
+            }
+        }
+        next.skipped.retain(|p| !changes.contains_key(p));
+        next
+    }
+
     pub fn text(&self, path: &RepoPath) -> Option<&Arc<str>> {
         self.texts.get(path)
     }

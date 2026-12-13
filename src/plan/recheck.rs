@@ -22,8 +22,12 @@ type Recheck = fn(&Board, &Finding, &Policy) -> Verdict;
 /// One entry per rule whose measure the Board can compute.
 static RECHECKS: &[(&str, Recheck)] = &[
     ("boolean-state-soup", united),
+    ("constant-parameter", removed),
     ("dead-default", removed),
     ("deps-bag", removed),
+    ("duplicate-code", removed),
+    ("duplicate-type-shape", removed),
+    ("duplicate-union", removed),
     ("exclusive-optional-fields", united),
     ("god-module", god_module),
     ("impossible-states", united),
@@ -34,6 +38,7 @@ static RECHECKS: &[(&str, Recheck)] = &[
     ("redundant-state-flag", united),
     ("speculative-option", removed),
     ("state-explosion", united),
+    ("unnecessary-export-hop", removed),
     ("unpassed-prop", removed),
     ("unused-export", removed),
     ("unused-file", unused_file),
@@ -174,12 +179,11 @@ fn package_components(
 /// Code lines of the largest module that holds the file's code and still has the size of a god
 /// module, by the rule's measure.
 fn god_module(board: &Board, finding: &Finding, _: &Policy) -> Verdict {
-    const LINES: usize = 600;
     let program = board.program();
     let Some(file) = program.file(&finding.path) else { return Verdict::Stays(finding.measure) };
     let sizes = holding(board, [file]).into_iter().filter_map(|m| {
         let (lines, literals) = module_lines(&program.files[file], &module_text(board, m));
-        (lines >= LINES && literals <= lines / 2).then_some(lines as u32)
+        (lines >= finding.measure as usize && literals <= lines / 2).then_some(lines as u32)
     });
     verdict(finding.measure, sizes.max())
 }
@@ -265,12 +269,27 @@ fn unused_file(board: &Board, finding: &Finding, _: &Policy) -> Verdict {
     verdict(finding.measure, (!gone).then_some(finding.measure))
 }
 
-/// The finding's code is gone: a rewrite around it no longer holds its text.
+/// A graph estimate only. A change to the subject queues it for the full program judge.
 fn removed(board: &Board, finding: &Finding, _: &Policy) -> Verdict {
     let program = board.program();
-    let original = program.snapshot.text(&finding.path).and_then(|t| t.get(finding.span.start as usize..finding.span.end as usize));
-    let rewritten = rewrites(board, finding).any(|(span, text)| span.contains(finding.span) && original.is_some_and(|o| !text.contains(o)));
-    verdict(finding.measure, (!rewritten).then_some(finding.measure))
+    let Some(file) = program.file(&finding.path) else { return Verdict::Stays(finding.measure) };
+    let facts = &program.files[file];
+    let decl = facts.decls.iter().find(|d| d.span.contains(finding.span));
+    let changed = board.edits().iter().any(|e| match e {
+        Edit::Rewrite { file: f, span, .. } if *f == file => {
+            finding.span.contains(*span)
+                || span.contains(finding.span)
+                || decl.is_some_and(|d| d.span.contains(*span))
+                || facts.functions.iter().any(|f| f.span.contains(*span) && f.span.contains(finding.span))
+        }
+        Edit::CutImport { file: f, import } if *f == file => facts
+            .exports
+            .iter()
+            .any(|x| x.span == finding.span && matches!(x.source,crate::model::ExportSource::Reexport{import:i,..} if i==*import)),
+        Edit::Retarget { via, .. } => *via == file && finding.rule.name() == "unnecessary-export-hop",
+        _ => false,
+    });
+    verdict(finding.measure, (!changed).then_some(finding.measure))
 }
 
 /// A union over slots of the machine the finding is about: `state-explosion` counts the slots it
@@ -351,6 +370,120 @@ pub fn analyze_as(program: &Program, policy: &Policy, file: FileId, text: &str) 
         text,
         &FilePolicy { kind: facts.kind, jsx, released, bin: program.workspace.is_bin(&facts.path), policy },
     )
+}
+
+use super::patch::{Blocker, Patch};
+use crate::finding::{Key, Status};
+use crate::{closure, diff, gate, program};
+use std::collections::BTreeMap;
+
+pub(super) struct Judge<'a> {
+    base: &'a Program,
+    policy: &'a Policy,
+    visible: Vec<Finding>,
+    raw: BTreeMap<Key, usize>,
+}
+
+pub(super) struct Checked {
+    pub program: Program,
+    pub findings: Vec<Finding>,
+    pub closed: BTreeMap<Key, usize>,
+    pub regressions: Vec<(crate::model::RepoPath, String)>,
+}
+
+fn counts(findings: &[Finding]) -> BTreeMap<Key, usize> {
+    let mut keys = BTreeMap::new();
+    for f in findings {
+        *keys.entry(f.key()).or_default() += 1;
+    }
+    keys
+}
+
+impl<'a> Judge<'a> {
+    pub fn new(base: &'a Program, policy: &'a Policy) -> Result<Self, Blocker> {
+        let (_, raw) = program::build(&base.snapshot, policy).map_err(Blocker::Unsupported)?;
+        Ok(Self::at(base, policy, raw))
+    }
+
+    pub fn at(base: &'a Program, policy: &'a Policy, raw: Vec<Finding>) -> Self {
+        let keys = counts(&raw);
+        let visible = gate::gate(base, raw, policy);
+        Self { base, policy, visible, raw: keys }
+    }
+
+    pub fn judge(&self, patch: &Patch) -> Result<Checked, Blocker> {
+        let snapshot = patch.apply(&self.base.snapshot)?;
+        let paths = patch.files.iter().map(|f| f.path.clone()).collect();
+        let (head, mut raw) = program::rebuild(self.base, &snapshot, self.policy, &paths).map_err(Blocker::Unsupported)?;
+        let mut regressions = Vec::new();
+        for change in &patch.files {
+            if change.after.is_none() && self.base.file(&change.path).is_some_and(|i| self.base.roots.contains(&i)) {
+                return Err(Blocker::Open(format!("removes entry point {}", change.path)));
+            }
+            if change.after.is_some() && head.file(&change.path).is_none() {
+                return Err(Blocker::Source(change.path.clone()));
+            }
+        }
+        for (f, facts) in head.files.iter().enumerate() {
+            let old = self.base.file(&facts.path);
+            let missing = |p: &Program, i: FileId| {
+                let mut missing = BTreeMap::new();
+                for (j, import) in p.files[i].imports.iter().enumerate() {
+                    if matches!(p.resolutions[i][j], Resolution::Unresolved) {
+                        *missing.entry(import.specifier.clone()).or_insert(0usize) += 1;
+                    } else if let crate::model::Uses::Names(names) = &import.uses
+                        && p.imports.target(i, j).is_some()
+                    {
+                        for name in names {
+                            if super::demand::declared(p, i, j, &name.name).is_none() {
+                                *missing.entry(format!("{} from {}", name.name, import.specifier)).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+                missing
+            };
+            let prior = old.map(|i| missing(self.base, i)).unwrap_or_default();
+            for (name, count) in missing(&head, f) {
+                if count > prior.get(&name).copied().unwrap_or_default() {
+                    regressions.push((facts.path.clone(), format!("new unresolved import {name} in {}", facts.path)));
+                }
+            }
+            if let Some(i) = old
+                && self.base.roots.contains(&i)
+            {
+                let public =
+                    |facts: &crate::model::FileFacts| facts.exports.iter().map(|e| (e.name.clone(), e.type_only)).collect::<BTreeSet<_>>();
+                if public(facts) != public(&self.base.files[i]) {
+                    return Err(Blocker::Open(format!("changes entry point exports of {}", facts.path)));
+                }
+            }
+        }
+        let current = counts(&raw);
+        let findings = gate::gate(&head, raw.clone(), self.policy);
+        raw.extend(diff::delta(&head, self.base));
+        let changed = |p: &crate::model::RepoPath| self.base.snapshot.text(p) != snapshot.text(p);
+        let (reported, closures) =
+            diff::against(&head, gate::gate(&head, raw, self.policy), self.base, &self.visible, self.policy, changed);
+        for r in reported.into_iter().filter(|r| r.status != Status::Inherited) {
+            let f = r.finding;
+            regressions.push((f.path.clone(), format!("{:?} {} at {}:{}", r.status, f.rule.name(), f.path, f.span.line)));
+        }
+        let mut closed = BTreeMap::new();
+        for c in closures {
+            if c.verdict != closure::Verdict::Cured {
+                continue;
+            }
+            if let Some(n) = self.raw.get(&c.key)
+                && current.get(&c.key).copied().unwrap_or_default() >= *n
+            {
+                regressions.push((c.path, format!("newly masked {}", c.key.as_str())));
+            } else {
+                *closed.entry(c.key).or_default() += 1;
+            }
+        }
+        Ok(Checked { program: head, findings, closed, regressions })
+    }
 }
 
 #[cfg(test)]
@@ -514,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn no_recheck_no_clear() {
+    fn relocating_a_clone_does_not_remove_it() {
         let body = "(items: number[]) {\n  let total = 0\n  for (const item of items) {\n    total += item * 2\n  }\n  const mean = total / items.length\n  \
             if (mean > 10) {\n    console.log(mean)\n  }\n  const rounded = Math.round(mean)\n  return rounded + total\n}\n";
         let (one, two) = (format!("export function sum{body}"), format!("export function twin{body}"));
@@ -522,7 +655,7 @@ mod tests {
         let [finding] = &findings[..] else { panic!("{findings:?}") };
         let sum = decl(&program, "src/one.ts", "sum");
         let moved = Edit::Move { decls: vec![sum], from: file(&program, "src/one.ts"), to: program.files.len() };
-        assert_eq!(after(&program, finding, vec![moved]), None);
+        assert_eq!(after(&program, finding, vec![moved]), Some(Verdict::Stays(finding.measure)));
         assert_eq!(after(&program, finding, vec![Edit::Delete { decls: vec![sum] }]), Some(Verdict::Cleared));
     }
 

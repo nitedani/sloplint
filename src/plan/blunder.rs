@@ -64,7 +64,7 @@ impl Blunder {
             Blunder::Widens { name } => format!("it would export `{name}` from an entry point"),
             Blunder::LoadOrder { name } => format!("it moves `{name}`, which runs code at load that another module reads at load"),
             Blunder::Environment { api } => format!("it needs `{api}`, which the package's tsconfig target or lib lacks"),
-            Blunder::Satellite => "nine tenths of the split's code is still reached only from the module it came from".to_string(),
+            Blunder::Satellite => "only the original module reaches the new parts".to_string(),
             Blunder::BehaviorChanged { name, what } => format!("it changes what `{name}` {what}"),
         }
     }
@@ -76,12 +76,12 @@ pub fn check(before: &Position, after: &Position, candidate: &Move, outcome: &Ou
     let moved = moved(candidate);
     cycle_grows(before, after)
         .or_else(|| outcome.worse.map(|rule| Blunder::RuleWorsens { rule }))
-        .or_else(|| only_moves(&moved, outcome))
         .or_else(|| widens(after, candidate, program))
         .or_else(|| load_order(after, &moved, program))
         .or_else(|| environment(candidate, program))
         .or_else(|| satellite(after, candidate, program))
         .or_else(|| behavior_kept(candidate, cx))
+        .or_else(|| only_moves(&moved, outcome))
 }
 
 /// Declarations the move re-homes, in order.
@@ -203,7 +203,7 @@ fn year(name: &str) -> Option<u16> {
     }
 }
 
-/// B7: a split whose new modules, but for a tenth of its lines, only the module they came from and
+/// B7: a split whose new modules only the module they came from and
 /// each other reach: it relocates the code (`legality::relocates`, the split solver's own audit).
 fn satellite(after: &Position, candidate: &Move, program: &Program) -> Option<Blunder> {
     if candidate.kind != MoveKind::SplitModule {

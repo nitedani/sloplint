@@ -39,7 +39,7 @@ pub fn arrange(reported: &mut [Reported], sort: Sort, model: &impact::Model) {
         Sort::Priority => reported.sort_by_cached_key(|r| {
             let f = &r.finding;
             let worsened = r.status == Status::Worsened;
-            (lane(r), r.priority, Reverse(model.impact(r)), worsened, f.path.clone(), f.span, f.rule, f.content)
+            (lane(r), Reverse(model.score(r)), worsened, f.path.clone(), f.span, f.rule, f.content)
         }),
     }
 }

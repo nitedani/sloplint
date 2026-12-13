@@ -10,10 +10,13 @@ pub mod dag;
 mod demand;
 pub mod endstate;
 pub mod legality;
+pub mod patch;
 mod recheck;
 pub mod search;
 mod split;
 mod states;
+mod syntax;
+mod verify;
 
 use crate::config::Policy;
 use crate::diff::Reported;
@@ -57,7 +60,9 @@ pub fn run(program: &Program, policy: &Policy, reported: &[Reported], targets: &
     let cx = PlanCx { program, policy, reported, targets };
     let links = causal::links(&board, &cx);
     let clusters = causal::clusters(&cx, &links);
-    search::search(board, &cx, GENERATORS, links, clusters)
+    let mut plan = search::search(board, &cx, GENERATORS, links, clusters);
+    verify::finish(&mut plan, &cx);
+    plan
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +142,7 @@ pub enum Proof {
 /// What a move or a line proves it achieves, and what it costs.
 #[derive(Clone, Debug, Default)]
 pub struct Payoff {
+    pub causes: crate::impact::CauseSet,
     /// Findings the rule no longer reports on the position after the move, by priority P1..P4.
     pub cleared: [u32; 4],
     pub targets_cleared: u32,
@@ -223,6 +229,7 @@ pub struct Cluster {
 /// A move that passed the blunder filter, and what it proves on the position it was played on.
 #[derive(Clone, Debug)]
 pub struct Scored {
+    pub explanation: String,
     pub mv: Move,
     pub payoff: Payoff,
     /// Findings the rule no longer reports after it, by index into the reported findings.
@@ -237,6 +244,8 @@ pub struct Scored {
 /// among the moves.
 #[derive(Clone, Debug)]
 pub struct Advice {
+    pub classification: &'static str,
+    pub reason: String,
     pub kind: MoveKind,
     /// What the Board would apply; empty for `NoEdits`.
     pub edits: Vec<Edit>,
@@ -259,6 +268,7 @@ pub enum Unproven {
 
 #[derive(Debug, Default)]
 pub struct Plan {
+    pub patches: Vec<patch::Patch>,
     /// The moves that passed the blunder filter and gain, best first, then the later moves of the lines.
     pub moves: Vec<Scored>,
     /// Per refactor target, its best move, by index into `moves`.

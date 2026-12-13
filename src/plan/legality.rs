@@ -4,17 +4,9 @@ use crate::finding::Span;
 use crate::model::{CalleeRef, DeclKind, Effects, FileFacts, FlowBody, FunctionId, Init, Local, Op, Program, Slot, Term, TopDecl, Use};
 use std::collections::BTreeSet;
 
-/// A new module of fewer lines is a file for a helper, which a person would rather not create.
-pub const MICRO_LINES: u32 = 10;
-
-/// A split keeping this many tenths of a module's lines where only the module reaches them
-/// relocates the code without reducing coupling.
-const RELOCATED_TENTHS: u32 = 9;
-
-/// Whether a split that leaves `kept` of a module's `total` lines in the module and in new modules
-/// only it imports merely relocated its code.
+/// No burden passed to an independent consumer.
 pub fn relocates(kept: u32, total: u32) -> bool {
-    kept * 10 >= total * RELOCATED_TENTHS
+    kept >= total
 }
 
 /// It runs code at load, or is a `let`: what a reader sees depends on when its module loads.
@@ -137,7 +129,7 @@ mod tests {
     use super::relocates;
 
     #[test]
-    fn a_split_relocates_from_nine_tenths_kept() {
-        assert_eq!([relocates(89, 100), relocates(90, 100), relocates(370, 415), relocates(370, 410)], [false, true, false, true]);
+    fn relocation_requires_the_whole_burden_to_stay() {
+        assert_eq!([relocates(89, 100), relocates(90, 100), relocates(370, 415), relocates(410, 410)], [false, false, false, true]);
     }
 }

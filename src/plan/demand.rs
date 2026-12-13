@@ -9,6 +9,8 @@ use crate::model::{ArgShape, DeclId, ExportSource, FileId, Function, FunctionId,
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+mod rewrites;
+
 pub struct Demand;
 
 impl Generator for Demand {
@@ -103,7 +105,7 @@ impl<'p> At<'_, 'p> {
                 let listed = !top.span.contains(export.span);
                 let unlist = || self.step(format!("remove `{name}` from the export list at {}", self.place(export.span)), export.span);
                 let text = program.snapshot.text(&facts.path)?;
-                let entry = listed.then(|| list_entry(text, export.span)).flatten();
+                let entry = listed.then(|| list_entry(text, export.span).or_else(|| rewrites::unlist(text, export.span))).flatten();
                 let cut = entry.map(|span| Edit::Rewrite { file: self.file, span, text: String::new() });
                 if !used_locally {
                     let decls = BTreeSet::from([decl]);
@@ -122,12 +124,12 @@ impl<'p> At<'_, 'p> {
                 Some(self.delete(vec![edit], 0, vec![step]))
             }
             ExportSource::Reexport { import, .. } | ExportSource::Namespace { import } => {
-                let alone = alone_in_statement(program, self.file, index, *import)?;
+                let cut = self.cut_export(index, *import)?;
                 let step = self.step(
                     format!("remove the re-export of `{name}` ({}): no module imports it through here", self.place(export.span)),
                     export.span,
                 );
-                Some(self.delete(vec![Edit::CutImport { file: self.file, import: alone }], 0, vec![step]))
+                Some(self.delete(vec![cut], 0, vec![step]))
             }
         }
     }
@@ -166,6 +168,9 @@ impl<'p> At<'_, 'p> {
                 steps.extend(calls.into_iter().map(drop));
             }
         }
+        if edits.is_empty() {
+            edits = self.signature(id, position).unwrap_or_default();
+        }
         Some(self.delete(edits, count as u32, steps))
     }
 
@@ -185,14 +190,14 @@ impl<'p> At<'_, 'p> {
             function.label(),
             self.place(prop.span)
         );
-        Some(self.delete(Vec::new(), sites as u32, vec![self.step(text, prop.span)]))
+        Some(self.delete(self.property().unwrap_or_default(), sites as u32, vec![self.step(text, prop.span)]))
     }
 
     /// `phantom-option-member`, `write-only-field`: a member of a closed type one side never uses.
     fn unused_member(&self) -> Move {
         let span = self.finding.span;
         let text = format!("remove the member at {} and the code that uses it: {}", self.place(span), self.finding.message);
-        self.delete(Vec::new(), self.finding.measure, vec![self.step(text, span)])
+        self.delete(self.property().unwrap_or_default(), self.finding.measure, vec![self.step(text, span)])
     }
 
     /// `unnecessary-export-hop`: the importers take the name from the module that declares it.
@@ -226,7 +231,10 @@ impl<'p> At<'_, 'p> {
                 edits.push(Edit::CutImport { file: self.file, import: alone });
                 steps.push(self.step(format!("remove the re-export at {at}"), export.span));
             }
-            None => steps.push(self.step(format!("remove `{}` from the re-export at {at}", export.name), export.span)),
+            None => {
+                edits.push(self.cut_export(index, *import)?);
+                steps.push(self.step(format!("remove `{}` from the re-export at {at}", export.name), export.span));
+            }
         }
         Some(Move {
             kind: MoveKind::Inline,
@@ -311,7 +319,7 @@ impl<'p> At<'_, 'p> {
                 .iter()
                 .map(|(file, span, _)| Step { text: format!("call it at {}", place(program, *file, *span)), at: Some((*file, *span)) }),
         );
-        Some(self.extract(members.len(), steps))
+        Some(self.extract(members.len(), steps, self.merge(home, &members, false).unwrap_or_default()))
     }
 
     /// `duplicate-union`, `duplicate-type-shape`: one type, kept where the first member not in a root
@@ -331,18 +339,11 @@ impl<'p> At<'_, 'p> {
                 at: Some((*file, *span)),
             });
         }
-        Some(self.extract(members.len(), steps))
+        Some(self.extract(members.len(), steps, self.merge(*home, &members, true).unwrap_or_default()))
     }
 
-    fn extract(&self, sites: usize, steps: Vec<Step>) -> Move {
-        Move {
-            kind: MoveKind::Extract,
-            edits: Vec::new(),
-            aims: vec![self.aim],
-            proof: Proof::Demand { sites: sites as u32 },
-            steps,
-            text: None,
-        }
+    fn extract(&self, sites: usize, steps: Vec<Step>, edits: Vec<Edit>) -> Move {
+        Move { kind: MoveKind::Extract, edits, aims: vec![self.aim], proof: Proof::Demand { sites: sites as u32 }, steps, text: None }
     }
 
     /// The finding's own location, then its witnesses', each with its note, when all are in one
@@ -444,9 +445,10 @@ fn alone_in_statement(program: &Program, file: FileId, index: usize, import: usi
 }
 
 /// The declaration `name` of what `imports[import]` of `file` names reaches, through re-exports.
-fn declared(program: &Program, file: FileId, import: usize, name: &str) -> Option<DeclId> {
+pub(super) fn declared(program: &Program, file: FileId, import: usize, name: &str) -> Option<DeclId> {
     let (mut file, mut import, mut name) = (file, import, name.to_string());
-    for _ in 0..program.files.len() {
+    let mut seen = BTreeSet::new();
+    while seen.insert((file, import, name.clone())) {
         let Resolution::File(path) = program.resolutions[file].get(import)? else { return None };
         let target = program.file(path)?;
         let index = program.files[target].exports.iter().position(|e| e.name == name)?;
@@ -707,7 +709,7 @@ mod tests {
         let last = |edited: Option<String>| edited.map(|t| t.lines().last().unwrap().to_string());
         assert_eq!(last(edited("{ keep, spare }")).as_deref(), Some("export { keep }"));
         assert_eq!(last(edited("{ spare, keep }")).as_deref(), Some("export { keep }"));
-        assert_eq!(last(edited("{ spare }")), None, "alone in its list");
+        assert_eq!(last(edited("{ spare }")).as_deref(), Some("export {  }"));
     }
 
     const BAR: (&str, &str) = (
@@ -724,18 +726,10 @@ mod tests {
             .into_iter()
             .map(|m| {
                 assert!(matches!(m.proof, Proof::Demand { sites: 3 }), "{rules:?}");
-                let rewritten = m.edits.iter().find_map(|e| match e {
-                    Edit::Rewrite { span, text, .. } => {
-                        let source = program.snapshot.text(&program.files[1].path).unwrap();
-                        Some(
-                            format!("{}{text}{}", &source[..span.start as usize], &source[span.end as usize..])
-                                .lines()
-                                .next()
-                                .unwrap()
-                                .to_string(),
-                        )
-                    }
-                    _ => None,
+                let rewritten = (!m.edits.is_empty()).then(|| {
+                    let patch = crate::plan::patch::materialize(&program, &m.edits).unwrap();
+                    let bar = patch.files.iter().find(|f| f.path.as_str() == "src/bar.ts").unwrap();
+                    bar.after.as_deref().unwrap().lines().next().unwrap().to_string()
                 });
                 (steps(m), rewritten)
             })
@@ -752,13 +746,13 @@ mod tests {
                         "drop the argument `'a'` at src/a.ts:3",
                         "drop the argument `'a'` at src/a.ts:3",
                     ],
-                    None
+                    Some("export function quotaBar(used: number, total: number, band?: number) {".into())
                 ),
                 (
                     vec![
                         "remove `band` from `quotaBar` (src/bar.ts:1): none of its 3 calls passes it; where the body reads it, keep what leaving it out gives"
                     ],
-                    None
+                    Some("export function quotaBar(used: number, total: number, label: string = 'quota') {".into())
                 ),
             ]
         );

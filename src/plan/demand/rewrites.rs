@@ -1,0 +1,330 @@
+//! Changes whose site list comes from the demand pass.
+
+use super::{At, alone_in_statement, decl_at};
+use crate::finding::Span;
+use crate::model::{ArgShape, DeclKind, FileId, FunctionId, Program, TypeKind};
+use crate::plan::Edit;
+use crate::plan::patch::imports::{header, relative};
+use crate::plan::syntax::{Token, drop_item, list, pair, parameters, span, tokens};
+use std::ops::Range;
+
+fn source(p: &Program, f: FileId) -> Option<&str> {
+    Some(p.snapshot.text(&p.files[f].path)?)
+}
+fn bytes(s: Span) -> Range<usize> {
+    s.start as usize..s.end as usize
+}
+
+fn rewrite(file: FileId, text: &str, r: Range<usize>, value: impl Into<String>) -> Edit {
+    Edit::Rewrite { file, span: span(text, r), text: value.into() }
+}
+
+pub(super) fn unlist(text: &str, s: Span) -> Option<Span> {
+    let t = tokens(text, 0..text.len());
+    let open = t.iter().rposition(|x| x.text == "{" && x.start < s.start as usize)?;
+    let item = list(&t, open)?
+        .into_iter()
+        .find(|r| !r.is_empty() && t[r.start].start <= s.start as usize && t[r.end - 1].end >= s.end as usize)?;
+    Some(span(text, drop_item(&t, item)))
+}
+
+fn body_start(t: &[Token], close: usize) -> Option<usize> {
+    let mut i = close + 1;
+    while i < t.len() {
+        if t[i].text == "{" {
+            let end = pair(t, i)?;
+            if end + 1 == t.len() || t.get(end + 1).is_some_and(|x| x.text == ";") {
+                return Some(i);
+            }
+            i = end;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn insert_local(t: &[Token], close: usize, local: &str, text: &str, file: FileId) -> Option<Edit> {
+    if let Some(body) = body_start(t, close) {
+        let start = t[body].end;
+        let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        return Some(rewrite(file, text, start..start, format!("{nl}  {local};")));
+    }
+    let expression = t[close + 1..].iter().find(|x| x.text == "=>")?.end..t.last()?.end;
+    Some(rewrite(file, text, expression.clone(), format!(" {{ {local}; return {} }}", text[expression].trim())))
+}
+
+fn field(text: &str, t: &[Token], from: usize, to: usize, name: &str) -> Option<Range<usize>> {
+    let i = (from..to).find(|&i| t[i].text == name && t.get(i + 1).is_some_and(|x| matches!(x.text, "?" | ":")))?;
+    let mut j = i + 1;
+    while j < to {
+        if matches!(t[j].text, "," | ";") {
+            j += 1;
+            break;
+        }
+        if t[j].text == "}"
+            || (j > i + 1 && text[t[j - 1].end..t[j].start].contains('\n') && t.get(j + 1).is_some_and(|x| matches!(x.text, "?" | ":")))
+        {
+            break;
+        }
+        if matches!(t[j].text, "{" | "(" | "[" | "<") {
+            j = pair(t, j)?;
+        }
+        j += 1;
+    }
+    let start = if i > 0 && t[i - 1].text == "readonly" { t[i - 1].start } else { t[i].start };
+    Some(start..t[j - 1].end)
+}
+
+impl At<'_, '_> {
+    pub(super) fn cut_export(&self, index: usize, import: usize) -> Option<Edit> {
+        if let Some(import) = alone_in_statement(self.program, self.file, index, import) {
+            return Some(Edit::CutImport { file: self.file, import });
+        }
+        let text = source(self.program, self.file)?;
+        Some(Edit::Rewrite { file: self.file, span: unlist(text, self.finding.span)?, text: String::new() })
+    }
+
+    pub(super) fn signature(&self, id: FunctionId, position: usize) -> Option<Vec<Edit>> {
+        let p = self.program;
+        let f = p.function(id);
+        let text = source(p, self.file)?;
+        let t = tokens(text, bytes(f.span));
+        let open = parameters(&t)?;
+        let close = pair(&t, open)?;
+        let params = list(&t, open)?;
+        let r = params.get(position)?.clone();
+        let name = f.params[position].name.as_deref()?;
+        if !p.frontier.closed[id]
+            || f.used_as_value
+            || f.params.iter().any(|a| a.rest)
+            || t.iter().any(|x| x.text == "arguments")
+            || t[r.start].text != name
+        {
+            return None;
+        }
+        let default = r.clone().find(|&i| t[i].text == "=");
+        let mut edits = Vec::new();
+        if self.finding.rule.name() == "dead-default" {
+            if f.params[..position].iter().any(|p| p.optional) {
+                return None;
+            }
+            let eq = default?;
+            let ty = if f.params[position].type_text.is_none() {
+                match t[eq + 1].text {
+                    "true" | "false" => ": boolean",
+                    s if s.starts_with(['\'', '"']) => ": string",
+                    s if s.parse::<f64>().is_ok() => ": number",
+                    _ => return None,
+                }
+            } else {
+                ""
+            };
+            return Some(vec![rewrite(self.file, text, t[eq - 1].end..t[r.end - 1].end, ty)]);
+        }
+        if t[r.end..close].iter().any(|x| x.text == name) || f.returns.as_ref().is_some_and(|s| s.contains(name)) {
+            return None;
+        }
+        let mut value = None;
+        for &(caller, site) in &p.demand.callers[id] {
+            let file = p.calls.functions[caller].0;
+            let call = &p.function(caller).calls[site];
+            if call.spreads {
+                return None;
+            }
+            let Some(shape) = call.shapes.get(position) else { continue };
+            match shape {
+                ArgShape::Literal(v) if self.finding.rule.name() == "constant-parameter" => value = Some(v.as_str()),
+                ArgShape::Undefined => {}
+                _ => return None,
+            }
+            let src = source(p, file)?;
+            let args = tokens(src, bytes(call.span));
+            let arg = list(&args, parameters(&args)?)?.get(position)?.clone();
+            let expr = src[args[arg.start].start..args[arg.end - 1].end].trim();
+            if !matches!(expr, "undefined" | "void 0") && Some(expr) != value {
+                return None;
+            }
+            edits.push(rewrite(file, src, drop_item(&args, arg), ""));
+        }
+        let rhs = value.or_else(|| default.map(|eq| &text[t[eq + 1].start..t[r.end - 1].end])).unwrap_or("undefined");
+        if value.is_none() && default.is_some() && params.iter().skip(position + 1).any(|s| s.clone().any(|i| t[i].text == "=")) {
+            return None;
+        }
+        let ty = f.params[position]
+            .type_text
+            .as_deref()
+            .map_or_else(String::new, |ty| if rhs == "undefined" { format!(": {ty} | undefined") } else { format!(": {ty}") });
+        let mut removal = drop_item(&t, r);
+        if text[..removal.end].ends_with(',') {
+            removal.end += text[removal.end..].chars().take_while(|c| matches!(c, ' ' | '\t')).count();
+        }
+        edits.insert(0, rewrite(self.file, text, removal, ""));
+        edits.push(insert_local(&t, close, &format!("const {name}{ty} = {rhs}"), text, self.file)?);
+        Some(edits)
+    }
+
+    pub(super) fn property(&self) -> Option<Vec<Edit>> {
+        let p = self.program;
+        let f = self.file;
+        let facts = &p.files[f];
+        let text = source(p, f)?;
+        let s = self.finding.span;
+        if let Some(id) = p.function_at(&facts.path, s) {
+            let fun = p.function(id);
+            let t = tokens(text, bytes(fun.span));
+            let open = parameters(&t)?;
+            let close = pair(&t, open)?;
+            let params = list(&t, open)?;
+            for (position, param) in fun.params.iter().enumerate() {
+                let r = params.get(position)?.clone();
+                if let Some(member) = param.members.iter().find(|m| m.span == s) {
+                    let name = &member.name;
+                    let group = list(&t, r.start)?;
+                    if group.iter().any(|g| t[g.start].text == "...") {
+                        return None;
+                    }
+                    let item = group.into_iter().find(|g| t[g.start].text == name)?;
+                    let local = if t[item.start + 1].text == ":" { item.start + 2 } else { item.start };
+                    let rhs = if t[local + 1].text == "=" { &text[t[local + 2].start..t[item.end - 1].end] } else { "undefined" };
+                    let mut out = vec![rewrite(f, text, drop_item(&t, item), "")];
+                    let after = pair(&t, r.start)? + 1;
+                    if let Some(field) = field(text, &t, after, r.end, name) {
+                        out.push(rewrite(f, text, field, ""));
+                    } else if let Some(ty) = param.type_text.as_ref() {
+                        let (i, decl) = facts.types.iter().enumerate().find(|(_, d)| &d.name == ty)?;
+                        if !p.frontier.closed_types.contains(&(f, i)) {
+                            return None;
+                        }
+                        let field = decl.fields.iter().find(|a| &a.name == name)?;
+                        out.push(rewrite(f, text, bytes(field.span), ""));
+                    }
+                    out.push(insert_local(&t, close, &format!("const {} = {rhs}", t[local].text), text, f)?);
+                    return Some(out);
+                }
+                if let Some(bag) = facts.seams.deps_bags.iter().find(|b| b.span == s && Some(&b.param) == param.name.as_ref()) {
+                    let mut out = Vec::new();
+                    for w in t.windows(4).filter(|w| w[0].text == bag.param && matches!(w[1].text, "." | "?.") && w[2].text == bag.member) {
+                        let edit = match w[3].text {
+                            "??" | "||" => rewrite(f, text, w[0].start..w[3].end, ""),
+                            _ => rewrite(f, text, w[0].start..w[2].end, "undefined"),
+                        };
+                        out.push(edit);
+                    }
+                    if let Some(r) = field(text, &t, r.start, r.end, &bag.member) {
+                        out.push(rewrite(f, text, r, ""));
+                    } else if let Some(ty) = facts.types.iter().find(|t| Some(&t.name) == param.type_text.as_ref())
+                        && let Some(field) = ty.fields.iter().find(|x| x.name == bag.member)
+                        && facts.functions.iter().flat_map(|f| &f.params).filter(|a| a.type_text == param.type_text).count() == 1
+                    {
+                        out.push(rewrite(f, text, bytes(field.span), ""));
+                    }
+                    return Some(out);
+                }
+            }
+        }
+        let ty = facts.types.iter().find(|t| t.fields.iter().any(|a| a.span == s))?;
+        let name = &ty.fields.iter().find(|a| a.span == s)?.name;
+        let mut edits = vec![rewrite(f, text, bytes(s), "")];
+        let write = self.finding.rule.name() == "write-only-field";
+        for (file, facts) in p.files.iter().enumerate() {
+            if !(if write { &facts.names.written } else { &facts.names.read }).contains(name) {
+                continue;
+            }
+            let src = source(p, file)?;
+            let t = tokens(src, 0..src.len());
+            for i in 1..t.len() - 1 {
+                if t[i].text != name || file == f && bytes(s).contains(&t[i].start) {
+                    continue;
+                }
+                if !write && matches!(t[i - 1].text, "." | "?.") && i >= 2 && matches!(t[i + 1].text, "??" | "||") {
+                    edits.push(rewrite(file, src, t[i - 2].start..t[i + 1].end, ""));
+                } else if write && matches!(t[i - 1].text, "{" | ",") && t[i + 1].text == ":" {
+                    let mut end = i + 2;
+                    while end < t.len() && !matches!(t[end].text, "," | "}") {
+                        if matches!(t[end].text, "(" | "[" | "{") {
+                            end = pair(&t, end)?;
+                        }
+                        end += 1;
+                    }
+                    let rhs = &src[t[i + 2].start..t[end - 1].end];
+                    if t[i + 2..end].iter().any(|x| matches!(x.text, "(" | "." | "?." | "[")) {
+                        edits.push(rewrite(file, src, t[i].start..t[end - 1].end, format!("...(({rhs}), {{}})")));
+                    } else {
+                        edits.push(rewrite(file, src, drop_item(&t, i..end), ""));
+                    }
+                } else if write && t[i - 1].text == "." && i >= 2 && t[i + 1].text == "=" {
+                    edits.push(rewrite(file, src, t[i - 2].start..t[i + 1].end, ""));
+                } else {
+                    return None;
+                }
+            }
+        }
+        (edits.len() > 1).then_some(edits)
+    }
+
+    pub(super) fn merge(&self, home: FileId, sites: &[(FileId, Span, Option<String>)], types: bool) -> Option<Vec<Edit>> {
+        let p = self.program;
+        let origin = sites.iter().find(|s| s.0 == home)?;
+        let owner = decl_at(p, home, origin.1)?;
+        let original = p.decl(owner);
+        let name = original.names.first()?;
+        let mut out = Vec::new();
+        let src = source(p, home)?;
+        if original.exports.is_empty() && sites.iter().any(|s| s.0 != home) {
+            let at = original.span.start as usize;
+            out.push(rewrite(home, src, at..at, "export "));
+        }
+        for &(file, s, _) in sites {
+            let d = decl_at(p, file, s)?;
+            if d == owner {
+                continue;
+            }
+            let decl = p.decl(d);
+            let alias = decl.names.first()?;
+            let text = source(p, file)?;
+            if decl.names.len() != 1 || decl.kind != original.kind {
+                return None;
+            }
+            if types {
+                let a = &p.files[home].types[original.type_decl?];
+                let b = &p.files[file].types[decl.type_decl?];
+                if matches!(a.kind, TypeKind::Class { .. }) || !a.extends.is_empty() || !b.extends.is_empty() {
+                    return None;
+                }
+                let fields = |t: &crate::model::TypeDecl| {
+                    t.fields.iter().map(|f| (f.name.clone(), f.type_hash, f.optional)).collect::<std::collections::BTreeSet<_>>()
+                };
+                if fields(a) != fields(b) {
+                    return None;
+                }
+            } else {
+                if !matches!(decl.kind, DeclKind::Function | DeclKind::Const) {
+                    return None;
+                }
+                let first = &src[bytes(original.span)];
+                let second = &text[bytes(decl.span)];
+                let body = |s: &str| s.split_once('(').map(|(_, b)| b.to_string());
+                if body(first) != body(second) || body(first).is_none() || !original.refs.is_empty() || !decl.refs.is_empty() {
+                    return None;
+                }
+                let fun = &p.files[file].functions[decl.function?];
+                if fun.used_as_value || p.roots.contains(&file) {
+                    return None;
+                }
+            }
+            let ty = if types { "type " } else { "" };
+            let replacement = if file == home {
+                let export = if decl.exports.is_empty() { "" } else { "export " };
+                if types { format!("{export}type {alias} = {name}") } else { format!("{export}const {alias} = {name}") }
+            } else {
+                let spec = relative(&p.files[file].path, &p.files[home].path, ".js");
+                let binding = if name == alias { name.to_owned() } else { format!("{name} as {alias}") };
+                let at = header(text);
+                out.push(rewrite(file, text, at..at, format!("import {ty}{{ {binding} }} from '{spec}'\n")));
+                if decl.exports.is_empty() { String::new() } else { format!("export {ty}{{ {alias} }}") }
+            };
+            out.push(rewrite(file, text, bytes(decl.span), replacement));
+        }
+        Some(out)
+    }
+}

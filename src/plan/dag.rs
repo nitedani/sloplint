@@ -9,13 +9,15 @@ use crate::model::{DeclId, FileId};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Interacting pairs played in both orders, in all; past it, a pair gets no edge and the composed
-/// end state's proof is what catches a bad combination.
-const PAIRS: usize = 2_000;
-
 /// What a move edits and what its judged effect reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Footprint {
+    /// Absent bindings whose introduction would invalidate a read.
+    pub negative: BTreeSet<(FileId, String)>,
+    /// Aggregate rule keys shared by all contributors.
+    pub aggregates: BTreeSet<(FileId, &'static str)>,
+    pub reads: BTreeSet<FileId>,
+
     /// Declarations it moves, retargets, deletes or inverts.
     pub decls: BTreeSet<DeclId>,
     /// Existing modules whose members or imports it changes.
@@ -32,9 +34,12 @@ pub struct DagNode {
     pub footprint: Footprint,
     /// Nodes it is an alternative to: after either, the other is illegal or gains nothing.
     pub conflicts: Vec<usize>,
-    /// Nodes each of which, made first, makes it legal with a gain; on the start it is not.
+    /// Each inner list must be applied together. Any complete list suffices.
+    pub requirements: Vec<Vec<usize>>,
+    pub benefits_after: Vec<usize>,
+    /// The providers across all terms, for the flat output format.
     pub requires: Vec<usize>,
-    /// Nodes that require it, or pay strictly more after it.
+    /// Nodes that require it in at least one term.
     pub unlocks: Vec<usize>,
 }
 
@@ -46,39 +51,133 @@ pub struct RefactorDag {
     /// The composed end state's nodes in layers: no node orders another of its layer, so each
     /// layer's moves can be made in parallel.
     pub waves: Vec<Vec<usize>>,
-    /// Interacting pairs left unplayed at the [`PAIRS`] bound.
+    pub forbidden: Vec<Conflict>,
+    /// Number of interactions left unexamined.
     pub unplayed: usize,
 }
 
-impl RefactorDag {
-    /// Order edges, `(before, after)`: each `requires`, and each `unlocks` the other way.
-    pub fn orders(&self) -> BTreeSet<(usize, usize)> {
-        let mut edges = BTreeSet::new();
-        for node in &self.nodes {
-            edges.extend(node.requires.iter().map(|&r| (r, node.id)));
-            edges.extend(node.unlocks.iter().map(|&u| (node.id, u)));
-        }
-        edges
-    }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Conflict {
+    pub all: Vec<usize>,
+    /// Only exclude this choice while all potential remedies remain absent.
+    pub absent: Vec<usize>,
+}
 
-    /// `of`, in layers by the order edges among them; a node on a cycle of edges goes last.
+impl Conflict {
+    pub fn excludes(&self, set: &BTreeSet<usize>) -> bool {
+        self.all.iter().all(|i| set.contains(i)) && self.absent.iter().all(|i| !set.contains(i))
+    }
+}
+
+impl DagNode {
+    pub fn ready(&self, done: &BTreeSet<usize>) -> bool {
+        self.requirements.is_empty() || self.requirements.iter().any(|term| term.iter().all(|i| done.contains(i)))
+    }
+}
+
+impl RefactorDag {
+    /// A wave needs a complete earlier term and disjoint writes. A hard cycle has no first member.
     pub fn layers(&self, of: &[usize]) -> Vec<Vec<usize>> {
-        let members: BTreeSet<usize> = of.iter().copied().collect();
-        let edges: Vec<(usize, usize)> = self.orders().into_iter().filter(|(a, b)| members.contains(a) && members.contains(b)).collect();
-        let mut left = members;
+        let mut left: BTreeSet<_> = of.iter().copied().collect();
+        let mut done = BTreeSet::new();
         let mut layers = Vec::new();
         while !left.is_empty() {
-            let mut layer: Vec<usize> = left.iter().copied().filter(|&n| !edges.iter().any(|(a, b)| *b == n && left.contains(a))).collect();
-            if layer.is_empty() {
-                layer = left.iter().copied().take(1).collect();
+            let mut wave = Vec::new();
+            for &id in &left {
+                let n = &self.nodes[id];
+                let independent = |&other: &usize| {
+                    let a = &n.footprint;
+                    let b = &self.nodes[other].footprint;
+                    a.files.is_disjoint(&b.files)
+                        && a.files.is_disjoint(&b.reads)
+                        && b.files.is_disjoint(&a.reads)
+                        && a.negative.is_disjoint(&b.negative)
+                        && a.aggregates.is_disjoint(&b.aggregates)
+                };
+                if n.ready(&done) && wave.iter().all(independent) {
+                    wave.push(id);
+                }
             }
-            for n in &layer {
-                left.remove(n);
+            if wave.is_empty() {
+                return Vec::new();
             }
-            layers.push(layer);
+            for id in &wave {
+                left.remove(id);
+                done.insert(*id);
+            }
+            layers.push(wave);
         }
         layers
     }
+}
+
+pub fn minimal_terms(mut terms: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+    for term in &mut terms {
+        term.sort_unstable();
+        term.dedup();
+    }
+    terms.sort_by_key(|t| (t.len(), t.clone()));
+    let mut minimal: Vec<Vec<usize>> = Vec::new();
+    for term in terms {
+        if !minimal.iter().any(|t| t.iter().all(|i| term.binary_search(i).is_ok())) {
+            minimal.push(term);
+        }
+    }
+    minimal
+}
+
+/// Shrink a failing composition by deleting chunks, ending with every
+/// single-premise withdrawal. Replay each candidate, even for higher-order
+/// conflicts that no pair exposed. A single failure need not be monotone.
+pub fn isolate(mut ids: Vec<usize>, mut fails: impl FnMut(&[usize]) -> bool) -> Vec<usize> {
+    let mut width = ids.len().div_ceil(2);
+    while width > 0 && ids.len() > 1 {
+        let mut start = 0;
+        while start < ids.len() && ids.len() > 1 {
+            let end = (start + width).min(ids.len());
+            let trial: Vec<_> = ids[..start].iter().chain(&ids[end..]).copied().collect();
+            if !trial.is_empty() && fails(&trial) {
+                ids = trial;
+                start = 0;
+            } else {
+                start = end;
+            }
+        }
+        width /= 2;
+    }
+    ids
+}
+
+/// Every inclusion-minimal sufficient conjunction among the observed providers.
+/// Breadth-first order tests every proper subset (including each withdrawal)
+/// before admitting a term. No superset of an accepted term can be minimal.
+pub fn prove_terms(providers: &[Vec<usize>], mut sufficient: impl FnMut(&[usize]) -> bool) -> Vec<Vec<usize>> {
+    let mut minimal = Vec::<Vec<usize>>::new();
+    let mut pending = BTreeSet::from([Vec::<usize>::new()]);
+    while !pending.is_empty() {
+        let mut next = BTreeSet::new();
+        for term in pending {
+            if minimal.iter().any(|t| t.iter().all(|i| term.binary_search(i).is_ok())) {
+                continue;
+            }
+            if sufficient(&term) {
+                minimal.push(term);
+                continue;
+            }
+            for group in providers.iter().filter(|g| term.iter().all(|i| g.contains(i))) {
+                for &id in group {
+                    if term.last().is_some_and(|last| *last >= id) {
+                        continue;
+                    }
+                    let mut longer = term.clone();
+                    longer.push(id);
+                    next.insert(longer);
+                }
+            }
+        }
+        pending = next;
+    }
+    minimal
 }
 
 /// The DAG of `moves`, each a proven move of the plan.
@@ -90,45 +189,64 @@ pub fn build(start: &Position, moves: &[Scored], cx: &PlanCx, links: &[Link], cl
         .collect();
     let mut dag = RefactorDag::default();
     let mut legal: BTreeMap<usize, Option<Played>> = BTreeMap::new();
-    let mut played = 0;
-    for a in 0..moves.len() {
-        for b in a + 1..moves.len() {
-            match relation(&moves[a], &moves[b], (&nodes[a].footprint, &nodes[b].footprint), cluster_of) {
-                Relation::Independent => continue,
-                Relation::Exclusive => {
-                    nodes[a].conflicts.push(b);
-                    nodes[b].conflicts.push(a);
-                    continue;
-                }
-                Relation::Interacts if played >= PAIRS => {
-                    dag.unplayed += 1;
-                    continue;
-                }
-                Relation::Interacts => played += 1,
+
+    let mut by_key = BTreeMap::<(u8, usize), Vec<usize>>::new();
+    for n in &nodes {
+        let mv = &moves[n.id];
+        for &f in n.footprint.files.iter().chain(&n.footprint.reads) {
+            by_key.entry((0, f)).or_default().push(n.id);
+        }
+        for &d in &n.footprint.decls {
+            by_key.entry((1, d)).or_default().push(n.id);
+        }
+        for &i in mv.clears.iter().chain(&mv.touches).chain(&mv.mv.aims) {
+            by_key.entry((2, i)).or_default().push(n.id);
+            for &c in cluster_of.get(&i).into_iter().flatten() {
+                by_key.entry((3, c)).or_default().push(n.id);
             }
-            for i in [a, b] {
-                legal.entry(i).or_insert_with(|| Played::on(start, &moves[i].mv, cx, links));
+        }
+    }
+    let mut pairs = BTreeSet::new();
+    for ids in by_key.values_mut() {
+        ids.dedup();
+        for (i, &a) in ids.iter().enumerate() {
+            for &b in &ids[i + 1..] {
+                pairs.insert((a, b));
             }
-            let (head_a, head_b) = (&legal[&a], &legal[&b]);
-            let b_after_a = head_a.as_ref().and_then(|p| Played::on(&p.position, &moves[b].mv, cx, links));
-            let a_after_b = head_b.as_ref().and_then(|p| Played::on(&p.position, &moves[a].mv, cx, links));
-            match (head_a, head_b) {
-                (Some(_), Some(_)) if b_after_a.is_none() || a_after_b.is_none() => {
-                    nodes[a].conflicts.push(b);
-                    nodes[b].conflicts.push(a);
-                }
-                (Some(on_a), Some(on_b)) => {
-                    let (b_more, a_more) = (pays_more(&b_after_a, on_b), pays_more(&a_after_b, on_a));
-                    if b_more && !a_more {
-                        nodes[a].unlocks.push(b);
-                    } else if a_more && !b_more {
-                        nodes[b].unlocks.push(a);
-                    }
-                }
-                (Some(_), None) if b_after_a.is_some() => requires(&mut nodes, b, a),
-                (None, Some(_)) if a_after_b.is_some() => requires(&mut nodes, a, b),
-                _ => {}
+        }
+    }
+    for (a, b) in pairs {
+        match relation(&moves[a], &moves[b], (&nodes[a].footprint, &nodes[b].footprint), cluster_of) {
+            Relation::Independent => continue,
+            Relation::Exclusive => {
+                nodes[a].conflicts.push(b);
+                nodes[b].conflicts.push(a);
+                continue;
             }
+            Relation::Interacts => {}
+        }
+        for i in [a, b] {
+            legal.entry(i).or_insert_with(|| Played::on(start, &moves[i].mv, cx, links));
+        }
+        let (head_a, head_b) = (&legal[&a], &legal[&b]);
+        let b_after_a = head_a.as_ref().and_then(|p| Played::on(&p.position, &moves[b].mv, cx, links));
+        let a_after_b = head_b.as_ref().and_then(|p| Played::on(&p.position, &moves[a].mv, cx, links));
+        match (head_a, head_b) {
+            (Some(_), Some(_)) if b_after_a.is_none() || a_after_b.is_none() => {
+                nodes[a].conflicts.push(b);
+                nodes[b].conflicts.push(a);
+            }
+            (Some(on_a), Some(on_b)) => {
+                let (b_more, a_more) = (pays_more(&b_after_a, on_b), pays_more(&a_after_b, on_a));
+                if b_more && !a_more {
+                    nodes[b].benefits_after.push(a);
+                } else if a_more && !b_more {
+                    nodes[a].benefits_after.push(b);
+                }
+            }
+            (Some(_), None) if b_after_a.is_some() => requires(&mut nodes, b, a),
+            (None, Some(_)) if a_after_b.is_some() => requires(&mut nodes, a, b),
+            _ => {}
         }
     }
     dag.roots = nodes.iter().filter(|n| n.requires.is_empty()).map(|n| n.id).collect();
@@ -138,6 +256,7 @@ pub fn build(start: &Position, moves: &[Scored], cx: &PlanCx, links: &[Link], cl
 
 /// `node` is illegal or gains nothing on the start, and legal with a gain after `first`.
 fn requires(nodes: &mut [DagNode], node: usize, first: usize) {
+    nodes[node].requirements.push(vec![first]);
     nodes[node].requires.push(first);
     nodes[first].unlocks.push(node);
 }
@@ -173,13 +292,28 @@ enum Relation {
 
 fn relation(a: &Scored, b: &Scored, footprints: (&Footprint, &Footprint), cluster_of: &BTreeMap<usize, Vec<usize>>) -> Relation {
     let (fa, fb) = footprints;
+    if a.mv.kind == super::MoveKind::BreakCycle
+        && b.mv.kind == super::MoveKind::BreakCycle
+        && a.mv.aims.iter().any(|i| b.mv.aims.contains(i))
+        && a.payoff.cyclic_files < 0
+        && b.payoff.cyclic_files < 0
+    {
+        return Relation::Exclusive;
+    }
     let exclusive = a.mv.edits.iter().any(|x| b.mv.edits.iter().any(|y| overlap(x, y)));
     if exclusive {
         return Relation::Exclusive;
     }
+    // Disjoint syntax replacements commute on the graph. Their actual aggregate
+    // effect (including newly unshadowed rules) is checked on the joint revision.
+    if a.mv.edits.iter().chain(&b.mv.edits).all(|e| matches!(e, Edit::Rewrite { .. })) && a.mv.aims.iter().all(|i| !b.mv.aims.contains(i)) {
+        return Relation::Independent;
+    }
     let findings = |s: &Scored| -> BTreeSet<usize> { s.clears.iter().chain(&s.touches).chain(&s.mv.aims).copied().collect() };
     let clusters = |s: &Scored| -> BTreeSet<usize> { s.mv.aims.iter().filter_map(|i| cluster_of.get(i)).flatten().copied().collect() };
-    let shares = !fa.decls.is_disjoint(&fb.decls)
+    let shares = !fa.negative.is_disjoint(&fb.negative)
+        || !fa.aggregates.is_disjoint(&fb.aggregates)
+        || !fa.decls.is_disjoint(&fb.decls)
         || !fa.modules.is_disjoint(&fb.modules)
         || !findings(a).is_disjoint(&findings(b))
         || !clusters(a).is_disjoint(&clusters(b));
@@ -220,5 +354,63 @@ fn footprint(start: &Position, scored: &Scored, cx: &PlanCx) -> Footprint {
     footprint.files.extend(&footprint.modules);
     let findings = scored.clears.iter().chain(&scored.carries).chain(&scored.touches);
     footprint.files.extend(findings.filter_map(|&i| program.file(&cx.reported[i].finding.path)));
+    for &file in &footprint.files {
+        for (_, to, _) in program.imports.of(file) {
+            footprint.reads.insert(to);
+        }
+        for import in &program.files[file].imports {
+            footprint.negative.insert((file, import.specifier.clone()));
+        }
+        for &aim in &scored.mv.aims {
+            footprint.aggregates.insert((file, cx.reported[aim].finding.rule.name()));
+        }
+    }
     footprint
+}
+
+impl RefactorDag {
+    /// Keep the proofs for surviving proposals when the judge reorders them.
+    /// A term is lost as a whole if any of its premises failed verification.
+    pub(super) fn project(&self, order: &[usize]) -> Self {
+        let remap: BTreeMap<_, _> = order.iter().enumerate().map(|(i, &old)| (old, i)).collect();
+        let indices = |ids: &[usize]| ids.iter().filter_map(|i| remap.get(i).copied()).collect();
+        let mut dag = Self::default();
+        for (i, &old) in order.iter().enumerate() {
+            let n = &self.nodes[old];
+            let requirements =
+                n.requirements.iter().filter_map(|term| term.iter().map(|id| remap.get(id).copied()).collect::<Option<Vec<_>>>()).collect();
+            dag.nodes.push(DagNode {
+                id: i,
+                move_index: i,
+                footprint: n.footprint.clone(),
+                conflicts: indices(&n.conflicts),
+                benefits_after: indices(&n.benefits_after),
+                requirements,
+                ..DagNode::default()
+            });
+        }
+        dag.record(BTreeMap::new());
+        dag
+    }
+
+    pub fn record(&mut self, providers: BTreeMap<usize, Vec<Vec<usize>>>) {
+        for (id, mut terms) in providers {
+            terms.append(&mut self.nodes[id].requirements);
+            let mut minimal = minimal_terms(terms);
+            if minimal.first().is_some_and(Vec::is_empty) {
+                minimal.clear();
+            }
+            self.nodes[id].requirements = minimal;
+        }
+        for node in &mut self.nodes {
+            node.requires = node.requirements.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
+            node.unlocks.clear();
+        }
+        for id in 0..self.nodes.len() {
+            for parent in self.nodes[id].requires.clone() {
+                self.nodes[parent].unlocks.push(id);
+            }
+        }
+        self.roots = self.nodes.iter().filter(|n| n.requirements.is_empty()).map(|n| n.id).collect();
+    }
 }

@@ -1,4 +1,4 @@
-//! `split-module`: a module's declarations cut into two to six parts along single-entry regions of
+//! `split-module`: a module's declarations cut into parts along single-entry regions of
 //! their reference graph, merged and refined under a hard no-cycle check, and checked on the Board.
 
 use super::board::ModuleId;
@@ -15,13 +15,6 @@ pub struct SplitModule;
 const RULES: [&str; 3] = ["god-module", "low-cohesion-module", "hub-module"];
 /// A split that takes its module out of a runtime cycle, or shrinks the cycle, answers this one too.
 const CYCLE: &str = "module-cycle";
-const MAX_PARTS: usize = 6;
-/// The largest part holds at most this share of the declaration lines, and a unit above it is opened.
-const LARGEST_PERCENT: u32 = 70;
-/// A part under `max(MIN_PART_LINES, MIN_PART_PERCENT %)` of the module's lines joins another.
-const MIN_PART_LINES: u32 = 40;
-const MIN_PART_PERCENT: u32 = 8;
-const REFINE_PASSES: usize = 8;
 const NONE: usize = usize::MAX;
 
 impl Generator for SplitModule {
@@ -281,7 +274,7 @@ fn blocks(g: &Graph) -> Blocks {
 /// A unit above the largest share is opened into its entry and its children's subtrees, and units
 /// in a runtime cycle, with each other or through the rest of the module's cycle, are merged, so the
 /// quotient is acyclic. Per block, its unit.
-fn units(b: &mut Blocks, total: u32) -> Vec<usize> {
+fn units(b: &mut Blocks) -> Vec<usize> {
     let n = b.members.len();
     let root = n;
     let mut succ: Vec<Vec<usize>> = b.edges.iter().map(|e| e.keys().copied().collect()).collect();
@@ -312,13 +305,7 @@ fn units(b: &mut Blocks, total: u32) -> Vec<usize> {
         }
         out
     };
-    let mut units: Vec<Vec<usize>> = children[root].iter().map(|c| subtree(*c)).collect();
-    let lines = |u: &[usize]| u.iter().map(|x| b.lines[*x]).sum::<u32>();
-    while let Some(i) = units.iter().position(|u| u.len() > 1 && lines(u) * 100 > total * LARGEST_PERCENT) {
-        let head = units.remove(i)[0];
-        units.push(vec![head]);
-        units.extend(children[head].iter().map(|c| subtree(*c)));
-    }
+    let units: Vec<Vec<usize>> = children[root].iter().map(|c| subtree(*c)).collect();
     let mut part = vec![0; n];
     for (u, unit) in units.iter().enumerate() {
         for x in unit {
@@ -501,9 +488,8 @@ enum Start {
     Layer,
 }
 
-/// Joins parts while one is under `min` lines or there are more than six: each time the smallest
-/// part that can join a neighbour without closing a runtime cycle, else a part no path links it to.
-fn merge(b: &Blocks, mut part: Vec<usize>, start: Start, min: u32) -> Vec<usize> {
+/// Attach private parts to a consumer without introducing a runtime cycle.
+fn merge(b: &Blocks, mut part: Vec<usize>, start: Start) -> Vec<usize> {
     loop {
         let k = compact(&mut part);
         if k <= 1 {
@@ -521,7 +507,8 @@ fn merge(b: &Blocks, mut part: Vec<usize>, start: Start, min: u32) -> Vec<usize>
         }
         let q = quotient(b, &part, k);
         let layer = layers(&q);
-        let mut small: Vec<usize> = (0..k).filter(|p| k > MAX_PARTS || lines[*p] < min).collect();
+        let mut small: Vec<usize> =
+            (0..k).filter(|p| !part.iter().enumerate().any(|(i, id)| id == p && (b.entry[i] || b.pinned[i]))).collect();
         small.sort_by_key(|p| (lines[*p], *p));
         let partner = |u: usize| {
             let key = |v: usize| {
@@ -576,7 +563,7 @@ fn refine(b: &Blocks, part: &mut [usize], min: u32) {
     for (x, p) in part.iter().enumerate() {
         lines[*p] += b.lines[x];
     }
-    for _ in 0..REFINE_PASSES {
+    loop {
         let mut moved = false;
         for x in 0..part.len() {
             let from = part[x];
@@ -627,7 +614,7 @@ impl Cut {
     }
 }
 
-/// Places the leaves and keeps the cut only if it is useful: two to six parts, none under `min` but
+/// Places the leaves and keeps the cut only if it is useful: parts, none under `min` but
 /// the shared leaves, the largest within its share, and more than a tenth of the lines in parts that
 /// other modules import. Parts only the module imports are satellites: the code merely moved.
 fn finish(g: &Graph, b: &Blocks, part: &[usize], total: u32, min: u32) -> Option<Cut> {
@@ -671,8 +658,7 @@ fn finish(g: &Graph, b: &Blocks, part: &[usize], total: u32, min: u32) -> Option
             lines[to] += g.lines[*l];
         }
     }
-    let parts = lines.iter().filter(|l| **l > 0).count();
-    if lines[shared] > 0 && (lines[shared] < legality::MICRO_LINES || parts > MAX_PARTS) {
+    if lines[shared] > 0 && lines[shared] <= (users.iter().map(Vec::len).sum::<usize>() + k) as u32 {
         let rest = b.knot.map_or(k + 1, |x| part[x]);
         let mut edges = vec![BTreeSet::new(); k + 2];
         for (i, refs) in g.refs.iter().enumerate() {
@@ -696,8 +682,7 @@ fn finish(g: &Graph, b: &Blocks, part: &[usize], total: u32, min: u32) -> Option
     }
     let count = lines.iter().filter(|l| **l > 0).count();
     let small = (0..k).any(|p| lines[p] < min);
-    let largest = lines.iter().copied().max().unwrap_or(0);
-    if !(2..=MAX_PARTS).contains(&count) || small || largest * 100 > total * LARGEST_PERCENT {
+    if count < 2 || small {
         return None;
     }
     // The audit's members: the kept part, and each new part that no other module imports and only members import.
@@ -734,18 +719,15 @@ fn finish(g: &Graph, b: &Blocks, part: &[usize], total: u32, min: u32) -> Option
 fn split(board: &Board, module: ModuleId, component: &[ModuleId], reexported: &BTreeSet<DeclId>) -> Option<Split> {
     let graph = graph(board, module, component, reexported);
     let total: u32 = graph.lines.iter().sum();
-    let min = MIN_PART_LINES.max(total * MIN_PART_PERCENT / 100);
-    if total < 2 * min {
-        return None;
-    }
+    let min = 1;
     let mut b = blocks(&graph);
     if b.members.len() < 2 {
         return None;
     }
-    let units = units(&mut b, total);
+    let units = units(&mut b);
     let mut best: Option<Cut> = None;
     for start in [Start::Shared, Start::Size, Start::Layer] {
-        let mut part = merge(&b, units.clone(), start, min);
+        let mut part = merge(&b, units.clone(), start);
         refine(&b, &mut part, min);
         let Some(cut) = finish(&graph, &b, &part, total, min) else { continue };
         if best.as_ref().is_none_or(|s| cut.rank() < s.rank()) {
@@ -897,8 +879,8 @@ mod tests {
     }
 
     #[test]
-    fn independent_entries_become_balanced_parts_up_to_six() {
-        for (groups, expected) in [(2, 2), (3, 3), (4, 4), (7, 6)] {
+    fn every_independent_entry_has_a_part() {
+        for (groups, expected) in [(2, 2), (3, 3), (4, 4), (7, 7), (9, 9)] {
             let mut big = String::new();
             let mut main = String::new();
             for g in 0..groups {
@@ -1120,16 +1102,16 @@ mod tests {
     }
 
     #[test]
-    fn a_split_keeping_nine_tenths_where_only_the_module_reaches_them_is_none() {
+    fn a_small_independent_entry_is_still_its_own_part() {
         let big = |x: usize| {
             let run = function("run", true, &["first", "second"], 130);
             [run, function("first", false, &[], 120), function("second", false, &[], 120), function("x", true, &[], x)].concat()
         };
         let main = "import { run, x } from './big'\nrun(); x()\n";
         let kept_nine_tenths = program(&[("src/main.ts", main), ("src/big.ts", &big(40))]);
-        assert!(split_of(&Board::new(&kept_nine_tenths), "src/big.ts").is_none());
+        assert!(split_of(&Board::new(&kept_nine_tenths), "src/big.ts").is_some());
         let kept_less = program(&[("src/main.ts", main), ("src/big.ts", &big(45))]);
         let board = Board::new(&kept_less);
-        assert_eq!(parts(&board, &split_of(&board, "src/big.ts").unwrap()), [vec!["run"], vec!["first"], vec!["second"], vec!["x"]]);
+        assert_eq!(parts(&board, &split_of(&board, "src/big.ts").unwrap()), [vec!["run", "first", "second"], vec!["x"]]);
     }
 }

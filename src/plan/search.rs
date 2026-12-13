@@ -1,28 +1,21 @@
-//! The search: candidates filtered for blunders, scored by a payoff of proven effects only, ordered
-//! without weights, and the best line of up to four interacting moves per root problem. A candidate
-//! the Board cannot prove is advice.
+//! Explore distinct interacting positions. Commuting source edits compose in the DAG.
 
 use super::recheck::{self, Verdict};
 use super::{
     Advice, Blunder, Board, Cluster, Cost, Edit, Generator, Line, Link, ModuleId, Move, Payoff, Plan, PlanCx, Proof, Scored, Unproven,
     blunder, dag, endstate,
 };
+use crate::impact::{self, CauseSet, Effects, Score};
 use crate::model::{DeclId, FileId};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Positions extended at each ply after the first.
-const WIDTH: usize = 32;
-const PLIES: usize = 4;
-/// Positions evaluated in all. The first ply is evaluated in full, so every target gets its best move.
-const BUDGET: u32 = 10_000;
-/// Maximum distinct single-move local cleanup lines appended after all structural lines.
-const MAX_LINES: usize = 50;
 
 /// A Board and its runtime cycles, computed once.
 #[derive(Clone)]
 pub struct Position<'p> {
     pub board: Board<'p>,
+    impacts: std::sync::Arc<Vec<u64>>,
+    by_file: std::sync::Arc<Vec<Vec<usize>>>,
     /// The Board's `components`.
     pub cycles: Vec<Vec<ModuleId>>,
 }
@@ -30,7 +23,19 @@ pub struct Position<'p> {
 impl<'p> Position<'p> {
     pub fn new(board: Board<'p>) -> Self {
         let cycles = board.components();
-        Position { board, cycles }
+        Position { board, cycles, impacts: Default::default(), by_file: Default::default() }
+    }
+
+    pub(super) fn with_impacts(mut self, cx: &PlanCx, impacts: Vec<u64>) -> Self {
+        let mut files = vec![Vec::new(); cx.program.files.len()];
+        for (i, r) in cx.reported.iter().enumerate() {
+            if let Some(f) = cx.program.file(&r.finding.path) {
+                files[f].push(i);
+            }
+        }
+        self.by_file = std::sync::Arc::new(files);
+        self.impacts = std::sync::Arc::new(impacts);
+        self
     }
 
     /// The position after `mv`'s edits.
@@ -39,7 +44,9 @@ impl<'p> Position<'p> {
         for edit in &mv.edits {
             board.apply(edit.clone());
         }
-        Position::new(board)
+        let syntax_only = mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. }));
+        let cycles = if syntax_only { self.cycles.clone() } else { board.components() };
+        Position { impacts: self.impacts.clone(), by_file: self.by_file.clone(), board, cycles }
     }
 
     /// Modules inside a runtime cycle.
@@ -88,6 +95,7 @@ pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx
         affected.extend(cycle);
     }
     let aims: BTreeSet<usize> = moves.iter().flat_map(|m| m.aims.iter().copied()).collect();
+    let syntax_only = edits().all(|e| matches!(e, Edit::Rewrite { .. }));
     let inside = |decls: &BTreeSet<DeclId>, i: usize| {
         let finding = &cx.reported[i].finding;
         decls.iter().any(|&d| {
@@ -98,9 +106,25 @@ pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx
 
     let mut clears = BTreeSet::new();
     let mut worse = None;
-    for (i, r) in cx.reported.iter().enumerate() {
-        let near = aims.contains(&i) || program.file(&r.finding.path).is_some_and(|f| affected.contains(&f));
-        if !near {
+    let mut nearby = aims.clone();
+    if before.by_file.is_empty() {
+        nearby.extend(
+            cx.reported
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| program.file(&r.finding.path).is_some_and(|f| affected.contains(&f)).then_some(i)),
+        );
+    } else {
+        for &f in &affected {
+            if let Some(ids) = before.by_file.get(f) {
+                nearby.extend(ids);
+            }
+        }
+    }
+    for i in nearby {
+        let r = &cx.reported[i];
+        if aims.contains(&i) && syntax_only && moves.iter().any(|mv| matches!(mv.proof, Proof::Demand { .. }) && mv.aims.contains(&i)) {
+            clears.insert(i);
             continue;
         }
         if inside(&deleted, i) {
@@ -144,7 +168,14 @@ pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx
             _ => 0,
         })
         .sum();
+    let causes = if before.impacts.is_empty() {
+        let model = impact::Model::new(cx.program);
+        CauseSet::from_ids(cx.reported, &cx.reported.iter().map(|r| model.impact(r)).collect::<Vec<_>>(), clears.iter().copied())
+    } else {
+        CauseSet::from_ids(cx.reported, &before.impacts, clears.iter().copied())
+    };
     let payoff = Payoff {
+        causes,
         cleared,
         targets_cleared,
         cyclic_files: after.cyclic_files() as i32 - before.cyclic_files() as i32,
@@ -234,37 +265,37 @@ fn cost(
     }
 }
 
-/// The order's dimensions, best first: a name for `beats_next_on`, the value with more better, and
-/// the value as printed.
-pub fn dimensions(p: &Payoff) -> [(&'static str, i128, i128); 12] {
-    let more = |name, value: i128| (name, value, value);
-    let less = |name, value: i128| (name, -value, value);
-    let c = &p.cost;
-    [
-        more("findings cleared at P1", p.cleared[0].into()),
-        more("files leaving a cycle", (-p.cyclic_files).into()),
-        more("refactor targets cleared", p.targets_cleared.into()),
-        more("states cut", p.states_cut.into()),
-        more("findings cleared at P2", p.cleared[1].into()),
-        more("findings cleared at P3", p.cleared[2].into()),
-        more("findings cleared at P4", p.cleared[3].into()),
-        less("inversions", c.inverted.into()),
-        less("names newly exported", c.newly_exported.into()),
-        less("callers edited", c.callers.into()),
-        less("files edited", c.files_edited.into()),
-        less("lines moved", c.lines_moved.into()),
-    ]
+pub fn score(p: &Payoff) -> Score {
+    let mut causes = p.causes.clone();
+    if causes.count == 0 {
+        for (n, band) in p.cleared.iter().zip([1000, 100, 10, 1]) {
+            if *n > 0 {
+                causes.band = causes.band.max(band);
+                causes.value += u64::from(*n) * band;
+            }
+        }
+    }
+    let effects = Effects { cycles: p.cyclic_files.min(0).unsigned_abs(), states: p.states_cut, leverage: 0 };
+    impact::score(&causes, &effects, &p.cost)
 }
 
-/// Benefit before cost, one dimension at a time; the better payoff orders first.
 pub fn compare(a: &Payoff, b: &Payoff) -> Ordering {
-    let (a, b) = (dimensions(a), dimensions(b));
-    a.iter().zip(&b).map(|(x, y)| y.1.cmp(&x.1)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+    score(b).cmp(&score(a))
 }
 
-/// The first dimension that differs, when `a` is the better there.
 pub fn beats_on(a: &Payoff, b: &Payoff) -> Option<&'static str> {
-    dimensions(a).iter().zip(&dimensions(b)).find(|(x, y)| x.1 != y.1).filter(|(x, y)| x.1 > y.1).map(|(x, _)| x.0)
+    if !compare(a, b).is_lt() {
+        return None;
+    }
+    if score(a).band > score(b).band {
+        return Some(match score(a).band {
+            1000 => "findings cleared at P1",
+            100 => "findings cleared at P2",
+            10 => "findings cleared at P3",
+            _ => "findings cleared at P4",
+        });
+    }
+    Some(if a.cost.callers < b.cost.callers { "callers edited" } else { "impact per edit" })
 }
 
 /// `a` clears every finding `b` clears, cuts as much and costs no more in any dimension.
@@ -300,10 +331,12 @@ struct Node<'p> {
 }
 
 /// Every candidate the generators offer, checked and scored; the best move per target; the best
-/// line of up to `PLIES` moves per root problem, offering every seed and the candidates of each
+/// line per root problem, offering every seed and the candidates of each
 /// position a line reaches; then the moves as a DAG and their composed end state.
 pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: Vec<Link>, clusters: Vec<Cluster>) -> Plan {
-    let start = Position::new(board);
+    let mut start = Position::new(board);
+    let model = impact::Model::new(cx.program);
+    start = start.with_impacts(cx, cx.reported.iter().map(|r| model.impact(r)).collect());
     let targets = cx.targets.list.len();
     let mut plan = Plan { best: vec![None; targets], blocked: vec![None; targets], ..Plan::default() };
     let cluster_of = cluster_index(&clusters);
@@ -312,6 +345,7 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
     let mut seen: BTreeSet<Vec<Edit>> = BTreeSet::new();
     let mut rejected: Vec<(usize, Blunder, &Move)> = Vec::new();
     let mut first: Vec<Node> = Vec::new();
+    let mut enablers = Vec::new();
     let offered = seeds.iter().enumerate().map(|(i, m)| (Some(i), m)).chain(fresh.iter().map(|m| (None, m)));
     for (i, (seed, candidate)) in offered.enumerate() {
         if candidate.edits.is_empty() {
@@ -320,14 +354,19 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
         }
         plan.stats.positions += 1;
         match play(&start, &start, &[], candidate, cx, &links) {
-            Ok(node) if !node.steps[0].gains() => plan.advice.push(advice(candidate, Unproven::NoGain)),
+            Ok(node) if !node.steps[0].gains() => {
+                plan.advice.push(advice(candidate, Unproven::NoGain));
+                if !candidate.aims.is_empty() && seen.insert(node.key.clone()) {
+                    enablers.push(Node { seeds: seed.into_iter().collect(), ..node });
+                }
+            }
             Ok(node) if seen.insert(node.key.clone()) => first.push(Node { seeds: seed.into_iter().collect(), ..node }),
             Ok(_) => {}
             Err(blunder) => rejected.push((i, blunder, candidate)),
         }
     }
     first.sort_by(|a, b| order(a, b, cx));
-    let survivors = undominated(first, cx);
+    let mut survivors = undominated(first, cx);
     for node in &survivors {
         let index = plan.moves.len();
         plan.moves.push(scored(&node.moves[0], &node.steps[0]));
@@ -336,19 +375,43 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
         }
     }
     for (_, blunder, candidate) in &rejected {
+        if !candidate.aims.is_empty() {
+            let mut item = advice(candidate, Unproven::NoGain);
+            item.classification = match blunder {
+                Blunder::Widens { .. } => "open_api",
+                Blunder::CycleGrows { .. } | Blunder::RuleWorsens { .. } | Blunder::BehaviorChanged { .. } => "real_regression",
+                Blunder::OnlyMoves | Blunder::Satellite => "no_benefit",
+                _ => "unresolved_impl",
+            };
+            item.reason = blunder.reason();
+            plan.advice.push(item);
+        }
         for t in targets_of(candidate, cx).into_iter().filter(|&t| plan.best[t].is_none()) {
             plan.blocked[t].get_or_insert_with(|| blunder.clone());
         }
     }
     plan.stats.blunders = rejected.into_iter().map(|(i, blunder, _)| (i, blunder)).collect();
 
+    survivors.extend(enablers);
     let mut plies: Vec<Vec<Node>> = vec![survivors];
-    while plies.len() < PLIES {
+    while plies.last().is_some_and(|p| !p.is_empty()) {
         let mut next: Vec<Node> = Vec::new();
-        'extend: for node in plies.last().into_iter().flatten().take(WIDTH) {
+        for node in plies.last().into_iter().flatten() {
+            if node.key.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. })) {
+                continue;
+            }
             let fresh: Vec<Move> = generators.iter().flat_map(|g| g.on(&node.position.board, cx)).collect();
             let unplayed = seeds.iter().enumerate().filter(|(i, _)| !node.seeds.contains(i)).map(|(i, m)| (Some(i), m));
             for (seed, candidate) in unplayed.chain(fresh.iter().map(|m| (None, m))) {
+                if candidate.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. })) && !candidate.aims.is_empty() {
+                    continue;
+                }
+                if candidate.edits.iter().any(|e| node.key.contains(e)) {
+                    continue;
+                }
+                if !candidate.aims.is_empty() && candidate.aims.iter().all(|i| node.total.clears.contains(i)) {
+                    continue;
+                }
                 if candidate.edits.is_empty() || !interacts(&node.position.board, &node.moves, candidate, &cluster_of) {
                     continue;
                 }
@@ -358,15 +421,9 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
                 if seen.contains(&key) {
                     continue;
                 }
-                if plan.stats.positions >= BUDGET {
-                    plan.stats.capped = true;
-                    break 'extend;
-                }
-                seen.insert(key);
                 plan.stats.positions += 1;
-                // A move that gains nothing on this position only adds cost to the line.
                 if let Ok(child) = play(&start, &node.position, &node.moves, candidate, cx, &links)
-                    && child.steps[0].gains()
+                    && seen.insert(key)
                 {
                     let seeds = node.seeds.iter().copied().chain(seed).collect();
                     next.push(Node { steps: [node.steps.clone(), child.steps].concat(), seeds, ..child });
@@ -376,18 +433,30 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
         next.sort_by(|a, b| order(a, b, cx));
         plies.push(next);
     }
-    let mut lines: Vec<Node> = plies.into_iter().flatten().collect();
+    let mut lines: Vec<Node> =
+        plies.into_iter().flatten().filter(|n| n.total.gains() && n.steps.last().is_some_and(Outcome::gains)).collect();
+    let mut terms = BTreeMap::<usize, Vec<Vec<usize>>>::new();
+    let roots = plan.moves.len();
+    for node in &lines {
+        let mut path = Vec::new();
+        for (mv, step) in node.moves.iter().zip(&node.steps) {
+            let id = index_of(&mut plan.moves, mv, step);
+            if id >= roots && !path.is_empty() {
+                terms.entry(id).or_default().push(path.clone());
+            }
+            path.push(id);
+        }
+    }
     lines.sort_by(|a, b| order(a, b, cx));
 
     // One line per root problem, a move's first aim: a line on a solved problem is an alternative.
+    lines.sort_by_key(|n| std::cmp::Reverse(n.total.clears.len()));
     let mut chosen: Vec<&Node> = Vec::new();
     let mut problems: BTreeSet<usize> = BTreeSet::new();
     for node in &lines {
         let within = |c: &&Node| node.key.iter().all(|e| c.key.contains(e));
-        let p = &node.total.payoff;
-        let structural = p.cleared[0] > 0 || p.cyclic_files < 0 || p.targets_cleared > 0 || p.states_cut > 0 || node.moves.len() > 1;
         let solves: BTreeSet<usize> = node.moves.iter().filter_map(|m| m.aims.iter().min().copied()).collect();
-        if solves.is_disjoint(&problems) && !chosen.iter().any(within) && (structural || chosen.len() < MAX_LINES) {
+        if solves.is_disjoint(&problems) && !chosen.iter().any(within) {
             problems.extend(solves);
             chosen.push(node);
         }
@@ -398,8 +467,11 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
         plan.lines.push(Line { moves, payoff: node.total.payoff.clone(), beats_next_on });
     }
     // A candidate that gains nothing on the start but does on a line is a move of that line.
-    plan.advice.retain(|a| !plan.moves.iter().any(|m| m.mv.kind == a.kind && m.mv.edits == a.edits));
+    plan.advice.retain(|a| {
+        !plan.moves.iter().any(|m| m.mv.kind == a.kind && m.mv.edits == a.edits && a.aims.iter().all(|i| m.mv.aims.contains(i)))
+    });
     plan.dag = dag::build(&start, &plan.moves, cx, &links, &cluster_of);
+    plan.dag.record(terms);
     plan.endstate = endstate::compose(&start, &mut plan.dag, &plan.moves, cx, &links);
     plan.links = links;
     plan.clusters = clusters;
@@ -452,7 +524,14 @@ fn play<'p>(
     cx: &PlanCx,
     links: &[Link],
 ) -> Result<Node<'p>, Blunder> {
-    let (position, step) = step(at, candidate, cx, links)?;
+    let (position, step) = match step(at, candidate, cx, links) {
+        Err(Blunder::OnlyMoves) if !candidate.aims.is_empty() => {
+            let position = at.after(candidate);
+            let projected = outcome(at, &position, &[candidate], cx, links);
+            (position, projected)
+        }
+        other => other?,
+    };
     let mut moves = prior.to_vec();
     moves.push(candidate.clone());
     let total = match prior.is_empty() {
@@ -464,8 +543,17 @@ fn play<'p>(
     Ok(Node { moves, steps: vec![step], position, total, key, seeds: BTreeSet::new() })
 }
 
-fn advice(candidate: &Move, unproven: Unproven) -> Advice {
+pub(super) fn advice(candidate: &Move, unproven: Unproven) -> Advice {
     Advice {
+        classification: match unproven {
+            Unproven::NoEdits => "unresolved_impl",
+            Unproven::NoGain => "no_benefit",
+        },
+        reason: match unproven {
+            Unproven::NoEdits => "the affected bindings could not be mapped",
+            Unproven::NoGain => "no observed change",
+        }
+        .into(),
         kind: candidate.kind,
         edits: candidate.edits.clone(),
         aims: candidate.aims.clone(),
@@ -494,7 +582,18 @@ fn anchor<'a>(mv: &Move, cx: &'a PlanCx) -> (Option<&'a str>, Option<(FileId, u3
 fn undominated<'p>(ranked: Vec<Node<'p>>, cx: &PlanCx) -> Vec<Node<'p>> {
     let targets: Vec<BTreeSet<usize>> = ranked.iter().map(|n| targets_of(&n.moves[0], cx)).collect();
     let dominated: Vec<bool> = (0..ranked.len())
-        .map(|b| (0..b).any(|a| !targets[a].is_disjoint(&targets[b]) && dominates(&ranked[a].total, &ranked[b].total)))
+        .map(|b| {
+            (0..b).any(|a| {
+                !targets[a].is_disjoint(&targets[b])
+                    && ranked[a].key.iter().all(|edit| {
+                        ranked[b].key.iter().any(|e| match (edit, e) {
+                            (Edit::Delete { decls: a }, Edit::Delete { decls: b }) => a.iter().all(|d| b.contains(d)),
+                            _ => edit == e,
+                        })
+                    })
+                    && dominates(&ranked[a].total, &ranked[b].total)
+            })
+        })
         .collect();
     ranked.into_iter().zip(dominated).filter(|(_, d)| !d).map(|(n, _)| n).collect()
 }
@@ -505,7 +604,7 @@ pub fn targets_of(mv: &Move, cx: &PlanCx) -> BTreeSet<usize> {
 }
 
 /// Per finding, the clusters it is in.
-fn cluster_index(clusters: &[Cluster]) -> BTreeMap<usize, Vec<usize>> {
+pub(super) fn cluster_index(clusters: &[Cluster]) -> BTreeMap<usize, Vec<usize>> {
     let mut of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (c, cluster) in clusters.iter().enumerate() {
         for &f in &cluster.findings {
@@ -526,6 +625,7 @@ fn interacts(board: &Board, line: &[Move], candidate: &Move, cluster_of: &BTreeM
 
 fn scored(mv: &Move, step: &Outcome) -> Scored {
     Scored {
+        explanation: String::new(),
         mv: mv.clone(),
         payoff: step.payoff.clone(),
         clears: step.clears.clone(),

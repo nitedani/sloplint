@@ -11,6 +11,88 @@ use crate::plan::{Cost, Plan};
 use crate::rules::{Category, Priority, Run};
 use std::collections::BTreeMap;
 
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, Default)]
+pub struct CauseSet {
+    pub band: u64,
+    pub value: u64,
+    pub source: String,
+    pub count: usize,
+    /// Per source instance, used to charge shared causes once in a composed plan.
+    pub weights: BTreeMap<usize, u64>,
+}
+
+impl CauseSet {
+    pub fn from_ids(reported: &[Reported], impacts: &[u64], ids: impl IntoIterator<Item = usize>) -> Self {
+        let mut out = Self::default();
+        let mut seen = BTreeSet::new();
+        for i in ids {
+            let f = &reported[i].finding;
+            if !seen.insert((f.key(), f.span)) {
+                continue;
+            }
+            let key = format!("{}:{:010}:{}", f.path, f.span.start, f.rule.name());
+            if out.count == 0 || key < out.source {
+                out.source = key;
+            }
+            out.band = out.band.max(severity(reported[i].priority));
+            out.value += impacts[i];
+            out.count += 1;
+            out.weights.insert(i, impacts[i]);
+        }
+        out
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Effects {
+    pub cycles: u32,
+    pub states: u64,
+    pub leverage: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Score {
+    pub band: u64,
+    pub value: u64,
+    pub expense: u64,
+    pub source: String,
+}
+
+impl Ord for Score {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.band
+            .cmp(&other.band)
+            .then_with(|| (u128::from(self.value) * u128::from(other.expense)).cmp(&(u128::from(other.value) * u128::from(self.expense))))
+            .then_with(|| self.value.cmp(&other.value))
+            .then_with(|| other.expense.cmp(&self.expense))
+            .then_with(|| other.source.cmp(&self.source))
+    }
+}
+impl PartialOrd for Score {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub fn score(causes: &CauseSet, effects: &Effects, work: &Cost) -> Score {
+    let band = causes.band.max(if effects.cycles > 0 {
+        100
+    } else if effects.states > 0 {
+        10
+    } else {
+        0
+    });
+    let value = causes
+        .value
+        .saturating_add(effects.leverage)
+        .saturating_add(100 * log2(1 + u64::from(effects.cycles)) / ONE)
+        .saturating_add(10 * log2(effects.states.saturating_add(1)) / ONE);
+    Score { band, value, expense: 1 + cost(work), source: causes.source.clone() }
+}
+
 /// Fixed-point fraction bits of `blast` and `measure_term`.
 const FRACTION: u32 = 8;
 const ONE: u64 = 1 << FRACTION;
@@ -29,6 +111,21 @@ impl<'p> Model<'p> {
             decls.entry(file).or_default().push(id);
         }
         Model { program, decls }
+    }
+
+    pub fn score(&self, r: &Reported) -> Score {
+        let f = &r.finding;
+        score(
+            &CauseSet {
+                band: severity(r.priority),
+                value: self.impact(r),
+                source: format!("{}:{:010}:{}", f.path, f.span.start, f.rule.name()),
+                count: 1,
+                ..Default::default()
+            },
+            &Effects::default(),
+            &Cost::default(),
+        )
     }
 
     /// `severity × proof × blast × measure_term`, at least 1.
@@ -54,7 +151,7 @@ impl<'p> Model<'p> {
 
     /// Declarations in production files outside `file` that use the finding's declaration, or any
     /// declaration of the file when the finding is about the whole module.
-    fn production_users(&self, file: FileId, r: &Reported) -> u64 {
+    pub fn production_users(&self, file: FileId, r: &Reported) -> u64 {
         let Some(ids) = self.decls.get(&file) else { return 0 };
         let facts = &self.program.files[file];
         let decl = |d: DeclId| &facts.decls[self.program.symbols.decls[d].1];
@@ -95,9 +192,7 @@ pub fn severity(priority: Priority) -> u64 {
 /// correctness check 2, a heuristic shape 1.
 fn proof(r: &Reported) -> u64 {
     let rule = r.finding.rule.rule();
-    if !r.finding.trace.is_empty() {
-        return 4;
-    }
+
     let behavior = matches!(rule.category, Category::Correctness | Category::Errors | Category::Async | Category::Lifecycle);
     match rule.run {
         Run::TypeAware(_) => 3,
@@ -155,12 +250,16 @@ pub fn rank(plan: &Plan, impacts: &[u64]) -> Rank {
             let mut seen = vec![false; plan.dag.nodes.len()];
             seen[start] = true;
             let (mut frontier, mut total, mut hop) = (vec![start], 0, 1);
-            while !frontier.is_empty() && hop < 64 {
+            let mut cured: BTreeSet<_> = plan.moves[plan.dag.nodes[start].move_index].clears.iter().copied().collect();
+            while !frontier.is_empty() {
                 let mut next = Vec::new();
                 for n in frontier {
                     for &u in &plan.dag.nodes[n].unlocks {
                         if !std::mem::replace(&mut seen[u], true) {
-                            total += value[plan.dag.nodes[u].move_index] >> hop;
+                            let move_index = plan.dag.nodes[u].move_index;
+                            let gain: u64 =
+                                plan.moves[move_index].clears.iter().filter(|&&id| cured.insert(id)).map(|&id| impacts[id]).sum();
+                            total += gain.checked_shr(hop).unwrap_or_default();
                             next.push(u);
                         }
                     }
@@ -171,7 +270,19 @@ pub fn rank(plan: &Plan, impacts: &[u64]) -> Rank {
             total
         })
         .collect();
-    let roi = plan.moves.iter().enumerate().map(|(m, s)| (value[m] + leverage[m]) / (1 + cost(&s.payoff.cost))).collect();
+    let roi = plan
+        .moves
+        .iter()
+        .enumerate()
+        .map(|(m, s)| {
+            let score = score(
+                &CauseSet { value: value[m], ..CauseSet::default() },
+                &Effects { leverage: leverage[m], ..Effects::default() },
+                &s.payoff.cost,
+            );
+            score.value / score.expense
+        })
+        .collect();
     Rank { value, leverage, roi }
 }
 

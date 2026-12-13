@@ -3,7 +3,9 @@
 
 use crate::diff::Reported;
 use crate::finding::{MODULE_ANCHOR, Span};
+use crate::impact::{self, CauseSet, Effects};
 use crate::model::{FileKind, Program, RepoPath};
+use crate::plan::Cost;
 use crate::rules::{Lane, Priority};
 use crate::snapshot::Snapshot;
 use crate::view::lane;
@@ -130,15 +132,20 @@ pub fn synthesize(reported: &[Reported], impacts: &[u64], extents: &Extents, hea
             list[t].score += impacts[i];
         }
     }
-    list.sort_by(|a, b| order(a).cmp(&order(b)));
+    list.sort_by_cached_key(|t| {
+        let causes = CauseSet {
+            band: impact::severity(t.priority),
+            value: t.score,
+            source: t.id.clone(),
+            count: t.causes.len(),
+            ..Default::default()
+        };
+        Reverse(impact::score(&causes, &Effects::default(), &Cost::default()))
+    });
     let at = index(&list);
     let of = reported.iter().map(|r| target_of(&at, r)).collect();
     let health = health(&list, extents);
     Targets { list, of, health }
-}
-
-fn order(t: &RefactorTarget) -> impl Ord + '_ {
-    (Reverse(t.score), &t.path, &t.subject)
 }
 
 /// The target a finding causes, or the one it sits inside: its declaration's, else its file's.

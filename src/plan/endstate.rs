@@ -1,18 +1,14 @@
-//! The composed end state: the conflict-free set of moves with the most impact, made together on
-//! one Board in the DAG's order and proven there. A move that regresses in the combination is
-//! dropped and the rest proven again.
+//! Exact selection within each connected constraint component.
 
-use super::dag::RefactorDag;
-use super::search::{self, Position, dimensions, outcome};
-use super::{Link, Move, PlanCx, Scored};
-use std::cmp::Ordering;
-use std::collections::BTreeSet;
-
-/// Branches the exact search of one component may take before it falls back to the greedy set.
-const BRANCHES: u32 = 100_000;
+use super::dag::{Conflict, RefactorDag};
+use super::search::{self, Position, outcome};
+use super::{Cost, Link, Move, PlanCx, Scored};
+use crate::impact::{self, CauseSet, Effects, Score};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default)]
 pub struct EndState {
+    pub patch: super::patch::Patch,
     /// DAG nodes made, in the order they were proven.
     pub included: Vec<usize>,
     /// DAG nodes selected but dropped when the composed Board rejected them, and why.
@@ -25,144 +21,208 @@ pub struct EndState {
     /// Every included move passed the blunder filter on the composed Board, and no rechecked
     /// finding is worse at the end than at the start.
     pub verified_zero_regressions: bool,
-    /// A conflict component was past [`BRANCHES`] and its set was chosen greedily.
+    /// Retained in the schema. Selection always completes the exact search.
     pub greedy_fallback: bool,
 }
 
-/// The end state of `dag`'s moves; sets its `waves` to the included nodes' layers.
 pub fn compose(start: &Position, dag: &mut RefactorDag, moves: &[Scored], cx: &PlanCx, links: &[Link]) -> EndState {
-    let topological: Vec<usize> = dag.layers(&(0..dag.nodes.len()).collect::<Vec<_>>()).concat();
-    let (mut selected, greedy_fallback) = select(dag, moves, &topological);
-    let mut end = EndState { greedy_fallback, cyclic_files_before: start.cyclic_files() as usize, ..EndState::default() };
+    let mut end = EndState { cyclic_files_before: start.cyclic_files() as usize, ..EndState::default() };
     loop {
+        let chosen = select(dag, moves);
+        let waves = dag.layers(&chosen);
         let mut position = start.clone();
-        let mut order = Vec::new();
-        let mut made: Vec<Move> = Vec::new();
-        let chosen: Vec<usize> = topological.iter().copied().filter(|n| selected.contains(n)).collect();
-        for node in chosen {
-            let Some(mv) = search::rebased(&position.board, &moves[dag.nodes[node].move_index].mv) else {
-                selected.remove(&node);
-                end.excluded_for_regression.push((node, "a move before it already moved its declarations".to_string()));
-                continue;
+        let mut made = Vec::<Move>::new();
+        let mut failed = None;
+        for &node in waves.iter().flatten() {
+            let mv = &moves[dag.nodes[node].move_index].mv;
+            let Some(rebased) = search::rebased(&position.board, mv) else {
+                failed = Some((node, "the binding already moved".to_string()));
+                break;
             };
-            let why = match search::step(&position, &mv, cx, links) {
-                Ok((after, step)) if step.gains() => {
-                    position = after;
-                    made.push(mv);
-                    order.push(node);
-                    continue;
+            match search::step(&position, &rebased, cx, links) {
+                Ok((next, _)) => {
+                    position = next;
+                    made.push(rebased);
                 }
-                Ok(_) => "it gains nothing once the moves before it are made".to_string(),
-                Err(blunder) => format!("with the moves before it, {}", blunder.reason()),
-            };
-            selected.remove(&node);
-            end.excluded_for_regression.push((node, why));
+                Err(e) => {
+                    failed = Some((node, e.reason()));
+                    break;
+                }
+            }
         }
         let total = outcome(start, &position, &made.iter().collect::<Vec<_>>(), cx, links);
-        if let (Some(rule), Some(&last)) = (total.worse, order.last()) {
-            selected.remove(&last);
-            end.excluded_for_regression.push((last, format!("the moves together make a {rule} finding worse")));
+        if let Some((id, reason)) = failed.or_else(|| Some((*chosen.last()?, format!("{} worsens", total.worse?)))) {
+            end.excluded_for_regression.push((id, reason));
+            dag.forbid(&chosen);
             continue;
         }
+        end.included = waves.concat();
         end.cyclic_files_after = position.cyclic_files() as usize;
         end.findings_cured = total.clears.len();
         end.states_cut = total.payoff.states_cut;
-        end.verified_zero_regressions = total.worse.is_none();
-        end.included = order;
-        break;
+        end.verified_zero_regressions = true;
+        dag.waves = waves;
+        return end;
     }
-    dag.waves = dag.layers(&end.included);
-    end
 }
 
-/// The most impactful set with no two nodes in conflict and one of each node's `requires` in it:
-/// exact per component of conflicts and requirements, greedy past [`BRANCHES`].
-fn select(dag: &RefactorDag, moves: &[Scored], topological: &[usize]) -> (BTreeSet<usize>, bool) {
-    let value: Vec<Value> = dag.nodes.iter().map(|n| dimensions(&moves[n.move_index].payoff).map(|d| d.1)).collect();
-    let mut selected = BTreeSet::new();
-    let mut greedy = false;
-    for component in components(dag) {
-        let order: Vec<usize> = topological.iter().copied().filter(|n| component.contains(n)).collect();
-        let mut search = Search { dag, value: &value, order: &order, branches: 0, best: None };
-        search.branch(0, &mut Vec::new(), [0; 12]);
-        match search.best {
-            Some((set, _)) if search.branches <= BRANCHES => selected.extend(set),
-            _ => {
-                greedy = true;
-                let mut set: Vec<usize> = Vec::new();
-                for &n in &order {
-                    if allowed(dag, &set, n) && value[n] > [0; 12] {
-                        set.push(n);
-                    }
+impl RefactorDag {
+    pub fn forbid(&mut self, chosen: &[usize]) {
+        let set: BTreeSet<_> = chosen.iter().copied().collect();
+        let absent = (0..self.nodes.len()).filter(|n| !set.contains(n)).collect();
+        self.forbidden.push(Conflict { all: set.into_iter().collect(), absent });
+    }
+}
+
+pub fn select(dag: &RefactorDag, moves: &[Scored]) -> Vec<usize> {
+    let mut chosen = Vec::new();
+    for component in components(dag, moves) {
+        let mut solver = Solver { dag, moves, order: &component, best: None };
+        solver.branch(0, &mut BTreeSet::new());
+        if let Some((_, set)) = solver.best {
+            chosen.extend(set);
+        }
+    }
+    chosen.sort_unstable();
+    chosen
+}
+
+struct Solver<'a> {
+    dag: &'a RefactorDag,
+    moves: &'a [Scored],
+    order: &'a [usize],
+    best: Option<(Score, Vec<usize>)>,
+}
+
+impl Solver<'_> {
+    fn admissible(&self, chosen: &BTreeSet<usize>) -> bool {
+        if self.dag.forbidden.iter().any(|f| f.excludes(chosen)) {
+            return false;
+        }
+        let mut pending = chosen.clone();
+        let mut done = BTreeSet::new();
+        while !pending.is_empty() {
+            let n = pending.len();
+            pending.retain(|i| {
+                if self.dag.nodes[*i].ready(&done) {
+                    done.insert(*i);
+                    false
+                } else {
+                    true
                 }
-                selected.extend(set);
+            });
+            if pending.len() == n {
+                return false;
             }
         }
+        true
     }
-    (selected, greedy)
-}
 
-/// A node's payoff by the order's dimensions, more better on each.
-type Value = [i128; 12];
+    /// Optimistic bound when rest is nonempty. Every remaining cause is credited,
+    /// but no remaining edit costs anything.
+    fn rank(&self, set: &BTreeSet<usize>, rest: &[usize]) -> Score {
+        let mut causes = CauseSet::default();
+        let mut effects = Effects::default();
+        let mut cost = Cost::default();
+        let mut covered = BTreeSet::new();
+        for &id in set.iter().chain(rest) {
+            let mv = &self.moves[self.dag.nodes[id].move_index];
+            let p = &mv.payoff;
+            let single = search::score(p);
+            causes.band = causes.band.max(single.band);
+            if causes.source.is_empty() || single.source < causes.source {
+                causes.source = single.source;
+            }
+            if p.causes.weights.is_empty() {
+                if mv.clears.is_empty() || mv.clears.iter().any(|i| !covered.contains(i)) {
+                    causes.value = causes.value.saturating_add(if p.causes.count == 0 { single.value } else { p.causes.value });
+                    covered.extend(mv.clears.iter().copied());
+                }
+            } else {
+                for (&cause, &value) in &p.causes.weights {
+                    if covered.insert(cause) {
+                        causes.value = causes.value.saturating_add(value);
+                    }
+                }
+            }
+            effects.cycles = effects.cycles.saturating_add(p.cyclic_files.min(0).unsigned_abs());
+            effects.states = effects.states.saturating_add(p.states_cut);
+            if !set.contains(&id) {
+                continue;
+            }
+            cost.files_edited += p.cost.files_edited;
+            cost.callers += p.cost.callers;
+            cost.lines_moved += p.cost.lines_moved;
+            cost.inverted += p.cost.inverted;
+            cost.newly_exported += p.cost.newly_exported;
+        }
+        impact::score(&causes, &effects, &cost)
+    }
 
-struct Search<'a> {
-    dag: &'a RefactorDag,
-    value: &'a [Value],
-    /// The component's nodes, requirements first.
-    order: &'a [usize],
-    branches: u32,
-    best: Option<(Vec<usize>, Value)>,
-}
+    /// Independent gains must all be made. Compare the score of complete plans:
+    /// quitting early after a single cheap cure is never a solution.
+    fn complete(&self, set: &mut BTreeSet<usize>) -> bool {
+        for &id in self.order {
+            let node = &self.dag.nodes[id];
+            if set.contains(&id) || !node.ready(set) || node.conflicts.iter().any(|n| set.contains(n)) {
+                continue;
+            }
+            set.insert(id);
+            let feasible = !self.dag.forbidden.iter().any(|f| f.excludes(set));
+            set.remove(&id);
+            if feasible {
+                return false;
+            }
+        }
+        true
+    }
 
-impl Search<'_> {
-    fn branch(&mut self, k: usize, set: &mut Vec<usize>, sum: Value) {
-        self.branches += 1;
-        if self.branches > BRANCHES {
+    fn branch(&mut self, k: usize, set: &mut BTreeSet<usize>) {
+        if let Some((best, _)) = &self.best
+            && self.rank(set, &self.order[k..]) < *best
+        {
             return;
         }
-        if self.best.as_ref().is_some_and(|(_, best)| bound(sum, &self.order[k..], self.value).cmp(best) != Ordering::Greater) {
-            return;
-        }
-        let Some(&node) = self.order.get(k) else {
-            self.best = Some((set.clone(), sum));
+        let Some(&id) = self.order.get(k) else {
+            if !self.admissible(set) || !self.complete(set) {
+                return;
+            }
+            let score = self.rank(set, &[]);
+            if self.best.as_ref().is_none_or(|(best, _)| score > *best) {
+                self.best = Some((score, set.iter().copied().collect()));
+            }
             return;
         };
-        if allowed(self.dag, set, node) {
-            set.push(node);
-            self.branch(k + 1, set, add(sum, &self.value[node]));
-            set.pop();
+        let node = &self.dag.nodes[id];
+        if !node.conflicts.iter().any(|n| set.contains(n)) {
+            set.insert(id);
+            if !self.dag.forbidden.iter().any(|f| f.absent.is_empty() && f.excludes(set)) {
+                self.branch(k + 1, set);
+            }
+            set.remove(&id);
         }
-        self.branch(k + 1, set, sum);
+        // A ready omission in a complete plan must have a possible conflict.
+        // For exact assignments, dropping a second premise can make the first
+        // omission redundant. Prune as soon as every such conflict is impossible.
+        let possible = |i: &usize| set.contains(i) || *i > id;
+        let justified = |&omitted: &usize| {
+            let n = &self.dag.nodes[omitted];
+            set.contains(&omitted)
+                || !n.ready(set)
+                || n.conflicts.iter().any(possible)
+                || self.dag.forbidden.iter().any(|f| {
+                    f.all.contains(&omitted)
+                        && f.all.iter().all(|i| *i == omitted || possible(i))
+                        && !f.absent.iter().any(|n| set.contains(n))
+                })
+        };
+        if self.order[..=k].iter().all(justified) {
+            self.branch(k + 1, set);
+        }
     }
 }
 
-/// `node` conflicts with nothing in `set`, which holds one of the moves it requires, if any: each
-/// alone makes it legal.
-fn allowed(dag: &RefactorDag, set: &[usize], node: usize) -> bool {
-    let n = &dag.nodes[node];
-    !n.conflicts.iter().any(|c| set.contains(c)) && (n.requires.is_empty() || n.requires.iter().any(|r| set.contains(r)))
-}
-
-/// The most any completion of `sum` with nodes of `rest` reaches, dimension by dimension.
-fn bound(sum: Value, rest: &[usize], value: &[Value]) -> Value {
-    rest.iter().fold(sum, |acc, &n| {
-        let mut next = acc;
-        for (d, v) in next.iter_mut().zip(&value[n]) {
-            *d += (*v).max(0);
-        }
-        next
-    })
-}
-
-fn add(mut sum: Value, value: &Value) -> Value {
-    for (s, v) in sum.iter_mut().zip(value) {
-        *s += v;
-    }
-    sum
-}
-
-/// Nodes joined by conflicts or requirements, each sorted, in order of their first node.
-fn components(dag: &RefactorDag) -> Vec<Vec<usize>> {
+fn components(dag: &RefactorDag, moves: &[Scored]) -> Vec<Vec<usize>> {
     let mut root: Vec<usize> = (0..dag.nodes.len()).collect();
     fn find(root: &mut [usize], mut n: usize) -> usize {
         while root[n] != n {
@@ -171,16 +231,29 @@ fn components(dag: &RefactorDag) -> Vec<Vec<usize>> {
         }
         n
     }
-    for node in &dag.nodes {
-        for &other in node.conflicts.iter().chain(&node.requires) {
-            let (a, b) = (find(&mut root, node.id), find(&mut root, other));
-            root[a.max(b)] = a.min(b);
+    let mut join = |a, b| {
+        let (a, b) = (find(&mut root, a), find(&mut root, b));
+        root[a.max(b)] = a.min(b);
+    };
+    let mut providers = BTreeMap::new();
+    for n in &dag.nodes {
+        for &other in n.conflicts.iter().chain(n.requirements.iter().flatten()) {
+            join(n.id, other);
+        }
+        for &cause in &moves[n.move_index].clears {
+            if let Some(other) = providers.insert(cause, n.id) {
+                join(n.id, other);
+            }
         }
     }
-    let mut out: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
-    for n in 0..dag.nodes.len() {
-        let r = find(&mut root, n);
-        out.entry(r).or_default().push(n);
+    for f in &dag.forbidden {
+        for &id in f.all.iter().chain(&f.absent) {
+            join(f.all[0], id);
+        }
+    }
+    let mut out = BTreeMap::<_, Vec<_>>::new();
+    for n in 0..root.len() {
+        out.entry(find(&mut root, n)).or_default().push(n);
     }
     out.into_values().collect()
 }
