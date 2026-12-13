@@ -732,7 +732,7 @@ mod tests {
         let mut snapshot = Snapshot::from_texts(&[("src/app.ts", "const {set: put}=require('example'); export function run(o){put(o)}")]);
         snapshot.root = Some(root.clone());
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
-        let cold = |snap| crate::program::build(snap, &policy).unwrap().0;
+        let cold = |snap: &Snapshot| crate::program::build(snap, &policy).unwrap().0;
         let rebuild = |base| crate::program::rebuild(base, &snapshot, &policy, &Default::default()).unwrap().0;
         let missing = cold(&snapshot);
         assert!(missing.installed.library.entries.is_empty());
