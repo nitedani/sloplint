@@ -20,7 +20,7 @@ slopzero --diff origin/main...HEAD --fail-on p2
 
 The first command compares the working tree with the merge base of `main` and `HEAD`. The second checks the committed branch. Use `A..B` to compare two exact commits.
 
-The base supplies the configuration and allowlist. The report shows new and worsened findings. If a finding disappears, slopzero checks whether the change fixed it, masked it or moved it elsewhere.
+The base supplies the configuration and allowlist (`--allow` cannot be combined with `--diff`). The report shows new and worsened findings. If a finding disappears, slopzero checks whether the change fixed it, masked it or moved it elsewhere.
 
 ## GitHub Actions
 
@@ -28,34 +28,44 @@ Copy [the workflow](../.github/workflows/slopzero.yml) to `.github/workflows/slo
 
 When a pull request is ready, `github-actions[bot]` updates one comment and links to the scanned lines. New commits trigger another review. The workflow saves the full JSON report as an artifact. Findings alone do not fail the job.
 
-The read-only job runs the latest published Linux binary against the two Git revisions. It never checks out or executes the proposed code. A separate job has permission to update the comment. The workflow uses the repository’s built-in token.
+The read-only job runs the latest published Linux binary against the two GitHub revisions. It never checks out or executes the proposed code. A separate job has permission to update the comment. The workflow uses the repository’s built-in token.
 
 ## Output
 
 | Command | Result |
 |---|---|
-| `slopzero --format html > report.html` | Interactive review in T3 Code or a browser. Use **Copy finding for agent** to copy the full path, source and trace |
-| `slopzero --format json > report.json` | Findings, targets, edits, prerequisites and the combined patch |
-| `slopzero --format sarif > report.sarif` | SARIF results for code scanning |
-| `slopzero --summary` | A short terminal report |
-| `slopzero --top 20` | The first 20 items in each text or HTML list |
+| `slopzero` | Terminal report with every finding and verified fixes (default `20s` budget) |
+| `slopzero --diff origin/main` | New and worsened findings since the merge base with `origin/main` |
+| `slopzero --format html > report.html` | Self-contained page for human review that also embeds the exact `--format json` payload in `<script type="application/json" id="slopzero-data">` |
+| `slopzero --format json --budget 60s > report.json` | Full JSON report for CI, scripts and coding agents |
+| `slopzero --format sarif > report.sarif` | SARIF 2.1.0 results for code scanning |
 | `slopzero packages/app` | Findings under one path, with callers elsewhere in the repository |
 | `slopzero --only floating-promise,swallowed-error` | Only the named rules |
-| `slopzero --lane shape` | Changes to shared boundaries |
+| `slopzero --budget none` | Check every candidate fix with no time limit |
 
-`--top` and `--lane` change the display. They leave the exit status unchanged.
+Every enabled rule always runs and every finding is always reported in full. `--budget` (`20s` default, `60s`, `1m`, `500ms`, or `none`) bounds how long slopzero spends checking candidate fixes; it never drops findings and never changes the exit code.
 
-The process exits with `0` below the threshold, `1` when a finding reaches it, or `2` for an input, configuration or Git error. The default threshold is `p1`. Use `--fail-on p2` for P1 and P2 or `--fail-on none` to collect a report regardless of priority.
+The process exits with `0` below the threshold, `1` when a finding reaches it, or `2` for an input, configuration or Git error. The default threshold is `p1`. Use `--fail-on p2` for P1 and P2, `--fail-on none` to collect a report regardless of priority, or `--strict` to apply strict limits and exit `1` on any finding.
 
-### Reviewing HTML in T3 Code
+### Reviewing HTML
 
-Choose a finding to see the source and suggested change. Use **←** and **→** to move between findings and **Esc** to return to the list. **Show all** expands the list. **All diffs** shows the combined patch when several edits are available.
+Open `report.html` in a browser or embedded viewer to filter by search, priority, rule, or scope, and inspect individual or combined patches. Use **Copy finding for agent** to copy the full path, source and trace. Use **←** and **→** to step between findings and **Esc** to return to the list. **Show all** expands the list. **All diffs** shows the combined patch when several edits are available.
 
-### Reading a JSON plan
+### Reading the report from a program
 
-In schema 6, look up `plan.endstate.patchId` in `plan.patches` to get the combined change. A null ID means there is no combined patch. The individual edits in `moves` can include alternatives that conflict.
+`--format json` prints one JSON document. `--format html` embeds the exact same JSON document inside:
 
-For `plan.constraintVersion` 2, read each node's `requiresAny`. For example, `[[1, 2], [4]]` requires either both nodes 1 and 2 or node 4. An empty list means no prerequisite. The older `requires` field is null when it cannot express the requirement. `benefitsAfter` lists optional improvements.
+```html
+<script type="application/json" id="slopzero-data"> ... </script>
+```
+
+Parse the text inside that tag as JSON so one `--format html` run serves both human review and programmatic or coding-agent parsing.
+
+- `findings` lists every finding with its location, priority, impact and trace.
+- `moves` lists every verified fix and its `patchId`.
+- `plan.endstate.patchId` names the combined patch in `plan.patches` (`null` when there is none).
+- `plan.budget` reports `limit_ms`, `analysis_ms`, `planning_ms`, `complete`, `rounds`, `judge_runs`, and `fixes` (`found`, `checked`, `rejected`, `not_reached`).
+- For `plan.constraintVersion` 2, each node's `requiresAny` lists prerequisites as a disjunction of conjunctions (for example, `[[1, 2], [4]]` means both 1 and 2, or 4); `benefitsAfter` lists optional improvements.
 
 ## Configuration
 
@@ -63,6 +73,7 @@ Run `slopzero --init` to create `.slopzero.toml` at the repository root.
 
 ```toml
 fail_on = "p2"
+budget = "20s"
 exclude = ["scripts/**"]
 
 [rules]

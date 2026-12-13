@@ -13,6 +13,7 @@ slopzero is a TypeScript and JavaScript linter. It traces bugs across files and 
 pnpm dlx slopzero
 pnpm dlx slopzero --diff main
 pnpm dlx slopzero --format html > report.html
+pnpm dlx slopzero --format json --budget 60s > report.json
 ```
 
 <picture>
@@ -30,6 +31,6 @@ Add [this workflow](.github/workflows/slopzero.yml) to your default branch. [Git
 
 Use slopzero to see which caller passed a missing value or which imports would change if you moved a function. It also checks Markdown and code comments.
 
-Run it locally or give a coding agent the [JSON report](docs/cli.md#output). The scan requires no AI service.
+Run it locally, open the HTML report in a browser, or hand a coding agent either `--format json` or the HTML report's embedded `#slopzero-data` [JSON payload](docs/cli.md#output). The scan requires no AI service.
 
 [Install and configure](docs/cli.md) · [406 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
