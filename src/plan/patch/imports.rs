@@ -57,6 +57,31 @@ pub(in crate::plan) fn relative(from: &RepoPath, to: &RepoPath, style: &str) -> 
     path
 }
 
+/// Remove a complete local export binding, including its alias and type
+/// modifier. Taking a following comma only makes adjacent removals disjoint.
+pub(super) fn export_item(source: &str, span: crate::finding::Span) -> Option<Range<usize>> {
+    let t = tokens(source, 0..source.len());
+    let open = t.iter().rposition(|x| x.text == "{" && x.start < span.start as usize)?;
+    let items = list(&t, open)?;
+    let item = items.iter().find(|r| !r.is_empty() && t[r.start].start <= span.start as usize && t[r.end - 1].end >= span.end as usize)?;
+    let end = if t[item.end].text == "," { t[item.end].end } else { t[item.end - 1].end };
+    let start = t[item.start].start;
+    if items.len() == 1 {
+        let i = open.checked_sub(1)?;
+        let keyword = if t[i].text == "type" { i.checked_sub(1)? } else { i };
+        let close = crate::plan::syntax::pair(&t, open)?;
+        let next = t.get(close + 1);
+        if t[keyword].text == "export" && next.is_none_or(|x| x.text != "from") {
+            let from = t[keyword].start;
+            let to = next.filter(|x| x.text == ";").map_or(t[close].end, |x| x.end);
+            if !source[from..to].contains('/') {
+                return Some(from..to);
+            }
+        }
+    }
+    Some(start..end)
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Binding {
     pub name: String,

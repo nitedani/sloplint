@@ -441,3 +441,22 @@ fn replay_named_and_inline_records_and_literal_unions() {
         "duplicate-union",
     );
 }
+
+#[test]
+fn replay_move_redirects_a_listed_alias_without_a_dead_facade() {
+    let (p, _, _) = analyze(&[
+        APP,
+        ("src/main.ts", "import { read } from './b'\nconsole.log(read())\n"),
+        ("src/a.ts", "export { value as get, helper }\nfunction value() { return 1 }\nfunction helper() { return 2 }\n"),
+        ("src/b.ts", "import { get, helper } from './a'\nexport function read() { return get() + helper() }\n"),
+    ]);
+    let d = decl(&p, "value");
+    let from = p.symbols.decls[d].0;
+    let patch = materialize(&p, &[Edit::Move { decls: vec![d], from, to: p.files.len() }]).unwrap();
+    let after = replay(&p.snapshot, &patch);
+    let at = |path| after.text(&RepoPath::new(path)).unwrap().as_ref();
+    assert!(!at("src/a.ts").contains("value"));
+    assert!(at("src/a.ts").contains("helper"));
+    assert!(at("src/b.ts").contains("value as get"), "{patch:#?}");
+    assert!(!keys(&after).iter().any(|(k, ..)| k.starts_with("unused-export:") || k.starts_with("unresolved-import:")));
+}

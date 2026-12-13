@@ -12,6 +12,30 @@ impl Compiler<'_> {
         self.homes.get(&d).copied().unwrap_or(self.base.symbols.decls[d].0)
     }
 
+    /// Keep a facade only if a binding still enters through its old path.
+    /// A named import redirected by this same move no longer needs it.
+    fn keep_export(&self, file: FileId, name: &str, cuts: &Routes) -> bool {
+        let p = self.base;
+        p.roots.contains(&file)
+            || p.files.iter().enumerate().any(|(user, facts)| {
+                facts.imports.iter().enumerate().any(|(i, imp)| {
+                    if p.imports.target(user, i) != Some(file) {
+                        return false;
+                    }
+                    if let Some(removed) = cuts.get(&(user, i))
+                        && (removed.is_empty() || removed.contains(name))
+                    {
+                        return false;
+                    }
+                    match &imp.uses {
+                        Uses::All { .. } => true,
+                        Uses::Names(names) => names.iter().any(|n| n.name == name),
+                        Uses::Nothing => imp.kind == ImportKind::ReExport,
+                    }
+                })
+            })
+    }
+
     pub(super) fn relocate(&mut self, edits: &[Edit]) -> Result<(), Blocker> {
         let p = self.base;
         let mut deleted = BTreeSet::new();
@@ -199,8 +223,9 @@ impl Compiler<'_> {
                             imported = top
                                 .exports
                                 .iter()
-                                .map(|i| &p.files[original].exports[*i].name)
-                                .find(|n| *n == name)
+                                .map(|i| &p.files[original].exports[*i])
+                                .find(|e| &e.name == name && (to == original || top.span.contains(e.span)))
+                                .map(|e| &e.name)
                                 .or_else(|| top.names.first())
                                 .ok_or_else(|| Blocker::Source(self.path(original).clone()))?;
                             if to == dest {
@@ -266,24 +291,20 @@ impl Compiler<'_> {
                 let export = &p.files[f].exports[i];
                 let named = decl.names.first().ok_or_else(|| Blocker::Source(path.clone()))?;
                 let listed = !decl.span.contains(export.span);
+                let keep = self.keep_export(f, &export.name, &cuts);
                 if listed {
-                    if !prefix.starts_with("export ") {
+                    if !prefix.starts_with("export ") && !code.starts_with("export ") {
                         prefix.push_str("export ");
                     }
-                    let spec = self.spec(f, dest);
-                    self.add_import(f, &spec, named, named, export.type_only, false);
-                } else if p.roots.contains(&f)
-                    || p.symbols.file_uses.iter().flatten().any(|u| u.target == Some(d))
-                    || p.files.iter().enumerate().any(|(user, facts)| {
-                        facts.imports.iter().enumerate().any(|(index, imp)| {
-                            p.imports.target(user, index) == Some(f)
-                                && (matches!(imp.uses, Uses::All { .. })
-                                    || imp.kind == ImportKind::ReExport
-                                    || matches!(&imp.uses, Uses::Names(names) if names.iter().any(|n| n.name == export.name)
-                                        && !cuts.get(&(user,index)).is_some_and(|s| s.contains(&export.name))))
-                        })
-                    })
-                {
+                    if keep {
+                        let spec = self.spec(f, dest);
+                        self.add_import(f, &spec, named, named, export.type_only, false);
+                    } else {
+                        let r = super::imports::export_item(source, export.span)
+                            .ok_or_else(|| Blocker::Unsupported(format!("cannot remove {} at {path}:{}", export.name, export.span.line)))?;
+                        self.replace(f, r, "")?;
+                    }
+                } else if keep {
                     let ty = if export.type_only { " type" } else { "" };
                     let spec = self.spec(f, dest);
                     facade.push(format!("export{ty} {{ {} }} from '{spec}'", export.name));
