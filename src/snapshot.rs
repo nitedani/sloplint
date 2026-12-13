@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-const MAX_FILE_BYTES: u64 = 1 << 20;
 const CONTROL_FILES: &[&str] = &[".slopzero.toml", ".slopzero.allow"];
 const MANIFEST_NAMES: &[&str] = &["package.json", "pnpm-workspace.yaml", ".gitattributes", "index.html"];
 
@@ -26,7 +25,7 @@ pub struct Snapshot {
     texts: BTreeMap<RepoPath, Arc<str>>,
     /// Symlinks to a path inside the repository, by the path they point to.
     links: BTreeMap<RepoPath, RepoPath>,
-    /// Files slopzero would read but did not: over 1 MB, or not UTF-8.
+    /// Files slopzero could not decode as UTF-8.
     pub skipped: Vec<RepoPath>,
     /// Why a `.slopzero.toml` or `.slopzero.allow` that exists could not be read.
     control_errors: BTreeMap<RepoPath, &'static str>,
@@ -62,42 +61,43 @@ impl Snapshot {
 
     pub fn from_tree(root: &Path, rev: &str) -> Result<Self, String> {
         let mut snapshot = Snapshot::empty(Some(rev.to_string()), Some(root.to_path_buf()));
-        let listing = git_bytes(root, &["ls-tree", "-r", "-z", "-l", "--full-tree", rev])?;
-        let mut blobs = Vec::new();
-        let mut links = Vec::new();
+        let listing = git_bytes(root, &["ls-tree", "-r", "-z", "--full-tree", rev])?;
+        let mut blobs = BTreeMap::<&str, Vec<(RepoPath, bool)>>::new();
         for entry in utf8_entries(&listing) {
             let (meta, path) = entry.split_once('\t').ok_or_else(|| format!("unexpected `git ls-tree` line: {entry}"))?;
             let fields: Vec<&str> = meta.split_whitespace().collect();
-            let [mode, kind, object, size] = fields[..] else {
+            let [mode, kind, object] = fields[..] else {
                 return Err(format!("unexpected `git ls-tree` line: {entry}"));
             };
             let path = RepoPath::new(path);
             if kind != "blob" || path.as_str().split('/').any(|s| s == "node_modules") {
                 continue;
             }
-            // A symlink's blob holds the path it points to.
-            if mode == "120000" {
-                links.push((path, object.to_string()));
-                continue;
+            let link = mode == "120000";
+            if !link {
+                snapshot.paths.insert(path.clone());
+                if !wanted(&path) {
+                    continue;
+                }
             }
-            snapshot.paths.insert(path.clone());
-            if !wanted(&path) {
-                continue;
-            }
-            if size.parse::<u64>().map_or(true, |n| n > MAX_FILE_BYTES) {
-                snapshot.skip(path, "over 1 MB");
-                continue;
-            }
-            blobs.push((path, object.to_string()));
+            blobs.entry(object).or_default().push((path, link));
         }
-        let count = blobs.len();
-        blobs.extend(links);
-        for (i, ((path, _), bytes)) in blobs.iter().zip(cat_blobs(root, &blobs)?).enumerate() {
-            match i < count {
-                true => snapshot.insert(path.clone(), bytes),
-                false => snapshot.link(path.clone(), &String::from_utf8_lossy(&bytes)),
+        let objects: Vec<_> = blobs.keys().copied().collect();
+        cat_file(root, &objects, |object, bytes| {
+            let bytes = bytes.ok_or_else(|| format!("git cat-file cannot find {object}"))?;
+            let text = std::str::from_utf8(&bytes).ok().map(Arc::<str>::from);
+            for (path, link) in blobs.remove(object).expect("requested blob") {
+                match (&text, link) {
+                    (Some(text), true) => snapshot.link(path, text),
+                    (Some(text), false) => {
+                        snapshot.texts.insert(path, text.clone());
+                    }
+                    (None, false) => snapshot.skip(path, "not UTF-8"),
+                    (None, true) => {}
+                }
             }
-        }
+            Ok(())
+        })?;
         snapshot.finish()
     }
 
@@ -185,10 +185,6 @@ impl Snapshot {
         if !metadata.is_file() || !self.paths.insert(path.clone()) || !wanted(&path) {
             return Ok(());
         }
-        if metadata.len() > MAX_FILE_BYTES {
-            self.skip(path, "over 1 MB");
-            return Ok(());
-        }
         let bytes = std::fs::read(&full).map_err(|e| format!("failed to read {path}: {e}"))?;
         self.insert(path, bytes);
         Ok(())
@@ -247,13 +243,17 @@ impl Snapshot {
     }
 }
 
+fn is_config(name: &str) -> bool {
+    (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json")
+}
+
 fn wanted(path: &RepoPath) -> bool {
     let name = path.file_name();
     workspace::is_source(path)
         || markdown::is_doc(path)
         || CONTROL_FILES.contains(&path.as_str())
         || MANIFEST_NAMES.contains(&name)
-        || (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json")
+        || is_config(name)
         || path.as_str().ends_with(".openapi-generator/FILES")
 }
 
@@ -263,55 +263,21 @@ fn repo_path(root: &Path, path: &Path) -> Option<RepoPath> {
     Some(RepoPath::new(parts?.join("/")))
 }
 
-/// Reads blobs in one `git cat-file --batch`; every one must exist.
-fn cat_blobs(root: &Path, blobs: &[(RepoPath, String)]) -> Result<Vec<Vec<u8>>, String> {
-    let objects: Vec<&str> = blobs.iter().map(|(_, object)| object.as_str()).collect();
-    let mut out = Vec::with_capacity(blobs.len());
-    let mut missing = None;
-    cat_file(root, &objects, |object, bytes| match bytes {
-        Some(bytes) => {
-            out.push(bytes);
-            true
-        }
-        None => {
-            missing = Some(object.to_string());
-            false
-        }
-    })?;
-    match missing {
-        Some(object) => Err(format!("git cat-file cannot find {object}")),
-        None => Ok(out),
-    }
-}
-
-/// History blobs the evolution pass may read, at most.
-const MAX_HISTORY_BLOBS: usize = 4_000;
-const MAX_HISTORY_BYTES: usize = 64 << 20;
-
-/// The UTF-8 text of each blob in `objects`, read in order in one `git cat-file --batch` until 4,000 blobs
-/// or 64 MiB; a missing blob, one over 1 MB or one that is not UTF-8 is left out.
+/// History is optional. A missing object or non-UTF-8 revision has no source facts.
 pub fn read_blobs(root: &Path, objects: &[String]) -> BTreeMap<String, String> {
-    let objects: Vec<&str> = objects.iter().take(MAX_HISTORY_BLOBS).map(String::as_str).collect();
+    let objects: Vec<_> = objects.iter().map(String::as_str).collect();
     let mut texts = BTreeMap::new();
-    let mut total = 0;
-    // A failing git leaves the blobs it did not print out of the window, as the budget does.
     let _ = cat_file(root, &objects, |object, bytes| {
-        let Some(bytes) = bytes.filter(|b| b.len() as u64 <= MAX_FILE_BYTES) else { return true };
-        total += bytes.len();
-        if total > MAX_HISTORY_BYTES {
-            return false;
-        }
-        if let Ok(text) = String::from_utf8(bytes) {
+        if let Some(text) = bytes.and_then(|b| String::from_utf8(b).ok()) {
             texts.insert(object.to_string(), text);
         }
-        true
+        Ok(())
     });
     texts
 }
 
-/// Streams each object to `each`, `None` for one git cannot find, until `each` returns false. A writer
-/// thread keeps the pipes from deadlocking.
-fn cat_file(root: &Path, objects: &[&str], mut each: impl FnMut(&str, Option<Vec<u8>>) -> bool) -> Result<(), String> {
+/// Stream one object at a time. A writer thread keeps the pipes from deadlocking.
+fn cat_file(root: &Path, objects: &[&str], mut each: impl FnMut(&str, Option<Vec<u8>>) -> Result<(), String>) -> Result<(), String> {
     let mut child = Command::new("git")
         .args(["cat-file", "--batch"])
         .current_dir(root)
@@ -325,16 +291,11 @@ fn cat_file(root: &Path, objects: &[&str], mut each: impl FnMut(&str, Option<Vec
     let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
     let mut reader = BufReader::new(child.stdout.take().expect("stdout is piped"));
     let mut header = String::new();
-    let mut stopped = false;
-    for object in objects {
+    let result = objects.iter().try_for_each(|object| {
         header.clear();
         reader.read_line(&mut header).map_err(|e| format!("git cat-file failed: {e}"))?;
         if header.trim_end().ends_with(" missing") {
-            if each(object, None) {
-                continue;
-            }
-            stopped = true;
-            break;
+            return each(object, None);
         }
         let size: usize = header
             .split_whitespace()
@@ -344,21 +305,19 @@ fn cat_file(root: &Path, objects: &[&str], mut each: impl FnMut(&str, Option<Vec
         let mut bytes = vec![0; size + 1];
         reader.read_exact(&mut bytes).map_err(|e| format!("git cat-file failed: {e}"))?;
         bytes.pop();
-        if !each(object, Some(bytes)) {
-            stopped = true;
-            break;
-        }
-    }
-    if stopped {
-        // The writer may be blocked on a full pipe; killing git ends it.
+        each(object, Some(bytes))
+    });
+    drop(reader);
+    if result.is_err() {
         let _ = child.kill();
-        drop(reader);
-        let _ = writer.join();
-        let _ = child.wait();
-        return Ok(());
     }
-    writer.join().expect("writer thread").map_err(|e| format!("git cat-file failed: {e}"))?;
-    child.wait().map_err(|e| format!("git cat-file failed: {e}"))?;
+    let written = writer.join().expect("writer thread");
+    let status = child.wait().map_err(|e| format!("git cat-file failed: {e}"))?;
+    result?;
+    written.map_err(|e| format!("git cat-file failed: {e}"))?;
+    if !status.success() {
+        return Err(format!("git cat-file failed: {status}"));
+    }
     Ok(())
 }
 
