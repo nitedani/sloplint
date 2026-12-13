@@ -445,7 +445,7 @@ impl PoolState {
             }
         };
         if ok {
-            self.target_batch = (self.target_batch + 1).min(8);
+            self.target_batch = (self.target_batch + 2).min(16);
         } else {
             if ids.len() > 1 {
                 let mid = ids.len() / 2;
@@ -519,7 +519,13 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         cores.div_ceil(2).clamp(2, 12)
     }
     .min(standalone_queue.len().max(1));
-    let initial_batch: usize = if cx.budget.expired() || cx.budget.left().is_some_and(|l| l < Duration::from_secs(3)) { 1 } else { 4 };
+    let initial_batch: usize = if cx.budget.expired() || cx.budget.left().is_some_and(|l| l < Duration::from_secs(3)) {
+        1
+    } else if standalone_queue.len() >= 16 {
+        8
+    } else {
+        4
+    };
     let tight_budget = cx.budget.left().is_some_and(|l| l < Duration::from_secs(3));
     let pool_state = Mutex::new(PoolState {
         remaining: standalone_queue,

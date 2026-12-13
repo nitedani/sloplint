@@ -137,7 +137,10 @@ pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx
     }
     for i in nearby {
         let r = &cx.reported[i];
-        if aims.contains(&i) && syntax_only && moves.iter().any(|mv| matches!(mv.proof, Proof::Demand { .. }) && mv.aims.contains(&i)) {
+        if aims.contains(&i)
+            && syntax_only
+            && moves.iter().any(|mv| matches!(mv.proof, Proof::Demand { .. } | Proof::Semantic { .. }) && mv.aims.contains(&i))
+        {
             clears.insert(i);
             continue;
         }

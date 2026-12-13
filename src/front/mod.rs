@@ -20,6 +20,7 @@ pub mod oracle;
 mod react;
 mod renders;
 mod resolve;
+pub mod rewrite;
 mod seams;
 mod state;
 mod suppress;

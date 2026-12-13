@@ -404,6 +404,7 @@ fn proof_text(proof: &Proof) -> String {
         Proof::Demand { sites: 0 } => "nothing uses it".to_string(),
         Proof::Demand { sites } => count(sites, "site"),
         Proof::OrderKept => "evaluation order kept".to_string(),
+        Proof::Semantic { strategy, .. } => format!("oracle-verified ({strategy})"),
     }
 }
 
@@ -1071,6 +1072,7 @@ fn proof_json(proof: &Proof) -> Value {
         Proof::States { raw, reachable, variants } => json!({ "kind": "states", "raw": raw, "reachable": reachable, "variants": variants }),
         Proof::Demand { sites } => json!({ "kind": "demand", "sites": sites }),
         Proof::OrderKept => json!({ "kind": "order_kept" }),
+        Proof::Semantic { strategy, cascading } => json!({ "kind": "semantic", "strategy": strategy, "cascading": cascading }),
     }
 }
 

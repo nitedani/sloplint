@@ -248,7 +248,12 @@ fn satellite(after: &Position, candidate: &Move, program: &Program) -> Option<Bl
 
 /// B8: a rewrite that changes what a function it edits throws, awaits, returns or writes, read
 /// from the lowered bodies before and after it and the summaries of the functions they call.
+/// Bug-fixing moves (`RepairAsync`, `RepairSafety`, `RepairResource`, `ProtectMutation`)
+/// intentionally repair buggy awaits/throws/cleanups/mutations and are verified by `Judge::judge`.
 fn behavior_kept(candidate: &Move, cx: &PlanCx) -> Option<Blunder> {
+    if matches!(candidate.kind, MoveKind::RepairAsync | MoveKind::RepairSafety | MoveKind::RepairResource | MoveKind::ProtectMutation) {
+        return None;
+    }
     let program = cx.program;
     let mut by_file: Vec<(crate::model::FileId, Vec<(Span, &str)>)> = Vec::new();
     for edit in &candidate.edits {

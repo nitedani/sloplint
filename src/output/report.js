@@ -816,7 +816,13 @@ function moveTitle(m) {
   }
   const labels = {'break-cycle':'Break the import cycle', 'split-module':'Split the module',
     'synthesize-union':'Represent the reachable states as a union', 'replace-chunk':'Simplify the expression',
-    delete:'Remove unused code',inline:'Inline the call'};
+    delete:'Remove unused code',inline:'Inline the call',
+    'repair-async':'Fix async handling','repair-safety':'Fix safety bug','repair-resource':'Fix resource cleanup',
+    'tighten-types':'Tighten types','refactor-signature':'Refactor signature','clean-architecture':'Clean up module structure',
+    'protect-mutation':'Prevent unwanted mutation','flatten-control-flow':'Flatten control flow','prune-local':'Remove dead code'};
+  if (step && m.kind in labels && !['break-cycle','split-module','synthesize-union','delete','inline'].includes(m.kind)) {
+    return clipped(step[0].toUpperCase() + step.slice(1), 76);
+  }
   return labels[m.kind] ?? m.kind.replaceAll('-',' ');
 }
 
