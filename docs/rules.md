@@ -150,7 +150,7 @@ What one file's syntax, scopes and control flow show.
 | `long-comment` | P4 | local | comments | A comment over `max` (4) lines on a declaration that is not exported |
 | `narration-comment` | P4 | local | comments | "This function…", "Here we…", or a comment repeating the next line's words |
 | `non-null-assertion` | P4 | local | types | `x!` |
-| `redundant-array-pass` | P4 | local | readability | `.filter(f).length` compared with 0, or `.map(f).flat()`: an array built only to read one thing from it |
+| `redundant-array-pass` | P4 | local | readability | An unnecessary intermediate array when `.some(f)` or `.flatMap(f)` preserves callback effects and evaluation order |
 | `repeated-literal` | P4 | local | readability | A string of eight or more characters written five or more times in a file's functions; paths, keys, types, `case` labels and `typeof` checks aside |
 | `rethrow-only-catch` | P4 | local | errors | `catch (e) { throw e }` and nothing else |
 | `roundtrip-conversion` | P4 | local | readability | `String(String(x))`, `Boolean(!!x)`, `Array.from([...x])`, `Object.entries(Object.fromEntries(x))` |
@@ -511,7 +511,7 @@ A type the checker cannot find (a package that is not installed, a missing `@typ
 | `unnecessary-type-conversion` | P3 | local | types | `String(str)`, `!!bool`, `+num`: a conversion to the type the value has |
 | `unsafe-enum-assignment` | P3 | local | types | A raw value or another enum's member where an enum is expected |
 | `duplicate-type-constituent` | P4 | local | types | A union or intersection that repeats a member |
-| `filter-first` | P4 | local | readability | `.filter(..)[0]` instead of `.find(..)` |
+| `filter-first` | P4 | local | readability | A filter that can stop at the first match without changing callback effects or the result on sparse arrays |
 | `index-membership` | P4 | local | readability | `indexOf(x) !== -1` instead of `.includes(x)` |
 | `manual-starts-ends-with` | P4 | local | readability | A prefix or suffix check by index, `slice` or regex instead of `startsWith`/`endsWith` |
 | `meaningless-void` | P4 | local | readability | `void` on a call that returns nothing, or on a value |

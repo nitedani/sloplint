@@ -47,6 +47,10 @@ The read-only job runs the latest published Linux binary against the two Git rev
 
 The process exits with `0` below the threshold, `1` when a finding reaches it, or `2` for an input, configuration or Git error. The default threshold is `p1`. Use `--fail-on p2` for P1 and P2 or `--fail-on none` to collect a report regardless of priority.
 
+### Reviewing HTML in T3 Code
+
+Choose a finding to see the source and suggested change. Use **←** and **→** to move between findings and **Esc** to return to the list. **Show all** expands the list. **All diffs** shows the combined patch when several edits are available.
+
 ### Reading a JSON plan
 
 In schema 6, look up `plan.endstate.patchId` in `plan.patches` to get the combined change. A null ID means there is no combined patch. The individual edits in `moves` can include alternatives that conflict.

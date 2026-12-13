@@ -17,12 +17,12 @@ pnpm dlx slopzero --format html > report.html
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/report-dark.png">
-  <img alt="A Vike report showing the change from map followed by flat to flatMap" src="assets/report-light.png">
+  <img alt="A Vike refactor that stops at the first matching HTML tag with Array.some" src="assets/report-light.png">
 </picture>
 
 ## Pull requests
 
-Add [this workflow](.github/workflows/slopzero.yml) to your default branch. [GitHub Actions](docs/cli.md#github-actions) scans ready pull requests and updates one comment with new or worsened findings.
+Add [this workflow](.github/workflows/slopzero.yml) to your default branch. [GitHub Actions](docs/cli.md#github-actions) scans ready pull requests and updates one comment with new or worsened findings. No app or secrets required.
 
 ## slopzero vs ESLint, Biome, and Oxlint
 
