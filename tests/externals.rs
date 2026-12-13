@@ -119,6 +119,7 @@ fn esm_and_commonjs_exports_reach_their_declarations() {
             "entry src/app.ts cjs-lib fill -> node_modules/cjs-lib/lib/index.js fill",
             "entry src/app.ts cjs-lib touch -> node_modules/cjs-lib/lib/more.js touch",
             "entry src/app.ts bundle-lib push2 -> node_modules/bundle-lib/dist/index.cjs push2",
+            "entry src/app.ts min-lib tiny -> node_modules/min-lib/index.js tiny",
             "entry src/app.ts sub-lib subscribe -> node_modules/sub-lib/index.js subscribe",
         ]
     );
@@ -128,25 +129,22 @@ fn esm_and_commonjs_exports_reach_their_declarations() {
         "summary clone #0 Exact params [none] returns Fresh throws never",
         "summary fill #2 Exact params [appends none] returns Param(0) throws never",
         "summary touch #0 Exact params [writes] returns Mixed throws never",
+        "summary tiny #0 Exact params [writes] returns Mixed throws never",
         "summary subscribe #0 Exact params [none] returns Fresh throws never",
     ] {
         assert!(summaries.iter().any(|s| s == expected), "no `{expected}` in {summaries:#?}");
     }
     let bundle = self::dump(td.path(), ".cjs", "4");
     assert!(bundle.iter().any(|s| s.starts_with("summary push2 ") && s.contains(" Exact params [writes none]")), "{bundle:#?}");
-    // Six packages are called; min-lib's export is the one that gets no summary.
-    assert_eq!(dump[0], "libraries demanded 5 packages 7 exports, summarized 4 packages 6 exports, files 10, truncated no");
+    assert_eq!(dump[0], "libraries demanded 5 packages 7 exports, summarized 5 packages 7 exports, files 10, truncated no");
 }
 
 #[test]
-fn a_minified_entry_is_opaque() {
+fn a_minified_entry_is_summarized() {
     let td = app();
     let dump = dump(td.path(), "index.js", "4");
-    assert!(!dump.iter().any(|l| l.contains("min-lib")), "the minified entry was parsed: {dump:#?}");
-    // The same file, unminified, is read.
-    write(td.path(), "node_modules/min-lib/index.js", "export function tiny(o) {\n  o.x = 1\n}\n");
-    let dump = self::dump(td.path(), "index.js", "4");
     assert!(dump.iter().any(|l| l == "entry src/app.ts min-lib tiny -> node_modules/min-lib/index.js tiny"), "{dump:#?}");
+    assert!(dump.iter().any(|l| l == "summary tiny #0 Exact params [writes] returns Mixed throws never"), "{dump:#?}");
 }
 
 /// A package whose export is declared `hops` re-exports below its entry.

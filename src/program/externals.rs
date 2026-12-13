@@ -386,12 +386,9 @@ impl<'d> Loader<'d> {
     }
 }
 
-/// One admitted file's facts: `None` when it cannot be read, is minified, or does not parse.
+/// One admitted file's facts: `None` when it cannot be read or does not parse.
 fn read(root: &Path, path: &Path, policy: &Policy) -> Option<FileFacts> {
     let text = std::fs::read_to_string(path).ok()?;
-    if library::is_minified(&text) {
-        return None;
-    }
     library::facts(&repo_path(root, path), &text, policy)
 }
 

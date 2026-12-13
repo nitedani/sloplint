@@ -1,5 +1,6 @@
 //! One `node_modules` file, read for the flow engines: its imports, its ES and CommonJS exports and
-//! its functions, lowered. Nothing here is linted, and a minified file is never parsed.
+//! its functions, lowered. Nothing here is linted; size and op limits bound the work, including on
+//! minified bundles.
 
 use super::extract::{self, ImportBindings};
 use super::local::{self, Cx, LineIndex};
@@ -17,9 +18,6 @@ use oxc_semantic::{SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, Span};
 use std::path::{Path, PathBuf};
 
-/// A line longer than this, or a mean line length over `MINIFIED_MEAN`, marks a minified bundle.
-const MINIFIED_LINE: usize = 20_000;
-const MINIFIED_MEAN: usize = 400;
 const CODE_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "jsx"];
 
 /// Resolution on the real file system, for package files: the conditions and fields that lead to
@@ -44,12 +42,6 @@ impl Disk {
         let path = self.0.resolve(from, specifier).ok()?.into_path_buf();
         path.extension().and_then(|e| e.to_str()).is_some_and(|e| CODE_EXTENSIONS.contains(&e)).then_some(path)
     }
-}
-
-/// A bundle whose lines are too long for a bounded lowering to read well.
-pub fn is_minified(text: &str) -> bool {
-    let lines = text.lines().count().max(1);
-    text.len() / lines > MINIFIED_MEAN || text.lines().any(|l| l.len() > MINIFIED_LINE)
 }
 
 /// The facts of one library file, or `None` when the parser rejects it: what linking and the flow
