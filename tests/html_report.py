@@ -109,10 +109,36 @@ def embedded_review(page, html):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto("about:blank")
-    page.set_content('<iframe width="360" height="640" sandbox="allow-scripts"></iframe>')
+    page.set_content("""
+        <style>
+          body {margin:0}
+          iframe {width:100%;border:0}
+          button {position:absolute;top:8px;right:8px;width:36px;height:36px}
+        </style>
+        <iframe height="640" sandbox="allow-scripts"></iframe>
+        <button aria-label="Open full screen">⛶</button>
+    """)
     page.locator("iframe").evaluate("(frame, source) => frame.srcdoc = source", html)
     frame = page.frame_locator("iframe")
     frame.locator("html.embedded").wait_for()
+    for width in (320, 360, 390, 728, 1440):
+        page.set_viewport_size({"width":width, "height":680})
+        host = page.get_by_role("button", name="Open full screen").bounding_box()
+        for menu in ("#appearance", "#summary"):
+            trigger = frame.locator(menu + " summary")
+            bounds = trigger.bounding_box()
+            assert bounds["x"] + bounds["width"] <= host["x"] - 4, (width, bounds, host)
+            trigger.click()
+            panel = frame.locator(menu + " .panel")
+            panel.wait_for()
+            assert panel.evaluate("""p => {
+                const r = p.getBoundingClientRect();
+                return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
+                    p.scrollWidth <= p.clientWidth && document.documentElement.scrollWidth <= innerWidth;
+            }"""), (width, menu, panel.bounding_box())
+            page.keyboard.press("Escape")
+            assert trigger.evaluate("el => el === document.activeElement && !el.parentNode.open")
+    page.set_viewport_size({"width":360, "height":680})
     frame.get_by_role("button", name="Copy finding for agent").first.click()
     field = frame.locator("textarea")
     field.wait_for()

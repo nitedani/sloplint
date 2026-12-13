@@ -329,10 +329,19 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 /* A host such as T3 Code supplies its own gutters and sizes the frame to its content. */
 .embedded body,.embedded body.focused { background:transparent; padding:0 }
 .embedded main,.embedded .focused main { margin-top:16px }
-.embedded header { padding-top:0 }
+/* The host draws its fullscreen button over the frame's upper-right corner. */
+.embedded header { padding-top:0; padding-right:52px }
+.embedded #utilities { position:relative }
+.embedded header .menu { position:static }
+.embedded #theme { width:160px }
 .embedded .finding:first-child { padding-bottom:8px }
 .embedded #utilities,.embedded .finding > .meta { margin-right:0 }
-.embedded #summary .panel { max-width:min(312px,calc(100vi - 16px)) }
+.embedded #summary .panel { right:-44px; max-width:calc(100vi - 16px) }
+.embedded header .menu > summary:focus-visible { outline-offset:-2px }
+@media (max-width:380px) {
+  .embedded header { gap:0 8px }
+  .embedded header bdi { gap:8px }
+}
 .embedded #layout { padding-bottom:4px }
 .embedded .menu:has(.panel):is([open]) .panel { max-height:220px }
 .embedded:has(header .menu[open]) body { min-height:304px }
