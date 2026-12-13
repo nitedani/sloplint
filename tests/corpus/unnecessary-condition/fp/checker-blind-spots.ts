@@ -1,6 +1,8 @@
 class Channel {
   ended = false
-  send(): void {}
+  send(): void {
+    this.ended = true
+  }
   finish(): number {
     if (this.ended) return 0
     this.send()

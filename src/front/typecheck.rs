@@ -848,7 +848,8 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
         let blind: Vec<&Rule> =
             frames.iter().filter(|(_, frame)| frame.message.id == NO_STRICT_NULL_CHECKS).map(|(rule, _)| *rule).collect();
         frames.retain(|(rule, _)| !blind.iter().any(|r| std::ptr::eq(*r, *rule)));
-        if program.file(&path).is_some_and(|file| partial[file]) {
+        let file = program.file(&path);
+        if file.is_some_and(|file| partial[file]) {
             frames.retain(|(rule, _)| !NEED_EVERY_TYPE.iter().any(|r| std::ptr::eq(*r, *rule)));
         }
         if SourceType::from_path(path.as_str()).is_ok_and(|t| t.is_javascript()) {
@@ -863,7 +864,9 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
         for (rule, frame) in frames {
             let range = frame.range.unwrap_or(Range { pos: 0, end: 0 });
             let node = innermost(&semantic, range);
-            if std::ptr::eq(rule, &UNNECESSARY_CONDITION) && node.is_some_and(|n| narrowing::blind_spot(&semantic, n, &frame.message.id)) {
+            if std::ptr::eq(rule, &UNNECESSARY_CONDITION)
+                && node.is_some_and(|n| file.is_none_or(|file| narrowing::blind_spot(program, file, &semantic, n, &frame.message.id)))
+            {
                 continue;
             }
             if std::ptr::eq(rule, &INCONSISTENT_RETURN) && node.is_some_and(|n| returns_checked_elsewhere(&semantic, n, &frame.message.id))
