@@ -118,9 +118,13 @@ fn closure_three_way_conflict_and_repair() {
 
 #[test]
 fn closure_exhaustive_small_graph_oracle() {
-    // All undirected pair conflicts on five distinct causes, plus a shared
-    // dependency and a genuinely ternary exclusion. Enumerate schedules by
-    // admitting a member only after its full provider set.
+    // Repeat every conflict graph with a second dependency. Node 1 can
+    // then use either a later provider or a mix of earlier and later ones.
+    check_conflicts(false);
+    check_conflicts(true);
+}
+
+fn check_conflicts(later: bool) {
     let pairs: Vec<_> = (0..5).flat_map(|i| (i + 1..5).map(move |j| (i, j))).collect();
     for graph in 0..1 << pairs.len() {
         let (mut d, mut m) = proposals(5);
@@ -135,19 +139,33 @@ fn closure_exhaustive_small_graph_oracle() {
             }
         }
         d.record(BTreeMap::from([(4, vec![vec![0, 1], vec![2]])]));
+        if later {
+            d.record(BTreeMap::from([(1, vec![vec![0, 3], vec![2]])]));
+        }
         d.forbidden.push(Conflict { all: vec![1, 2, 3], absent: vec![] });
         let oracle = (0u32..32)
             .filter(|mask| {
                 let has = |i: usize| mask & (1u32 << i) != 0;
                 (!has(4) || (has(0) && has(1)) || has(2))
+                    && (!later || !has(1) || (has(0) && has(3)) || has(2))
                     && !(has(1) && has(2) && has(3))
                     && pairs.iter().enumerate().all(|(k, &(a, b))| graph & (1 << k) == 0 || !(has(a) && has(b)))
             })
             .max()
             .unwrap();
         let actual = endstate::select(&d, &m).iter().fold(0u32, |mask, i| mask | (1 << i));
-        assert_eq!(actual, oracle, "conflicts {graph:b}");
+        assert_eq!(actual, oracle, "conflicts {graph:b}, later providers {later}");
     }
+}
+
+#[test]
+fn closure_omitting_a_provider_rules_out_its_whole_branch() {
+    let (mut d, m) = proposals(64);
+    d.nodes[0].conflicts.push(1);
+    d.nodes[1].conflicts.push(0);
+    // Taking 0 first leaves no possible subset of dependents except the empty one.
+    d.record((2..64).map(|id| (id, vec![vec![1]])).collect());
+    assert_eq!(endstate::select(&d, &m), (1..64).collect::<Vec<_>>());
 }
 
 #[test]
@@ -261,7 +279,9 @@ fn closure_interaction_filter_matches_full_generator_expansion() {
     let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
     let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets };
     let search = |generators: &[&dyn plan::Generator]| {
-        let p = search::search(Board::new(&a.program), &cx, generators, vec![], vec![]);
+        let (mut p, start) = search::search(Board::new(&a.program), &cx, generators, vec![], vec![]);
+        assert!(p.dag.waves.is_empty() && p.endstate.included.is_empty());
+        p.endstate = endstate::compose(&start, &mut p.dag, &p.moves, &cx, &p.links);
         assert!(p.moves.len() >= 2);
         (p.stats.positions, p.moves.into_iter().map(|m| m.mv.edits).collect::<Vec<_>>(), p.endstate.included)
     };

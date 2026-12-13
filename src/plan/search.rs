@@ -3,7 +3,7 @@
 use super::recheck::{self, Verdict};
 use super::{
     Advice, Blunder, Board, Cluster, Cost, Edit, Generator, Line, Link, ModuleId, Move, Payoff, Plan, PlanCx, Proof, Scored, Unproven,
-    blunder, dag, endstate,
+    blunder, dag,
 };
 use crate::impact::{self, CauseSet, Effects, Score};
 use crate::model::{DeclId, FileId};
@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone)]
 pub struct Position<'p> {
     pub board: Board<'p>,
-    impacts: std::sync::Arc<Vec<u64>>,
+    pub(super) impacts: std::sync::Arc<Vec<u64>>,
     by_file: std::sync::Arc<Vec<Vec<usize>>>,
     /// The Board's `components`.
     pub cycles: Vec<Vec<ModuleId>>,
@@ -332,8 +332,15 @@ struct Node<'p> {
 
 /// Every candidate the generators offer, checked and scored; the best move per target; the best
 /// line per root problem, offering every seed and the candidates of each
-/// position a line reaches; then the moves as a DAG and their composed end state.
-pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: Vec<Link>, clusters: Vec<Cluster>) -> Plan {
+/// position a line reaches. Keep the start for composition after verification
+/// projects the DAG onto the moves with materialized patches.
+pub fn search<'p>(
+    board: Board<'p>,
+    cx: &PlanCx,
+    generators: &[&dyn Generator],
+    links: Vec<Link>,
+    clusters: Vec<Cluster>,
+) -> (Plan, Position<'p>) {
     let mut start = Position::new(board);
     let model = impact::Model::new(cx.program);
     start = start.with_impacts(cx, cx.reported.iter().map(|r| model.impact(r)).collect());
@@ -489,10 +496,9 @@ pub fn search(board: Board, cx: &PlanCx, generators: &[&dyn Generator], links: V
     });
     plan.dag = dag::build(&start, &plan.moves, cx, &links, &cluster_of);
     plan.dag.record(terms);
-    plan.endstate = endstate::compose(&start, &mut plan.dag, &plan.moves, cx, &links);
     plan.links = links;
     plan.clusters = clusters;
-    plan
+    (plan, start)
 }
 
 /// `mv` played on `at`: the position it leaves and its outcome there, or the blunder it is there.

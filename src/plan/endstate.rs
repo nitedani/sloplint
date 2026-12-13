@@ -237,6 +237,13 @@ impl Solver<'_> {
         true
     }
 
+    // Components are visited in increasing id order. A later provider can
+    // still satisfy a term, even if the consumer has already been selected.
+    fn supported(&self, id: usize, through: usize, set: &BTreeSet<usize>) -> bool {
+        let terms = &self.dag.nodes[id].requirements;
+        terms.is_empty() || terms.iter().any(|term| term.iter().all(|i| *i > through || set.contains(i)))
+    }
+
     fn branch(&mut self, k: usize, set: &mut BTreeSet<usize>) {
         if let Some((best, _)) = &self.best
             && self.rank(set, &self.order[k..]) < *best
@@ -254,12 +261,16 @@ impl Solver<'_> {
             return;
         };
         let node = &self.dag.nodes[id];
-        if !node.conflicts.iter().any(|n| set.contains(n)) {
+        if self.supported(id, id, set) && !node.conflicts.iter().any(|n| set.contains(n)) {
             set.insert(id);
             if !self.dag.forbidden.iter().any(|f| f.absent.is_empty() && f.excludes(set)) {
                 self.branch(k + 1, set);
             }
             set.remove(&id);
+        }
+        // Omitting this provider can invalidate the last term of a prior choice.
+        if node.unlocks.iter().any(|&consumer| set.contains(&consumer) && !self.supported(consumer, id, set)) {
+            return;
         }
         // A ready omission in a complete plan must have a possible conflict.
         // For exact assignments, dropping a second premise can make the first

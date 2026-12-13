@@ -65,8 +65,8 @@ pub fn run(program: &Program, policy: &Policy, reported: &[Reported], targets: &
     let cx = PlanCx { program, policy, reported, targets };
     let links = causal::links(&board, &cx);
     let clusters = causal::clusters(&cx, &links);
-    let mut plan = search::search(board, &cx, GENERATORS, links, clusters);
-    verify::finish(&mut plan, &cx, raw);
+    let (mut plan, start) = search::search(board, &cx, GENERATORS, links, clusters);
+    verify::finish(&mut plan, &cx, raw, &start);
     plan
 }
 

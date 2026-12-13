@@ -183,8 +183,9 @@ fn describe(mv: &mut Scored, patch: &Patch, cx: &PlanCx, model: &Model, impacts:
     }
 }
 
-pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Finding>) {
+pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Finding>, start: &Position) {
     if plan.moves.is_empty() {
+        plan.endstate = endstate::compose(start, &mut plan.dag, &plan.moves, cx, &plan.links);
         return;
     }
     let judge = Judge::at(cx.program, cx.policy, raw);
@@ -206,7 +207,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let index: BTreeMap<_, _> = origin.iter().enumerate().map(|(i, &old)| (old, i)).collect();
     let mut failed = BTreeMap::new();
     let mut cleared = BTreeMap::new();
-    let before = Board::new(cx.program).components().iter().map(Vec::len).sum::<usize>() as i32;
+    let before = start.cyclic_files() as i32;
     let mut trials = Trials { judge, review: false, cycles: before, seen: BTreeMap::from([(Vec::new(), Ok(Observation::default()))]) };
     let mut cache = BTreeMap::from([(Vec::new(), Ok(Observation::default()))]);
     let mut assess = |mut ids: Vec<usize>| {
@@ -298,7 +299,6 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         }
     }
     let model = Model::new(cx.program);
-    let impacts: Vec<_> = cx.reported.iter().map(|r| model.impact(r)).collect();
     let mut available = Vec::new();
     for (i, (mut m, patch)) in proposals.into_iter().zip(patches).enumerate() {
         if let Some(e) = failed.remove(&i) {
@@ -306,13 +306,12 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             continue;
         }
         m.clears = cleared.remove(&i).unwrap();
-        describe(&mut m, &patch, cx, &model, &impacts);
+        describe(&mut m, &patch, cx, &model, &start.impacts);
         available.push((m, patch, origin[i]));
     }
     available.sort_by(|a, b| search::compare(&a.0.payoff, &b.0.payoff).then_with(|| a.0.mv.edits.cmp(&b.0.mv.edits)));
     let order: Vec<_> = available.iter().map(|a| a.2).collect();
     (plan.moves, plan.patches) = available.into_iter().map(|(m, p, _)| (m, p)).unzip();
-    let start = Position::new(Board::new(cx.program)).with_impacts(cx, impacts.clone());
     let mut dag = plan.dag.project(&order);
     for (i, a) in plan.patches.iter().enumerate() {
         for (j, b) in plan.patches.iter().enumerate().skip(i + 1) {
@@ -328,7 +327,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let mut tried = BTreeSet::new();
     let mut after_first = false;
     loop {
-        let Some(checked) = choose(plan, cx, &mut trials, &start, after_first) else {
+        let Some(checked) = choose(plan, cx, &mut trials, start, after_first) else {
             break;
         };
         if !discover(plan, cx, &mut trials, &checked, &mut tried) {
@@ -336,7 +335,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         }
         after_first = true;
     }
-    let rank = crate::impact::rank(plan, &impacts);
+    let rank = crate::impact::rank(plan, &start.impacts);
     let mut by_score: Vec<_> = (0..plan.moves.len()).collect();
     by_score.sort_by_cached_key(|&id| std::cmp::Reverse(rank.score(plan, id)));
     for id in by_score {
@@ -773,7 +772,9 @@ mod tests {
             ..Default::default()
         };
         plan.dag.nodes = (0..2).map(|id| dag::DagNode { id, move_index: id, ..Default::default() }).collect();
-        finish(&mut plan, &cx, raw);
+        let model = Model::new(&program);
+        let start = Position::new(Board::new(&program)).with_impacts(&cx, reported.iter().map(|r| model.impact(r)).collect());
+        finish(&mut plan, &cx, raw, &start);
         assert!(plan.moves.iter().any(|m| m.clears.contains(&first)));
         assert!(plan.moves.iter().all(|m| !matches!(&m.mv.edits[..],[Edit::Rewrite{text,..}] if text=="\n")));
     }

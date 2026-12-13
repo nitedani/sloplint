@@ -86,6 +86,13 @@ impl Fixture {
         PlanCx { program: &self.program, policy: &self.policy, reported: &self.reported, targets: &self.targets }
     }
 
+    fn compose(&self, generators: &[&dyn Generator]) -> plan::Plan {
+        let cx = self.cx();
+        let (mut plan, start) = search::search(Board::new(&self.program), &cx, generators, vec![], vec![]);
+        plan.endstate = plan::endstate::compose(&start, &mut plan.dag, &plan.moves, &cx, &plan.links);
+        plan
+    }
+
     fn file(&self, path: &str) -> FileId {
         self.program.file(&RepoPath::new(path)).unwrap()
     }
@@ -238,16 +245,15 @@ fn kinds(plan: &plan::Plan, line: usize) -> Vec<MoveKind> {
 #[test]
 fn cutting_the_cycle_first_makes_the_split_legal() {
     let fx = streams();
-    let cx = fx.cx();
     let react_target = fx.targets.of[fx.finding("module-cycle")].unwrap();
     assert_eq!(fx.targets.list[react_target].path.as_str(), "src/react.ts");
 
-    let alone = search::search(Board::new(&fx.program), &cx, &[&Split], Vec::new(), Vec::new());
+    let alone = fx.compose(&[&Split]);
     assert_eq!(alone.stats.blunders, [(0, Blunder::CycleGrows { before: 2, after: 3 })]);
     assert!(alone.lines.is_empty() && alone.moves.is_empty());
     assert_eq!((alone.best[react_target], alone.blocked[react_target].clone()), (None, Some(Blunder::CycleGrows { before: 2, after: 3 })));
 
-    let plan = search::search(Board::new(&fx.program), &cx, &[&Cut, &Split], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Cut, &Split]);
     assert_eq!(plan.stats.blunders, [(1, Blunder::CycleGrows { before: 2, after: 3 })]);
     assert_eq!(kinds(&plan, 0), [MoveKind::BreakCycle, MoveKind::SplitModule]);
     let line = &plan.lines[0].payoff;
@@ -264,8 +270,7 @@ fn cutting_the_cycle_first_makes_the_split_legal() {
 #[test]
 fn the_plan_prints_by_default_in_text_json_and_html() {
     let fx = streams();
-    let cx = fx.cx();
-    let plan = search::search(Board::new(&fx.program), &cx, &[&Cut, &Split], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Cut, &Split]);
     let report = fx.report(&plan);
     let text = output::render(Format::Text, &report);
     for line in [
@@ -308,7 +313,7 @@ fn the_plan_prints_by_default_in_text_json_and_html() {
 #[test]
 fn a_target_whose_only_candidate_is_a_blunder_says_why() {
     let fx = streams();
-    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Split], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Split]);
     let report = fx.report(&plan);
     let text = output::render(Format::Text, &report);
     assert!(text.contains("\n   move: none yet: it would grow a runtime cycle from 2 to 3 files\n"), "{text}");
@@ -500,7 +505,7 @@ fn benefit_orders_before_cost() {
 fn lines_rank_by_priority_and_name_what_each_beats_the_next_on() {
     let fx = apart();
     let moves = vec![delete(&fx, &["p4"]), delete(&fx, &["p2"]), delete(&fx, &["p3"])];
-    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Fixed(moves)], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Fixed(moves)]);
     let cleared: Vec<[u32; 4]> = plan.lines.iter().map(|l| l.payoff.cleared).collect();
     assert_eq!(cleared, [[0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], "deletes in three files do not interact: three lines of one move");
     let beats: Vec<Option<&str>> = plan.lines.iter().map(|l| l.beats_next_on).collect();
@@ -512,7 +517,7 @@ fn lines_rank_by_priority_and_name_what_each_beats_the_next_on() {
 fn moves_in_one_module_combine_and_each_position_is_evaluated_once() {
     let fx = checks();
     let moves = vec![delete(&fx, &["p4"]), delete(&fx, &["p2"]), delete(&fx, &["p3"])];
-    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Fixed(moves)], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Fixed(moves)]);
     assert_eq!(plan.lines.len(), 1, "every other line is part of the line of all three");
     assert_eq!((plan.lines[0].moves.len(), plan.lines[0].payoff.cleared), (3, [0, 1, 1, 1]));
     assert_eq!(plan.stats.positions, 7, "3 single deletes, 3 pairs and 1 triple, each once whatever the order");
@@ -522,7 +527,7 @@ fn moves_in_one_module_combine_and_each_position_is_evaluated_once() {
 fn a_move_another_beats_on_every_dimension_is_dropped() {
     let fx = checks();
     let moves = vec![delete(&fx, &["p2"]), delete(&fx, &["p2", "p4"])];
-    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Fixed(moves)], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Fixed(moves)]);
     assert_eq!(plan.moves.len(), 2, "moves aimed at no finding share no target, so neither is compared");
 
     let fx = streams();
@@ -530,7 +535,7 @@ fn a_move_another_beats_on_every_dimension_is_dropped() {
     let aimed = |decls: Vec<DeclId>| Move { aims: vec![cycle], ..delete_in(decls) };
     let (equal, version) = (fx.decl("src/stream.ts", "equal"), fx.decl("src/stream.ts", "version"));
     let moves = vec![aimed(vec![equal]), aimed(vec![equal, version])];
-    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Fixed(moves)], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Fixed(moves)]);
     let edits: Vec<&[Edit]> = plan.moves.iter().map(|m| &m.mv.edits[..]).collect();
     assert_eq!(
         edits,
@@ -613,7 +618,7 @@ fn a_candidate_without_edits_or_gain_is_advice_never_a_move() {
     let no_gain = Move { kind: MoveKind::ReplaceChunk, edits: vec![rewrite(main, 0, 6)], ..delete(&fx, &[]) };
     let gains = delete(&fx, &["p2"]);
     let moves = vec![edit_less.clone(), no_gain, gains, Move { edits: vec![rewrite(checks, 0, 0)], ..edit_less }];
-    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Fixed(moves)], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Fixed(moves)]);
     let advice: Vec<(MoveKind, Unproven)> = plan.advice.iter().map(|a| (a.kind, a.unproven)).collect();
     assert_eq!(
         advice,
@@ -661,9 +666,8 @@ fn edges(plan: &plan::Plan) -> Vec<(&'static str, MoveKind, MoveKind)> {
 #[test]
 fn a_chain_and_an_independent_move_make_one_edge_and_compose_without_regressions() {
     let fx = streams_and_other();
-    let cx = fx.cx();
     let same = Fixed(vec![aimed(&fx, "unused-export", delete(&fx, &["same"]))]);
-    let plan = search::search(Board::new(&fx.program), &cx, &[&Cut, &Split, &same], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Cut, &Split, &same]);
     assert_eq!(edges(&plan), [("requires", MoveKind::BreakCycle, MoveKind::SplitModule)]);
     let node_of = |kind: MoveKind| plan.dag.nodes.iter().position(|n| plan.moves[n.move_index].mv.kind == kind).unwrap();
     let (cut, split, delete) = (node_of(MoveKind::BreakCycle), node_of(MoveKind::SplitModule), node_of(MoveKind::Delete));
@@ -713,7 +717,7 @@ impl Generator for Invert {
 #[test]
 fn two_cuts_of_one_cycle_conflict_and_print_as_one_line() {
     let fx = streams();
-    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Cut, &Split, &Invert], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Cut, &Split, &Invert]);
     let node = |edit: fn(&Edit) -> bool| plan.dag.nodes.iter().position(|n| plan.moves[n.move_index].mv.edits.iter().any(edit)).unwrap();
     let cut = node(|e| matches!(e, Edit::Move { .. }) && !matches!(e, Edit::Move { to, .. } if *to >= 3));
     let invert = node(|e| matches!(e, Edit::Invert { .. }));
@@ -774,7 +778,7 @@ fn a_combination_that_closes_a_cycle_is_cut_from_the_end_state() {
         text: None,
     };
     let moves = vec![tidy("x", p, q, "deadP"), tidy("y", r, s, "deadR")];
-    let plan = search::search(Board::new(&fx.program), &fx.cx(), &[&Fixed(moves)], Vec::new(), Vec::new());
+    let plan = fx.compose(&[&Fixed(moves)]);
     assert_eq!(plan.moves.len(), 2, "each is legal and gains alone");
     assert!(edges(&plan).is_empty(), "disjoint footprints: independent");
     let end = &plan.endstate;
