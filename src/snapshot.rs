@@ -32,6 +32,8 @@ pub struct Snapshot {
     pub configs: Arc<tsconfig::Configs>,
     /// The latest commits up to this snapshot.
     pub history: History,
+    /// Whether this worktree had uncommitted modifications when the snapshot was read.
+    pub dirty_worktree: bool,
 }
 
 impl Snapshot {
@@ -44,6 +46,8 @@ impl Snapshot {
             for path in utf8_entries(&listing) {
                 snapshot.read_file(root, RepoPath::new(path))?;
             }
+            snapshot.dirty_worktree =
+                git(root, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]).ok().is_some_and(|s| !s.is_empty());
         } else {
             let walk = ignore::WalkBuilder::new(root)
                 .hidden(false)
@@ -112,6 +116,7 @@ impl Snapshot {
             control_errors: BTreeMap::new(),
             configs: Arc::default(),
             history: History::default(),
+            dirty_worktree: false,
         }
     }
 

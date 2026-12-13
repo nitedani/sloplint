@@ -586,7 +586,7 @@ fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked
     let model = Model::new(after);
     let impacts: Vec<_> = reported.iter().map(|f| model.impact(f)).collect();
     let targets = targets::synthesize(&reported, &impacts, &targets::Extents::of(after, |_| true), &after.snapshot);
-    let next = PlanCx { program: after, policy: cx.policy, reported: &reported, targets: &targets };
+    let next = PlanCx { program: after, policy: cx.policy, reported: &reported, targets: &targets, budget: cx.budget };
     let board = Board::new(after);
     for g in super::GENERATORS {
         for mut mv in g.seeds(&next).into_iter().chain(g.on(&board, &next)) {
@@ -751,7 +751,7 @@ mod tests {
         let file = program.file(&r.finding.path).unwrap();
         let start = values[..r.finding.span.start as usize].rfind("export ").unwrap();
         let targets = targets::Targets { list: vec![], of: vec![None; reported.len()], health: None };
-        let cx = PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets };
+        let cx = PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
         let proposal = |range, text: &str, aim| Scored {
             mv: Move {
                 kind: MoveKind::Delete,

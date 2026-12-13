@@ -289,7 +289,7 @@ mod tests {
     fn graph(program: &Program, reported: &[Reported]) -> (Vec<Link>, Vec<Cluster>) {
         let targets = Targets { list: Vec::new(), of: Vec::new(), health: None };
         let policy = Policy::load(&program.snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
-        let cx = PlanCx { program, policy: &policy, reported, targets: &targets };
+        let cx = PlanCx { program, policy: &policy, reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
         let links = links(&Board::new(program), &cx);
         let clusters = clusters(&cx, &links);
         (links, clusters)

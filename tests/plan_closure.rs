@@ -176,7 +176,7 @@ fn closure_one_hundred_independent_and_every_overlapping_pair() {
     let policy = config::Policy::load(&s, &config::Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
     let a = program::analyze(&s, &policy).unwrap();
     let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
-    let cx = PlanCx { program: &a.program, policy: &policy, reported: &[], targets: &targets };
+    let cx = PlanCx { program: &a.program, policy: &policy, reported: &[], targets: &targets, budget: crate::plan::Budget::unlimited() };
     for (i, s) in m.iter_mut().enumerate() {
         s.clears.clear();
         s.mv.aims.clear();
@@ -197,7 +197,7 @@ fn closure_six_distinct_cycle_solutions() {
     let a = program::analyze(&snap, &policy).unwrap();
     let reported = diff::full_scan(&a.program, a.findings, &policy);
     let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
-    let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets };
+    let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
     let board = Board::new(&a.program);
     let mut cuts = BTreeSet::new();
     for mv in plan::GENERATORS.iter().flat_map(|g| g.on(&board, &cx)).filter(|m| m.kind == MoveKind::BreakCycle) {
@@ -277,7 +277,7 @@ fn closure_interaction_filter_matches_full_generator_expansion() {
     let a = program::analyze(&snap, &policy).unwrap();
     let reported = diff::full_scan(&a.program, a.findings, &policy);
     let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
-    let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets };
+    let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
     let search = |generators: &[&dyn plan::Generator]| {
         let (mut p, start) = search::search(Board::new(&a.program), &cx, generators, vec![], vec![]);
         assert!(p.dag.waves.is_empty() && p.endstate.included.is_empty());
@@ -296,7 +296,7 @@ fn review(s: &Snapshot, dag: &RefactorDag, m: &[Scored], patches: &[Patch]) -> V
     let policy = config::Policy::load(s, &config::Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
     let a = program::analyze(s, &policy).unwrap();
     let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
-    let cx = PlanCx { program: &a.program, policy: &policy, reported: &[], targets: &targets };
+    let cx = PlanCx { program: &a.program, policy: &policy, reported: &[], targets: &targets, budget: crate::plan::Budget::unlimited() };
     endstate::review::select(dag, m, patches, &cx)
 }
 

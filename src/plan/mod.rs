@@ -3,6 +3,7 @@
 
 pub mod blunder;
 mod board;
+pub mod budget;
 mod causal;
 mod chunks;
 mod cycle;
@@ -25,6 +26,7 @@ use crate::model::{DeclId, FileId, Program};
 use crate::targets::Targets;
 pub use blunder::Blunder;
 pub use board::{Board, Edit, ModuleId};
+pub use budget::{Budget, Spent};
 use dag::RefactorDag;
 use endstate::EndState;
 
@@ -53,6 +55,7 @@ pub struct PlanCx<'a> {
     pub policy: &'a Policy,
     pub reported: &'a [Reported],
     pub targets: &'a Targets,
+    pub budget: Budget,
 }
 
 /// Every solver.
@@ -61,12 +64,36 @@ pub static GENERATORS: &[&dyn Generator] =
 
 /// The moves for the reported findings, the best lines through them and the clusters they form.
 pub fn run(program: &Program, policy: &Policy, reported: &[Reported], targets: &Targets, raw: Vec<crate::finding::Finding>) -> Plan {
+    run_with_budget(program, policy, reported, targets, raw, Budget::unlimited(), 0)
+}
+
+/// Same as `run`, bounded by `budget` and recording `analysis_ms` in `Plan.budget`.
+pub fn run_with_budget(
+    program: &Program,
+    policy: &Policy,
+    reported: &[Reported],
+    targets: &Targets,
+    raw: Vec<crate::finding::Finding>,
+    budget: Budget,
+    analysis_ms: u64,
+) -> Plan {
+    let plan_start = std::time::Instant::now();
     let board = Board::new(program);
-    let cx = PlanCx { program, policy, reported, targets };
+    let cx = PlanCx { program, policy, reported, targets, budget };
     let links = causal::links(&board, &cx);
     let clusters = causal::clusters(&cx, &links);
     let (mut plan, start) = search::search(board, &cx, GENERATORS, links, clusters);
     verify::finish(&mut plan, &cx, raw, &start);
+    plan.budget.limit_ms = budget.limit_ms();
+    plan.budget.analysis_ms = analysis_ms;
+    plan.budget.planning_ms = plan_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    if plan.budget.found == 0 && !plan.moves.is_empty() {
+        plan.budget.checked = plan.moves.len() as u32;
+        plan.budget.found = plan.budget.checked + plan.budget.rejected + plan.budget.not_reached;
+        plan.budget.complete = plan.budget.not_reached == 0;
+    } else if plan.budget.found == 0 {
+        plan.budget.complete = true;
+    }
     plan
 }
 
@@ -291,6 +318,7 @@ pub struct Plan {
     pub clusters: Vec<Cluster>,
     pub links: Vec<Link>,
     pub stats: Stats,
+    pub budget: Spent,
 }
 
 #[derive(Debug, Default)]

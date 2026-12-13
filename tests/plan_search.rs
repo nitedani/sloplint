@@ -83,7 +83,7 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
 
 impl Fixture {
     fn cx(&self) -> PlanCx<'_> {
-        PlanCx { program: &self.program, policy: &self.policy, reported: &self.reported, targets: &self.targets }
+        PlanCx { program: &self.program, policy: &self.policy, reported: &self.reported, targets: &self.targets, budget: crate::plan::Budget::unlimited() }
     }
 
     fn compose(&self, generators: &[&dyn Generator]) -> plan::Plan {

@@ -213,6 +213,7 @@ mod tests {
             policy: &Policy::load(&program.snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap(),
             reported: &reported,
             targets: &targets,
+            budget: crate::plan::Budget::unlimited(),
         });
         assert_eq!(moves.len(), 1);
         assert_eq!(

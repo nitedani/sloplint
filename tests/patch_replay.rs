@@ -232,7 +232,7 @@ fn demand(files: &[(&str, &str)], rule: &str) {
     let (p, policy, r) = analyze(files);
     let aim = r.iter().position(|f| f.finding.rule.name() == rule).unwrap_or_else(|| panic!("{rule} absent"));
     let targets = targets();
-    let cx = PlanCx { program: &p, policy: &policy, reported: &r, targets: &targets };
+    let cx = PlanCx { program: &p, policy: &policy, reported: &r, targets: &targets, budget: crate::plan::Budget::unlimited() };
     let board = Board::new(&p);
     let proposal =
         plan::GENERATORS.iter().flat_map(|g| g.seeds(&cx).into_iter().chain(g.on(&board, &cx))).find(|m| m.aims.contains(&aim)).unwrap();
@@ -482,7 +482,7 @@ fn replay_renamed_clones_requires_every_literal_and_call_mode() {
         let aim =
             reports.iter().position(|f| f.finding.rule.name() == "duplicate-code").expect("similarity alone should still find a clone");
         let targets = targets();
-        let cx = PlanCx { program: &p, policy: &policy, reported: &reports, targets: &targets };
+        let cx = PlanCx { program: &p, policy: &policy, reported: &reports, targets: &targets, budget: crate::plan::Budget::unlimited() };
         let board = Board::new(&p);
         assert!(plan::GENERATORS.iter().flat_map(|g| g.on(&board, &cx)).filter(|m| m.aims.contains(&aim)).all(|m| m.edits.is_empty()));
     }
@@ -503,7 +503,7 @@ fn replay_option_preserves_later_defaults_and_directives() {
     ]);
     let aim = reports.iter().position(|f| f.finding.rule.name() == "speculative-option").unwrap();
     let targets = targets();
-    let cx = PlanCx { program: &p, policy: &policy, reported: &reports, targets: &targets };
+    let cx = PlanCx { program: &p, policy: &policy, reported: &reports, targets: &targets, budget: crate::plan::Budget::unlimited() };
     let proposal = plan::GENERATORS.iter().flat_map(|g| g.seeds(&cx)).find(|m| m.aims.contains(&aim)).unwrap();
     let patch = materialize(&p, &proposal.edits).unwrap();
     let after = replay(&p.snapshot, &patch);
@@ -529,7 +529,7 @@ fn replay_option_refuses_a_default_captured_by_a_body_local() {
     ]);
     let aim = reports.iter().position(|f| f.finding.rule.name() == "speculative-option").unwrap();
     let targets = targets();
-    let cx = PlanCx { program: &p, policy: &policy, reported: &reports, targets: &targets };
+    let cx = PlanCx { program: &p, policy: &policy, reported: &reports, targets: &targets, budget: crate::plan::Budget::unlimited() };
     let proposal = plan::GENERATORS.iter().flat_map(|g| g.seeds(&cx)).find(|m| m.aims.contains(&aim)).unwrap();
     assert!(proposal.edits.is_empty(), "{proposal:?}");
 }
