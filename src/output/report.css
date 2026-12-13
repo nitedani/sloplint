@@ -84,16 +84,16 @@ header bdi::before { content:""; height:18px; width:1px; flex:none; background:v
 .panel {
   position:absolute; z-index:5; right:0; top:calc(100% + 4px); width:max-content; max-width:min(420px,calc(100vi - 32px));
   border:1px solid var(--line); border-radius:12px; box-shadow:0 8px 32px var(--shadow);
-  background:var(--bg); padding:4px; max-height:65svh; overflow:auto;
+  background:var(--bg); padding:4px; max-height:360px; overflow:auto;
 }
 .panel :is(button,a) { width:100%; justify-content:start; color:var(--ink); gap:12px; font-size:14px; border-radius:8px; padding:8px 12px }
 #theme { min-width:156px }
 #theme [aria-pressed=true]::after { content:""; width:5px; height:10px; border:solid var(--accent); border-width:0 2px 2px 0; transform:rotate(45deg); margin-left:auto }
-#summary .panel { width:380px; right:-44px; padding:24px; font-size:14px; color:var(--muted) }
-#summary h3 { margin-bottom:4px; color:var(--ink) }
-#summary label,#summary meter { display:block; width:100% }
-#summary label { margin-top:12px }
-#summary pre { margin-top:16px; white-space:pre-wrap; font:14px/20px var(--sans) }
+#summary .panel { width:312px; right:-44px; padding:16px; font-size:14px; color:var(--muted) }
+#summary h3 { margin-bottom:12px; color:var(--ink) }
+#summary dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px 16px; margin:0; line-height:20px }
+#summary dd { margin:0; text-align:right; color:var(--ink); font-variant-numeric:tabular-nums }
+#summary p { margin-top:12px }
 aside { gap:16px; flex-wrap:wrap; padding:12px 0; border-bottom:1px solid var(--line) }
 nav { gap:24px; flex-wrap:wrap; font-weight:500; font-size:14px }
 nav > a { position:relative; color:var(--muted) }
@@ -129,7 +129,10 @@ body:not(.focused) .finding:first-child:has(+ .finding) > h2 { font-size:18px; l
 .meta,.tools,.witness,.where,.muted,.relation,.actions { color:var(--muted); font-size:14px; line-height:20px }
 .meta,.location,.tools,.actions,.relation { flex-wrap:wrap; gap:8px }
 .meta { gap:12px }
-.meta a { margin-left:auto; color:var(--muted); width:44px; border-radius:8px; margin-right:-12px }
+.meta a { margin-left:auto; color:var(--muted); width:44px; border-radius:8px }
+.finding > .meta { gap:8px; margin-right:-12px }
+.finding > .meta .quiet { margin-left:-8px }
+.finding > .meta code { flex:1 }
 .meta code,.function { font-size:12px; font-weight:450; letter-spacing:0 }
 .badge { display:inline-block; font:600 12px/20px var(--sans); color:var(--muted); background:var(--hover); padding:0 6px; border-radius:4px }
 .P1 { color:var(--p1); background:var(--minus) }
@@ -321,3 +324,16 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
   .changes { overflow:visible }
   .split,.unified { white-space:pre-wrap; min-width:0 }
 }
+
+
+/* A host such as T3 Code supplies its own gutters and sizes the frame to its content. */
+.embedded body,.embedded body.focused { background:transparent; padding:0 }
+.embedded main,.embedded .focused main { margin-top:16px }
+.embedded header { padding-top:0 }
+.embedded .finding:first-child { padding-bottom:8px }
+.embedded #utilities,.embedded .finding > .meta { margin-right:0 }
+.embedded #summary .panel { max-width:min(312px,calc(100vi - 16px)) }
+.embedded #layout { padding-bottom:4px }
+.embedded .menu:has(.panel):is([open]) .panel { max-height:220px }
+.embedded:has(header .menu[open]) body { min-height:304px }
+.embedded:has(aside .menu[open]) body { min-height:460px }

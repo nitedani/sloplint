@@ -104,6 +104,34 @@ def single_change(page, binary, root):
         assert page.locator("main .excerpt").count() == 0
 
 
+def embedded_review(page, html):
+    # The host owns the address bar. An opaque iframe may deny storage and clipboard access.
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto("about:blank")
+    page.set_content('<iframe width="360" height="640" sandbox="allow-scripts"></iframe>')
+    page.locator("iframe").evaluate("(frame, source) => frame.srcdoc = source", html)
+    frame = page.frame_locator("iframe")
+    frame.locator("html.embedded").wait_for()
+    frame.get_by_role("button", name="Copy finding for agent").first.click()
+    field = frame.locator("textarea")
+    field.wait_for()
+    context = field.input_value()
+    assert "other.ts:" in context and "unused-export" in context and "export " in context, context
+    assert "Run details" not in context and "slopzero:" not in context
+    frame.get_by_role("button", name="Close", exact=True).click()
+    frame.locator('a[href="#plan"]').click()
+    frame.locator("#plan details > summary").first.click()
+    frame.locator("#plan .patch").first.wait_for()
+    frame.locator('a[href="#diffs"]').click()
+    frame.locator("#diffs .unified").first.wait_for()
+    assert frame.locator("main .patch").count() == 1
+    frame.locator("#summary summary").first.click()
+    panel = frame.locator("#summary .panel").inner_text()
+    assert panel.count("Files analyzed") == 1 and "slopzero:" not in panel
+    assert page.url == "about:blank" and not errors, errors
+
+
 if __name__ == "__main__":
     flags = Path("/etc/devnet/chrome-gpu-flags")
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
@@ -112,6 +140,7 @@ if __name__ == "__main__":
         page = browser.new_page(offline=True)
         try:
             check(page, url)
+            embedded_review(page, (Path(tmp) / 'report.html').read_text())
             with tempfile.TemporaryDirectory() as single:
                 single_change(page, Path(sys.argv[1]).resolve(), Path(single))
         finally:

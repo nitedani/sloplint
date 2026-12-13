@@ -1,6 +1,7 @@
 //! An offline index with a readable first result even when scripting is disabled.
-use super::{Report, blockers, count, esc, footer, identity, json_report, listing, refactors};
+use super::{Report, count, esc, identity, json_report, listing, refactors};
 use crate::finding::Span;
+use crate::history::HistoryState;
 use crate::model::RepoPath;
 use crate::rules::Lane;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -109,28 +110,66 @@ fn data(report: &Report) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-pub(super) fn render(report: &Report) -> String {
-    let mut out = String::new();
-    let mut details = String::new();
-    blockers(&mut details, report);
-    footer(&mut details, report);
-    let _ = write!(
-        out,
-        r#"<section id="summary"><details class="menu"><summary title="Run details" aria-label="Run details"></summary><div class="panel"><h3>Run details</h3><p>{} analyzed</p>"#,
-        count(report.files.analyzed as u32, "file")
+/// Keep the scope of the run separate from the findings. Detailed coverage
+/// and comparisons are available in the embedded JSON, as in the CLI's JSON format.
+fn run_details(report: &Report) -> String {
+    let files = &report.files;
+    let mut out = String::from(
+        r#"<section id="summary"><details class="menu"><summary title="Run details" aria-label="Run details"></summary><div class="panel"><h3>Run details</h3><dl>"#,
     );
-    let c = &report.coverage;
-    for (name, n, total) in [
-        ("Health", report.targets.health.unwrap_or_default() as u64, if report.targets.health.is_some() { 100 } else { 0 }),
-        ("Closed functions", c.closed_functions as u64, c.functions as u64),
-        ("Closed types", c.closed_types as u64, c.types as u64),
-        ("Resolved calls", c.resolved_calls as u64, c.calls as u64),
+    let mut row = |label: &str, value: String| {
+        let _ = write!(out, "<dt>{label}</dt><dd>{}</dd>", esc(&value));
+    };
+    row("Files analyzed", files.analyzed.to_string());
+    for (name, n) in [
+        ("Could not parse", files.unparsed),
+        ("Skipped", files.skipped.len()),
+        ("Generated", files.generated),
+        ("Suppressions", report.suppressions),
+        ("Inherited findings", report.inherited),
     ] {
-        if total > 0 {
-            let _ = write!(out, r#"<label>{name} {n}/{total}<meter min="0" max="{total}" value="{n}"></meter></label>"#);
+        if n != 0 {
+            row(name, n.to_string());
         }
     }
-    let _ = write!(out, r#"<pre>{}</pre></div></details></section></aside><main id="results" tabindex="-1">"#, esc(&details));
+    let history = &report.head.history;
+    row(
+        "Git history",
+        match history.state {
+            HistoryState::NotGit => "Unavailable".into(),
+            HistoryState::Shallow => format!("{} (shallow)", count(history.commits.len(), "commit")),
+            HistoryState::Complete => count(history.commits.len(), "commit"),
+        },
+    );
+    let lib = &report.program.installed.library;
+    if lib.packages_demanded > 0 {
+        row(
+            "Dependencies",
+            if lib.files_loaded == 0 {
+                "Unavailable".into()
+            } else {
+                format!("{} of {} analyzed", lib.packages_summarized, lib.packages_demanded)
+            },
+        );
+    }
+    out.push_str("</dl>");
+    if report.policy_changed {
+        out.push_str("<p>Using the base revision’s rules.</p>");
+    }
+    if !files.skipped.is_empty() {
+        out.push_str("<details><summary>Skipped paths</summary>");
+        for path in &files.skipped {
+            let _ = write!(out, "<p><code>{}</code></p>", esc(path.as_str()));
+        }
+        out.push_str("</details>");
+    }
+    out.push_str("</div></details></section>");
+    out
+}
+
+pub(super) fn render(report: &Report) -> String {
+    let mut out = run_details(report);
+    out.push_str(r#"</aside><main id="results" tabindex="-1">"#);
     out.push_str("<section id=\"problems\"><noscript>");
     let list = listing(report);
     let locals = report.top.map(|_| list.listed[..list.local_shown].iter().copied().collect::<BTreeSet<_>>());
@@ -190,9 +229,9 @@ pub(super) fn render(report: &Report) -> String {
         identity = esc(&identity(report)),
         style = include_str!("report.css"),
         // Fontsource variable 5.3.1, Latin subsets. Include the license in every offline copy.
-        license = include_str!("fonts/OFL.txt"),
-        sans = STANDARD.encode(include_bytes!("fonts/geist.woff2")),
-        mono = STANDARD.encode(include_bytes!("fonts/geist-mono.woff2")),
+        license = include_str!("../../assets/fonts/OFL.txt"),
+        sans = STANDARD.encode(include_bytes!("../../assets/fonts/geist.woff2")),
+        mono = STANDARD.encode(include_bytes!("../../assets/fonts/geist-mono.woff2")),
         body = out,
         data = data(report)
     );

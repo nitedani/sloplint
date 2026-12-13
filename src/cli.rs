@@ -34,7 +34,7 @@ const RECIPES: &str = concat!(
     "  slopzero                          Review moves and findings\n",
     "  slopzero --lane shape --summary   See refactor targets\n",
     "  slopzero --diff origin/main       Check a pull request\n",
-    "  slopzero --format html > report.html\n",
+    "  slopzero --format html > report.html   Review in T3 Code or a browser\n",
     "  slopzero --explain module-cycle",
 );
 
@@ -60,7 +60,7 @@ struct Cli {
     #[arg(help_heading = "Report", value_name = "REV", long, alias = "base")]
     diff: Option<String>,
 
-    /// Write a terminal report, structured data or a standalone HTML page
+    /// Use HTML for interactive agent interfaces like T3 Code, JSON for automation
     #[arg(help_heading = "Report", value_name = "FORMAT", long, value_enum, default_value_t = Format::Text)]
     format: Format,
 
@@ -289,7 +289,10 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let targets = targets::synthesize(&reported, &impacts, &extents, &head_snapshot);
+    let mut targets = targets::synthesize(&reported, &impacts, &extents, &head_snapshot);
+    if files.unparsed != 0 || !files.skipped.is_empty() {
+        targets.health = None;
+    }
     profile.mark("compare-rank");
     let mut plan = plan::run(&program, &policy, &reported, &targets, baseline);
     plan.clusters.sort_by_cached_key(|c| (Reverse(c.findings.iter().map(|&i| impacts[i]).sum::<u64>()), c.root));

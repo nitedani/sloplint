@@ -34,7 +34,7 @@ The read-only job runs the latest published Linux binary against the two Git rev
 
 | Command | Result |
 |---|---|
-| `slopzero --format html > report.html` | An offline report with source locations, traces and patches |
+| `slopzero --format html > report.html` | Interactive review in T3 Code or a browser. Use **Copy finding for agent** to copy the full path, source and trace |
 | `slopzero --format json > report.json` | Findings, targets, edits, prerequisites and the combined patch |
 | `slopzero --format sarif > report.sarif` | SARIF results for code scanning |
 | `slopzero --summary` | A short terminal report |

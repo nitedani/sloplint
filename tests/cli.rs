@@ -1086,7 +1086,7 @@ fn html_is_one_self_contained_page_with_every_text_escaped() {
     assert!(html.starts_with("<!doctype html>\n<html lang=\"en\">") && html.ends_with("</html>\n"), "{html}");
     for part in [
         "<section id=\"summary\">",
-        "<meter ",
+        "<dt>Files analyzed</dt><dd>2</dd>",
         "<section id=\"targets\">",
         "<details class=\"target\"><summary><span class=\"badge p3\">P3</span> <code>src/&lt;img src=x onerror=alert(1)&gt;.ts</code>",
         "<summary>1 local finding inside</summary>",
@@ -1094,18 +1094,43 @@ fn html_is_one_self_contained_page_with_every_text_escaped() {
         "<input type=\"search\" id=\"q\"",
         "<script type=\"application/json\" id=\"slopzero-data\">",
         r#"["P1","finally-overrides-error","src/load.ts","#,
-        "P1 blockers: 1 (finally-overrides-error: 1)",
+        "<dt>Git history</dt><dd>Unavailable</dd>",
     ] {
         assert!(html.contains(part), "{part} in {html}");
     }
+    let panel = html.split_once(r#"<section id="summary">"#).unwrap().1.split_once("</section>").unwrap().0;
+    assert!(!panel.contains("<pre>") && !panel.contains("slopzero:") && !panel.contains("P1 blockers"), "{panel}");
+    assert_eq!(panel.matches("Files analyzed").count(), 1);
+    // Keep auto-sized agent frames independent of viewport height.
+    let css = include_str!("../src/output/report.css");
+    assert!(!css.contains("vh"));
     assert!(!html.contains("<img"), "a path is text, never markup: {html}");
     let fonts = "url(data:font/woff2;base64,";
     assert_eq!(html.matches(fonts).count(), 2);
-    let html_no_fonts = html.replace(fonts, "").replace(include_str!("../src/output/fonts/OFL.txt"), "");
+    let html_no_fonts = html.replace(fonts, "").replace(include_str!("../assets/fonts/OFL.txt"), "");
     for external in ["<link", "<script src", "@import", "url(", "http://", "https://"] {
         assert!(!html_no_fonts.contains(external), "{external}: the page loads nothing from elsewhere");
     }
     for tag in ["section", "details", "table", "ul", "script", "style"] {
         assert_eq!(html.matches(&format!("<{tag}")).count(), html.matches(&format!("</{tag}>")).count(), "<{tag}> is closed");
     }
+}
+
+#[test]
+fn help_shows_how_to_open_an_agent_report() {
+    let td = TempDir::new().unwrap();
+    let out = slopzero(td.path(), &["--help"]);
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("T3 Code") && help.contains("slopzero --format html > report.html"), "{help}");
+}
+
+#[test]
+fn an_incomplete_scan_cannot_claim_full_health() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "broken.ts", "export const missing = ;");
+    let (_, summary) = json(td.path(), &[]);
+    assert_eq!(summary["files"]["unparsed"], 1);
+    assert!(summary["summary"]["health"].is_null());
+    let text = slopzero(td.path(), &["--summary"]);
+    assert!(String::from_utf8(text.stdout).unwrap().contains("incomplete scan"));
 }

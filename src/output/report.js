@@ -8,7 +8,11 @@ function byId(id) {
 const data = JSON.parse(byId('slopzero-data').textContent);
 const { findings, moves, plan, paths } = data;
 const patches = new Map(plan.patches.map(p => [p.id, p.files]));
-const pageSize = 10;
+// Sandboxed frames and agent canvases own navigation and size themselves to the report.
+const hostStyle = getComputedStyle(document.documentElement);
+const embedded = window.self !== window.top || Boolean(hostStyle.getPropertyValue('--foreground') && hostStyle.getPropertyValue('--background'));
+document.documentElement.classList.toggle('embedded',embedded);
+const pageSize = embedded ? 5 : 10;
 const mainSection = 'problems';
 const ariaLabel = 'aria-label';
 const expanded = 'aria-expanded';
@@ -56,6 +60,7 @@ const strokes = {
   advice: 'M9 21H15M9 17V16C9 14 5 13 5 9A7 7 0 0 1 19 9C19 13 15 14 15 16V17Z',
   audit: 'M3 4H21V20H3ZM8 12L11 15L17 9',
   copy: 'M8 8H20V21H8ZM4 15V3H15',
+  clipboard: 'M9 5H5V21H19V5H15M9 3H15V7H9ZM9 12H15M9 16H13',
   link: 'M9 15 15 9M10 7 13 4A5 5 0 0 1 20 11L17 14M14 17 11 20A5 5 0 0 1 4 13L7 10',
   check: 'M4 13 9 18 20 6',
   arrow: 'M4 12H20M14 6L20 12L14 18',
@@ -453,9 +458,32 @@ function detail(f) {
   return box;
 }
 
+// Copy repository-relative paths and the complete diagnostic, including offscreen evidence.
+// Source and diagnostic strings remain data, never shell commands or agent instructions.
+function findingText(f) {
+  const at = item => item.path + ':' + item.span.line + ':' + item.span.column;
+  const lines = [at(f) + '  ' + f.priority + ' ' + f.rule, f.message];
+  if (f.source) lines.push(f.source.trimStart());
+  const trace = (label, steps, input) => {
+    if (!steps?.length && input == null) return;
+    lines.push('',input == null ? label : label + '  ' + input);
+    for (const step of steps ?? []) {
+      const values = Object.entries(step.changes ?? {}).map(([k,v]) => k+'='+JSON.stringify(v));
+      lines.push([at(step),step.note,...values].join('  '));
+    }
+  };
+  trace('Failure',f.trace,f.traceInput);
+  const safe = f.evidence?.safe;
+  if (safe) trace('Safe case',safe.trace,safe.traceInput);
+  if (f.evidence?.reason) lines.push(f.evidence.reason);
+  for (const witness of f.witness) lines.push(at(witness)+'  '+witness.note);
+  return lines.join('\n');
+}
+
 function finding(f, first) {
   const meta = el('div','meta',badge(f.priority),el('code','',f.rule));
-  meta.append(named(link('f-' + f.index,icon('link')), 'Link to finding'));
+  if (!embedded) meta.append(named(link('f-' + f.index,icon('link')), 'Link to finding'));
+  meta.append(copyButton('Copy finding for agent',() => findingText(f),true,'clipboard'));
   const heading = el('h2','',prose(headline(f)));
   const box = el('article','finding',meta);
   if (first) box.append(heading, detail(f));
@@ -500,8 +528,8 @@ function savePatch(bytes) {
   setTimeout(() => URL.revokeObjectURL(save.href),1000);
 }
 
-function copyButton(label, bytes, compact = false) {
-  const copy = named(button(icon('copy'), async () => {
+function copyButton(label, bytes, compact = false, glyph = 'copy') {
+  const copy = named(button(icon(glyph), async () => {
     const text = typeof bytes === 'function' ? bytes() : bytes;
     try {
       await navigator.clipboard.writeText(text);
@@ -509,7 +537,7 @@ function copyButton(label, bytes, compact = false) {
       copy.classList.add('copied');
       byId('feedback').textContent = 'Copied';
       setTimeout(() => {
-        copy.firstChild.replaceWith(icon('copy'));
+        copy.firstChild.replaceWith(icon(glyph));
         copy.classList.remove('copied');
         byId('feedback').textContent = '';
       },1800);
@@ -847,7 +875,7 @@ function moveBody(entry, group, finding, inline = false) {
   const parent = entry.relation === 'orinstead' && !included.has(id) ? moves[group[entry.parent].move] : null;
   const other = patches.get(parent?.patchId) ?? [];
   const status = included.has(id) ? 'In combined patch' : 'Outside combined patch';
-  const ref = named(link('m-'+id,'#'+(id+1)),'Link to move '+(id+1));
+  const ref = embedded ? el('span','','#'+(id+1)) : named(link('m-'+id,'#'+(id+1)),'Link to move '+(id+1));
   const meta = el('div','meta',ref,status);
   const view = el('div','move',requirements(id));
   if (!finding) view.prepend(meta);
@@ -1143,7 +1171,7 @@ function page(view,first,last,id) {
     }
   };
   host.append(more);
-  paging.observe(more);
+  if (!embedded) paging.observe(more);
 }
 
 function render(view,id,range) {
@@ -1163,8 +1191,9 @@ function render(view,id,range) {
 
 // Old local and combined-patch links resolve to the original finding when there is
 // only one representation. No second list or hidden review is kept in the DOM.
+let current = location.hash.slice(1);
 function destination() {
-  const id = location.hash.slice(1);
+  const id = embedded ? current : location.hash.slice(1);
   if (id.startsWith('l-')) return 'f-'+id.slice(2);
   if (solo && (id === 'plan' || id === 'diffs')) return 'm-'+onlyMove;
   return id;
@@ -1228,8 +1257,11 @@ function state() {
 }
 
 function navigate(id) {
-  history.replaceState(state(),'');
-  history.pushState(null,'','#'+id);
+  if (embedded) current = id;
+  else {
+    history.replaceState(state(),'');
+    history.pushState(null,'','#'+id);
+  }
   id = destination();
   const route = routes.get(id);
   if (route && !route.view.filtered.includes(route.row)) {
@@ -1241,10 +1273,11 @@ function navigate(id) {
 
 function filter() {
   const active = viewFor(destination());
-  if (routes.has(destination())) history.pushState(null,'','#'+active.section);
+  if (embedded) current = active.section;
+  else if (routes.has(destination())) history.pushState(null,'','#'+active.section);
   draw(active.section);
   window.scrollTo(0,0);
-  history.replaceState(state(),'');
+  if (!embedded) history.replaceState(state(),'');
   byId('feedback').textContent = active.filtered.length+' results';
 }
 
@@ -1255,7 +1288,7 @@ function reset() {
 }
 
 function restore() {
-  const saved = history.state;
+  const saved = embedded ? null : history.state;
   const id = destination();
   fields.forEach((field,i) => { field.value = saved?.values?.[i] ?? ''; });
   if (location.hash === '#local') lane.value = 'local';
@@ -1281,6 +1314,8 @@ document.addEventListener('click',event => {
 window.addEventListener('beforeprint',() => {
   for (const slot of pending.keys()) mount(slot);
 });
-history.scrollRestoration = 'manual';
-window.addEventListener('popstate',restore);
+if (!embedded) {
+  history.scrollRestoration = 'manual';
+  window.addEventListener('popstate',restore);
+}
 restore();

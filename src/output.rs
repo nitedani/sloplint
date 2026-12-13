@@ -738,6 +738,7 @@ fn measures(report: &Report, mut line: impl FnMut(&str, String)) {
         "health",
         match report.targets.health {
             Some(health) => format!("{health} ({}% of production lines are inside a refactor target)", 100 - health),
+            None if report.files.unparsed > 0 || !report.files.skipped.is_empty() => "unavailable (incomplete scan)".into(),
             None => "none (no production source lines)".into(),
         },
     );
