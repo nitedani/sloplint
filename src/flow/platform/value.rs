@@ -8,7 +8,6 @@ use crate::model::{Effects, MutationKind, TyTag};
 
 /// Names every plain object inherits: a lookup by an outside key finds them unless the object has no
 /// prototype or the lookup tests own properties.
-#[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
 pub const OBJECT_PROTOTYPE: &[&str] = &[
     "__defineGetter__",
     "__defineSetter__",
@@ -26,7 +25,6 @@ pub const OBJECT_PROTOTYPE: &[&str] = &[
 
 /// Fields of an `Error` that are own but not enumerable: `JSON.stringify`, `{ ...error }` and
 /// `Object.keys` leave them out.
-#[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
 pub const ERROR_HIDDEN: &[&str] = &["message", "stack", "cause"];
 
 const NUMBER_: Of = Of::Method(TyTag::Number);

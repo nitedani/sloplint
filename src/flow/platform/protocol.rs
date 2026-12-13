@@ -5,7 +5,6 @@ use super::{EVERY_ARG, Of, On, Returns, Row};
 use crate::model::{Effects, MutationKind, Protocol, SinkKind, TyTag};
 
 /// The platform's handle types, by `TyTag::Handle` index.
-#[cfg_attr(not(test), expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet"))]
 pub static HANDLES: &[&str] = &[
     "Response",
     "Request",
@@ -69,20 +68,16 @@ pub const HASH: TyTag = TyTag::Handle(27);
 pub const READLINE: TyTag = TyTag::Handle(28);
 
 /// What a protocol owns, and the options of its acquiring call that release it without a call.
-#[cfg_attr(not(test), expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet"))]
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ProtocolDef {
-    #[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
     pub name: &'static str,
     /// The value that owes the release: the handle, or the receiver a listener was added to.
     pub handle: TyTag,
     /// `{ once: true }`, `{ signal }`: options of the acquiring call after which nothing is owed.
-    #[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
     pub released_by_options: &'static [&'static str],
 }
 
 /// The protocols, by `Protocol` index.
-#[cfg_attr(not(test), expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet"))]
 pub static PROTOCOLS: &[ProtocolDef] = &[
     ProtocolDef { name: "timeout", handle: TyTag::Unknown, released_by_options: &[] },
     ProtocolDef { name: "interval", handle: TyTag::Unknown, released_by_options: &[] },

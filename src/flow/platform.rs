@@ -8,6 +8,7 @@ mod node;
 pub mod protocol;
 mod react;
 pub mod taint;
+pub mod transfer;
 mod value;
 
 use crate::model::{Effects, MutationKind, Protocol, Resolution, SinkKind, TaintSet, TyTag};
@@ -74,7 +75,7 @@ pub enum Returns {
     Other,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Row {
     pub of: Of,
     pub member: &'static str,
@@ -97,25 +98,18 @@ pub struct Row {
     /// The member is read, not called: `location.search`, `response.ok`.
     pub property: bool,
     /// The result may be `null` or `undefined`: `Map.get`, `Array.find`, `RegExp.exec`.
-    #[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
     pub nullable: bool,
     /// For a promise, the tag of what it resolves to: `fetch` resolves to a `Response`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet"))]
     pub resolves: TyTag,
     /// The taint the result brings in from outside the program.
-    #[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
     pub source: TaintSet,
     /// An argument (`EVERY_ARG` for all) whose text the platform parses in the sink's context.
-    #[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
     pub sink: Option<(SinkKind, u8)>,
     /// The sanitizers of `taint` the result has been through: `encodeURIComponent`.
-    #[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
     pub sanitizes: u16,
     /// The protocol of `protocol::PROTOCOLS` the call opens, and on which value.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet"))]
     pub acquires: Option<(Protocol, On)>,
     /// The protocol the call closes, and on which value.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet"))]
     pub releases: Option<(Protocol, On)>,
     pub contract: Option<Contract>,
 }
@@ -424,15 +418,19 @@ fn tables() -> [&'static [Row]; 6] {
     [CORE, value::ROWS, taint::ROWS, protocol::ROWS, react::ROWS, node::ROWS]
 }
 
-fn index() -> &'static HashMap<(Of, &'static str), &'static Row> {
-    static INDEX: OnceLock<HashMap<(Of, &'static str), &'static Row>> = OnceLock::new();
-    INDEX.get_or_init(|| {
-        let mut index = HashMap::new();
-        for row in tables().into_iter().flatten() {
-            index.entry((row.of, row.member)).or_insert(row);
-        }
-        index
-    })
+type Index<'a> = HashMap<(Of, &'static str, bool), &'a Row>;
+
+fn build_index<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Index<'a> {
+    let mut index = HashMap::new();
+    for row in rows {
+        index.entry((row.of, row.member, row.property)).or_insert(row);
+    }
+    index
+}
+
+fn index() -> &'static Index<'static> {
+    static INDEX: OnceLock<Index<'static>> = OnceLock::new();
+    INDEX.get_or_init(|| build_index(tables().into_iter().flatten()))
 }
 
 /// The table's own spelling of a namespace or module name, which the index keys by.
@@ -450,12 +448,11 @@ fn owner(name: &str) -> Option<&'static str> {
 }
 
 fn call(of: Of, name: &str) -> Option<&'static Row> {
-    index().get(&(of, name)).copied().filter(|r| !r.property)
+    index().get(&(of, name, false)).copied()
 }
 
-#[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
 fn read(of: Of, name: &str) -> Option<&'static Row> {
-    index().get(&(of, name)).copied().filter(|r| r.property)
+    index().get(&(of, name, true)).copied()
 }
 
 /// A method of a value with tag `tag`, or of any value when the tag has none of that name.
@@ -476,19 +473,17 @@ pub fn constructor(name: &str) -> Option<&'static Row> {
 }
 
 /// A property of a value with tag `tag`, or of any value: `response.ok`, `element.innerHTML`.
-#[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
 pub fn property(tag: TyTag, name: &str) -> Option<&'static Row> {
     read(Of::Method(tag), name).or_else(|| read(Of::Any, name))
 }
 
 /// A property of a global namespace: `location.search`, `process.argv`.
-#[expect(dead_code, reason = "the Wave-5 engines do not read this specification data yet")]
 pub fn global_property(owner: &str, name: &str) -> Option<&'static Row> {
     read(Of::Namespace(self::owner(owner)?), name)
 }
 
 /// What calling export `name` of an import does, when the platform defines it: an export of a Node
-/// built-in module, or a React hook of any package.
+/// built-in module, or a canonical runtime dispatcher.
 pub fn import(resolution: &Resolution, specifier: &str, name: &str) -> Option<&'static Row> {
     match resolution {
         Resolution::Builtin => {
@@ -500,7 +495,11 @@ pub fn import(resolution: &Resolution, specifier: &str, name: &str) -> Option<&'
             };
             call(Of::Module(owner(module)?), name)
         }
-        Resolution::External(_) => call(Of::Hook, name),
+        Resolution::External(package) if package == "react" && specifier == "react" => call(Of::Hook, name),
+        Resolution::External(package) if package == "react-dom" && specifier == "react-dom" && name == "useFormStatus" => {
+            call(Of::Hook, name)
+        }
+        Resolution::External(_) => None,
         Resolution::File(_) | Resolution::Asset | Resolution::Unresolved => None,
     }
 }
@@ -510,10 +509,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mutating_any_part_of_a_property_key_changes_its_lookup() {
+        let row = *global_property("location", "search").unwrap();
+        let key = (row.of, row.member, true);
+        assert!(build_index([&row]).contains_key(&key));
+        for change in [Row { of: Of::Global, ..row }, Row { member: "other", ..row }, Row { property: false, ..row }] {
+            assert!(!build_index([&change]).contains_key(&key));
+        }
+    }
+
+    #[test]
     fn each_row_is_listed_once() {
         let mut seen = std::collections::HashSet::new();
         for row in tables().into_iter().flatten() {
-            assert!(seen.insert((row.of, row.member)), "{:?} {} is listed twice", row.of, row.member);
+            assert!(seen.insert((row.of, row.member, row.property)), "{:?} {} is listed twice", row.of, row.member);
         }
     }
 
