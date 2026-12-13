@@ -368,3 +368,18 @@ fn closure_over_a_hundred_real_patches_respects_the_configured_gate() {
         assert_eq!(diff::delta(&head, &a.program).iter().any(|f| f.rule.name() == "pr-oversized"), !enabled);
     }
 }
+
+#[test]
+fn closure_review_reopens_every_alternative_after_a_whole_revision_failure() {
+    let s = Snapshot::from_texts(&[("main.ts", "export {}\n")]);
+    let patches = (0..101)
+        .map(|i| Patch::from_ops(&s, vec![FileOp::Create(RepoPath::new(format!("part{i}.ts")), "export {}\n".into())]).unwrap())
+        .collect::<Vec<_>>();
+    let (mut d, m) = proposals(101);
+    let best = review(&s, &d, &m, &patches);
+    assert_eq!(best, (1..=100).collect::<Vec<_>>());
+    d.forbid(&best);
+    assert_eq!(review(&s, &d, &m, &patches), (0..=100).filter(|&i| i != 1).collect::<Vec<_>>());
+    d.forbidden.push(Conflict { all: vec![0, 3, 5], absent: vec![1] });
+    assert_eq!(review(&s, &d, &m, &patches), (0..=100).filter(|&i| i != 2).collect::<Vec<_>>());
+}

@@ -1,7 +1,7 @@
 //! Exact selection after the delta judge rejects an oversized change.
 //! Combine disjoint sets of writers, charging the final bytes of each set once.
 
-use super::{Cost, Effects, PlanCx, RefactorDag, Scored, Solver, components, impact};
+use super::{Conflict, Cost, Effects, PlanCx, RefactorDag, Scored, Solver, components, impact};
 use crate::finding::RuleId;
 use crate::front::{self, FilePolicy};
 use crate::model::{FileKind, JsxRuntime, RepoPath};
@@ -34,6 +34,9 @@ fn enabled(cx: &PlanCx, path: &RepoPath) -> bool {
 
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Usage {
+    // A wide learned conflict does not couple every writer. Record which
+    // conflicts already have a missing premise or a present remedy.
+    refuted: BTreeSet<usize>,
     files: usize,
     lines: usize,
     // Package filters can disable the rule at its reporting path. The rule
@@ -45,6 +48,7 @@ struct Usage {
 impl Usage {
     fn plus(&self, b: &Self) -> Self {
         Self {
+            refuted: self.refuted.union(&b.refuted).copied().collect(),
             files: self.files + b.files,
             lines: self.lines + b.lines,
             largest: std::cmp::max(&self.largest, &b.largest).clone(),
@@ -53,7 +57,11 @@ impl Usage {
     }
 
     fn dominates(&self, b: &Self) -> bool {
-        self.files <= b.files && self.lines <= b.lines && self.largest == b.largest && self.first == b.first
+        self.files <= b.files
+            && self.lines <= b.lines
+            && self.largest == b.largest
+            && self.first == b.first
+            && self.refuted.is_superset(&b.refuted)
     }
 
     fn fits(&self) -> bool {
@@ -64,14 +72,16 @@ impl Usage {
 struct Budget<'a> {
     cx: &'a PlanCx<'a>,
     patches: &'a [Patch],
+    forbidden: &'a [Conflict],
     lines: bool,
     per_path: bool,
 }
 
 impl Budget<'_> {
     fn accepts(&self, used: &Usage) -> bool {
-        used.fits()
-            || self.per_path && used.largest.as_ref().map(|(_, p)| p).or(used.first.as_ref()).is_none_or(|p| !enabled(self.cx, &p.0))
+        used.refuted.len() == self.forbidden.len()
+            && (used.fits()
+                || self.per_path && used.largest.as_ref().map(|(_, p)| p).or(used.first.as_ref()).is_none_or(|p| !enabled(self.cx, &p.0)))
     }
 
     fn measure(&self, patch: &Patch, paths: &BTreeSet<&RepoPath>) -> Usage {
@@ -183,7 +193,13 @@ impl Solver<'_> {
             }
             let ids = set.iter().copied().collect::<Vec<_>>();
             if let Ok(patch) = together(budget.cx.program, budget.patches, &ids) {
-                let size = budget.measure(&patch, &paths);
+                let mut size = budget.measure(&patch, &paths);
+                for (i, conflict) in budget.forbidden.iter().enumerate() {
+                    let missing = conflict.all.iter().any(|id| self.order.contains(id) && !set.contains(id));
+                    if missing || conflict.absent.iter().any(|id| set.contains(id)) {
+                        size.refuted.insert(i);
+                    }
+                }
                 if budget.per_path || size.fits() {
                     all.push((size, set.clone()));
                 }
@@ -211,9 +227,7 @@ impl Solver<'_> {
         };
         if !self.dag.nodes[id].conflicts.iter().any(|j| set.contains(j)) {
             set.insert(id);
-            if !self.dag.forbidden.iter().any(|f| f.absent.is_empty() && f.excludes(set)) {
-                self.subsets(set, tail, visit);
-            }
+            self.subsets(set, tail, visit);
             set.remove(&id);
         }
         self.subsets(set, tail, visit);
@@ -268,9 +282,16 @@ impl Candidate {
 pub(crate) fn select(dag: &RefactorDag, moves: &[Scored], patches: &[Patch], cx: &PlanCx) -> Vec<usize> {
     let paths = patches.iter().flat_map(|p| &p.files).map(|f| &f.path).collect::<BTreeSet<_>>();
     let first = cx.program.files.iter().find(|f| !paths.contains(&f.path)).map(|f| &f.path);
-    let per_path = paths.iter().copied().chain(first).any(|p| !enabled(cx, p)) || first.is_none();
+    let may_empty = first.is_none()
+        && cx.program.files.iter().all(|f| patches.iter().any(|p| p.files.iter().any(|c| c.path == f.path && c.after.is_none())));
+    let per_path = may_empty || paths.iter().copied().chain(first).any(|p| !enabled(cx, p));
     let lines = per_path || patches.iter().map(line_bound).sum::<usize>() > MAX_LINES;
-    let budget = Budget { cx, patches, lines, per_path };
+    // Check cross-component exclusions in the DP. Joining all their absent
+    // alternatives up front would turn one rejected revision into a power set.
+    let mut independent = dag.clone();
+    let forbidden = std::mem::take(&mut independent.forbidden);
+    let dag = &independent;
+    let budget = Budget { cx, patches, lines, per_path, forbidden: &forbidden };
     let mut initial = Space::default();
     if per_path {
         initial.used.first = first.cloned().map(Reverse);
