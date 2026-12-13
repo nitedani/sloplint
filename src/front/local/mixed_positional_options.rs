@@ -31,7 +31,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             .any(|(i, p)| matches!(p.pattern, BindingPattern::ObjectPattern(_)) && (i < last || params.rest.is_some()));
         if options_then_more && !cx.signature_is_imposed(node.id(), &overloaded) {
             let message = "an options object comes before another parameter".to_string();
-            out.push(cx.finding(&RULE, node.id(), message));
+            let mut finding = cx.finding(&RULE, node.id(), message);
+            finding.content = xxhash_rust::xxh3::xxh3_64(finding.anchor.as_bytes());
+            out.push(finding);
         }
     }
 }

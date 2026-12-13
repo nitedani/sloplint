@@ -110,7 +110,6 @@ pub fn run_with_budget(
     plan
 }
 
-#[allow(dead_code, reason = "constructed across semantic fix generators")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveKind {
     BreakCycle,
@@ -155,7 +154,6 @@ impl MoveKind {
 }
 
 /// Convert a front-end `RewriteCandidate` into a planner `Move` targeting `aims`.
-#[allow(dead_code, reason = "helper used by semantic fix generators")]
 pub(super) fn semantic_move(
     program: &Program,
     kind: MoveKind,
@@ -233,7 +231,6 @@ pub enum Proof {
     /// The rewrite keeps evaluation order by construction.
     OrderKept,
     /// Synthesized from whole-program semantic intent and proved by `Judge::judge` (`tsrs` + all rules).
-    #[allow(dead_code, reason = "constructed across semantic fix generators")]
     Semantic {
         strategy: &'static str,
         cascading: bool,

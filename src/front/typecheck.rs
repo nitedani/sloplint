@@ -664,6 +664,10 @@ pub struct Checks {
     saved: Vec<Arc<Saved>>,
 }
 
+pub(super) type TypeErrorCounts = BTreeMap<u32, usize>;
+pub(super) type FileTypeErrors = BTreeMap<RepoPath, TypeErrorCounts>;
+pub(super) type FrameSlots = Vec<Mutex<Result<Vec<Frame>, String>>>;
+
 impl Checks {
     pub(super) fn schedule(program: &Program, policy: &Policy) -> Self {
         let mut files = Vec::new();
@@ -701,20 +705,26 @@ impl Checks {
         &self,
         project: &'static tsrs_compiler::Program,
         sources: &[(FileId, tsrs_core::P<tsrs_ast::SourceFile>)],
-    ) -> Vec<Mutex<Result<Vec<Frame>, String>>> {
+    ) -> (FrameSlots, Vec<Mutex<TypeErrorCounts>>) {
         project.bind_source_files();
         let list: Vec<_> = sources.iter().map(|&(_, source)| source).collect();
         let results: Vec<Mutex<Result<Vec<Frame>, String>>> = sources.iter().map(|_| Mutex::new(Ok(Vec::new()))).collect();
+        let type_errors: Vec<Mutex<BTreeMap<u32, usize>>> = sources.iter().map(|_| Mutex::new(BTreeMap::new())).collect();
         // Check every source before visiting lint nodes. A rule asking about a type too early
         // could otherwise turn a file diagnostic into a global one with no location.
         let pooled = project.for_each_checker_group(&Context::default(), &list, |checker, index, file| {
             let diagnostics = project.get_semantic_diagnostics_with_checker(&Context::default(), checker, file);
             let mut output = results[index].lock().unwrap_or_else(|e| e.into_inner());
+            let mut errs = type_errors[index].lock().unwrap_or_else(|e| e.into_inner());
             for diagnostic in diagnostics {
                 if diagnostic.file() != Some(file) {
                     continue;
                 }
-                let id = format!("TS{}", diagnostic.code());
+                let code = diagnostic.code();
+                if let Ok(code_u32) = u32::try_from(code) {
+                    *errs.entry(code_u32).or_default() += 1;
+                }
+                let id = format!("TS{code}");
                 if MISSING_TYPES.contains(&id.as_str()) {
                     output.as_mut().expect("checking precedes lint").push(Frame {
                         message: RuleMessage { id, ..Default::default() },
@@ -725,7 +735,7 @@ impl Checks {
             }
         });
         assert!(pooled, "a program tsrs_compiler creates has a checker pool");
-        results
+        (results, type_errors)
     }
 
     pub(super) fn lint_source(
@@ -766,10 +776,11 @@ impl Checks {
 
     pub(super) fn collect(
         &self,
+        program: &Program,
         project: &'static tsrs_compiler::Program,
         sources: &[(FileId, tsrs_core::P<tsrs_ast::SourceFile>)],
-    ) -> Result<Vec<Frame>, String> {
-        let results = self.check_semantics(project, sources);
+    ) -> Result<(Vec<Frame>, FileTypeErrors), String> {
+        let (results, raw_errs) = self.check_semantics(project, sources);
         let list: Vec<_> = sources.iter().map(|&(_, source)| source).collect();
         project.for_each_checker_group(&Context::default(), &list, |checker, index, file| {
             let mut output = results[index].lock().unwrap_or_else(|e| e.into_inner());
@@ -779,7 +790,14 @@ impl Checks {
         for output in results {
             frames.extend(output.into_inner().unwrap_or_else(|e| e.into_inner())?);
         }
-        Ok(frames)
+        let mut type_errors = BTreeMap::new();
+        for (&(file_id, _), errs) in sources.iter().zip(raw_errs) {
+            let map = errs.into_inner().unwrap_or_else(|e| e.into_inner());
+            if !map.is_empty() {
+                type_errors.insert(program.files[file_id].path.clone(), map);
+            }
+        }
+        Ok((frames, type_errors))
     }
 
     pub(super) fn append(&mut self, batch: &Batch) {
@@ -814,7 +832,9 @@ impl Checks {
         };
         let batch = with_projects(request, previous, |project, sources, _| {
             let mut answers = Answers::default();
-            answers.frames = self.collect(project, sources)?;
+            let (frames, type_errors) = self.collect(program, project, sources)?;
+            answers.frames = frames;
+            answers.type_errors = type_errors;
             Ok(answers)
         })?;
         self.append(&batch);

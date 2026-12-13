@@ -32,13 +32,16 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if cx.signature_is_imposed(node.id(), &overloaded) {
             continue;
         }
-        let message = if total > MAX {
-            format!("this function takes {total} positional parameters")
+        let (message, measure) = if total > MAX {
+            (format!("this function takes {total} positional parameters"), total as u32)
         } else if optional >= MIN_OPTIONAL {
-            format!("this function takes {optional} optional positional parameters")
+            (format!("this function takes {optional} optional positional parameters"), optional as u32)
         } else {
             continue;
         };
-        out.push(cx.finding(&RULE, node.id(), message));
+        let mut finding = cx.finding(&RULE, node.id(), message);
+        finding.content = xxhash_rust::xxh3::xxh3_64(finding.anchor.as_bytes());
+        finding.measure = measure;
+        out.push(finding);
     }
 }

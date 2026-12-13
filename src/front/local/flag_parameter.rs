@@ -53,6 +53,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             if !a.is_empty() && !b.is_empty() && a.is_disjoint(&b) && passed.len() == 2 {
                 let message = format!("`{}` picks between two behaviors, `{}()` and `{}()`", id.name, first(&a), first(&b));
                 let mut finding = cx.finding(&RULE, node.id(), message);
+                finding.content = xxhash_rust::xxh3::xxh3_64(format!("{}::{}", finding.anchor, id.name).as_bytes());
                 finding.span = cx.span(param.span.start, param.span.end);
                 out.push(finding);
             }

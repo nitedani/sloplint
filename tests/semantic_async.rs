@@ -460,14 +460,14 @@ fn n15_async_read_before_await_ordering_reorders_and_passes_judge() {
           return `${title} (${title.length})`;\n\
         }\n";
     let (prog, _, plan) = run_plan(&[("src/n15.ts", code)], &[]);
-    let adv = plan
-        .advice
+    let mv = plan
+        .moves
         .iter()
-        .find(|a| {
-            a.kind == MoveKind::RepairAsync && a.steps.iter().any(|s| s.text.contains("mutable property read after mutating `await`"))
+        .find(|m| {
+            m.mv.kind == MoveKind::RepairAsync && m.mv.steps.iter().any(|s| s.text.contains("mutable property read after mutating `await`"))
         })
-        .expect("expected N15 read-before-await candidate");
-    let patch = plan::patch::materialize(&prog, &adv.edits).expect("N15 edits materialize cleanly");
+        .expect("expected verified N15 read-before-await move in plan.moves");
+    let patch = plan::patch::materialize(&prog, &mv.mv.edits).expect("N15 edits materialize cleanly");
     let after = patch.files[0].after.as_deref().unwrap();
     let await_pos = after.find("await runHooks(ctx);").unwrap();
     let read_pos = after.find("const title = ctx.title;").unwrap();

@@ -12,6 +12,22 @@ pub(crate) struct Projects {
     pub(super) lint: Batch,
 }
 
+impl Projects {
+    /// TypeScript compiler semantic diagnostic counts (`code -> count`) recorded for `path`
+    /// during the project's type-checking pass, at zero extra checker cost.
+    pub(crate) fn type_errors_for(&self, path: &RepoPath) -> BTreeMap<u32, usize> {
+        let mut counts = BTreeMap::new();
+        for saved in self.oracle.projects.values().chain(self.lint.projects.values()) {
+            if let Some(map) = saved.answers.type_errors.get(path) {
+                for (&code, &n) in map {
+                    counts.entry(code).and_modify(|cur: &mut usize| *cur = (*cur).max(n)).or_insert(n);
+                }
+            }
+        }
+        counts
+    }
+}
+
 #[derive(Default)]
 pub(in crate::front) struct Batch {
     pub(super) projects: BTreeMap<Option<String>, Arc<Saved>>,
@@ -40,6 +56,7 @@ pub(in crate::front) struct Answers {
     pub(super) selectors: InitialFields,
     pub(super) methods: Implementations,
     pub(in crate::front) frames: Vec<Diagnostic>,
+    pub(in crate::front) type_errors: BTreeMap<RepoPath, BTreeMap<u32, usize>>,
 }
 
 pub(in crate::front) struct Request<'a> {

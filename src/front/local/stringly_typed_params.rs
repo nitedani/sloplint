@@ -53,6 +53,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             node.id(),
             format!("`{}` are all `{ty}`: a call can pass them in the wrong order unnoticed", names.join("`, `")),
         );
+        finding.content = xxhash_rust::xxh3::xxh3_64(finding.anchor.as_bytes());
         finding.span = cx.span(run[0].span.start, run[RUN - 1].span.end);
         out.push(finding);
     }

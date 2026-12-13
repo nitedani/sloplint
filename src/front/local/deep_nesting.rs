@@ -47,6 +47,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
     for (depth, node) in deepest.into_values().filter(|(depth, _)| *depth > max) {
         let mut finding = cx.finding(&RULE, node, format!("this is control flow nested {depth} deep in one function"));
+        finding.content = xxhash_rust::xxh3::xxh3_64(finding.anchor.as_bytes());
         finding.measure = depth;
         out.push(finding);
     }

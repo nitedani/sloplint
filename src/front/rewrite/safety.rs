@@ -865,7 +865,13 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 ));
             } else if at_start {
                 let first = clause.body.body[0].span();
-                edits.push(self.insert_before_stmt(first, stmt_code));
+                let open_brace_end = clause.body.span.start + 1;
+                let between = self.cx.text.get(open_brace_end as usize..first.start as usize).unwrap_or("");
+                if between.contains('\n') {
+                    edits.push(self.insert_before_stmt(first, stmt_code));
+                } else {
+                    edits.push((open_brace_end, open_brace_end, format!(" {stmt_code}")));
+                }
             } else {
                 edits.push(self.insert_before_block_close(clause.body.span, stmt_code));
             }
@@ -3553,15 +3559,16 @@ impl<'a, 's> SafetyCx<'a, 's> {
             };
             let var = self.fresh(base);
             let expr_txt = self.slice(expr.span()).trim();
+            let type_ann = if i == 0 && self.is_ts() { ": (onStoreChange: () => void) => () => void" } else { "" };
             if deps.is_empty() && inner.is_function() {
-                hoisted.push_str(&format!("const {var} = {expr_txt};{}", self.nl));
+                hoisted.push_str(&format!("const {var}{type_ann} = {expr_txt};{}", self.nl));
             } else {
                 need_use_callback = true;
                 if !before_stmt.is_empty() {
                     before_stmt.push_str(self.nl);
                     before_stmt.push_str(indent);
                 }
-                before_stmt.push_str(&format!("const {var} = useCallback({expr_txt}, [{}]);", deps.join(", ")));
+                before_stmt.push_str(&format!("const {var}{type_ann} = useCallback({expr_txt}, [{}]);", deps.join(", ")));
             }
             edits.push((expr.span().start, expr.span().end, var));
         }

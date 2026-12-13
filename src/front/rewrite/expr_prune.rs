@@ -201,13 +201,22 @@ pub const MINED_CANDIDATES: &[&str] = &[
 
 /// Classify a rule id into S1 or S2 if handled by this module.
 pub fn category_of(rule: &str) -> Option<RewriteCategory> {
-    if S1_RULES.contains(&rule) {
+    if S1_RULES.contains(&rule)
+        || matches!(
+            rule,
+            "node-engine-unsupported-api" | "date-utc-two-digit-year" | "spread-concat-then-iterate" | "repeated-branch-subexpression"
+        )
+    {
         Some(RewriteCategory::ReplaceExpr)
-    } else if S2_RULES.contains(&rule) {
+    } else if S2_RULES.contains(&rule) || rule == "defensive-optional-chain-after-assert" {
         Some(RewriteCategory::PruneLocal)
     } else {
         None
     }
+}
+
+fn filter_overlapping(candidates: Vec<RewriteCandidate>, start: u32, end: u32) -> Vec<RewriteCandidate> {
+    candidates.into_iter().filter(|c| c.edits.iter().any(|e| e.start <= end && start <= e.end)).collect()
 }
 
 /// Parse one source file with `with_build_nodes(true)` so `semantic.nodes()` is populated.
@@ -1825,6 +1834,12 @@ impl<'f, 'a> SynthCx<'f, 'a> {
             "empty-control-block" => self.fix_empty_control_block(f).into_iter().collect(),
             "unused-private-class-member" => self.fix_unused_private_class_member(f).into_iter().collect(),
             "unused-suppression" => self.fix_unused_suppression(f).into_iter().collect(),
+            // --- Part C: Newly registered mined rules ---
+            "node-engine-unsupported-api" => filter_overlapping(self.mined_n02_node_engine_api(), f.start, f.end),
+            "spread-concat-then-iterate" => filter_overlapping(self.mined_n07_spread_concat_filter(), f.start, f.end),
+            "repeated-branch-subexpression" => filter_overlapping(self.mined_n12_branch_cse(), f.start, f.end),
+            "date-utc-two-digit-year" => filter_overlapping(self.mined_n13_date_utc_year_guard(), f.start, f.end),
+            "defensive-optional-chain-after-assert" => filter_overlapping(self.mined_n16_opt_chain_after_assert(), f.start, f.end),
             _ => Vec::new(),
         }
     }
@@ -2354,7 +2369,48 @@ impl<'f, 'a> SynthCx<'f, 'a> {
                 repl,
             );
         }
-        // Case 2: Extract inner ternary into a `const` before the enclosing statement.
+        // Case 2: Expression-bodied arrow function `(a, b) => (c1 ? (c2 ? x : y) : z)` -> block body with `if`/`return`.
+        for kind in self.semantic.nodes().ancestor_kinds(inner_id) {
+            if let AstKind::ArrowFunctionExpression(arrow) = kind {
+                if let Some(expr) = arrow.body.as_expression()
+                    && let Expression::ConditionalExpression(outer) = expr.get_inner_expression()
+                    && outer.span != inner.span
+                {
+                    let test = self.slice(outer.test.span()).trim();
+                    let cons = self.slice(outer.consequent.span()).trim();
+                    let alt = self.slice(outer.alternate.span()).trim();
+                    let repl = format!(
+                        "{{{nl}{indent}  if ({test}) {{{nl}{indent}    return {cons}{semi}{nl}{indent}  }}{nl}{indent}  return {alt}{semi}{nl}{indent}}}"
+                    );
+                    return self.single_edit(
+                        "expand-nested-ternary",
+                        "expand nested ternary arrow body into `if`/`return`".to_string(),
+                        arrow.body.span().start,
+                        arrow.body.span().end,
+                        repl,
+                    );
+                }
+                break;
+            }
+            if matches!(kind, AstKind::Function(_)) {
+                break;
+            }
+        }
+        // Case 3: Extract inner ternary into a `const` before the enclosing statement, ONLY if every
+        // referenced binding is already in scope before `stmt_span.start` (never hoist inner params/locals!).
+        let scoping = self.semantic.scoping();
+        for node in self.semantic.nodes().iter() {
+            let AstKind::IdentifierReference(id) = node.kind() else { continue };
+            if !(inner.span.start <= id.span.start && id.span.end <= inner.span.end) {
+                continue;
+            }
+            if let Some(sym) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) {
+                let decl_span = self.semantic.nodes().kind(scoping.symbol_declaration(sym)).span();
+                if decl_span.start >= stmt_span.start {
+                    return None;
+                }
+            }
+        }
         let inner_text = self.slice(inner.span).trim();
         let var = fresh_ident(&self.used_idents(), self.text(), "branchValue");
         let insert_at = line_start(self.text(), stmt_span.start as usize) as u32;

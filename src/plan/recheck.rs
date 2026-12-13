@@ -397,6 +397,7 @@ pub(super) struct Judge<'a> {
     policy: &'a Policy,
     visible: Vec<Finding>,
     raw: BTreeMap<Key, usize>,
+    delta_targets: Vec<Finding>,
 }
 
 pub(super) struct Checked {
@@ -409,7 +410,7 @@ pub(super) struct Checked {
 
 impl Checked {
     pub fn follow_up<'a>(&'a self, policy: &'a Policy) -> Judge<'a> {
-        Judge { base: &self.program, policy, visible: self.findings.clone(), raw: self.raw.clone() }
+        Judge { base: &self.program, policy, visible: self.findings.clone(), raw: self.raw.clone(), delta_targets: Vec::new() }
     }
 }
 
@@ -425,7 +426,13 @@ impl<'a> Judge<'a> {
     pub fn at(base: &'a Program, policy: &'a Policy, raw: Vec<Finding>) -> Self {
         let keys = counts(&raw);
         let visible = gate::gate(base, raw, policy);
-        Self { base, policy, visible, raw: keys }
+        Self { base, policy, visible, raw: keys, delta_targets: Vec::new() }
+    }
+
+    pub fn with_delta_targets(mut self, reported: &[crate::diff::Reported]) -> Self {
+        self.delta_targets =
+            reported.iter().filter(|r| matches!(r.finding.rule.rule().run, Run::Delta(_))).map(|r| r.finding.clone()).collect();
+        self
     }
 
     pub fn judge(&self, patch: &Patch) -> Result<Checked, Blocker> {
@@ -490,6 +497,12 @@ impl<'a> Judge<'a> {
                     regressions.push((facts.path.clone(), format!("new unresolved import {name} in {}", facts.path)));
                 }
             }
+            let prior_type_errors = self.base.checker.type_errors_for(&facts.path);
+            for (code, count) in head.checker.type_errors_for(&facts.path) {
+                if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
+                    regressions.push((facts.path.clone(), format!("new TS{code} type error in {}", facts.path)));
+                }
+            }
         }
         let current = counts(&raw);
         let places = crate::correspondence::Correspondence::between(self.base, &head);
@@ -521,6 +534,20 @@ impl<'a> Judge<'a> {
                 regressions.push((c.path, format!("newly masked {}", c.key.as_str())));
             } else {
                 *closed.entry(c.key).or_default() += 1;
+            }
+        }
+        // Credit `--diff` delta findings (`bolted-on-parameter`, `complexity-regression`) when
+        // the patch directly reduces the regressed metric at the corresponding function.
+        for df in &self.delta_targets {
+            let Some(base_fn) = self.base.function_at(&df.path, df.span) else { continue };
+            let Some((_, head_fn)) = places.functions().find(|&(b, _)| b == base_fn) else { continue };
+            let cured = match df.rule.name() {
+                "bolted-on-parameter" => head.function(head_fn).params.len() < self.base.function(base_fn).params.len(),
+                "complexity-regression" => head.function(head_fn).cognitive < self.base.function(base_fn).cognitive,
+                _ => false,
+            };
+            if cured {
+                *closed.entry(df.key()).or_default() += 1;
             }
         }
         profile.mark("verify");

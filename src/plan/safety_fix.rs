@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn covers_all_62_stream_s2_rules() {
-        assert_eq!(SAFETY_RULES.len(), 42);
+        assert_eq!(SAFETY_RULES.len(), 43);
         assert_eq!(RESOURCE_RULES.len(), 20);
     }
 

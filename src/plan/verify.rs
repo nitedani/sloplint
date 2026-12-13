@@ -467,7 +467,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let mut rejected_count: u32 = 0;
     let mut not_reached_count: u32 = 0;
     let model = Model::new(cx.program);
-    let judge = Judge::at(cx.program, cx.policy, raw);
+    let judge = Judge::at(cx.program, cx.policy, raw).with_delta_targets(cx.reported);
 
     let mut materialized = Vec::new();
     for (old, m) in std::mem::take(&mut plan.moves).into_iter().enumerate() {

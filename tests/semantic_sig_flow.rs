@@ -675,6 +675,10 @@ fn s6_direct_state_mutation_in_react_component() {
     let report = run_plan(&[
         ("package.json", r#"{ "name": "app", "private": true, "main": "src/main.tsx", "type": "module", "engines": { "node": ">=22" } }"#),
         (
+            "src/react.d.ts",
+            "declare module 'react' {\n  export function useState<T>(init: T): [T, (next: T | ((prev: T) => T)) => void]\n}\n",
+        ),
+        (
             "src/main.tsx",
             "import { useState } from 'react'\n\
              export function Cart() {\n\

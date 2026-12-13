@@ -155,13 +155,14 @@ fn collect(
         }
         let lint_indices: Vec<usize> =
             work.iter().enumerate().filter_map(|(i, (id, _))| lint_set.as_ref().is_some_and(|set| set.contains(id)).then_some(i)).collect();
-        let lint_results = if let Some(checks) = checks_ref
+        let (lint_results, lint_type_errors) = if let Some(checks) = checks_ref
             && !lint_indices.is_empty()
         {
             let lint_sources: Vec<_> = lint_indices.iter().map(|&i| work[i]).collect();
-            Some(checks.check_semantics(tsrs, &lint_sources))
+            let (res, errs) = checks.check_semantics(tsrs, &lint_sources);
+            (Some(res), Some((lint_sources, errs)))
         } else {
-            None
+            (None, None)
         };
         let mut work_to_lint = vec![None; work.len()];
         for (lint_pos, &work_idx) in lint_indices.iter().enumerate() {
@@ -244,6 +245,14 @@ fn collect(
         if let Some(results) = lint_results {
             for output in results {
                 out.frames.extend(output.into_inner().unwrap_or_else(|e| e.into_inner())?);
+            }
+        }
+        if let Some((lint_sources, raw_errs)) = lint_type_errors {
+            for (&(file_id, _), errs) in lint_sources.iter().zip(raw_errs) {
+                let map = errs.into_inner().unwrap_or_else(|e| e.into_inner());
+                if !map.is_empty() {
+                    out.type_errors.insert(program.files[file_id].path.clone(), map);
+                }
             }
         }
         for (&(file, _), found) in work.iter().zip(found) {
