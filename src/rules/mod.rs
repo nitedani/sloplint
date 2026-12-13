@@ -751,7 +751,48 @@ fn function_witness(program: &Program, id: FunctionId, note: String) -> Witness 
 
 #[cfg(test)]
 mod tests {
-    use super::RULES;
+    use super::{Lane, Profile, RULES, RepoPath, Run};
+    use crate::config::{Filters, Policy};
+    use crate::finding::RuleId;
+    use crate::front::local::Pack;
+    use crate::snapshot::Snapshot;
+
+    #[test]
+    fn every_registered_check_runs_by_default_in_its_profile() {
+        let filters = Filters { strict: false, only: &[], ignore: &[], allow: None };
+        let policy = Policy::load(&Snapshot::from_texts(&[]), &filters).unwrap();
+        let path = RepoPath::new("src/main.ts");
+        let mut type_checks = std::collections::BTreeMap::new();
+        for rule in RULES {
+            let id = RuleId::of(rule);
+            for profile in [Profile::App, Profile::Library] {
+                let expected = rule.profile.is_none_or(|p| p == profile).then_some(rule.priority);
+                assert_eq!(policy.priority(id, &path, profile), expected, "{id} in {profile:?}");
+            }
+            let input = match rule.run {
+                Run::Local(_) | Run::LocalAndMarkdown(..) | Run::Markdown(_) => "syntax",
+                Run::Pack(pack) => {
+                    assert!(Pack::ALL.contains(&pack), "{id} is in an unscheduled pack");
+                    "syntax"
+                }
+                Run::Program(_) | Run::LocalAndProgram(..) | Run::Findings(_) => "program",
+                Run::TypeAware(names) => {
+                    assert!(!names.is_empty(), "{id} has no checker");
+                    for name in names {
+                        assert_eq!(type_checks.insert(name, id), None, "{id} shares {name}");
+                    }
+                    "type"
+                }
+                Run::Delta(_) => "delta",
+                Run::Core => "pipeline",
+            };
+            let scope = match rule.lane {
+                Lane::Shape => "refactor",
+                Lane::Local => "local",
+            };
+            println!("{id}\t{input}\t{scope}");
+        }
+    }
 
     #[test]
     fn ids_are_sorted_unique_kebab_case() {
