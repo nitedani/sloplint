@@ -2,20 +2,20 @@
 
 use super::{At, alone_in_statement, decl_at};
 use crate::finding::Span;
-use crate::model::{ArgShape, DeclKind, FileId, FunctionId, Program, TypeKind};
+use crate::model::{ArgShape, DeclKind, FileId, FunctionId, Program};
 use crate::plan::Edit;
 use crate::plan::patch::imports::{header, relative};
 use crate::plan::syntax::{Token, drop_item, list, pair, parameters, span, tokens};
 use std::ops::Range;
 
-fn source(p: &Program, f: FileId) -> Option<&str> {
+pub(super) fn source(p: &Program, f: FileId) -> Option<&str> {
     Some(p.snapshot.text(&p.files[f].path)?)
 }
-fn bytes(s: Span) -> Range<usize> {
+pub(super) fn bytes(s: Span) -> Range<usize> {
     s.start as usize..s.end as usize
 }
 
-fn rewrite(file: FileId, text: &str, r: Range<usize>, value: impl Into<String>) -> Edit {
+pub(super) fn rewrite(file: FileId, text: &str, r: Range<usize>, value: impl Into<String>) -> Edit {
     Edit::Rewrite { file, span: span(text, r), text: value.into() }
 }
 
@@ -303,7 +303,7 @@ impl At<'_, '_> {
         (edits.len() > 1).then_some(edits)
     }
 
-    pub(super) fn merge(&self, home: FileId, sites: &[(FileId, Span, Option<String>)], types: bool) -> Option<Vec<Edit>> {
+    pub(super) fn merge(&self, home: FileId, sites: &[(FileId, Span, Option<String>)]) -> Option<Vec<Edit>> {
         let p = self.program;
         let origin = sites.iter().find(|s| s.0 == home)?;
         let owner = decl_at(p, home, origin.1)?;
@@ -326,43 +326,28 @@ impl At<'_, '_> {
             if decl.names.len() != 1 || decl.kind != original.kind {
                 return None;
             }
-            if types {
-                let a = &p.files[home].types[original.type_decl?];
-                let b = &p.files[file].types[decl.type_decl?];
-                if matches!(a.kind, TypeKind::Class { .. }) || !a.extends.is_empty() || !b.extends.is_empty() {
-                    return None;
-                }
-                let fields = |t: &crate::model::TypeDecl| {
-                    t.fields.iter().map(|f| (f.name.clone(), f.type_hash, f.optional)).collect::<std::collections::BTreeSet<_>>()
-                };
-                if fields(a) != fields(b) {
-                    return None;
-                }
-            } else {
-                if !matches!(decl.kind, DeclKind::Function | DeclKind::Const) {
-                    return None;
-                }
-                let first = &src[bytes(original.span)];
-                let second = &text[bytes(decl.span)];
-                let body = |s: &str| s.split_once('(').map(|(_, b)| b.to_string());
-                if body(first) != body(second) || body(first).is_none() || !original.refs.is_empty() || !decl.refs.is_empty() {
-                    return None;
-                }
-                let fun = &p.files[file].functions[decl.function?];
-                if fun.used_as_value || p.roots.contains(&file) {
-                    return None;
-                }
+            if !matches!(decl.kind, DeclKind::Function | DeclKind::Const) {
+                return None;
             }
-            let ty = if types { "type " } else { "" };
+            let first = &src[bytes(original.span)];
+            let second = &text[bytes(decl.span)];
+            let body = |s: &str| s.split_once('(').map(|(_, b)| b.to_string());
+            if body(first) != body(second) || body(first).is_none() || !original.refs.is_empty() || !decl.refs.is_empty() {
+                return None;
+            }
+            let fun = &p.files[file].functions[decl.function?];
+            if fun.used_as_value || p.roots.contains(&file) {
+                return None;
+            }
             let replacement = if file == home {
                 let export = if decl.exports.is_empty() { "" } else { "export " };
-                if types { format!("{export}type {alias} = {name}") } else { format!("{export}const {alias} = {name}") }
+                format!("{export}const {alias} = {name}")
             } else {
                 let spec = relative(&p.files[file].path, &p.files[home].path, ".js");
                 let binding = if name == alias { name.to_owned() } else { format!("{name} as {alias}") };
                 let at = header(text);
-                out.push(rewrite(file, text, at..at, format!("import {ty}{{ {binding} }} from '{spec}'\n")));
-                if decl.exports.is_empty() { String::new() } else { format!("export {ty}{{ {alias} }}") }
+                out.push(rewrite(file, text, at..at, format!("import {{ {binding} }} from '{spec}'\n")));
+                if decl.exports.is_empty() { String::new() } else { format!("export {{ {alias} }}") }
             };
             out.push(rewrite(file, text, bytes(decl.span), replacement));
         }

@@ -411,3 +411,33 @@ fn replay_three_deletions_need_a_remaining_reader() {
     assert!(plan.endstate.verified_zero_regressions);
     replay(&p.snapshot, &plan.endstate.patch);
 }
+
+#[test]
+fn replay_named_and_inline_records_and_literal_unions() {
+    let a = "export interface Box { x: number; y: number; w: number; h: number }\nexport function width(box: Box) { return box.w }\n";
+    let anon = "export function width(box: { x: number; y: number; w: number; h: number }) { return box.w }\n";
+    let b = "export function height(box: { x: number; y: number; w: number; h: number }) { return box.h }\n";
+    for src in [a, anon] {
+        demand(
+            &[
+                APP,
+                ("src/a.ts", src),
+                ("src/b.ts", b),
+                ("src/main.ts", "import { width } from './a'\nimport { height } from './b'\nconsole.log(width, height)\n"),
+            ],
+            "duplicate-type-shape",
+        );
+    }
+    demand(
+        &[
+            APP,
+            ("src/a.ts", "export type Phase = 'start' | 'finish' | 'cancel'\n"),
+            ("src/b.ts", "export type Event = 'start' | 'finish' | 'cancel'\n"),
+            (
+                "src/main.ts",
+                "import type { Phase } from './a'\nimport type { Event } from './b'\nexport function event(p: Phase): Event { return p }\n",
+            ),
+        ],
+        "duplicate-union",
+    );
+}

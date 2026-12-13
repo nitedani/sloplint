@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 mod rewrites;
+mod shapes;
 
 pub struct Demand;
 
@@ -326,14 +327,18 @@ impl<'p> At<'_, 'p> {
                 .iter()
                 .map(|(file, span, _)| Step { text: format!("call it at {}", place(program, *file, *span)), at: Some((*file, *span)) }),
         );
-        Some(self.extract(members.len(), steps, self.merge(home, &members, false).unwrap_or_default()))
+        Some(self.extract(members.len(), steps, self.merge(home, &members).unwrap_or_default()))
     }
 
     /// `duplicate-union`, `duplicate-type-shape`: one type, kept where the first member not in a root
     /// declares it. A type import loads nothing, so no cycle can close.
     fn duplicate_type(&self) -> Option<Move> {
         let program = self.program();
-        let members = self.members()?;
+        let mut members = self.members()?;
+        members.sort_by_key(|&(file, span, _)| {
+            let named = program.files[file].types.iter().any(|t| t.span == span);
+            (program.roots.contains(&file), !named, std::cmp::Reverse(span.end - span.start))
+        });
         let (home, home_span, _) = members.iter().find(|(file, _, _)| !program.roots.contains(file))?;
         let mut steps = vec![Step {
             text: format!("keep the type at {} and export it", place(program, *home, *home_span)),
@@ -346,7 +351,7 @@ impl<'p> At<'_, 'p> {
                 at: Some((*file, *span)),
             });
         }
-        Some(self.extract(members.len(), steps, self.merge(*home, &members, true).unwrap_or_default()))
+        Some(self.extract(members.len(), steps, self.share_record(*home, &members).unwrap_or_default()))
     }
 
     fn extract(&self, sites: usize, steps: Vec<Step>, edits: Vec<Edit>) -> Move {
