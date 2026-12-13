@@ -143,15 +143,11 @@ fn build_from(
     program.calls.semantics = solution.semantics;
     profile.mark("summaries");
     program.flow = crate::flow::report::report(&program);
-    for failure in semantics::findings(&program, &mut findings) {
-        if let Some(local) =
-            program.flow.findings.iter_mut().find(|f| f.kind == failure.kind && f.function == failure.function && f.span == failure.span)
-        {
-            *local = failure;
-        } else {
-            program.flow.findings.push(failure);
-        }
-    }
+    let linked = semantics::findings(&program, &mut findings);
+    // Replace a local explanation once, before appending every distinct proven caller.
+    let sites: BTreeSet<_> = linked.iter().map(|f| (f.kind, f.function, f.span)).collect();
+    program.flow.findings.retain(|f| !sites.contains(&(f.kind, f.function, f.span)));
+    program.flow.findings.extend(linked);
     profile.mark("flow");
     program.evolution = evolution::trace(&program, policy);
     profile.mark("history");

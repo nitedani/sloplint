@@ -117,13 +117,7 @@ pub(super) fn findings(program: &Program, infos: &[FileInfo], mutations: Vec<Par
                 note: "a caller passes an object that outlives the call".to_string(),
             },
         ];
-        out.push(FlowFinding {
-            kind: FlowKind::AliasedInputMutation,
-            function,
-            span: m.span,
-            message,
-            trace: Trace { steps, input: None },
-        });
+        out.push(FlowFinding { kind: FlowKind::AliasedInputMutation, function, span: m.span, message, trace: Trace::new(steps, None) });
     }
     out
 }

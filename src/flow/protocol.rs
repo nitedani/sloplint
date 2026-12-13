@@ -586,9 +586,8 @@ pub(super) fn step(cx: &Cx, span: Span, note: impl Into<String>) -> TraceStep {
     TraceStep { path: cx.facts.path.clone(), span, note: note.into() }
 }
 
-pub(super) fn finding(cx: &Cx, kind: FlowKind, span: Span, message: String, mut steps: Vec<TraceStep>) -> FlowFinding {
-    steps.truncate(Trace::MAX_STEPS);
-    FlowFinding { kind, function: cx.id, span, message, trace: Trace { steps, input: None } }
+pub(super) fn finding(cx: &Cx, kind: FlowKind, span: Span, message: String, steps: Vec<TraceStep>) -> FlowFinding {
+    FlowFinding { kind, function: cx.id, span, message, trace: Trace::new(steps, None) }
 }
 
 pub(super) fn quoted(name: Option<&str>, fallback: &str) -> String {

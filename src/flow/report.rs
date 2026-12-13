@@ -79,15 +79,22 @@ pub fn findings<'p>(program: &'p Program, kind: FlowKind, rule: &'static Rule) -
     program.flow.findings.iter().filter(move |f| f.kind == kind).map(move |found| {
         let function = program.function(found.function);
         let path = program.function_path(found.function);
-        let subject = found
-            .trace
-            .input
-            .as_ref()
-            .and_then(|input| found.message.strip_suffix(&format!(" (breaks on `{input}`)")))
-            .unwrap_or(&found.message);
+        let subject = match found.kind {
+            // The bad operation is stable even if a different caller supplies a shorter witness.
+            FlowKind::NullDerefOnFeasiblePath => program
+                .snapshot
+                .text(path)
+                .and_then(|s| s.get(found.span.start as usize..found.span.end as usize))
+                .unwrap_or(&found.message),
+            _ => found
+                .trace
+                .input
+                .as_ref()
+                .and_then(|input| found.message.strip_suffix(&format!(" (breaks on `{input}`)")))
+                .unwrap_or(&found.message),
+        };
         let mut finding = Finding::new(rule, path, found.span, &function.anchor, subject, found.message.clone());
-        finding.trace.clone_from(&found.trace.steps);
-        finding.evidence.input.clone_from(&found.trace.input);
+        found.trace.attach(&mut finding);
         finding
     })
 }

@@ -834,7 +834,7 @@ impl<'p> ValueDomain<'p> {
             function: cx.id,
             span,
             message,
-            trace: Trace { steps: trace, input },
+            trace: Trace::new(trace, input),
         });
     }
 

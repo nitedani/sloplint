@@ -469,7 +469,7 @@ impl<'p> Tree<'p> {
     }
 
     fn finding(&self, kind: FlowKind, index: usize, span: Span, message: String, steps: Vec<TraceStep>) -> FlowFinding {
-        let trace = Trace { steps: steps.into_iter().take(Trace::MAX_STEPS).collect(), input: None };
+        let trace = Trace::new(steps, None);
         FlowFinding { kind, function: self.first + index, span, message, trace }
     }
 

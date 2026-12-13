@@ -784,7 +784,7 @@ impl<'p> Walk<'p, '_> {
             steps.push(TraceStep { path: path.clone(), span, note: source_note(v).to_string() });
         }
         steps.push(TraceStep { path: path.clone(), span: self.span(at), note: sink_note.to_string() });
-        let trace = Trace { steps, input: input.map(str::to_string) };
+        let trace = Trace::new(steps, input.map(str::to_string));
         self.found.push(Found { kind, function: self.cx.id, span: self.span(at), message, trace });
     }
 
@@ -1359,8 +1359,7 @@ impl<'p> Walk<'p, '_> {
         for (function, span, note) in &hit.steps {
             steps.push(TraceStep { path: program.function_path(*function).clone(), span: *span, note: note.to_string() });
         }
-        steps.truncate(Trace::MAX_STEPS);
-        let trace = Trace { steps, input: input.map(str::to_string) };
+        let trace = Trace::new(steps, input.map(str::to_string));
         self.found.push(Found { kind, function: self.cx.id, span: self.span(at), message, trace });
     }
 

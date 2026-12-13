@@ -5,12 +5,12 @@ use super::demand::{self, Needs};
 use super::dependencies::Dependencies;
 use super::places::{Body, Edge, Heap, Phase, Place, Root, Selector, Site, Value, Version};
 use super::summaries;
-use crate::finding::{Finding, MODULE_ANCHOR, RuleId, Span, TraceStep};
+use crate::finding::Span;
 use crate::flow::platform::Returns;
 use crate::flow::{interp, query};
 use crate::model::{
-    Accessor, AllocKind, BinOp, BlockId, CalleeRef, Const, Effects, FlowFinding, FlowKind, FunctionId, Invoked, Key, Local, MutationKind,
-    Op, Program, Summary, Term, Test, Trace, UnOp,
+    Accessor, AllocKind, BinOp, BlockId, CalleeRef, Const, Effects, FunctionId, Invoked, Key, Local, MutationKind, Op, Program, Summary,
+    Term, Test, UnOp,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -1087,83 +1087,14 @@ fn span(program: &Program, at: Site) -> Span {
     at.body.flow(program).expect("solved body").spans[at.op as usize]
 }
 
-/// Shortest matched chain to an entry. Cycles use their first visit.
-pub fn findings(program: &Program, modules: &mut Vec<Finding>) -> Vec<FlowFinding> {
-    let model = &program.calls.semantics;
-    let mut queue = VecDeque::new();
-    let mut previous = BTreeMap::new();
-    for context in model.cases.keys().filter(|c| c.entry.is_none()) {
-        queue.push_back(context);
-    }
-    let mut seen = BTreeSet::new();
-    let mut findings = Vec::new();
-    while let Some(context) = queue.pop_front() {
-        let case = &model.cases[context];
-        for (_, child) in &case.calls {
-            if model.cases.contains_key(child) && !previous.contains_key(child) {
-                previous.insert(child, context);
-                queue.push_back(child);
-            }
-        }
-        for (&at, reasons) in &case.reasons {
-            if check(model, Observation { at, context }) != Answer::Violated {
-                continue;
-            }
-            let mut chain = Vec::new();
-            let mut ancestor = context;
-            while let Some(entry) = ancestor.entry {
-                chain.push(entry);
-                let Some(next) = previous.get(ancestor) else { break };
-                ancestor = next;
-            }
-            chain.reverse();
-            if matches!(context.body, Body::Function(_)) && chain.is_empty() && reasons.iter().all(|r| r.body == context.body) {
-                continue;
-            }
-            let mut steps = Vec::new();
-            for site in chain.iter().chain(reasons).chain([&at]) {
-                let file = site.body.file(program);
-                let path = program.files[file].path.clone();
-                let span = span(program, *site);
-                let text = &program.snapshot.text(&path).expect("source")[span.start as usize..span.end as usize];
-                let note = if *site == at {
-                    format!("`{text}` reads through a nullish value")
-                } else if matches!(site.body.flow(program).unwrap().ops[site.op as usize], Op::Call { .. }) {
-                    format!("calls `{text}`")
-                } else {
-                    format!("`{text}` supplies the receiver")
-                };
-                steps.push(TraceStep { path, span, note });
-            }
-            let span = span(program, at);
-            if !seen.insert((context.body, span.start)) {
-                continue;
-            }
-            let input = steps.first().map(|s| s.note.strip_prefix("calls ").unwrap_or(&s.note).to_owned());
-            let message = format!(
-                "{} reaches a property read on `{}`",
-                input.as_deref().unwrap_or("this call"),
-                if case.accesses[&at].receiver == Value::Null { "null" } else { "undefined" }
-            );
-            let Body::Function(function) = context.body else {
-                let rule = RuleId::parse("null-deref-on-feasible-path").expect("registered value rule").rule();
-                let path = &program.files[context.body.file(program)].path;
-                let text = &program.snapshot.text(path).expect("source")[span.start as usize..span.end as usize];
-                let mut finding = Finding::new(rule, path, span, MODULE_ANCHOR, text, message);
-                finding.trace = steps;
-                modules.push(finding);
-                continue;
-            };
-            findings.push(FlowFinding { kind: FlowKind::NullDerefOnFeasiblePath, function, span, message, trace: Trace { steps, input } });
-        }
-    }
-    findings
-}
+mod paths;
+pub use paths::findings;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{Filters, Policy};
+    use crate::finding::Finding;
     use crate::snapshot::Snapshot;
 
     fn build(caller: &str, exports: &str, previous: Option<&Program>) -> (Program, Vec<Finding>) {

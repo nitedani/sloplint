@@ -2,7 +2,7 @@
 //! summaries, library summaries and flow findings. Names no parser type.
 
 use super::{Callee, Effects, FileFacts, FileId, FunctionId};
-use crate::finding::{Finding, Span, TraceStep};
+use crate::finding::{Changes, Evidence, Finding, SafeCase, Span, TraceStep};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -775,10 +775,21 @@ pub struct Trace {
     pub steps: Vec<TraceStep>,
     /// The input that triggers the fault: `"throw null"`, `"constructor"`, `"#a#b"`.
     pub input: Option<String>,
+    pub changes: Changes,
+    pub safe: Option<Box<SafeCase>>,
+    pub reason: Option<String>,
 }
 
 impl Trace {
-    pub const MAX_STEPS: usize = usize::MAX;
+    pub fn new(steps: Vec<TraceStep>, input: Option<String>) -> Self {
+        Self { steps, input, ..Self::default() }
+    }
+
+    pub fn attach(&self, finding: &mut Finding) {
+        finding.trace.clone_from(&self.steps);
+        finding.evidence =
+            Evidence { input: self.input.clone(), reason: self.reason.clone(), changes: self.changes.clone(), safe: self.safe.clone() };
+    }
 }
 
 /// The `node_modules` files the program's calls reach, lowered and summarized. Never linted.

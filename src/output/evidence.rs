@@ -153,7 +153,7 @@ mod tests {
             function: 0,
             span,
             message: "Missing reply".into(),
-            trace: Trace { input: Some(input.into()), steps: steps.clone() },
+            trace: Trace::new(steps.clone(), Some(input.into())),
         }];
         let rule = RuleId::parse("falsy-caught-value").unwrap().rule();
         let mut finding = flow::report::findings(&program, kind, rule).next().unwrap();

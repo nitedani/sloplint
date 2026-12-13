@@ -118,3 +118,50 @@ fn separate_operations_on_one_line_each_keep_the_more_specific_proof() {
     assert_ne!(findings[0]["span"]["start"], findings[1]["span"]["start"]);
     assert!(findings.iter().all(|f| f["traceInput"] == "%" && f["message"].as_str().unwrap().contains("(breaks on")));
 }
+
+#[test]
+fn the_actual_safe_caller_and_each_failing_caller_survive_every_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = "import { read } from './read'\nread({user:{name:'ok'}})\ntry { read({}) } catch {}\nread({user:null})\n";
+    support::write(dir.path(), "main.ts", main);
+    support::write(dir.path(), "get.ts", "export function get(x: any) { return x.user }\n");
+    support::write(dir.path(), "read.ts", "import { get } from './get'\nexport function read(x: any) { return get(x)!.name }\n");
+    let run = |format: &str| {
+        String::from_utf8(
+            support::slopzero(dir.path(), &["--only", "null-deref-on-feasible-path", "--format", format, "--fail-on", "none"]).stdout,
+        )
+        .unwrap()
+    };
+    let json: Value = serde_json::from_str(&run("json")).unwrap();
+    let rows = json["findings"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let html = embedded(&run("html"));
+    assert_eq!(json["findings"], html["findings"]);
+    let text = run("text");
+    let sarif: Value = serde_json::from_str(&run("sarif")).unwrap();
+    for (i, f) in rows.iter().enumerate() {
+        let input = f["traceInput"].as_str().unwrap();
+        let receiver = if input == "read({})" {
+            "undefined"
+        } else {
+            assert_eq!(input, "read({user:null})");
+            "null"
+        };
+        let steps = f["trace"].as_array().unwrap();
+        assert_eq!(steps[0]["path"], "main.ts");
+        assert!(steps.iter().any(|s| s["path"] == "get.ts"));
+        assert_eq!(steps.last().unwrap()["changes"]["receiver"], receiver);
+        assert!(f["evidence"]["reason"].as_str().unwrap().contains(receiver));
+        let safe = &f["evidence"]["safe"];
+        assert_eq!(safe["traceInput"], "read({user:{name:'ok'}})");
+        assert_eq!(safe["trace"].as_array().unwrap().last().unwrap()["changes"]["receiver"], "object");
+        assert!(text.contains(input) && text.contains("Safe case"));
+        let flows = &sarif["runs"][0]["results"][i]["codeFlows"][0]["threadFlows"];
+        assert_eq!(flows[0]["initialState"]["traceInput"]["text"], input);
+        assert_eq!(flows[1]["initialState"]["traceInput"]["text"], safe["traceInput"]);
+    }
+    support::write(dir.path(), "main.ts", "import { read } from './read'\nread({user:undefined})\n");
+    let single: Value = serde_json::from_str(&run("json")).unwrap();
+    assert_eq!(single["findings"][0]["key"], rows[0]["key"]);
+    assert_eq!(single["findings"][0]["evidence"]["safe"], Value::Null);
+}
