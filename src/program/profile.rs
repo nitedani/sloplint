@@ -122,7 +122,11 @@ pub(super) fn program_size(program: &crate::model::Program, changed: Option<&std
             "stage":"program-size","files":files.len(),"checker_projects":projects,"projects_reused":projects_reused,
             "bytes":program.snapshot.texts().map(|(_,text)|text.len()).sum::<usize>(),
             "functions":program.calls.functions.len(),"contexts":cases.len(),
-            "contexts_reused":cases.values().filter(|case|std::sync::Arc::strong_count(case)>1).count(),
+            "contexts_reused":if std::sync::Arc::strong_count(model)>1 {
+                cases.len()
+            } else {
+                cases.values().filter(|case|std::sync::Arc::strong_count(case)>1).count()
+            },
             "largest_context_owner":largest,
             "heap_inputs":cases.keys().map(|c|c.heap.0.len()).sum::<usize>(),
             "heap_outputs":count(|c|c.heap.0.len()+c.thrown.as_ref().map_or(0,|h|h.0.len())),

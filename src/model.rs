@@ -1308,7 +1308,7 @@ impl Effects {
 /// Every function of the program, its statically resolved calls and their transitive effects.
 #[derive(Default)]
 pub struct CallGraph {
-    pub semantics: crate::program::semantics::Semantics,
+    pub semantics: std::sync::Arc<crate::program::semantics::Semantics>,
     /// `(file, index into its functions)`.
     pub functions: Vec<(FileId, usize)>,
     /// Per function, per call in `Function::calls`, the function it resolves to.

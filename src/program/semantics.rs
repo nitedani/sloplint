@@ -42,6 +42,8 @@ pub struct Access {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Case {
+    /// Code consulted through values, even if the operation never invoked them.
+    pub(super) inspected: BTreeSet<Body>,
     pub result: Option<Value>,
     pub heap: Heap,
     pub thrown: Option<Heap>,
@@ -53,6 +55,11 @@ pub struct Case {
 }
 
 impl Case {
+    fn inspect<'p>(&mut self, program: &'p Program, body: Body) -> Option<&'p crate::model::FlowBody> {
+        self.inspected.insert(body);
+        body.flow(program)
+    }
+
     fn same_output(&self, previous: &Self) -> bool {
         self.result == previous.result
             && self.returned_by == previous.returned_by
@@ -102,6 +109,7 @@ impl Case {
 
 #[derive(Default)]
 pub struct Semantics {
+    pub(super) needs: Needs,
     pub dependencies: Dependencies,
     pub cases: BTreeMap<Arc<Context>, Arc<Case>>,
     pub by_place: BTreeMap<Place, BTreeSet<Site>>,
@@ -111,7 +119,7 @@ pub struct Semantics {
 }
 
 pub struct Solution {
-    pub semantics: Semantics,
+    pub semantics: Arc<Semantics>,
     pub summaries: Vec<Summary>,
 }
 
@@ -140,7 +148,6 @@ pub fn check(model: &Semantics, query: Observation) -> Answer {
 struct Solver<'p> {
     program: &'p Program,
     summaries: &'p [Summary],
-    needs: Needs,
     model: Semantics,
     work: VecDeque<Arc<Context>>,
     queued: BTreeSet<Arc<Context>>,
@@ -152,16 +159,25 @@ struct Solver<'p> {
 }
 
 pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
+    let mut dirty = previous.and_then(|old| Dependencies::changes(program, old));
+    if let Some(old) = previous
+        && dirty.as_ref().is_some_and(BTreeSet::is_empty)
+    {
+        return Solution { semantics: old.calls.semantics.clone(), summaries: old.summaries.clone() };
+    }
     let dependencies = Dependencies::new(program);
-    let dirty = dependencies.invalidate(program, previous);
+    let needs = demand::backward(program);
+    if let (Some(old), Some(files)) = (previous, &mut dirty) {
+        dependencies.invalidate(program, old, &needs, files);
+    }
+    let dirty = dirty.unwrap_or_else(|| (0..program.files.len()).collect());
     let summaries = summaries::update(program, previous, &dirty);
-    let mut model = Semantics { dependencies, ..Semantics::default() };
+    let mut model = Semantics { dependencies, needs, ..Semantics::default() };
     if let Some(old) = previous.filter(|_| dirty.len() < program.files.len()) {
-        for (context, case) in &old.calls.semantics.cases {
-            if !dirty.contains(&context.body.file(program)) {
-                model.cases.insert(context.clone(), case.clone());
-            }
-        }
+        // The entire projected context is the key. A changed input therefore misses,
+        // and the reachability pass below withdraws the obsolete context.
+        model.cases = old.calls.semantics.cases.clone();
+        model.cases.retain(|context, _| !dirty.contains(&context.body.file(program)));
     }
     let mut roots = BTreeSet::new();
     let mut functions = BTreeMap::new();
@@ -191,7 +207,6 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
     let mut solver = Solver {
         program,
         summaries: &summaries,
-        needs: demand::backward(program),
         work: queued.iter().cloned().collect(),
         queued,
         model,
@@ -240,7 +255,8 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
     }
     model.cases.retain(|c, _| reachable.contains(c));
     drop(reachable);
-    for case in model.cases.values() {
+    for (context, case) in &model.cases {
+        model.dependencies.observe(program, context, case);
         for (site, child) in &case.calls {
             if model.cases.get(child).is_none_or(|case| case.result.is_none() && case.thrown.is_none()) {
                 model.unresolved_exits.insert(*site);
@@ -253,12 +269,11 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
         }
         for (&site, access) in &case.accesses {
             if let Some(place) = &access.place {
-                model.dependencies.observe(site.body.file(program), place);
                 model.by_place.entry(place.clone()).or_default().insert(site);
             }
         }
     }
-    Solution { semantics: model, summaries }
+    Solution { semantics: Arc::new(model), summaries }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -522,7 +537,7 @@ impl Solver<'_> {
                         Test::Call(at) => body.ops[*at as usize].defines().and_then(|v| state.get(v).truthy()),
                         Test::TypeOf(atom) => {
                             let expected = &self.program.files[context.body.file(self.program)].atoms[*atom as usize];
-                            type_of(self.program, &state.get(*on)).map(|actual| actual == expected)
+                            type_of(self.program, &mut case, &state.get(*on)).map(|actual| actual == expected)
                         }
                         _ => state.test(*on, test),
                     };
@@ -549,7 +564,7 @@ impl Solver<'_> {
                     if matches!(result, Value::Function(..) | Value::Object(_))
                         && let Body::Function(owner) = context.body
                     {
-                        for &local in self.needs.captured.get(&context.body).into_iter().flatten() {
+                        for &local in self.model.needs.captured.get(&context.body).into_iter().flatten() {
                             let place = Place(Root::Closure(owner, context.entry), Selector::Captured(local));
                             let definition = context.entry.unwrap_or_else(|| Site::new(context.body, b.ops.start));
                             let value = state.get(local);
@@ -626,7 +641,7 @@ impl Solver<'_> {
             Op::Unary { op: UnOp::Not, a, .. } => state.get(*a).truthy().map_or(Value::Unknown, |v| Value::Bool(!v)),
             Op::Unary { op: UnOp::Void, .. } => Value::Undefined,
             Op::Unary { op: UnOp::TypeOf, a, .. } => {
-                type_of(self.program, &state.get(*a)).map_or(Value::Unknown, |name| Value::Text(name.into()))
+                type_of(self.program, case, &state.get(*a)).map_or(Value::Unknown, |name| Value::Text(name.into()))
             }
             Op::Binary { op, a, b, .. } if matches!(op, BinOp::Eq | BinOp::NotEq | BinOp::StrictEq | BinOp::StrictNotEq) => {
                 let strict = matches!(op, BinOp::StrictEq | BinOp::StrictNotEq);
@@ -642,7 +657,7 @@ impl Solver<'_> {
                         value = Value::Function(function, None);
                     } else if let Root::Module(source) = place.0
                         && context.body != Body::Module(source)
-                        && !(self.needs.reassigned.contains(&place) && (context.entry.is_none() || context.phase == Phase::Later))
+                        && !(self.model.needs.reassigned.contains(&place) && (context.entry.is_none() || context.phase == Phase::Later))
                     {
                         let module = Arc::new(Context::root(Body::Module(source)));
                         self.readers.entry(module.clone()).or_default().insert(context.clone());
@@ -690,7 +705,7 @@ impl Solver<'_> {
                 }
                 step.throws = receiver == Value::Unknown;
                 if let Value::Function(id, enclosing) = read
-                    && Body::Function(id).flow(self.program).is_some_and(|b| b.accessor == Some(Accessor::Get))
+                    && case.inspect(self.program, Body::Function(id)).is_some_and(|b| b.accessor == Some(Accessor::Get))
                 {
                     return self.call(
                         context,
@@ -718,7 +733,7 @@ impl Solver<'_> {
                     if let Selector::Field(name) = &place.1 {
                         let setter = Place(root.clone(), Selector::Setter(name.clone()));
                         let accessor = match value {
-                            Value::Function(id, _) => Body::Function(id).flow(self.program).and_then(|b| b.accessor),
+                            Value::Function(id, _) => case.inspect(self.program, Body::Function(id)).and_then(|b| b.accessor),
                             _ => None,
                         };
                         if accessor == Some(Accessor::Set) {
@@ -770,7 +785,7 @@ impl Solver<'_> {
             }
             Op::Call { callee, this, args, new, to } => {
                 let receiver = this.map_or(Value::Unknown, |v| state.get(v));
-                let mut target = self.needs.targets.get(&site).copied();
+                let mut target = self.model.needs.targets.get(&site).copied();
                 let mut enclosing = target.and_then(|id| {
                     let owner = self.program.function(id).parent?;
                     if site.body == Body::Function(self.program.functions_of(file).start + owner) {
@@ -795,7 +810,7 @@ impl Solver<'_> {
                 if *new
                     && let CalleeRef::Value(class) = callee
                     && let Value::Object(Root::Allocation(declaration, _)) = state.get(*class)
-                    && let Some(body) = declaration.body.flow(self.program)
+                    && let Some(body) = case.inspect(self.program, declaration.body)
                     && matches!(body.ops[declaration.op as usize], Op::Alloc { kind: AllocKind::Class, .. })
                     && let prototype @ Value::Object(_) = method(state, &state.get(*class), "prototype")
                 {
@@ -828,7 +843,7 @@ impl Solver<'_> {
                     }
                 }
                 if let Some(id) = target
-                    && Body::Function(id).flow(self.program).is_some_and(|b| !b.opaque)
+                    && case.inspect(self.program, Body::Function(id)).is_some_and(|b| !b.opaque)
                 {
                     return self.call(
                         context,
@@ -890,7 +905,7 @@ impl Solver<'_> {
                     writes.extend(escaped.0.values().filter_map(|v| object(&v.value)));
                     for version in escaped.0.values() {
                         if let Value::Function(id, enclosing) = version.value {
-                            self.escape(state, site, id, enclosing);
+                            self.escape(state, case, site, id, enclosing);
                         }
                     }
                     for root in writes {
@@ -902,8 +917,8 @@ impl Solver<'_> {
                     let Some((cx, timing)) = cx.and_then(|cx| Some((cx, timing(cx, site.op, i)?))) else {
                         // The observer can invoke it now or later, with its own inputs.
                         let body = Body::Function(id);
-                        if body.flow(self.program).is_some_and(|b| !b.opaque) {
-                            self.escape(state, site, id, enclosing);
+                        if case.inspect(self.program, body).is_some_and(|b| !b.opaque) {
+                            self.escape(state, case, site, id, enclosing);
                             let callback = Arc::new(Context { entry: Some(site), phase: Phase::Later, ..Context::root(body) });
                             case.calls.insert((site, callback.clone()));
                             if !self.model.cases.contains_key(&callback) && self.queued.insert(callback.clone()) {
@@ -981,7 +996,7 @@ impl Solver<'_> {
 
     /// An opaque observer can run a callback before it returns or on a later turn.
     /// A mutation through a captured reference is also visible through its aliases.
-    fn escape(&self, state: &mut State, site: Site, id: FunctionId, enclosing: Option<Site>) {
+    fn escape(&self, state: &mut State, case: &mut Case, site: Site, id: FunctionId, enclosing: Option<Site>) {
         let mut pending = vec![(id, enclosing)];
         let mut seen = BTreeSet::new();
         let mut roots = BTreeSet::new();
@@ -989,6 +1004,7 @@ impl Solver<'_> {
             if !seen.insert((id, enclosing)) {
                 continue;
             }
+            case.inspected.insert(Body::Function(id));
             let summary = &self.summaries[id];
             for fact in &summary.outer {
                 let writes = fact.access != crate::model::Access::Read;
@@ -1030,7 +1046,7 @@ impl Solver<'_> {
 
     fn call(&mut self, parent: &Arc<Context>, state: &mut State, case: &mut Case, site: Site, call: Call) -> Step {
         let body = Body::Function(call.id);
-        let Some(flow) = body.flow(self.program).filter(|flow| !flow.opaque) else {
+        let Some(flow) = case.inspect(self.program, body).filter(|flow| !flow.opaque) else {
             return Step { throws: true, ..Step::NORMAL };
         };
         let phase = if call.later { Phase::Later } else { state.phase };
@@ -1038,7 +1054,7 @@ impl Solver<'_> {
         let mut roots = BTreeSet::new();
         let mut projected = BTreeMap::<Root, BTreeSet<Selector>>::new();
         let mut heap = Heap::default();
-        for &local in self.needs.arguments.get(&body).into_iter().flatten() {
+        for &local in self.model.needs.arguments.get(&body).into_iter().flatten() {
             let value = if local == flow.this() {
                 call.receiver.clone()
             } else if flow.rest && local + 1 == flow.this() {
@@ -1060,7 +1076,7 @@ impl Solver<'_> {
                 call.args.get(local as usize).cloned().unwrap_or(if call.open_tail { Value::Unknown } else { Value::Undefined })
             };
             if let Some(root) = object(&value) {
-                if let Some(keys) = self.needs.fields.get(&(body, local)) {
+                if let Some(keys) = self.model.needs.fields.get(&(body, local)) {
                     projected.entry(root.clone()).or_default().extend(keys.iter().cloned());
                 } else {
                     roots.insert(root);
@@ -1071,7 +1087,7 @@ impl Solver<'_> {
             }
         }
         let source = site.body.flow(self.program).expect("caller");
-        for place in self.needs.bindings.get(&body).into_iter().flatten() {
+        for place in self.model.needs.bindings.get(&body).into_iter().flatten() {
             if let Some(version) = state.heap.0.get(place) {
                 roots.extend(object(&version.value));
                 heap.0.insert(place.clone(), version.clone());
@@ -1114,7 +1130,7 @@ impl Solver<'_> {
         let mut seen = BTreeSet::new();
         let enqueue = |pending: &mut Vec<_>, value: &Value| {
             if let Value::Function(id, _) = value
-                && self.needs.environments.contains_key(id)
+                && self.model.needs.environments.contains_key(id)
             {
                 pending.push(*id);
             }
@@ -1124,7 +1140,7 @@ impl Solver<'_> {
         }
         callbacks.push(call.id);
         while let Some(id) = callbacks.pop() {
-            let Some(cells) = self.needs.environments.get(&id) else { continue };
+            let Some(cells) = self.model.needs.environments.get(&id) else { continue };
             if !seen.insert(id) {
                 continue;
             }
@@ -1257,7 +1273,10 @@ fn object(value: &Value) -> Option<Root> {
     if let Value::Object(root) = value { Some(root.clone()) } else { None }
 }
 
-fn type_of(program: &Program, value: &Value) -> Option<&'static str> {
+fn type_of(program: &Program, case: &mut Case, value: &Value) -> Option<&'static str> {
+    if let Value::Object(Root::Allocation(site, _)) = value {
+        case.inspected.insert(site.body);
+    }
     Some(match value {
         Value::Unknown => return None,
         Value::Undefined | Value::Absent => "undefined",
@@ -1335,6 +1354,67 @@ mod tests {
             let other = next.file(&crate::model::RepoPath::new("other.ts")).unwrap();
             let key = Context::root(Body::Module(other));
             assert!(Arc::ptr_eq(&previous.calls.semantics.cases[&key], &next.calls.semantics.cases[&key]));
+            previous = next;
+        }
+    }
+
+    #[test]
+    fn changing_one_caller_keeps_the_other_callers_answer_and_withdraws_orphans() {
+        let run = |entry: &str, previous: Option<&Program>| {
+            let snapshot = Snapshot::from_texts(&[
+                ("read.ts", "export function read(x: any) { return x.user.name }"),
+                ("first.ts", entry),
+                ("second.ts", "import { read } from './read'\nread({user: {name: 'second'}})"),
+            ]);
+            let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+            let changes = BTreeSet::new();
+            super::super::build_from(&snapshot, &policy, previous.map(|p| (p, &changes))).unwrap()
+        };
+        let bad = "import { read } from './read'\nread({})";
+        let good = "import { read } from './read'\nread({user: {name: 'first'}})";
+        let (mut previous, _) = run(bad, None);
+        let (warm, _) = run(bad, Some(&previous));
+        assert!(Arc::ptr_eq(&previous.calls.semantics, &warm.calls.semantics));
+        let sibling = previous.file(&crate::model::RepoPath::new("second.ts")).unwrap();
+        let key = previous.calls.semantics.cases.keys().find(|c| c.entry.is_some_and(|s| s.body == Body::Module(sibling))).unwrap().clone();
+        for (input, faults) in [(good, 0), (bad, 1), ("export {}", 0), (bad, 1)] {
+            let (incremental, reports) = run(input, Some(&previous));
+            let (cold, expected) = run(input, None);
+            assert_eq!(findings(&incremental, &mut Vec::new()).len(), faults);
+            assert_eq!(incremental.summaries, cold.summaries);
+            let model = &incremental.calls.semantics;
+            assert_eq!(model.cases, cold.calls.semantics.cases);
+            assert_eq!(model.by_place, cold.calls.semantics.by_place);
+            assert_eq!(model.may_throw, cold.calls.semantics.may_throw);
+            assert_eq!(model.unresolved_exits, cold.calls.semantics.unresolved_exits);
+            assert_eq!(format!("{reports:?}"), format!("{expected:?}"));
+            assert!(Arc::ptr_eq(&previous.calls.semantics.cases[&key], &model.cases[&key]));
+            previous = incremental;
+        }
+    }
+
+    #[test]
+    fn an_unchanged_dynamic_call_rechecks_a_replaced_callback_and_its_captures() {
+        let run = |callback: &str, previous: Option<&Program>| {
+            let snapshot = Snapshot::from_texts(&[
+                ("entry.ts", "import { run } from './run'\nimport { factory } from './callbacks'\nrun(factory())"),
+                ("run.ts", "export function run(f: () => any) { return f().name }"),
+                ("callbacks.ts", callback),
+            ]);
+            let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+            let changes = BTreeSet::new();
+            super::super::build_from(&snapshot, &policy, previous.map(|p| (p, &changes))).unwrap()
+        };
+        let lexical = "export function factory() { const item = {name: 'yes'}; return () => item }";
+        let missing = "export function factory() { const item = {name: 'yes'}; return () => null }";
+        let (mut previous, _) = run(lexical, None);
+        for text in [missing, lexical, missing] {
+            let (next, warm) = run(text, Some(&previous));
+            let (cold, raw) = run(text, None);
+            assert_eq!(findings(&cold, &mut Vec::new()).len(), usize::from(text == missing));
+            assert_eq!(next.summaries, cold.summaries);
+            assert_eq!(next.calls.semantics.cases, cold.calls.semantics.cases);
+            assert_eq!(format!("{warm:?}"), format!("{raw:?}"));
             previous = next;
         }
     }
