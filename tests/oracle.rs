@@ -361,3 +361,38 @@ fn the_answers_do_not_depend_on_the_thread_count() {
     assert!(one.iter().all(|line| line.contains("tag:")), "every file has stored types");
     assert_eq!(one, run("32"));
 }
+
+/// The messages of the flow findings of `kind` in `path`.
+fn flow_findings(program: &Program, kind: model::FlowKind, path: &str) -> Vec<String> {
+    let path = &program.files[file(program, path)].path;
+    program
+        .flow
+        .findings
+        .iter()
+        .filter(|f| f.kind == kind && program.function_path(f.function) == path)
+        .map(|f| f.message.clone())
+        .collect()
+}
+
+#[test]
+fn engine_one_reads_a_parameter_type_declared_in_another_file() {
+    let p = program(&[
+        ("src/cache.ts", "export type Cache = Map<string, number>\n"),
+        ("src/save.ts", "import type { Cache } from './cache'\nexport function save(cache: Cache) {\n  return JSON.stringify(cache)\n}\n"),
+    ]);
+    let found = flow_findings(&p, model::FlowKind::LossyJsonStringify, "src/save.ts");
+    assert_eq!(found, ["`JSON.stringify(cache)` serializes a `Map`, which becomes `{}`"]);
+}
+
+#[test]
+fn engine_one_reads_the_return_type_of_a_call_it_cannot_resolve() {
+    let p = program(&[
+        ("src/store.ts", "export interface Store {\n  ids(): Set<string>\n}\n"),
+        (
+            "src/save.ts",
+            "import type { Store } from './store'\nexport function save(store: Store) {\n  const ids = store.ids()\n  return JSON.stringify(ids)\n}\n",
+        ),
+    ]);
+    let found = flow_findings(&p, model::FlowKind::LossyJsonStringify, "src/save.ts");
+    assert_eq!(found, ["`JSON.stringify(ids)` serializes a `Set`, which becomes `{}`"]);
+}

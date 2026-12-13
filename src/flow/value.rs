@@ -13,7 +13,7 @@ use super::text::{self, Host, SplitRead, Text};
 use crate::finding::{Span, TraceStep};
 use crate::model::{
     AllocKind, BinOp, BlockId, Callee, CalleeRef, Claim, Cmp, Const, DeclKind, Effects, FileFacts, FileKind, FlowFinding, FlowKind,
-    FunctionId, Init, Key, Local, Op, Origin, Program, Slot, Summary, Term, Test, Trace, TyTag, UnOp,
+    FunctionId, Init, Key, Local, Op, OracleType, Origin, Program, Slot, Summary, Term, Test, Trace, TyTag, UnOp,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -186,6 +186,26 @@ impl AbsVal {
     fn maybe_empty(&self) -> bool {
         self.bits & MAYBE_EMPTY != 0 || self.elems == 0
     }
+
+    /// With the tag the checker infers for the op at `at`, where the syntax named none.
+    fn typed(mut self, cx: &Cx, at: u32) -> AbsVal {
+        if self.tag == TyTag::Unknown
+            && let Some(t) = oracle(cx, cx.body.spans[at as usize])
+        {
+            self.tag = oracle_tag(t);
+        }
+        self
+    }
+}
+
+/// What the checker infers for `span`, when it says something: `any`, `unknown` and `never` claim nothing.
+fn oracle<'c>(cx: &Cx<'c>, span: Span) -> Option<&'c OracleType> {
+    cx.facts.oracle_types.get(&(span.start, span.end)).filter(|t| !(t.is_any || t.is_unknown || t.is_never))
+}
+
+/// The tag of `t`, except that a union of string literals is a closed set of keys, not outside text.
+fn oracle_tag(t: &OracleType) -> TyTag {
+    if t.tag == TyTag::String && !t.literals.is_empty() { TyTag::Unknown } else { t.tag }
 }
 
 /// A place a local's value was read from, so a test of the local narrows the place too.
@@ -380,6 +400,14 @@ fn truthiness_of(cx: &Cx, local: Local) -> Option<Local> {
         },
         _ => None,
     }
+}
+
+/// `local` holds `f(x, …)` with `x` a named local: `x` and the call.
+fn predicate_of(cx: &Cx, local: Local) -> Option<(Local, u32)> {
+    let at = cx.defs[local as usize]?;
+    let Op::Call { args, .. } = &cx.body.ops[at as usize] else { return None };
+    let first = args.first().filter(|a| !a.spread)?.value;
+    cx.body.locals[first as usize].name.is_some().then_some((first, at))
 }
 
 /// How a call names what it calls, for the platform's semantics.
@@ -624,8 +652,15 @@ impl<'p> ValueDomain<'p> {
 
     // Calls.
 
-    /// What the call at `at` returns, from its callee's summary or the platform's semantics.
+    /// What the call at `at` returns, from its callee's summary or the platform's semantics; for a
+    /// call the interpreter does not resolve, of the type the checker infers where the syntax names none.
     fn call_value(&self, cx: &Cx, state: &State<Self>, at: u32, depth: u32) -> AbsVal {
+        let v = self.syntax_call_value(cx, state, at, depth);
+        // A callee's summary says what its result is; the checker's type of a `Record` it builds is no more.
+        if matches!(interp::resolve(cx, at), Target::Function { .. }) { v } else { v.typed(cx, at) }
+    }
+
+    fn syntax_call_value(&self, cx: &Cx, state: &State<Self>, at: u32, depth: u32) -> AbsVal {
         let Op::Call { args, new, .. } = &cx.body.ops[at as usize] else { return AbsVal::UNKNOWN };
         let arg = |i: usize| args.get(i).filter(|a| !a.spread).map(|a| self.value_at(cx, state, a.value, depth));
         if let Target::Function { id, summary } = interp::resolve(cx, at) {
@@ -1679,7 +1714,14 @@ impl Domain for ValueDomain<'_> {
         if local < params {
             let caught = if self.handler && local == 0 { ON_BLOCK } else { NONE };
             let bit = if local < 8 { 1u8 << local } else { 0 };
-            return AbsVal { caught, params: bit, ..AbsVal::new(tag, PARAM) };
+            let typed = oracle(cx, cx.body.locals[local as usize].span);
+            let tag = match typed {
+                Some(t) if tag == TyTag::Unknown => oracle_tag(t),
+                _ => tag,
+            };
+            // A fixed-length tuple holds each of its elements.
+            let elems = typed.and_then(|t| t.tuple).unwrap_or(NONE);
+            return AbsVal { caught, params: bit, elems, ..AbsVal::new(tag, PARAM) };
         }
         AbsVal::new(tag, if local == params { OUTER } else { OTHER })
     }
@@ -1891,7 +1933,7 @@ impl Domain for ValueDomain<'_> {
             Op::Await { of, .. } => {
                 let v = value(*of, state);
                 let tag = if v.tag == TyTag::Promise { TyTag::Unknown } else { v.tag };
-                AbsVal { host: v.host, json: v.json, text: v.text, ..AbsVal::new(tag, OTHER) }
+                AbsVal { host: v.host, json: v.json, text: v.text, ..AbsVal::new(tag, OTHER) }.typed(cx, at)
             }
             Op::Yield { .. } => AbsVal::new(TyTag::Unknown, OTHER),
             Op::Iterate { of, keys, .. } => {
@@ -1982,6 +2024,10 @@ impl Domain for ValueDomain<'_> {
         // `Boolean(last) && last.row`, `!!last && last.row`.
         if let (Test::Truthy, Some(operand)) = (test, truthiness_of(cx, on)) {
             self.narrow(cx, operand, test, holds, state);
+        }
+        // `isPrompt(next) && next.event`: as a branch on the call narrows its first argument.
+        if let (Test::Truthy, Some((operand, at))) = (test, predicate_of(cx, on)) {
+            self.narrow(cx, operand, &Test::Call(at), holds, state);
         }
         let v = self.value(cx, state, on);
         let block = self.branch(cx, on, test, state);

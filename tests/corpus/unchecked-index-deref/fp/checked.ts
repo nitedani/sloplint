@@ -32,3 +32,14 @@ export function last(items: Item[]) {
   if (!active.length) return undefined
   return active[active.length - 1].id
 }
+
+type Ev = { kind: 'prompt'; prompt: string } | { kind: 'other' }
+
+function isPrompt(e: Ev | undefined): e is Extract<Ev, { kind: 'prompt' }> {
+  return e?.kind === 'prompt'
+}
+
+export function guarded(events: Ev[], at: number) {
+  const next = events.slice(at + 1).find(isPrompt)
+  return isPrompt(next) && next.prompt.length > 0
+}
