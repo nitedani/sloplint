@@ -11,8 +11,8 @@ concurrency:
 
 # Both jobs use the same trusted formatter. Neither job checks out the pull request.
 env:
-  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/34e59f8eaa83b43f1f5b7e5b35e5bef4cf5d14c1/.github/review/report.py
-  FORMATTER_SHA256: fa15758959f09d974e280f14b3547f159d865291dd84f730a53a1e6ce6c4fbe9
+  FORMATTER: https://raw.githubusercontent.com/nitedani/slopzero/1befbb06af9402aef9c189dc69619f87df99efba/.github/review/report.py
+  FORMATTER_SHA256: 3372a50b40e08c75de6bf1f7e7e4b8164e10b680db85df62b64bd7e9f8d84f6b
 
 jobs:
   scan:
