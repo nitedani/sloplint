@@ -173,17 +173,14 @@ fn describe(mv: &mut Scored, patch: &Patch, cx: &PlanCx, model: &Model, impacts:
             let f = &cx.reported[i];
             Some(model.production_users(cx.program.file(&f.finding.path)?, f))
         })
-        .max()
-        .unwrap_or_default();
-    let plural = |n| if n == 1 { "" } else { "s" };
-    let n = mv.payoff.causes.count;
-    mv.explanation = format!(
-        "{users} production caller{} · {n} shared cause{} · {} file{} changed",
-        plural(users as usize),
-        plural(n),
-        patch.files.len(),
-        plural(patch.files.len())
-    );
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    let files = patch.files.len();
+    mv.explanation = format!("{files} file{} changed", if files == 1 { "" } else { "s" });
+    if !users.is_empty() {
+        let n = users.len();
+        mv.explanation.push_str(&format!(" · used by {n} production declaration{}", if n == 1 { "" } else { "s" }));
+    }
 }
 
 pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Finding>) {

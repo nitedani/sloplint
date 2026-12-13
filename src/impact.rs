@@ -139,7 +139,7 @@ impl<'p> Model<'p> {
     /// test-only code and in example scripts.
     fn blast(&self, r: &Reported) -> u64 {
         let Some(file) = self.program.file(&r.finding.path) else { return ONE };
-        let blast = ONE + log2(1 + self.production_users(file, r));
+        let blast = ONE + log2(1 + self.production_users(file, r).len() as u64);
         let example = r.finding.path.as_str().split('/').any(|part| part == "examples" || part == "example");
         let test = matches!(self.program.files[file].kind, FileKind::Test | FileKind::Story);
         match self.program.liveness.get(file) {
@@ -152,31 +152,29 @@ impl<'p> Model<'p> {
 
     /// Declarations in production files outside `file` that use the finding's declaration, or any
     /// declaration of the file when the finding is about the whole module.
-    pub fn production_users(&self, file: FileId, r: &Reported) -> u64 {
-        let Some(ids) = self.decls.get(&file) else { return 0 };
+    pub fn production_users(&self, file: FileId, r: &Reported) -> BTreeSet<DeclId> {
+        let Some(ids) = self.decls.get(&file) else { return BTreeSet::new() };
         let facts = &self.program.files[file];
         let decl = |d: DeclId| &facts.decls[self.program.symbols.decls[d].1];
-        let own: Vec<DeclId> = match r.finding.anchor.split('.').next().unwrap_or(MODULE_ANCHOR) {
-            MODULE_ANCHOR => ids.clone(),
-            name => {
-                let around: Vec<DeclId> = ids.iter().copied().filter(|&d| decl(d).span.contains(r.finding.span)).collect();
-                match around.is_empty() {
-                    true => ids.iter().copied().filter(|&d| decl(d).names.iter().any(|n| n == name)).collect(),
-                    false => around,
-                }
-            }
+        let anchor = r.finding.anchor.split('.').next().unwrap_or(MODULE_ANCHOR);
+        // A module-level export still identifies a specific binding. An importer
+        // of a different export in the same file does not use this one.
+        let export = facts.exports.iter().position(|e| e.span == r.finding.span);
+        let own: Vec<_> = if let Some(index) = export {
+            ids.iter().copied().filter(|&d| decl(d).exports.contains(&index)).collect()
+        } else if anchor == MODULE_ANCHOR {
+            ids.clone()
+        } else {
+            let around: Vec<_> = ids.iter().copied().filter(|&d| decl(d).span.contains(r.finding.span)).collect();
+            if around.is_empty() { ids.iter().copied().filter(|&d| decl(d).names.iter().any(|n| n == anchor)).collect() } else { around }
         };
-        let mut users: Vec<DeclId> = own
-            .iter()
+        own.iter()
             .flat_map(|&d| self.program.symbols.users.get(d).into_iter().flatten().copied())
             .filter(|&u| {
                 let at = self.program.symbols.decls[u].0;
                 at != file && matches!(self.program.liveness.get(at), Some(Liveness::Production))
             })
-            .collect();
-        users.sort_unstable();
-        users.dedup();
-        users.len() as u64
+            .collect()
     }
 }
 
