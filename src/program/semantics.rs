@@ -13,6 +13,7 @@ use crate::model::{
     Term, Test, TyTag, UnOp,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,7 +92,9 @@ impl Case {
 
     fn throwing(&mut self, heap: &Heap) {
         match &mut self.thrown {
-            Some(thrown) => join_heap(thrown, heap),
+            Some(thrown) => {
+                join_heap(thrown, heap);
+            }
             None => self.thrown = Some(heap.clone()),
         }
     }
@@ -262,7 +265,7 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
 struct State {
     locals: BTreeMap<Local, Value>,
     reasons: BTreeMap<Local, Vec<Site>>,
-    heap: Heap,
+    heap: Rc<Heap>,
     /// Cells a registered callback can change once this turn yields.
     deferred: BTreeSet<Place>,
     scheduled: BTreeSet<(Site, FunctionId, Option<Site>)>,
@@ -307,19 +310,25 @@ impl State {
             {
                 self.set(*local, version.value.clone(), vec![site, version.definition]);
             }
-            self.heap.write(place.clone(), version.clone());
+            Rc::make_mut(&mut self.heap).write(place.clone(), version.clone());
         }
     }
 
-    fn join(&mut self, other: &Self) {
+    fn join(&mut self, other: &Self) -> bool {
+        // Outside the heap each collection can only lose entries or only gain them.
+        // Sizes witness those changes without cloning the incoming frame at every join.
+        let shape =
+            |s: &Self| (s.locals.len(), s.reasons.len(), s.deferred.len(), s.scheduled.len(), s.promises.len(), s.present.len(), s.phase);
+        let before = shape(self);
         self.locals.retain(|local, value| other.locals.get(local) == Some(value));
         self.reasons.retain(|local, why| self.locals.contains_key(local) && other.reasons.get(local) == Some(why));
-        join_heap(&mut self.heap, &other.heap);
+        let changed = !Rc::ptr_eq(&self.heap, &other.heap) && join_heap(Rc::make_mut(&mut self.heap), &other.heap);
         self.deferred.extend(other.deferred.iter().cloned());
         self.scheduled.extend(other.scheduled.iter().copied());
         self.promises.retain(|local, call| other.promises.get(local) == Some(call));
         self.present.retain(|local| other.present.contains(local));
         self.phase = self.phase.max(other.phase);
+        changed || before != shape(self)
     }
 
     fn invalidate(&mut self, place: Place, site: Site) {
@@ -328,7 +337,7 @@ impl State {
         {
             self.set(local, Value::Unknown, Vec::new());
         }
-        self.heap.write(place, Version { value: Value::Unknown, definition: site, phase: self.phase });
+        Rc::make_mut(&mut self.heap).write(place, Version { value: Value::Unknown, definition: site, phase: self.phase });
     }
 
     fn suspend(&mut self, site: Site) {
@@ -384,31 +393,43 @@ impl State {
     }
 }
 
-fn join_heap(into: &mut Heap, other: &Heap) {
+/// Both heaps are ordered by place. Most of the bindings on either side of a
+/// branch are the same, so compare those in one pass, without repeated tree searches.
+fn join_heap(into: &mut Heap, other: &Heap) -> bool {
+    let mut changed = false;
+    let mut incoming = other.0.iter().peekable();
+    let mut added = Vec::new();
     for (place, version) in &mut into.0 {
-        if other.read(place) != version.value {
+        while let Some(entry) = incoming.next_if(|(key, _)| *key < place) {
+            added.push(entry);
+        }
+        let same = if let Some((_, right)) = incoming.next_if(|(key, _)| *key == place) {
+            place.1 != Selector::Unknown && right.value == version.value
+        } else {
+            version.value == Value::Unknown || other.read(place) == version.value
+        };
+        if !same && version.value != Value::Unknown {
             version.value = Value::Unknown;
+            changed = true;
         }
     }
-    for (place, version) in &other.0 {
-        if !into.0.contains_key(place) {
-            into.0.insert(place.clone(), Version { value: Value::Unknown, ..version.clone() });
-        }
+    for (place, version) in added.into_iter().chain(incoming) {
+        into.0.insert(place.clone(), Version { value: Value::Unknown, ..version.clone() });
+        changed = true;
     }
+    changed
 }
 
-fn enqueue(inputs: &mut [Option<State>], work: &mut BTreeSet<BlockId>, block: BlockId, state: State) {
+fn enqueue(inputs: &mut [Option<State>], work: &mut BTreeSet<usize>, order: &[usize], block: BlockId, state: State) {
     let slot = &mut inputs[block as usize];
     if let Some(current) = slot {
-        let before = current.clone();
-        current.join(&state);
-        if *current == before {
+        if !current.join(&state) {
             return;
         }
     } else {
         *slot = Some(state);
     }
-    work.insert(block);
+    work.insert(order[block as usize]);
 }
 
 impl Solver<'_> {
@@ -442,12 +463,32 @@ impl Solver<'_> {
         let body = context.body.flow(self.program).expect("reachable body");
         let mut case = Case::default();
         let mut inputs = vec![None; body.blocks.len()];
+        // A single incoming edge transfers ownership. Keep a previous input only
+        // where different paths, including implicit throws, can actually meet.
+        let mut incoming = vec![0usize; body.blocks.len()];
+        incoming[0] = 1;
+        let mut order = vec![0; body.blocks.len()];
+        for (i, &(from, _)) in body.order.iter().enumerate() {
+            order[from as usize] = i;
+            for to in body.successors(from) {
+                incoming[to as usize] += 1;
+            }
+            if let Some(handler) = body.blocks[from as usize].unwind {
+                incoming[handler as usize] += 2;
+            }
+        }
         let mut work = BTreeSet::new();
-        let entry = State { locals: context.args.clone(), heap: context.heap.clone(), phase: context.phase, ..State::default() };
-        enqueue(&mut inputs, &mut work, 0, entry);
+        let entry = State { locals: context.args.clone(), heap: Rc::new(context.heap.clone()), phase: context.phase, ..State::default() };
+        enqueue(&mut inputs, &mut work, &order, 0, entry);
         let exits = query::can_complete(body, 0);
-        while let Some(block) = work.pop_first() {
-            let mut state = inputs[block as usize].clone().expect("queued block");
+        // Several reads can throw with exactly the same heap. A weak reference
+        // detects the next write without keeping the contents alive or copying them.
+        let mut last_throw = Weak::new();
+        // Process both arms before their join, even when the join was allocated first.
+        while let Some(pos) = work.pop_first() {
+            let block = body.order[pos].0;
+            let input = &mut inputs[block as usize];
+            let mut state = if incoming[block as usize] > 1 { input.clone() } else { input.take() }.expect("queued block");
             let b = &body.blocks[block as usize];
             let mut normal = true;
             for (at, op) in body.block_ops(block) {
@@ -457,9 +498,10 @@ impl Solver<'_> {
                     case.events.insert(Site { continuation: Edge::Throw, ..site });
                     let thrown = step.exception.as_deref().unwrap_or(&state);
                     if let Some(handler) = b.unwind {
-                        enqueue(&mut inputs, &mut work, handler, thrown.clone());
-                    } else {
+                        enqueue(&mut inputs, &mut work, &order, handler, thrown.clone());
+                    } else if last_throw.as_ptr() != Rc::as_ptr(&thrown.heap) {
                         case.throwing(&thrown.heap);
+                        last_throw = Rc::downgrade(&thrown.heap);
                     }
                 }
                 if !step.normal {
@@ -471,7 +513,7 @@ impl Solver<'_> {
                 continue;
             }
             match &b.term {
-                Term::Goto(to) => enqueue(&mut inputs, &mut work, *to, state),
+                Term::Goto(to) => enqueue(&mut inputs, &mut work, &order, *to, state),
                 Term::Branch { on, test, then, otherwise } => {
                     let answer = match test {
                         Test::Call(at) => body.ops[*at as usize].defines().and_then(|v| state.get(v).truthy()),
@@ -481,19 +523,18 @@ impl Solver<'_> {
                         }
                         _ => state.test(*on, test),
                     };
-                    if answer != Some(false) {
-                        let mut yes = state.clone();
-                        if *test == Test::Truthy {
-                            yes.present.insert(*on);
-                        }
-                        enqueue(&mut inputs, &mut work, *then, yes);
-                    }
-                    if answer != Some(true) {
+                    if answer.is_none() {
+                        let mut no = state.clone();
                         if *test == Test::Nullish {
-                            state.present.insert(*on);
+                            no.present.insert(*on);
                         }
-                        enqueue(&mut inputs, &mut work, *otherwise, state);
+                        enqueue(&mut inputs, &mut work, &order, *otherwise, no);
                     }
+                    let yes = answer != Some(false);
+                    if yes && *test == Test::Truthy || !yes && *test == Test::Nullish {
+                        state.present.insert(*on);
+                    }
+                    enqueue(&mut inputs, &mut work, &order, if yes { *then } else { *otherwise }, state);
                 }
                 Term::Return(value) => {
                     self.dispatch(context, &mut state, &mut case);
@@ -508,7 +549,8 @@ impl Solver<'_> {
                         for &local in self.needs.captured.get(&context.body).into_iter().flatten() {
                             let place = Place(Root::Closure(owner, context.entry), Selector::Captured(local));
                             let definition = context.entry.unwrap_or_else(|| Site::new(context.body, b.ops.start));
-                            state.heap.write(place, Version { value: state.get(local), definition, phase: state.phase });
+                            let value = state.get(local);
+                            Rc::make_mut(&mut state.heap).write(place, Version { value, definition, phase: state.phase });
                         }
                     }
                     if let Some(old) = &case.result {
@@ -519,12 +561,12 @@ impl Solver<'_> {
                         join_heap(&mut case.heap, &state.heap);
                     } else {
                         case.result = Some(result);
-                        case.heap = state.heap;
+                        case.heap = Rc::unwrap_or_clone(state.heap);
                         case.returned_by = value.and_then(|v| state.reasons.remove(&v)).unwrap_or_default();
                     }
                 }
                 Term::Throw(_) => match b.unwind {
-                    Some(to) => enqueue(&mut inputs, &mut work, to, state),
+                    Some(to) => enqueue(&mut inputs, &mut work, &order, to, state),
                     None => {
                         self.dispatch(context, &mut state, &mut case);
                         case.throwing(&state.heap);
@@ -568,9 +610,9 @@ impl Solver<'_> {
             Op::Alloc { kind, to } => {
                 let root = Root::Allocation(site, context.entry);
                 if let Some(&len) = site.body.flow(self.program).expect("lowered body").array_lengths.get(to) {
-                    state.heap.array(&root, len, site, state.phase);
+                    Rc::make_mut(&mut state.heap).array(&root, len, site, state.phase);
                 } else if !matches!(kind, AllocKind::Object) {
-                    state.heap.write(Place(root.clone(), Selector::Unknown), version(Value::Unknown));
+                    Rc::make_mut(&mut state.heap).write(Place(root.clone(), Selector::Unknown), version(Value::Unknown));
                 }
                 Value::Object(root)
             }
@@ -604,11 +646,11 @@ impl Solver<'_> {
                         if let Some(answer) = self.model.cases.get(&module) {
                             value = answer.heap.read(&place);
                             if let Some(version) = answer.heap.0.get(&place) {
-                                state.heap.0.insert(place.clone(), version.clone());
+                                Rc::make_mut(&mut state.heap).0.insert(place.clone(), version.clone());
                             }
                             if let Value::Object(root) = &value {
                                 for (p, version) in answer.heap.reachable([root.clone()]).0 {
-                                    state.heap.0.entry(p).or_insert(version);
+                                    Rc::make_mut(&mut state.heap).0.entry(p).or_insert(version);
                                 }
                             }
                         }
@@ -624,7 +666,7 @@ impl Solver<'_> {
             Op::StoreOuter { slot, from } => {
                 if let Some(place) = Place::binding(self.program, file, slot, context.enclosing) {
                     let stored = version(state.get(*from));
-                    state.heap.write(place.clone(), stored.clone());
+                    Rc::make_mut(&mut state.heap).write(place.clone(), stored.clone());
                     self.record(case, site, Access { place: Some(place), receiver: Value::Unknown, version: stored, write: true });
                 }
                 return step;
@@ -679,7 +721,7 @@ impl Solver<'_> {
                         if accessor == Some(Accessor::Set) {
                             place = setter;
                         } else if matches!(op, Op::Delete { .. }) {
-                            state.heap.0.remove(&setter);
+                            Rc::make_mut(&mut state.heap).0.remove(&setter);
                         } else if accessor.is_none()
                             && let Value::Function(id, enclosing) = state.heap.read(&setter)
                         {
@@ -693,7 +735,7 @@ impl Solver<'_> {
                         }
                     }
                     let stored = version(value);
-                    state.heap.write(place.clone(), stored.clone());
+                    Rc::make_mut(&mut state.heap).write(place.clone(), stored.clone());
                     self.record(case, site, Access { place: Some(place), receiver, version: stored, write: true });
                 }
                 Value::Unknown
@@ -709,11 +751,11 @@ impl Solver<'_> {
                             .map(|(p, v)| (Place(target.clone(), p.1.clone()), v.clone()))
                             .collect();
                         if copied.iter().any(|(p, _)| p.1 == Selector::Unknown) {
-                            state.heap.write(Place(target, Selector::Unknown), version(Value::Unknown));
+                            Rc::make_mut(&mut state.heap).write(Place(target, Selector::Unknown), version(Value::Unknown));
                         }
-                        state.heap.0.extend(copied);
+                        Rc::make_mut(&mut state.heap).0.extend(copied);
                     } else {
-                        state.heap.write(Place(target, Selector::Unknown), version(Value::Unknown));
+                        Rc::make_mut(&mut state.heap).write(Place(target, Selector::Unknown), version(Value::Unknown));
                     }
                 }
                 return step;
@@ -750,7 +792,7 @@ impl Solver<'_> {
                     && let prototype @ Value::Object(_) = method(state, &state.get(*class), "prototype")
                 {
                     let root = Root::Allocation(site, context.entry);
-                    state.heap.write(Place(root.clone(), Selector::Prototype), version(prototype.clone()));
+                    Rc::make_mut(&mut state.heap).write(Place(root.clone(), Selector::Prototype), version(prototype.clone()));
                     let receiver = Value::Object(root);
                     if let Value::Function(id, enclosing) = method(state, &prototype, "constructor") {
                         let call = Call { id, enclosing, receiver: receiver.clone(), args: arguments, open_tail, later: false };
