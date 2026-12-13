@@ -403,3 +403,98 @@ fn closure_review_reopens_every_alternative_after_a_whole_revision_failure() {
     d.forbidden.push(Conflict { all: vec![0, 3, 5], absent: vec![1] });
     assert_eq!(review(&s, &d, &m, &patches), (0..=100).filter(|&i| i != 2).collect::<Vec<_>>());
 }
+
+#[test]
+fn closure_forbid_keeps_unrelated_components_separate() {
+    let (mut d, mut m) = proposals(120);
+    for pair in 0..60 {
+        let (a, b) = (2 * pair, 2 * pair + 1);
+        d.nodes[a].conflicts.push(b);
+        d.nodes[b].conflicts.push(a);
+    }
+    m[2].payoff.causes.value = 10;
+    m[2].payoff.causes.weights.insert(2, 10);
+    m[3].payoff.causes.value = 100;
+    m[3].payoff.causes.weights.insert(3, 100);
+    m[4].payoff.causes.value = 20;
+    m[4].payoff.causes.weights.insert(4, 20);
+    m[5].payoff.causes.value = 200;
+    m[5].payoff.causes.weights.insert(5, 200);
+
+    d.forbid(&[0]);
+    d.forbid(&[3, 5]);
+    assert!(d.forbidden.iter().all(|f| f.absent.is_empty()), "{:?}", d.forbidden);
+    let chosen = endstate::select(&d, &m);
+    let mut expected = vec![1, 2, 5];
+    expected.extend((3..60).map(|pair| 2 * pair + 1));
+    assert_eq!(chosen, expected);
+
+    // Even a clause with a wide `absent` list across unrelated groups stays decoupled:
+    // external remedies in unrelated pairs are solved first without collapsing components.
+    d.forbidden.pop();
+    d.forbidden.push(Conflict { all: vec![3, 5], absent: (10..120).step_by(2).collect() });
+    let with_unchosen_remedies = endstate::select(&d, &m);
+    assert_eq!(with_unchosen_remedies, expected, "all even remedies are losing alternatives, so [3, 5] stays forbidden");
+    d.forbidden.pop();
+    d.forbidden.push(Conflict { all: vec![3, 5], absent: vec![11, 21, 31] });
+    let with_chosen_remedy = endstate::select(&d, &m);
+    let mut expected_repaired = vec![1, 3, 5];
+    expected_repaired.extend((3..60).map(|pair| 2 * pair + 1));
+    assert_eq!(with_chosen_remedy, expected_repaired);
+}
+
+#[test]
+fn closure_review_bounds_large_component_and_ignores_generated_headers() {
+    let shared: String = (0..25).map(|i| format!("a{i:02}()\n")).collect();
+    let s = Snapshot::from_texts(&[("main.ts", "export {}\n"), ("shared.ts", &shared)]);
+    let mut patches: Vec<Patch> = (0..25)
+        .map(|i| {
+            let offset = i * 6;
+            Patch::from_ops(&s, vec![FileOp::Replace(RepoPath::new("shared.ts"), offset..offset + 1, "b".into())]).unwrap()
+        })
+        .collect();
+    let generated = format!("// @generated\n{}", "export const x = 1\n".repeat(3000));
+    patches.push(Patch::from_ops(&s, vec![FileOp::Create(RepoPath::new("gen.ts"), generated.into())]).unwrap());
+    let (d, m) = proposals(patches.len());
+    let chosen = review(&s, &d, &m, &patches);
+    assert!(chosen.contains(&25), "generated file must not count toward the 2,500-line production limit");
+    assert_eq!(chosen.len(), 26, "bounded component search + greedy fallback still selects the full fitting set");
+}
+
+#[test]
+fn closure_expired_budget_still_verifies_first_batch_and_accounts_for_all_candidates() {
+    let mut files = vec![("package.json".to_string(), r#"{"private":true,"main":"main.ts"}"#.to_string())];
+    let mut root = String::new();
+    for i in 0..20 {
+        root.push_str(&format!("import {{ read{i} }} from './values{i}'\nconsole.log(read{i}())\n"));
+        files.push((format!("values{i}.ts"), format!("export const value{i} = {i}\nexport function read{i}() {{ return value{i} }}\n")));
+    }
+    files.push(("main.ts".to_string(), root));
+    let s = Snapshot::from_texts(&files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect::<Vec<_>>());
+    let policy =
+        config::Policy::load(&s, &config::Filters { strict: false, only: &["unused-export".to_string()], ignore: &[], allow: None })
+            .unwrap();
+    let (base, raw) = program::build(&s, &policy).unwrap();
+    let reported = diff::full_scan(&base, gate::gate(&base, raw.clone(), &policy), &policy);
+    assert_eq!(reported.len(), 20);
+    let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
+    let expired = plan::Budget::of(std::time::Duration::from_millis(1), std::time::Instant::now() - std::time::Duration::from_secs(1));
+    assert!(expired.expired());
+    let plan = plan::run_with_budget(&base, &policy, &reported, &targets, raw, expired, 123);
+    assert_eq!(plan.budget.limit_ms, Some(1));
+    assert_eq!(plan.budget.analysis_ms, 123);
+    assert_eq!(plan.budget.found, 20);
+    assert!(plan.budget.judge_runs >= 1);
+    assert!(plan.budget.checked >= 1, "must verify at least the first batch even when already expired: {:?}", plan.budget);
+    assert!(plan.budget.not_reached > 0, "remaining candidates after the first batch must be marked not_reached: {:?}", plan.budget);
+    assert!(!plan.budget.complete);
+    assert_eq!(plan.budget.found, plan.budget.checked + plan.budget.rejected + plan.budget.not_reached);
+    assert_eq!(plan.patches.len(), plan.budget.checked as usize);
+    assert!(plan.patches.iter().all(|p| !p.files.is_empty() && p.files.iter().all(|f| !f.unified.is_empty())));
+    assert!(plan.endstate.verified_zero_regressions);
+    assert!(!plan.endstate.included.is_empty());
+    assert!(plan.endstate.patch.files.iter().all(|f| !f.unified.is_empty()));
+    assert!(plan.endstate.patch.apply(&s).is_ok());
+    let not_reached_advice = plan.advice.iter().filter(|a| a.classification == "not_reached").count();
+    assert_eq!(not_reached_advice, plan.budget.not_reached as usize);
+}

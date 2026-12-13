@@ -533,3 +533,69 @@ fn replay_option_refuses_a_default_captured_by_a_body_local() {
     let proposal = plan::GENERATORS.iter().flat_map(|g| g.seeds(&cx)).find(|m| m.aims.contains(&aim)).unwrap();
     assert!(proposal.edits.is_empty(), "{proposal:?}");
 }
+
+#[test]
+fn replay_adaptive_batching_commits_clean_moves_and_bisects_failing_culprit() {
+    // 20 disjoint clean fixes should verify in a handful of batched judge calls.
+    let mut clean_files = vec![("package.json".to_string(), APP.1.to_string())];
+    let mut clean_main = String::new();
+    for i in 0..20 {
+        clean_main.push_str(&format!("import {{ read{i} }} from './values{i}'\nconsole.log(read{i}())\n"));
+        clean_files
+            .push((format!("src/values{i}.ts"), format!("export const value{i} = {i}\nexport function read{i}() {{ return value{i} }}\n")));
+    }
+    clean_files.push(("src/main.ts".to_string(), clean_main));
+    let refs: Vec<(&str, &str)> = clean_files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    let (p, policy, r) = analyze(&refs);
+    let (_, raw) = program::build(&p.snapshot, &policy).unwrap();
+    let plan = plan::run(&p, &policy, &r, &targets(), raw);
+    assert_eq!(plan.moves.len(), 20);
+    assert_eq!(plan.endstate.included.len(), 20);
+    assert!(plan.endstate.verified_zero_regressions);
+    assert!(plan.budget.complete);
+    assert_eq!(plan.budget.found, 20);
+    assert_eq!(plan.budget.checked, 20);
+    assert_eq!(plan.budget.rejected, 0);
+    assert_eq!(plan.budget.not_reached, 0);
+    assert!(plan.budget.judge_runs <= 6, "expected batched verification, got {} judge runs", plan.budget.judge_runs);
+    replay(&p.snapshot, &plan.endstate.patch);
+
+    // 15 clean fixes + 1 culprit whose export removal unshadows `long-comment`:
+    // batching bisects the failing batch, commits all 15 clean moves, and rejects the culprit.
+    let mut mixed_files = vec![("package.json".to_string(), APP.1.to_string())];
+    let mut mixed_main = String::from("import { ready } from './client'\nconsole.log(ready())\n");
+    for i in 0..15 {
+        mixed_main.push_str(&format!("import {{ read{i} }} from './values{i}'\nconsole.log(read{i}())\n"));
+        mixed_files
+            .push((format!("src/values{i}.ts"), format!("export const value{i} = {i}\nexport function read{i}() {{ return value{i} }}\n")));
+    }
+    mixed_files.push((
+        "src/client.ts".to_string(),
+        "export class Client {\n  available = true\n  // one\n  // two\n  // three\n  // four\n  // five\n  ready() { return this.available }\n}\nexport function ready() { return new Client().ready() }\n"
+            .to_string(),
+    ));
+    mixed_files.push(("src/main.ts".to_string(), mixed_main));
+    let refs: Vec<(&str, &str)> = mixed_files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    let (p, policy, r) = analyze(&refs);
+    let culprit_aim =
+        r.iter().position(|f| f.finding.rule.name() == "unused-export" && f.finding.path.as_str() == "src/client.ts").unwrap();
+    let (_, raw) = program::build(&p.snapshot, &policy).unwrap();
+    let plan = plan::run(&p, &policy, &r, &targets(), raw);
+    assert_eq!(plan.moves.len(), 15, "advice: {:?}", plan.advice);
+    assert_eq!(plan.endstate.included.len(), 15);
+    assert!(plan.endstate.verified_zero_regressions);
+    assert!(plan.moves.iter().all(|m| !m.clears.contains(&culprit_aim)));
+    assert!(
+        plan.advice.iter().any(|a| a.aims.contains(&culprit_aim) && a.classification == "real_regression" && a.reason.contains("long-comment")),
+        "{:?}",
+        plan.advice
+    );
+    assert!(plan.budget.complete);
+    assert_eq!(plan.budget.found, 16);
+    assert_eq!(plan.budget.checked, 15);
+    assert_eq!(plan.budget.rejected, 1);
+    assert_eq!(plan.budget.not_reached, 0);
+    assert_eq!(plan.budget.found, plan.budget.checked + plan.budget.rejected + plan.budget.not_reached);
+    assert!(plan.budget.judge_runs < 15, "expected O(log k) bisect savings, got {} judge runs", plan.budget.judge_runs);
+    replay(&p.snapshot, &plan.endstate.patch);
+}
