@@ -55,12 +55,7 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<Module> {
             }
         }
     }
-    let mut functions = functions::functions(&cx, &module.bindings);
-    // The dependency graph does not run clone detection. Drop its per-statement fingerprints
-    // before retaining or sharing a module, especially for single-file distributions.
-    for f in &mut functions {
-        f.elements = Vec::new();
-    }
+    let mut functions = functions::functions_for_library(&cx, &module.bindings);
     let commonjs = CommonJs::read(&cx, &module.bindings, &module.imports, &mut functions);
     let CommonJs { exports, stars, initializers, factories, .. } = commonjs;
     module.exports.extend(exports);

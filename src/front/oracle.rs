@@ -57,9 +57,15 @@ use projects::{Answers, Batch, Request, with_projects};
 
 type SharedTypes = BTreeMap<FileId, Arc<crate::model::SpanTypes>>;
 
+pub struct Enriched {
+    pub checks: typecheck::Checks,
+    pub projects: Projects,
+    pub types: BTreeMap<FileId, Arc<crate::model::SpanTypes>>,
+}
+
 /// Configured `tsconfig.json` projects are always shared between lint and oracle.
 /// Only unconfigured `.ts` files run a separate lint pass with `noUncheckedIndexedAccess`.
-pub fn enrich(program: &mut Program, policy: &crate::config::Policy, previous: Option<&Program>) -> Result<typecheck::Checks, String> {
+pub fn enrich_readonly(program: &Program, policy: &crate::config::Policy, previous: Option<&Program>) -> Result<Enriched, String> {
     let queries = crate::flow::report::oracle_queries(program);
     let mut checks = typecheck::Checks::schedule(program, policy);
     let old = previous.filter(|old| typecheck::root(old) == typecheck::root(program)).map(|old| &old.checker);
@@ -77,11 +83,15 @@ pub fn enrich(program: &mut Program, policy: &crate::config::Policy, previous: O
     let shared = (!shared_lint.is_empty()).then_some((&mut checks, shared_lint));
     let (answers, batch) = collect(program, &queries, shared, snapshot_files, old.map(|old| &old.oracle))?;
     projects.oracle = batch;
-    program.checker = projects;
-    for (file, types) in answers {
+    Ok(Enriched { checks, projects, types: answers })
+}
+
+pub fn apply_enriched(program: &mut Program, enriched: Enriched) -> typecheck::Checks {
+    program.checker = enriched.projects;
+    for (file, types) in enriched.types {
         program.files[file].oracle_types = types;
     }
-    Ok(checks)
+    enriched.checks
 }
 
 #[cfg(test)]

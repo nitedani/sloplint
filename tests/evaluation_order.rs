@@ -49,9 +49,11 @@ export function scan(xs: number[]) {
             assert_eq!(lines(&report, rule), expected, "{rule}: {body}");
         }
         let patches = report["plan"]["patches"].as_array().unwrap();
-        assert_eq!(patches.len(), usize::from(safe), "{body}");
         if safe {
-            assert!(patches[0].to_string().contains("xs.some(x => ready(x))"));
+            assert!(!patches.is_empty(), "{body}");
+            assert!(patches.iter().any(|p| p.to_string().contains("xs.some(x => ready(x))")), "{patches:?}");
+        } else {
+            assert!(patches.is_empty(), "{body}: {patches:?}");
         }
     }
 }

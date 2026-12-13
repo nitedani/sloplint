@@ -14,7 +14,7 @@ pub static RULE: Rule = Rule {
     priority: Priority::P1,
     category: Category::Correctness,
     lane: Lane::Local,
-    shadows: &[],
+    shadows: &["repeated-branch-subexpression"],
     suppressible: true,
     max: None,
     run: Run::Local(check),

@@ -81,11 +81,18 @@ impl Index {
     }
 
     pub(super) fn installed(program: &Program, versions: &Versions) -> Self {
+        Self::installed_for(program, versions, None)
+    }
+
+    pub(super) fn installed_for(program: &Program, versions: &Versions, allowed: Option<&[bool]>) -> Self {
         let mut index = Index::default();
         let mut values = Values { versions: Some(versions), ..Values::default() };
         let mut waiting = BTreeSet::new();
         let mut templates = BTreeMap::new();
         for (id, &(file, i)) in program.calls.functions.iter().enumerate() {
+            if allowed.is_some_and(|mask| !mask[id]) {
+                continue;
+            }
             if let Some(body) = program.files[file].flows.get(i).and_then(Option::as_ref) {
                 if !program.function(id).is_async
                     && let Some(shape) = Projection::of(body)
@@ -105,8 +112,11 @@ impl Index {
             }
         }
         while let Some(id) = waiting.pop_first() {
+            if allowed.is_some_and(|mask| !mask[id]) {
+                continue;
+            }
             let (file, i) = program.calls.functions[id];
-            let body = program.files[file].flows[i].as_ref().unwrap();
+            let Some(body) = program.files[file].flows.get(i).and_then(Option::as_ref) else { continue };
             values.visit(program, id, body, &mut index, &mut waiting);
         }
         index

@@ -6,19 +6,34 @@ use super::link::Linker;
 use crate::finding::Span;
 use crate::model::{BodyShape, Call, CallGraph, Callee, Effects, FileFacts, FileId, FunctionId, Owner};
 use crate::rules::lexicon;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 
 pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
     let mut graph = CallGraph::default();
     // Per file, the id of its first function.
     let mut first = Vec::with_capacity(files.len());
-    let mut exported: BTreeMap<(FileId, &str), usize> = BTreeMap::new();
+    let mut exported: HashMap<(FileId, &str), usize> = HashMap::new();
+    let mut class_methods: HashMap<(FileId, &str, &str), usize> = HashMap::new();
+    let mut inline_children: Vec<Vec<Vec<usize>>> = Vec::with_capacity(files.len());
     for (file, facts) in files.iter().enumerate() {
         first.push(graph.functions.len());
+        let mut children = vec![Vec::new(); facts.functions.len()];
         for (index, function) in facts.functions.iter().enumerate() {
             graph.functions.push((file, index));
-            exported.extend(function.exported_as.iter().map(|name| ((file, name.as_str()), index)));
+            for name in &function.exported_as {
+                exported.insert((file, name.as_str()), index);
+            }
+            if let (Some(class), Some(name)) = (function.class.as_deref(), function.name.as_deref()) {
+                class_methods.entry((file, class, name)).or_insert(index);
+            }
+            if function.inline
+                && let Some(p) = function.parent
+                && p < index
+            {
+                children[p].push(index);
+            }
         }
+        inline_children.push(children);
     }
     let id = |file: FileId, index: usize| first[file] + index;
     let resolve = |file: FileId, caller: usize, callee: &Callee| -> Option<FunctionId> {
@@ -30,30 +45,39 @@ pub fn graph(files: &[FileFacts], linker: &Linker) -> CallGraph {
                 return exported.get(&(declaring, name)).map(|index| id(declaring, *index));
             }
             Callee::This(method) => {
-                let class = ancestry(facts, caller).find_map(|f| facts.functions[f].class.as_ref())?;
-                let methods = facts.functions.iter().enumerate();
-                methods.filter(|(_, f)| f.class.as_ref() == Some(class) && f.name.as_ref() == Some(method)).map(|(i, _)| i).next()
+                let class = ancestry(facts, caller).find_map(|f| facts.functions[f].class.as_deref())?;
+                class_methods.get(&(file, class, method.as_str())).copied()
             }
             Callee::Method { class, name } => return method(files, linker, linker.type_decl(file, class)?, name).map(|(f, i)| id(f, i)),
             Callee::Unknown => None,
         };
         index.map(|index| id(file, index))
     };
-    for (file, index) in graph.functions.clone() {
+    graph.targets.reserve(graph.functions.len());
+    graph.forwards.reserve(graph.functions.len());
+    graph.inner.reserve(graph.functions.len());
+    let mut stack = Vec::new();
+    for &(file, index) in &graph.functions {
         let function = &files[file].functions[index];
         graph.targets.push(function.calls.iter().map(|c| resolve(file, index, &c.callee)).collect());
         graph.forwards.push(match &function.body {
             BodyShape::Forward { callee, .. } => resolve(file, index, callee),
             BodyShape::Other => None,
         });
+        let children = &inline_children[file];
         let mut inner = vec![id(file, index)];
-        let facts = &files[file];
-        let mut inline = vec![index];
-        for (i, f) in facts.functions.iter().enumerate().skip(index + 1) {
-            if f.inline && f.parent.is_some_and(|p| inline.contains(&p)) {
-                inline.push(i);
-                inner.push(id(file, i));
+        if !children[index].is_empty() {
+            stack.clear();
+            stack.push(index);
+            while let Some(cur) = stack.pop() {
+                for &child in &children[cur] {
+                    inner.push(id(file, child));
+                    if !children[child].is_empty() {
+                        stack.push(child);
+                    }
+                }
             }
+            inner.sort_unstable();
         }
         graph.inner.push(inner);
     }

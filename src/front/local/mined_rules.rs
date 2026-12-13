@@ -468,28 +468,42 @@ fn check_repeated_branch_subexpression(cx: &Cx, out: &mut Vec<Finding>) {
         if matches!(cx.parent(node.id()).1, AstKind::IfStatement(p) if p.alternate.as_ref().is_some_and(|a| a.span() == if_stmt.span)) {
             continue;
         }
-        let mut branch_spans = Vec::new();
+        let mut branches: Vec<&Statement> = Vec::new();
         let mut cur: &IfStatement = if_stmt;
         let has_final_else = loop {
-            branch_spans.push(cur.consequent.span());
+            branches.push(&cur.consequent);
             match &cur.alternate {
                 Some(Statement::IfStatement(next)) => cur = next,
                 Some(other) => {
-                    branch_spans.push(other.span());
+                    branches.push(other);
                     break true;
                 }
                 None => break false,
             }
         };
-        if !has_final_else || branch_spans.len() < 2 {
+        if !has_final_else || branches.len() < 2 {
             continue;
         }
-        let mut common = collect_branch_calls(cx, branch_spans[0], if_stmt.span.start, text);
-        for &sp in &branch_spans[1..] {
+        // When every branch executes the exact same statements (ignoring comments/braces),
+        // `identical-branches` already owns the finding.
+        let distinct_branches: BTreeSet<Vec<&str>> = branches
+            .iter()
+            .map(|stmt| match stmt {
+                Statement::BlockStatement(b) => {
+                    b.body.iter().map(|s| text[s.span().start as usize..s.span().end as usize].trim()).collect()
+                }
+                other => vec![text[other.span().start as usize..other.span().end as usize].trim()],
+            })
+            .collect();
+        if distinct_branches.len() < 2 {
+            continue;
+        }
+        let mut common = collect_branch_calls(cx, branches[0].span(), if_stmt.span.start, text);
+        for stmt in &branches[1..] {
             if common.is_empty() {
                 break;
             }
-            let next = collect_branch_calls(cx, sp, if_stmt.span.start, text);
+            let next = collect_branch_calls(cx, stmt.span(), if_stmt.span.start, text);
             common.retain(|c| next.contains(c));
         }
         if let Some(expr) = common.into_iter().max_by_key(|s| s.len()) {

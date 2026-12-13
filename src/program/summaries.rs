@@ -199,16 +199,55 @@ pub fn update(
     summaries
 }
 
-/// Iterates one recursive component to its fixed point.
+/// Iterates one recursive component to its fixed point in callee-first DFS postorder so long
+/// cycles converge in ~2 sweeps instead of O(|SCC|^2).
 fn iterate(program: &Program, summaries: &mut [Summary], members: &[FunctionId], named: &[Effects], edges: &[Vec<FunctionId>]) {
-    let mut readers = BTreeMap::<_, Vec<_>>::new();
-    for &caller in members {
+    let mut local_of = std::collections::HashMap::with_capacity(members.len());
+    for (idx, &id) in members.iter().enumerate() {
+        local_of.insert(id, idx);
+    }
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
+    let mut intra: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
+    for (caller_idx, &caller) in members.iter().enumerate() {
         for &callee in &edges[caller] {
-            readers.entry(callee).or_default().push(caller);
+            if let Some(&callee_idx) = local_of.get(&callee) {
+                readers[callee_idx].push(caller_idx);
+                intra[caller_idx].push(callee_idx);
+            }
         }
     }
-    let mut work: BTreeSet<_> = members.iter().copied().collect();
-    while let Some(id) = work.pop_first() {
+    // Iterative DFS postorder gives callees smaller ranks than their callers.
+    let mut visited = vec![false; members.len()];
+    let mut rank = vec![0usize; members.len()];
+    let mut next_rank = 0usize;
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(members.len());
+    for start in 0..members.len() {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        stack.push((start, 0));
+        while let Some((u, pos)) = stack.last_mut() {
+            if let Some(&v) = intra[*u].get(*pos) {
+                *pos += 1;
+                if !visited[v] {
+                    visited[v] = true;
+                    stack.push((v, 0));
+                }
+            } else {
+                let done = *u;
+                stack.pop();
+                rank[done] = next_rank;
+                next_rank += 1;
+            }
+        }
+    }
+    let max_evals = members.len().saturating_mul(256).max(4096);
+    let mut evals = 0usize;
+    let mut work: BTreeSet<(usize, usize)> = (0..members.len()).map(|i| (rank[i], i)).collect();
+    while let Some((_, idx)) = work.pop_first() {
+        evals += 1;
+        let id = members[idx];
         let mut next = summarize(program, summaries, id, named[id]);
         let old = &summaries[id];
         // Recursive calls can expose the same mutation through different fields on each turn.
@@ -218,8 +257,16 @@ fn iterate(program: &Program, summaries: &mut [Summary], members: &[FunctionId],
             }
         }
         if next != *old {
+            if evals > max_evals {
+                next.effects = next.effects.with(Effects::UNKNOWN);
+                next.trust = Trust::Truncated;
+                summaries[id] = next;
+                continue;
+            }
             summaries[id] = next;
-            work.extend(readers[&id].iter().copied());
+            for &caller_idx in &readers[idx] {
+                work.insert((rank[caller_idx], caller_idx));
+            }
         }
     }
 }

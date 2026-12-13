@@ -194,10 +194,11 @@ fn build_from(
     program.demand = demand::index(&program);
     program.frontier = frontier::find(&program);
     profile.mark("link");
-    program.installed = externals::load(&program, policy, previous.map(|(base, _)| base));
-    profile.mark("libraries");
-    let checks = front::oracle::enrich(&mut program, policy, prev)?;
-    profile.mark("checker-projects");
+    let (installed, enriched) =
+        rayon::join(|| externals::load(&program, policy, prev), || front::oracle::enrich_readonly(&program, policy, prev));
+    program.installed = installed;
+    let checks = front::oracle::apply_enriched(&mut program, enriched?);
+    profile.mark("libraries+checker");
     let solution = semantics::solve(&program, prev);
     program.summaries = solution.summaries;
     program.calls.semantics = solution.semantics;

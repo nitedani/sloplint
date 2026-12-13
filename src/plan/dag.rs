@@ -315,9 +315,18 @@ fn relation(a: &Scored, b: &Scored, footprints: (&Footprint, &Footprint), cluste
     if exclusive {
         return Relation::Exclusive;
     }
-    // Disjoint syntax replacements commute on the graph. Their actual aggregate
-    // effect (including newly unshadowed rules) is checked on the joint revision.
-    if a.mv.edits.iter().chain(&b.mv.edits).all(|e| matches!(e, Edit::Rewrite { .. })) && a.mv.aims.iter().all(|i| !b.mv.aims.contains(i)) {
+    // Disjoint syntax replacements commute on the graph; competing rewrites for the same finding
+    // are mutually exclusive tournament alternatives. Graph-vs-rewrite compatibility is proved by Judge.
+    let a_rewrite = a.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. }));
+    let b_rewrite = b.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. }));
+    if a_rewrite && b_rewrite {
+        return if a.mv.aims.iter().any(|i| b.mv.aims.contains(i)) { Relation::Exclusive } else { Relation::Independent };
+    }
+    if (a_rewrite || b_rewrite)
+        && a.mv.aims.iter().all(|i| !b.mv.aims.contains(i))
+        && fa.decls.is_disjoint(&fb.decls)
+        && fa.modules.is_disjoint(&fb.modules)
+    {
         return Relation::Independent;
     }
     let findings = |s: &Scored| -> BTreeSet<usize> { s.clears.iter().chain(&s.touches).chain(&s.mv.aims).copied().collect() };

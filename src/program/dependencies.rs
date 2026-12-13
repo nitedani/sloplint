@@ -214,9 +214,10 @@ impl Dependencies {
                 .texts()
                 .filter(|(p, _)| program.file(p).is_none() && !is_non_code(p))
                 .ne(old.snapshot.texts().filter(|(p, _)| old.file(p).is_none() && !is_non_code(p)))
-            || program.installed.library.entries != old.installed.library.entries
-            || program.installed.library.functions != old.installed.library.functions
-            || program.installed.library.summaries != old.installed.library.summaries
+            || (!program.installed.reused_from_prev
+                && (program.installed.library.entries != old.installed.library.entries
+                    || program.installed.library.functions != old.installed.library.functions
+                    || program.installed.library.summaries != old.installed.library.summaries))
         {
             return None;
         }

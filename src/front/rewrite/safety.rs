@@ -983,6 +983,23 @@ impl<'a, 's> SafetyCx<'a, 's> {
         let case_indent =
             sw.cases.first().map_or_else(|| format!("{sw_indent}  "), |c| line_indent(self.text(), c.span.start as usize).to_string());
         let close_pos = sw.span.end.saturating_sub(1);
+        let prev_needs_break = sw.cases.last().is_some_and(|last| {
+            let last_stmt = match last.consequent.last() {
+                Some(Statement::BlockStatement(b)) => b.body.last(),
+                other => other,
+            };
+            !last.consequent.is_empty()
+                && !matches!(
+                    last_stmt,
+                    Some(
+                        Statement::BreakStatement(_)
+                            | Statement::ReturnStatement(_)
+                            | Statement::ThrowStatement(_)
+                            | Statement::ContinueStatement(_)
+                    )
+                )
+        });
+        let break_prefix = if prev_needs_break { format!("  {case_indent}break;{}", self.nl) } else { String::new() };
 
         // Extract missing case literals from message if listed (e.g. `Cases not matched: "line" | "dot"`).
         let missing = parse_missing_switch_cases(target.message);
@@ -998,7 +1015,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
             let exh_name = self.fresh("_exhaustive");
             if self.is_ts() {
                 arms.push_str(&format!(
-                    "{case_indent}default: {{{}  {case_indent}const {exh_name}: never = {disc};{}  {case_indent}throw new Error(`Unhandled switch case: ${{{exh_name} as unknown as string}}`);{}{case_indent}}}{}",
+                    "{case_indent}default: {{{}  {case_indent}const {exh_name}: never = {disc};{}  {case_indent}throw new Error(`Unhandled switch case: ${{String({exh_name})}}`);{}{case_indent}}}{}",
                     self.nl, self.nl, self.nl, self.nl
                 ));
             }
@@ -1007,7 +1024,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 out,
                 "exhaustive-switch-cases",
                 format!("handle missing union cases in `switch ({disc})` at {}:{}", self.cx.path, target.line),
-                vec![(close_pos, close_pos, format!("{prefix}{arms}{sw_indent}"))],
+                vec![(close_pos, close_pos, format!("{prefix}{break_prefix}{arms}{sw_indent}"))],
                 false,
             );
             // Variant without `default` when all missing union members are enumerated as explicit `case` arms.
@@ -1023,7 +1040,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 out,
                 "exhaustive-switch-missing-cases",
                 format!("add missing `case` arms to `switch ({disc})` at {}:{}", self.cx.path, target.line),
-                vec![(close_pos, close_pos, format!("{prefix}{cases_only}{sw_indent}"))],
+                vec![(close_pos, close_pos, format!("{prefix}{break_prefix}{cases_only}{sw_indent}"))],
                 false,
             );
         }
@@ -1031,7 +1048,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
         // Default throw arm clears `switch-exhaustiveness-check` cleanly without redundant `String(...)` conversion.
         let prefix = if self.text()[..close_pos as usize].ends_with('\n') { "" } else { self.nl };
         let default_interp = format!(
-            "{prefix}{case_indent}default:{}  {case_indent}throw new Error(`Unhandled switch case: ${{{disc}}}`);{}{sw_indent}",
+            "{prefix}{break_prefix}{case_indent}default:{}  {case_indent}throw new Error(`Unhandled switch case: ${{{disc}}}`);{}{sw_indent}",
             self.nl, self.nl
         );
         self.push_candidate(
@@ -1042,7 +1059,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
             false,
         );
         let default_plain = format!(
-            "{prefix}{case_indent}default:{}  {case_indent}throw new Error('Unhandled switch case for `{disc}`');{}{sw_indent}",
+            "{prefix}{break_prefix}{case_indent}default:{}  {case_indent}throw new Error('Unhandled switch case for `{disc}`');{}{sw_indent}",
             self.nl, self.nl
         );
         self.push_candidate(

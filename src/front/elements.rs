@@ -10,6 +10,7 @@ use oxc_ast::ast::{ArrowFunctionBody, Statement};
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::GetSpan;
 use oxc_syntax::node::GetNodeId;
+use std::collections::HashMap;
 
 const END: u8 = 0;
 const ELSE: u8 = 1;
@@ -17,7 +18,7 @@ const CATCH: u8 = 2;
 const FINALLY: u8 = 3;
 
 pub fn elements(cx: &Cx, function: NodeId) -> Vec<Element> {
-    let mut linear = Linear { cx, unit: Some(function), locals: Vec::new(), out: Vec::new() };
+    let mut linear = Linear { cx, unit: Some(function), locals: HashMap::new(), out: Vec::new() };
     match cx.semantic.nodes().kind(function) {
         AstKind::Function(f) => f.body.iter().for_each(|b| linear.statements(&b.statements)),
         AstKind::ArrowFunctionExpression(f) => match &f.body {
@@ -34,7 +35,7 @@ pub fn elements(cx: &Cx, function: NodeId) -> Vec<Element> {
 
 /// The module's own statements: a function or class declaration is one element, without its bodies.
 pub fn statements(cx: &Cx) -> Vec<Element> {
-    let mut linear = Linear { cx, unit: None, locals: Vec::new(), out: Vec::new() };
+    let mut linear = Linear { cx, unit: None, locals: HashMap::new(), out: Vec::new() };
     linear.statements(&cx.semantic.nodes().program().body);
     linear.out
 }
@@ -43,7 +44,7 @@ struct Linear<'c, 's, 'a> {
     cx: &'c Cx<'s, 'a>,
     /// The function whose body this is; `None` for the module.
     unit: Option<NodeId>,
-    locals: Vec<SymbolId>,
+    locals: HashMap<SymbolId, u32>,
     out: Vec<Element>,
 }
 

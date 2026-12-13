@@ -123,7 +123,8 @@ impl IntentMap {
         self.functions.get(id).map(|intent| (id, intent))
     }
 
-    /// Relative module specifier from `from` to `to` (extensionless for `.ts`/`.tsx`).
+    /// Relative module specifier from `from` to `to`, matching the file/package's extension
+    /// convention (`.js`/`.mjs`/`.cjs` under NodeNext/ESM, extensionless otherwise).
     pub fn relative_import(&self, program: &Program, from: FileId, to: &RepoPath) -> String {
         let from_dir = program.files[from].path.as_str().rsplit_once('/').map_or("", |(d, _)| d);
         let from_parts: Vec<&str> = if from_dir.is_empty() { Vec::new() } else { from_dir.split('/').collect() };
@@ -140,7 +141,62 @@ impl IntentMap {
             }
         }
         out.push_str(&to_parts[common..].join("/"));
+        let uses_js_ext = |f: FileId| {
+            program.files[f].imports.iter().any(|imp| {
+                imp.specifier.starts_with('.')
+                    && (imp.specifier.ends_with(".js") || imp.specifier.ends_with(".mjs") || imp.specifier.ends_with(".cjs"))
+            })
+        };
+        let needs_js_ext = uses_js_ext(from)
+            || program.files[from].imports.iter().all(|imp| !imp.specifier.starts_with('.'))
+                && program.workspace.package_of(&program.files[from].path).is_some_and(|pkg| {
+                    program
+                        .files
+                        .iter()
+                        .enumerate()
+                        .any(|(fid, f)| program.workspace.package_of(&f.path).is_some_and(|p| p.dir == pkg.dir) && uses_js_ext(fid))
+                });
+        if needs_js_ext {
+            let ext = if to.as_str().ends_with(".mts") || to.as_str().ends_with(".mjs") {
+                ".mjs"
+            } else if to.as_str().ends_with(".cts") || to.as_str().ends_with(".cjs") {
+                ".cjs"
+            } else {
+                ".js"
+            };
+            out.push_str(ext);
+        }
         out
+    }
+
+    /// Relative import to a repo convention helper ONLY when it lives in the same workspace package
+    /// and under the same nearest `tsconfig.json` directory (preventing TS6059 `rootDir` errors).
+    pub fn convention_import(&self, program: &Program, from: FileId, helper: &(String, RepoPath)) -> Option<(String, String)> {
+        let from_path = &program.files[from].path;
+        if &helper.1 == from_path {
+            return None;
+        }
+        let same_pkg = program.workspace.package_of(from_path).map(|p| &p.dir) == program.workspace.package_of(&helper.1).map(|p| &p.dir);
+        if !same_pkg {
+            return None;
+        }
+        fn tsconfig_dir<'a>(program: &Program, p: &'a RepoPath) -> &'a str {
+            let mut cur = p.as_str().rsplit_once('/').map_or("", |(d, _)| d);
+            loop {
+                let candidate = if cur.is_empty() { "tsconfig.json".to_string() } else { format!("{cur}/tsconfig.json") };
+                if program.snapshot.text(&RepoPath::new(&candidate)).is_some() {
+                    return cur;
+                }
+                match cur.rsplit_once('/') {
+                    Some((parent, _)) => cur = parent,
+                    None => return "",
+                }
+            }
+        }
+        if tsconfig_dir(program, from_path) != tsconfig_dir(program, &helper.1) {
+            return None;
+        }
+        Some((helper.0.clone(), self.relative_import(program, from, &helper.1)))
     }
 }
 

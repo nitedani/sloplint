@@ -134,7 +134,13 @@ pub struct Element {
     pub weighted: bool,
 }
 
-pub fn element(semantic: &Semantic, root: NodeId, unit: NodeId, skip: &[NodeId], locals: &mut Vec<SymbolId>) -> Element {
+pub fn element(
+    semantic: &Semantic,
+    root: NodeId,
+    unit: NodeId,
+    skip: &[NodeId],
+    locals: &mut std::collections::HashMap<SymbolId, u32>,
+) -> Element {
     let nodes = semantic.nodes();
     let scoping = semantic.scoping();
     let first = root.index();
@@ -170,11 +176,9 @@ pub fn element(semantic: &Semantic, root: NodeId, unit: NodeId, skip: &[NodeId],
         hasher.update(&depth.to_le_bytes());
         hasher.update(&[tag(&kind)]);
         let mut local = |symbol: SymbolId, out: &mut Element| {
-            let n = locals.iter().position(|s| *s == symbol).unwrap_or_else(|| {
-                locals.push(symbol);
-                locals.len() - 1
-            });
-            out.locals.push(n as u32);
+            let next = locals.len() as u32;
+            let n = *locals.entry(symbol).or_insert(next);
+            out.locals.push(n);
         };
         out.weighted |= match &kind {
             AstKind::VariableDeclarator(d) => d.init.is_some(),

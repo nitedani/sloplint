@@ -238,7 +238,12 @@ struct Solver<'p> {
     /// Many contexts make precisely the same read at a site. Keep one representative
     /// per operation and share it only on a full value and version match.
     accesses: BTreeMap<Body, Vec<Option<Arc<Access>>>>,
+    /// Number of distinct specialized contexts created per body, bounded so fan-in hubs
+    /// fall back soundly to `Context::root(body)` instead of exploding combinatorially.
+    per_body: HashMap<Body, usize>,
 }
+
+const MAX_CONTEXTS_PER_BODY: usize = 32;
 
 impl<'p> Solver<'p> {
     fn from_cases(
@@ -251,9 +256,14 @@ impl<'p> Solver<'p> {
     ) -> Self {
         let mut cases = HashMap::with_capacity(existing.len() + items.len());
         let mut case_keys = Vec::with_capacity(existing.len() + items.len());
+        let mut per_body: HashMap<Body, usize> = HashMap::new();
         for (ctx, case) in existing {
+            *per_body.entry(ctx.body).or_default() += 1;
             case_keys.push(ctx.clone());
             cases.insert(ctx, case);
+        }
+        for ctx in &items {
+            *per_body.entry(ctx.body).or_default() += 1;
         }
         let queued: HashSet<_> = items.iter().cloned().collect();
         Self {
@@ -267,6 +277,7 @@ impl<'p> Solver<'p> {
             readers: Readers::default(),
             functions,
             accesses: BTreeMap::new(),
+            per_body,
         }
     }
 
@@ -1527,13 +1538,21 @@ impl Solver<'_> {
             heap.extend_from(state.heap.reachable(roots));
         }
         let input = Context::new(body, Some(site), call.enclosing, phase, args, heap);
-        let context = self
-            .cases
-            .get_key_value(&input)
-            .map(|(key, _)| key)
-            .or_else(|| self.queued.get(&input))
-            .cloned()
-            .unwrap_or_else(|| Arc::new(input));
+        let existing = self.cases.get_key_value(&input).map(|(key, _)| key).or_else(|| self.queued.get(&input)).cloned();
+        let context = if let Some(ctx) = existing {
+            ctx
+        } else if self.per_body.get(&body).copied().unwrap_or(0) >= MAX_CONTEXTS_PER_BODY {
+            let root_ctx = Context::root(body);
+            self.cases
+                .get_key_value(&root_ctx)
+                .map(|(key, _)| key)
+                .or_else(|| self.queued.get(&root_ctx))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(root_ctx))
+        } else {
+            *self.per_body.entry(body).or_default() += 1;
+            Arc::new(input)
+        };
         case.calls.insert((site, context.clone()));
         self.readers.subscribe(&context, parent);
         if call.later {

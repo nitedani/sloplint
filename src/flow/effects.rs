@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::program::calls;
 use crate::rules::lexicon;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Most values come from at most one argument. Only a join needs a set.
@@ -224,6 +224,9 @@ pub struct EffectsDomain {
     facts: Collected,
     /// Per local, whether an `await` reads it.
     awaited: Vec<bool>,
+    /// Callees whose non-captured `summary.outer` entries have already been folded for a given `awaited` state,
+    /// mapped to whether the callee mutates any variable captured from this function.
+    absorbed_outer: HashMap<(FunctionId, bool), bool>,
 }
 
 impl EffectsDomain {
@@ -239,7 +242,7 @@ impl EffectsDomain {
                 awaited[*of as usize] = true;
             }
         }
-        EffectsDomain { facts, awaited }
+        EffectsDomain { facts, awaited, absorbed_outer: HashMap::new() }
     }
 
     /// `value` is changed in place, by `kind`, through `key` when a field is written.
@@ -371,24 +374,37 @@ impl EffectsDomain {
         let index = cx.program.calls.functions[cx.id].1;
         let passed = summary.effects.only(Effects::TRANSITIVE).without(Effects::THROWS.with(Effects::WRITES_SLOT));
         self.facts.effects = self.facts.effects.with(passed);
-        for fact in &summary.outer {
-            let write = fact.access != Access::Read;
-            match fact.slot {
-                Slot::Captured { function, local } if fact.file == cx.file && function == index => {
-                    let value = &state.locals[local as usize];
-                    if attribute && write && !value.fresh && value.foreign() && !value.other && !rebinds(cx, id, local) {
-                        self.mutate(cx, state.extra, value, MutationKind::Writes, None, span);
-                    }
+        let key = (id, state.extra.awaited);
+        let prev_has_captured = self.absorbed_outer.get(&key).copied();
+        let first_outer = prev_has_captured.is_none();
+        if first_outer || (attribute && prev_has_captured == Some(true)) {
+            let mut has_named_write = false;
+            let mut has_captured = false;
+            for fact in &summary.outer {
+                let write = fact.access != Access::Read;
+                if write {
+                    has_named_write = true;
                 }
-                _ if fact.file == cx.file => self.outer(cx, &fact.slot, write, None, state.extra),
-                _ if write => self.facts.effects = self.facts.effects.with(Effects::WRITES_SLOT),
-                _ => {}
+                match fact.slot {
+                    Slot::Captured { function, local } if fact.file == cx.file && function == index => {
+                        has_captured = true;
+                        let value = &state.locals[local as usize];
+                        if attribute && write && !value.fresh && value.foreign() && !value.other && !rebinds(cx, id, local) {
+                            self.mutate(cx, state.extra, value, MutationKind::Writes, None, span);
+                        }
+                    }
+                    _ if first_outer && fact.file == cx.file => self.outer(cx, &fact.slot, write, None, state.extra),
+                    _ if first_outer && write => self.facts.effects = self.facts.effects.with(Effects::WRITES_SLOT),
+                    _ => {}
+                }
             }
-        }
-        // A write the callee could not name a slot for.
-        let named_writes = summary.outer.iter().filter(|f| f.access != Access::Read).count();
-        if summary.effects.has(Effects::WRITES_SLOT) && named_writes == 0 {
-            self.facts.effects = self.facts.effects.with(Effects::WRITES_SLOT);
+            if first_outer {
+                self.absorbed_outer.insert(key, has_captured);
+                // A write the callee could not name a slot for.
+                if summary.effects.has(Effects::WRITES_SLOT) && !has_named_write {
+                    self.facts.effects = self.facts.effects.with(Effects::WRITES_SLOT);
+                }
+            }
         }
     }
 
@@ -550,6 +566,25 @@ impl Domain for EffectsDomain {
 
     fn join(&self, a: &Value, b: &Value) -> Value {
         a.join(b)
+    }
+
+    fn widen(&self, old: &Value, new: &Value) -> Value {
+        if old == new {
+            return old.clone();
+        }
+        let joined = old.join(new);
+        Value {
+            fresh: joined.fresh,
+            params: joined.params,
+            fields: joined.fields,
+            this: joined.this,
+            this_field: joined.this_field,
+            outer: if old.outer != joined.outer { Outer::Many } else { joined.outer },
+            caught: joined.caught,
+            other: true,
+            falsy: if old.falsy != joined.falsy { NULL | UNDEFINED | EMPTY | ZERO | NAN | FALSE } else { joined.falsy },
+            error: joined.error,
+        }
     }
 
     fn join_extra(&self, into: &mut Extra, other: &Extra, _: bool) {

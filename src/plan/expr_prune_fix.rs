@@ -7,6 +7,7 @@ use crate::front::rewrite::expr_prune::{
     self, ExprFileContext, ExprFinding, FnSummaryInfo, RewriteCategory, fix_markdown_table_row, strip_ai_artifact_marker,
 };
 use crate::model::{FileId, Program, Throws, Trust};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 pub struct RewriteExprAndPrune;
@@ -29,31 +30,36 @@ impl Generator for RewriteExprAndPrune {
             }
         }
 
-        let mut moves = Vec::new();
-        for (file, aims) in by_file {
-            let facts = &program.files[file];
-            let Some(text) = program.snapshot.text(&facts.path) else { continue };
-            let file_cx = FileRewriteCx { file, path: &facts.path, text, facts };
-            let expr_ctx = build_file_context(program, &intent, file);
-            let findings: Vec<ExprFinding<'_>> = aims
-                .iter()
-                .map(|&aim| {
-                    let f = &cx.reported[aim].finding;
-                    let witnesses = f.witness.iter().filter(|w| w.path == facts.path).map(|w| (w.span.start, w.span.end)).collect();
-                    ExprFinding { aim, rule: f.rule.name(), start: f.span.start, end: f.span.end, message: &f.message, witnesses }
-                })
-                .collect();
+        let by_file_vec: Vec<(FileId, Vec<usize>)> = by_file.into_iter().collect();
+        let mut moves: Vec<Move> = by_file_vec
+            .into_par_iter()
+            .flat_map(|(file, aims)| {
+                let mut local = Vec::new();
+                let facts = &program.files[file];
+                let Some(text) = program.snapshot.text(&facts.path) else { return local };
+                let file_cx = FileRewriteCx { file, path: &facts.path, text, facts };
+                let expr_ctx = build_file_context(program, &intent, file);
+                let findings: Vec<ExprFinding<'_>> = aims
+                    .iter()
+                    .map(|&aim| {
+                        let f = &cx.reported[aim].finding;
+                        let witnesses = f.witness.iter().filter(|w| w.path == facts.path).map(|w| (w.span.start, w.span.end)).collect();
+                        ExprFinding { aim, rule: f.rule.name(), start: f.span.start, end: f.span.end, message: &f.message, witnesses }
+                    })
+                    .collect();
 
-            for synth in expr_prune::synthesize_file(&file_cx, &expr_ctx, &findings) {
-                let kind = match synth.category {
-                    RewriteCategory::ReplaceExpr => MoveKind::ReplaceChunk,
-                    RewriteCategory::PruneLocal => MoveKind::PruneLocal,
-                };
-                if let Some(mv) = semantic_move(program, kind, synth.aims, synth.candidate) {
-                    moves.push(mv);
+                for synth in expr_prune::synthesize_file(&file_cx, &expr_ctx, &findings) {
+                    let kind = match synth.category {
+                        RewriteCategory::ReplaceExpr => MoveKind::ReplaceChunk,
+                        RewriteCategory::PruneLocal => MoveKind::PruneLocal,
+                    };
+                    if let Some(mv) = semantic_move(program, kind, synth.aims, synth.candidate) {
+                        local.push(mv);
+                    }
                 }
-            }
-        }
+                local
+            })
+            .collect();
 
         // Markdown-only findings live in `program.docs` (not `program.files`), so surface exact fixed lines as advice.
         for aim in markdown_aims {
@@ -72,18 +78,8 @@ fn build_file_context(program: &Program, intent: &IntentMap, file: FileId) -> Ex
     let facts = &program.files[file];
     let mod_intent = intent.module(file);
     let package_name = program.workspace.package_of(&facts.path).and_then(|p| p.manifest["name"].as_str()).map(String::from);
-    let assert_helper = intent
-        .conventions
-        .assert_helper
-        .as_ref()
-        .filter(|(_, p)| p != &facts.path)
-        .map(|(name, p)| (name.clone(), intent.relative_import(program, file, p)));
-    let posix_path_helper = intent
-        .conventions
-        .posix_path_helper
-        .as_ref()
-        .filter(|(_, p)| p != &facts.path)
-        .map(|(name, p)| (name.clone(), intent.relative_import(program, file, p)));
+    let assert_helper = intent.conventions.assert_helper.as_ref().and_then(|h| intent.convention_import(program, file, h));
+    let posix_path_helper = intent.conventions.posix_path_helper.as_ref().and_then(|h| intent.convention_import(program, file, h));
 
     let mut functions = Vec::new();
     let mut pure_call_spans = Vec::new();

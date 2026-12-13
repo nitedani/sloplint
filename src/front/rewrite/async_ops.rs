@@ -353,12 +353,14 @@ fn format_await(text: &str, expr: &Expression) -> String {
 /// Format `void <expr>.catch((err: unknown) => { console.error(err) })`.
 fn format_void_catch(path: &RepoPath, text: &str, expr: &Expression) -> String {
     let raw = expr.span().source_text(text);
-    let err = catch_err_param(path);
-    if needs_parens_for_member(expr) {
-        format!("void ({raw}).catch({err} => {{ console.error(err) }})")
+    let is_ts = matches!(path.as_str().rsplit_once('.').map(|(_, ext)| ext), Some("ts" | "tsx" | "mts" | "cts"));
+    let handler = if is_ts {
+        "(err: unknown) => { console.error(err) }"
     } else {
-        format!("void {raw}.catch({err} => {{ console.error(err) }})")
-    }
+        // In JS/MJS, avoid untyped `err => ...` which violates `unchecked-rejection-parameter`.
+        "console.error"
+    };
+    if needs_parens_for_member(expr) { format!("void ({raw}).catch({handler})") } else { format!("void {raw}.catch({handler})") }
 }
 
 /// Compute replacement to strip `await ` from `await_node`, dropping outer parens when safe.

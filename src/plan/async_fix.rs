@@ -300,7 +300,11 @@ fn floating_context<'a>(
         is_constructor: matches!(fi.role, FunctionRole::Constructor),
         returns_explicit_void: func.returns.as_deref() == Some("void"),
         logs_errors: matches!(fi.error_style, ErrorStyle::Logs),
-        can_upgrade_to_async: fi.closed && (fi.all_callers_async || fi.caller_count == 0),
+        can_upgrade_to_async: fi.closed
+            && !func.used_as_value
+            && func.exported_as.is_empty()
+            && func.class.is_none()
+            && (fi.all_callers_async || fi.caller_count == 0),
         async_caller_sites,
     };
     (fctx, extra_files)

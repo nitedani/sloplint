@@ -8,8 +8,9 @@ use crate::front::rewrite::types::{
     verify_candidates_with_typechecker,
 };
 use crate::model::{FileId, Program};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// All 30 S3 type-tightening rules handled by `TightenTypes`.
 pub const S3_RULES: &[&str] = &[
@@ -96,7 +97,8 @@ impl Generator for TightenTypes {
             hints_by_file.insert(file, hints);
         }
 
-        if !oracle_requests.is_empty() {
+        if !oracle_requests.is_empty() && !cx.budget.expired() && cx.budget.left().is_none_or(|l| l >= Duration::from_secs(3)) {
+            oracle_requests.truncate(24);
             let inferred_map = infer_closed_param_types_with_oracle(program, &oracle_requests);
             for (&file, hints) in &mut hints_by_file {
                 for h in hints {
@@ -111,29 +113,38 @@ impl Generator for TightenTypes {
             }
         }
 
-        let mut candidates: Vec<TypeCandidate> = Vec::new();
-        for (&file, file_findings) in &by_file {
-            let facts = &program.files[file];
-            let Some(text) = program.snapshot.text(&facts.path) else { continue };
-            let mod_intent = intent.module(file);
-            let assert_hint = intent.conventions.assert_helper.as_ref().map(|(name, path)| {
-                let import_specifier = (path != &facts.path).then(|| intent.relative_import(program, file, path));
-                AssertHint { name: name.clone(), import_specifier }
-            });
-            let functions = hints_by_file.get(&file).map_or(&[][..], Vec::as_slice);
-            let fctx = FileTypeContext {
-                file,
-                path: &facts.path,
-                text,
-                is_root: mod_intent.is_root,
-                supports_object_has_own: mod_intent.runtime.supports_object_has_own,
-                assert_hint: assert_hint.as_ref(),
-                functions,
-                findings: file_findings,
-                enums: &enums,
-            };
-            candidates.extend(synthesize_file_type_fixes(&fctx));
-        }
+        let by_file_vec: Vec<(FileId, Vec<TypeFinding>)> = by_file.into_iter().collect();
+        let mut candidates: Vec<TypeCandidate> = by_file_vec
+            .par_iter()
+            .flat_map_iter(|(file, file_findings)| {
+                let file = *file;
+                let facts = &program.files[file];
+                let Some(text) = program.snapshot.text(&facts.path) else {
+                    return Vec::new();
+                };
+                let mod_intent = intent.module(file);
+                let assert_hint = intent.conventions.assert_helper.as_ref().and_then(|h| {
+                    if h.1 == facts.path {
+                        Some(AssertHint { name: h.0.clone(), import_specifier: None })
+                    } else {
+                        intent.convention_import(program, file, h).map(|(name, spec)| AssertHint { name, import_specifier: Some(spec) })
+                    }
+                });
+                let functions = hints_by_file.get(&file).map_or(&[][..], Vec::as_slice);
+                let fctx = FileTypeContext {
+                    file,
+                    path: &facts.path,
+                    text,
+                    is_root: mod_intent.is_root,
+                    supports_object_has_own: mod_intent.runtime.supports_object_has_own,
+                    assert_hint: assert_hint.as_ref(),
+                    functions,
+                    findings: file_findings,
+                    enums: &enums,
+                };
+                synthesize_file_type_fixes(&fctx)
+            })
+            .collect();
 
         for cluster in suppression_clusters {
             candidates.extend(synthesize_suppression_cluster(program, cluster, &all_findings));
@@ -142,8 +153,28 @@ impl Generator for TightenTypes {
         // N05: upgrade boolean guard helpers (`isFoo`, `hasOwnProperty`) to type predicates + strip guarded casts.
         candidates.extend(synthesize_type_predicate_helpers(program, &all_findings));
 
-        let deadline = cx.budget.left().and_then(|left| Instant::now().checked_add((left * 2) / 5));
-        let verified = verify_candidates_with_typechecker(program, candidates, deadline);
+        // On multi-file repos `Judge::judge` enforces zero new TS compiler diagnostics in
+        // parallel batches; skip the redundant serial `tsrs` pre-pass in `seeds()` so we don't
+        // burn the planning budget before `verify::finish` even starts. Keep the local pre-pass
+        // for tiny/isolated `--only <local-rule>` fixtures where `Checks::schedule` has no
+        // type-aware rules enabled.
+        let verified: Vec<(Vec<usize>, crate::front::rewrite::RewriteCandidate)> = if program.files.len() <= 20 {
+            let deadline = cx.budget.left().and_then(|left| Instant::now().checked_add((left * 2) / 5));
+            verify_candidates_with_typechecker(program, candidates, deadline)
+        } else {
+            candidates
+                .into_iter()
+                .filter(|c| {
+                    // Without the pre-pass typecheck on large repos, skip speculative blind cast strips
+                    // (where `tsrs` did not prove redundancy) so batches aren't poisoned by TS2322/TS2345;
+                    // keep `unnecessary-type-assertion`, `satisfies`, and runtime-guard variants.
+                    !((c.cand.strategy == "strip-type-assertion"
+                        && c.aims.iter().all(|&i| cx.reported[i].finding.rule.name() == "type-assertion"))
+                        || c.cand.strategy == "strip-unsafe-assertion")
+                })
+                .map(|c| (c.aims, c.cand))
+                .collect()
+        };
 
         let mut moves = Vec::with_capacity(verified.len());
         for (aims, cand) in verified {

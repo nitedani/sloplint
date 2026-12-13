@@ -120,44 +120,51 @@ pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx
 
     let mut clears = BTreeSet::new();
     let mut worse = None;
-    let mut nearby = aims.clone();
-    if before.by_file.is_empty() {
-        nearby.extend(
-            cx.reported
-                .iter()
-                .enumerate()
-                .filter_map(|(i, r)| program.file(&r.finding.path).is_some_and(|f| affected.contains(&f)).then_some(i)),
-        );
+    let pure_semantic = syntax_only && !moves.is_empty() && moves.iter().all(|mv| matches!(mv.proof, Proof::Semantic { .. }));
+    if pure_semantic {
+        // Pure syntax-rewrite semantic moves are verified whole-program by `Judge::judge`
+        // (all rules + TS compiler diagnostics); skip the quadratic per-file `recheck` loop.
+        clears.extend(aims);
     } else {
-        for &f in &affected {
-            if let Some(ids) = before.by_file.get(f) {
-                nearby.extend(ids);
+        let mut nearby = aims.clone();
+        if before.by_file.is_empty() {
+            nearby.extend(
+                cx.reported
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| program.file(&r.finding.path).is_some_and(|f| affected.contains(&f)).then_some(i)),
+            );
+        } else {
+            for &f in &affected {
+                if let Some(ids) = before.by_file.get(f) {
+                    nearby.extend(ids);
+                }
             }
         }
-    }
-    for i in nearby {
-        let r = &cx.reported[i];
-        if aims.contains(&i)
-            && syntax_only
-            && moves.iter().any(|mv| matches!(mv.proof, Proof::Demand { .. } | Proof::Semantic { .. }) && mv.aims.contains(&i))
-        {
-            clears.insert(i);
-            continue;
-        }
-        if inside(&deleted, i) {
-            clears.insert(i);
-            continue;
-        }
-        let before_verdict = match before.baseline_rechecks.get(i).filter(|_| before.baseline_rechecks.len() == cx.reported.len()) {
-            Some(cell) => *cell.get_or_init(|| recheck::recheck(&before.board, &r.finding, cx.policy)),
-            None => recheck::recheck(&before.board, &r.finding, cx.policy),
-        };
-        match (before_verdict, recheck::recheck(&after.board, &r.finding, cx.policy)) {
-            (Some(was), Some(Verdict::Cleared)) if was != Verdict::Cleared => {
+        for i in nearby {
+            let r = &cx.reported[i];
+            if aims.contains(&i)
+                && syntax_only
+                && moves.iter().any(|mv| matches!(mv.proof, Proof::Demand { .. } | Proof::Semantic { .. }) && mv.aims.contains(&i))
+            {
                 clears.insert(i);
+                continue;
             }
-            (Some(was), Some(Verdict::Worse(now))) if worse.is_none() && measure(was) < now => worse = Some(r.finding.rule.name()),
-            _ => {}
+            if inside(&deleted, i) {
+                clears.insert(i);
+                continue;
+            }
+            let before_verdict = match before.baseline_rechecks.get(i).filter(|_| before.baseline_rechecks.len() == cx.reported.len()) {
+                Some(cell) => *cell.get_or_init(|| recheck::recheck(&before.board, &r.finding, cx.policy)),
+                None => recheck::recheck(&before.board, &r.finding, cx.policy),
+            };
+            match (before_verdict, recheck::recheck(&after.board, &r.finding, cx.policy)) {
+                (Some(was), Some(Verdict::Cleared)) if was != Verdict::Cleared => {
+                    clears.insert(i);
+                }
+                (Some(was), Some(Verdict::Worse(now))) if worse.is_none() && measure(was) < now => worse = Some(r.finding.rule.name()),
+                _ => {}
+            }
         }
     }
     let carries: BTreeSet<usize> = match moved.is_empty() {
@@ -368,10 +375,59 @@ pub fn search<'p>(
     let targets = cx.targets.list.len();
     let mut plan = Plan { best: vec![None; targets], blocked: vec![None; targets], ..Plan::default() };
     let cluster_of = cluster_index(&clusters);
+    #[cfg(feature = "profiling")]
+    let t_seeds = Instant::now();
     let (seeds, fresh) = rayon::join(
-        || generators.par_iter().flat_map_iter(|g| g.seeds(cx)).collect::<Vec<Move>>(),
-        || generators.par_iter().flat_map_iter(|g| g.on(&start.board, cx)).collect::<Vec<Move>>(),
+        || {
+            generators
+                .par_iter()
+                .flat_map_iter(|g| {
+                    #[cfg(feature = "profiling")]
+                    let tg = Instant::now();
+                    let out = g.seeds(cx);
+                    #[cfg(feature = "profiling")]
+                    if tg.elapsed().as_millis() >= 200 {
+                        eprintln!(
+                            "{{\"stage\":\"gen-seeds\",\"ms\":{},\"count\":{},\"kind\":\"{}\"}}",
+                            tg.elapsed().as_millis(),
+                            out.len(),
+                            out.first().map_or("empty", |m| m.kind.as_str())
+                        );
+                    }
+                    out
+                })
+                .collect::<Vec<Move>>()
+        },
+        || {
+            generators
+                .par_iter()
+                .flat_map_iter(|g| {
+                    #[cfg(feature = "profiling")]
+                    let tg = Instant::now();
+                    let out = g.on(&start.board, cx);
+                    #[cfg(feature = "profiling")]
+                    if tg.elapsed().as_millis() >= 200 {
+                        eprintln!(
+                            "{{\"stage\":\"gen-on\",\"ms\":{},\"count\":{},\"kind\":\"{}\"}}",
+                            tg.elapsed().as_millis(),
+                            out.len(),
+                            out.first().map_or("empty", |m| m.kind.as_str())
+                        );
+                    }
+                    out
+                })
+                .collect::<Vec<Move>>()
+        },
     );
+    #[cfg(feature = "profiling")]
+    eprintln!(
+        "{{\"stage\":\"search-seeds\",\"ms\":{},\"seeds\":{},\"fresh\":{}}}",
+        t_seeds.elapsed().as_millis(),
+        seeds.len(),
+        fresh.len()
+    );
+    #[cfg(feature = "profiling")]
+    let t_play = Instant::now();
     let mut seen: BTreeSet<Vec<Edit>> = BTreeSet::new();
     let mut rejected: Vec<(usize, Blunder, &Move)> = Vec::new();
     let mut first: Vec<Node> = Vec::new();
@@ -442,6 +498,13 @@ pub fn search<'p>(
         }
     }
     plan.stats.blunders = rejected.into_iter().map(|(i, blunder, _)| (i, blunder)).collect();
+    #[cfg(feature = "profiling")]
+    eprintln!(
+        "{{\"stage\":\"search-play\",\"ms\":{},\"survivors\":{},\"blunders\":{}}}",
+        t_play.elapsed().as_millis(),
+        survivors.len(),
+        plan.stats.blunders.len()
+    );
 
     // Cap multi-ply lookahead so ply-1 verification gets the bulk of any limited budget.
     let limited = cx.budget.is_limited();
@@ -453,6 +516,8 @@ pub fn search<'p>(
             || positions >= if limited { MAX_MULTI_PLY_POSITIONS } else { MAX_MULTI_PLY_POSITIONS_HARD }
     };
 
+    #[cfg(feature = "profiling")]
+    let t_mp = Instant::now();
     survivors.extend(enablers);
     let mut plies: Vec<Vec<Node>> = vec![survivors];
     let mut capped = false;
@@ -549,7 +614,13 @@ pub fn search<'p>(
     plan.advice.retain(|a| {
         !plan.moves.iter().any(|m| m.mv.kind == a.kind && m.mv.edits == a.edits && a.aims.iter().all(|i| m.mv.aims.contains(i)))
     });
+    #[cfg(feature = "profiling")]
+    eprintln!("{{\"stage\":\"search-multi-ply\",\"ms\":{},\"lines\":{}}}", t_mp.elapsed().as_millis(), lines.len());
+    #[cfg(feature = "profiling")]
+    let t_dag = Instant::now();
     plan.dag = dag::build(&start, &plan.moves, cx, &links, &cluster_of);
+    #[cfg(feature = "profiling")]
+    eprintln!("{{\"stage\":\"search-dag\",\"ms\":{},\"moves\":{}}}", t_dag.elapsed().as_millis(), plan.moves.len());
     plan.dag.record(terms);
     plan.links = links;
     plan.clusters = clusters;

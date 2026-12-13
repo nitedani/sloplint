@@ -6,10 +6,9 @@ use crate::config::Policy;
 use crate::flow::platform;
 use crate::front::library::{self, Disk, Edge, Module, Runtime};
 use crate::model::{
-    ArgShape, Callee, CalleeRef, Demand, Effects, Evolution, ExportSource, FileId, FlowResults, Frontier, Geometry, LibrarySummaries,
-    Liveness, MutationKind, Op, Origin, Program, RepoPath, Resolution, Slot, Summary, SymbolGraph, Trust, Uses,
+    ArgShape, Callee, Demand, Effects, Evolution, ExportSource, FileId, FlowResults, Frontier, Geometry, LibrarySummaries, Liveness,
+    MutationKind, Op, Origin, Program, RepoPath, Resolution, Slot, Summary, SymbolGraph, Trust, Uses,
 };
-use crate::workspace::Workspace;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -77,7 +76,7 @@ struct DemandSig {
     export_path: Vec<String>,
     operation: Operation,
     argument_shape: Vec<String>,
-    capture_class: Vec<(RepoPath, usize)>,
+    capture_class: Vec<(RepoPath, String)>,
     imports: Vec<(usize, Resolution)>,
 }
 
@@ -87,14 +86,21 @@ struct ReuseKey {
     rev: Option<String>,
     demands: Vec<DemandSig>,
     manifests: Vec<(RepoPath, u64)>,
-    disk_files: Vec<(PathBuf, u64)>,
+    /// `(path, byte_len, mtime_nanos)` metadata stamp for fast unchanged-install verification.
+    disk_files: Vec<(PathBuf, u64, u128)>,
     unresolved: Vec<(RepoPath, String, Runtime, Edge)>,
-    has_higher_order: bool,
+    lib_touches_user: bool,
     user_deps: BTreeSet<RepoPath>,
     user_file_count: usize,
     user_fn_count: usize,
     entry_paths: Vec<(RepoPath, usize, String, usize)>,
     has_user_refs: bool,
+}
+
+fn disk_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((meta.len(), mtime))
 }
 
 #[derive(Default)]
@@ -103,6 +109,9 @@ pub struct Report {
     pub stats: Stats,
     pub library: LibrarySummaries,
     reuse: Option<ReuseKey>,
+    /// True when this report was reused directly from `previous` via `try_reuse` (identical library
+    /// summaries, differing only by any remapped `user_fn_count`/`user_file_count` offset).
+    pub(crate) reused_from_prev: bool,
 }
 
 type Entry = (FileId, usize, String);
@@ -118,7 +127,11 @@ fn demand_sigs(program: &Program, demands: &BTreeMap<DemandKey, Vec<(FileId, usi
             export_path: k.export_path.clone(),
             operation: k.operation.clone(),
             argument_shape: k.argument_shape.clone(),
-            capture_class: k.capture_class.iter().map(|&(f, i)| (program.files[f].path.clone(), i)).collect(),
+            capture_class: k
+                .capture_class
+                .iter()
+                .map(|&(f, i)| (program.files[f].path.clone(), program.files[f].functions[i].anchor.clone()))
+                .collect(),
             imports: indices.iter().map(|&(f, i)| (i, program.resolutions[f][i].clone())).collect(),
         })
         .collect()
@@ -146,7 +159,7 @@ fn try_reuse(program: &Program, prev: &Program, sigs: &[DemandSig], manifests: &
     if key.has_user_refs && !same_counts {
         return None;
     }
-    if key.has_higher_order || key.has_user_refs {
+    if key.lib_touches_user || key.has_user_refs {
         for path in &key.user_deps {
             let old_f = prev.file(path)?;
             let new_f = program.file(path)?;
@@ -159,7 +172,7 @@ fn try_reuse(program: &Program, prev: &Program, sigs: &[DemandSig], manifests: &
         }
     }
     let disk_unchanged =
-        key.disk_files.par_iter().all(|(path, expected)| std::fs::read(path).ok().is_some_and(|bytes| xxh3_64(&bytes) == *expected));
+        key.disk_files.par_iter().all(|(path, len, mtime)| disk_stamp(path).is_some_and(|(l, m)| l == *len && m == *mtime));
     if !disk_unchanged {
         return None;
     }
@@ -210,6 +223,7 @@ fn try_reuse(program: &Program, prev: &Program, sigs: &[DemandSig], manifests: &
             truncated: prev_lib.truncated,
         },
         reuse: Some(next_key),
+        reused_from_prev: true,
     })
 }
 
@@ -302,7 +316,15 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> R
             continue;
         }
         let root = program.snapshot.root.as_deref().unwrap();
+        #[cfg(feature = "profiling")]
+        let t_follow = std::time::Instant::now();
         graph.follow(root, host, &mut disk, &mut cache, policy, queue);
+        #[cfg(feature = "profiling")]
+        eprintln!(
+            "{{\"stage\":\"ext-follow\",\"host\":\"{host:?}\",\"ms\":{},\"files\":{}}}",
+            t_follow.elapsed().as_millis(),
+            graph.files.len()
+        );
         paths.extend(graph.files.keys().cloned());
         graphs.push((host, graph, roots));
     }
@@ -311,48 +333,204 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> R
         graphs[0].2.extend(other);
     }
     let mut user_deps = BTreeSet::new();
-    let mut has_higher_order = false;
+    let mut lib_touches_user = false;
     let mut has_user_refs = false;
-    for (_, graph, roots) in graphs {
+    let mut reached_flows_total = 0usize;
+    let processed_graphs: Vec<_> = graphs
+        .into_par_iter()
+        .map(|(_, graph, roots)| {
+            let root = program.snapshot.root.as_deref().unwrap();
+            #[cfg(feature = "profiling")]
+            let t0 = std::time::Instant::now();
+            let (mut joined, _joined_users) = graph.program(program, &disk);
+            #[cfg(feature = "profiling")]
+            let ms_prog = t0.elapsed().as_millis();
+            let is_lib_file: Vec<bool> = joined.files.iter().map(|facts| program.file(&facts.path).is_none()).collect();
+            let mut lib_roots = BTreeSet::new();
+            let mut resolved_roots = Vec::with_capacity(roots.len());
+            for (key, (path, package)) in roots {
+                let name = key.export_path.join(".");
+                let target = joined.file(&repo_path(root, &path)).and_then(|file| {
+                    if name.is_empty() {
+                        return None;
+                    }
+                    trace(&joined, file, &name)
+                });
+                if let Some(t) = target
+                    && is_lib_file[joined.calls.functions[t].0]
+                {
+                    lib_roots.insert(t);
+                }
+                resolved_roots.push((key, path, package, name, target));
+            }
+            // Map repo paths back to their `Graph` modules so dynamic `import(...)` loads inside
+            // reached library functions also seed their lazy target files' reached exports.
+            let modules_by_repo: std::collections::HashMap<RepoPath, (&PathBuf, &Arc<Module>)> =
+                graph.files.iter().map(|(abs, m)| (repo_path(root, abs), (abs, m))).collect();
+            let mut lazy_files_seeded = BTreeSet::new();
+            // Scope `boundaries::Index::installed_for` to functions reachable from user code or demanded
+            // library exports instead of walking 250k+ unreachable internal bundler functions.
+            let total_fns = joined.calls.functions.len();
+            let mut allowed = vec![false; total_fns];
+            let mut bfs: Vec<usize> = Vec::new();
+            for (id, &(f, _)) in joined.calls.functions.iter().enumerate() {
+                if !is_lib_file[f] || lib_roots.contains(&id) {
+                    allowed[id] = true;
+                    bfs.push(id);
+                }
+            }
+            while let Some(id) = bfs.pop() {
+                let (f, idx) = joined.calls.functions[id];
+                let base = joined.functions_of(f).start;
+                for &inner in &joined.calls.inner[id] {
+                    if !allowed[inner] {
+                        allowed[inner] = true;
+                        bfs.push(inner);
+                    }
+                }
+                for target in joined.calls.targets[id].iter().flatten() {
+                    if !allowed[*target] {
+                        allowed[*target] = true;
+                        bfs.push(*target);
+                    }
+                }
+                if let Some(Some(body)) = joined.files[f].flows.get(idx) {
+                    for op in &body.ops {
+                        if let Op::Closure { function, .. } = op {
+                            let cid = base + *function;
+                            if cid < total_fns && !allowed[cid] {
+                                allowed[cid] = true;
+                                bfs.push(cid);
+                            }
+                        }
+                    }
+                }
+                if is_lib_file[f]
+                    && let Some((_, module)) = modules_by_repo.get(&joined.files[f].path)
+                    && let Some(loads) = module.loads.get(&Some(idx))
+                {
+                    for &imp in loads {
+                        let Some(target_abs) = graph.links.get(&(joined.files[f].path.clone(), imp)) else {
+                            continue;
+                        };
+                        if !lazy_files_seeded.insert(target_abs.clone()) {
+                            continue;
+                        }
+                        let target_repo = repo_path(root, target_abs);
+                        let Some(tf) = joined.file(&target_repo) else { continue };
+                        if !is_lib_file[tf] {
+                            continue;
+                        }
+                        let tbase = joined.functions_of(tf).start;
+                        if let Some(reached_fns) = graph.reached.get(target_abs) {
+                            for &tidx in reached_fns {
+                                let tid = tbase + tidx;
+                                if tid < total_fns {
+                                    lib_roots.insert(tid);
+                                    if !allowed[tid] {
+                                        allowed[tid] = true;
+                                        bfs.push(tid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "profiling")]
+            let t1 = std::time::Instant::now();
+            let contracts = boundaries::Index::installed_for(&joined, &graph.versions(&disk), Some(&allowed));
+            contracts.connect(&mut joined);
+            #[cfg(feature = "profiling")]
+            let ms_bound = t1.elapsed().as_millis();
+            // Compute exact user files reached from `lib_roots` after `contracts.connect`.
+            let mut lib_seen = vec![false; total_fns];
+            let mut lbfs: Vec<usize> = lib_roots.iter().copied().collect();
+            for &id in &lbfs {
+                lib_seen[id] = true;
+            }
+            let mut local_user_deps = BTreeSet::new();
+            while let Some(id) = lbfs.pop() {
+                let (f, idx) = joined.calls.functions[id];
+                if !is_lib_file[f] {
+                    local_user_deps.insert(joined.files[f].path.clone());
+                    continue;
+                }
+                let base = joined.functions_of(f).start;
+                for &inner in &joined.calls.inner[id] {
+                    if !lib_seen[inner] {
+                        lib_seen[inner] = true;
+                        lbfs.push(inner);
+                    }
+                }
+                for target in joined.calls.targets[id].iter().flatten() {
+                    if !lib_seen[*target] {
+                        lib_seen[*target] = true;
+                        lbfs.push(*target);
+                    }
+                }
+                if let Some(Some(body)) = joined.files[f].flows.get(idx) {
+                    for op in &body.ops {
+                        if let Op::Closure { function, .. } = op {
+                            let cid = base + *function;
+                            if cid < total_fns && !lib_seen[cid] {
+                                lib_seen[cid] = true;
+                                lbfs.push(cid);
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "profiling")]
+            let t2 = std::time::Instant::now();
+            let mut solved = summaries::compute_reached(&joined, &lib_roots);
+            contracts.transfer(&joined, &mut solved);
+            #[cfg(feature = "profiling")]
+            eprintln!(
+                "{{\"stage\":\"ext-graph\",\"prog_ms\":{ms_prog},\"bound_ms\":{ms_bound},\"sum_ms\":{},\"lib_roots\":{},\"allowed_fns\":{},\"joined_fns\":{total_fns},\"user_deps\":{}}}",
+                t2.elapsed().as_millis(),
+                lib_roots.len(),
+                allowed.iter().filter(|&&b| b).count(),
+                local_user_deps.len()
+            );
+            (joined, is_lib_file, resolved_roots, lib_roots, solved, local_user_deps)
+        })
+        .collect();
+    for (joined, is_lib_file, resolved_roots, lib_roots, mut solved, local_user_deps) in processed_graphs {
         let root = program.snapshot.root.as_deref().unwrap();
-        let (mut joined, joined_users) = graph.program(program, &disk);
-        user_deps.extend(joined_users);
-        let contracts = boundaries::Index::installed(&joined, &graph.versions(&disk));
-        contracts.connect(&mut joined);
+        if !local_user_deps.is_empty() {
+            lib_touches_user = true;
+            user_deps.extend(local_user_deps);
+        }
         let mut ids = BTreeMap::new();
         let mut files = BTreeMap::new();
-        let mut lib_roots = BTreeSet::new();
         for (f, facts) in joined.files.iter().enumerate() {
-            if program.file(&facts.path).is_some() {
+            if !is_lib_file[f] {
                 continue;
             }
             let lib = report.library.files.len() + files.len();
             files.insert(f, lib);
+            reached_flows_total += facts.flows.iter().flatten().count();
             for (i, id) in joined.functions_of(f).enumerate() {
-                if !has_higher_order
-                    && let Some(Some(body)) = facts.flows.get(i)
-                    && body.ops.iter().any(|op| matches!(op, Op::Call { callee: CalleeRef::Value(_), .. }))
-                {
-                    has_higher_order = true;
-                }
-                lib_roots.insert(id);
                 ids.insert(id, report.library.functions.len());
                 report.library.functions.push((lib, i));
             }
         }
-        let mut solved = summaries::compute_reached(&joined, &lib_roots);
-        contracts.transfer(&joined, &mut solved);
-        for (key, (path, package)) in roots {
-            let name = key.export_path.join(".");
-            let Some(file) = joined.file(&repo_path(root, &path)) else {
+        let mut kept_entry_fns: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for tid in lib_roots {
+            let (tf, ti) = joined.calls.functions[tid];
+            kept_entry_fns.entry(tf).or_default().insert(ti);
+        }
+        for (key, path, package, name, target) in resolved_roots {
+            if joined.file(&repo_path(root, &path)).is_none() {
                 report.stats.open += 1;
                 continue;
-            };
+            }
             if name.is_empty() {
                 report.stats.exact += 1;
                 continue;
             }
-            let Some(target) = trace(&joined, file, &name) else {
+            let Some(target) = target else {
                 report.stats.open += 1;
                 continue;
             };
@@ -360,6 +538,8 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> R
                 report.stats.open += 1;
                 continue;
             };
+            let (tf, ti) = joined.calls.functions[target];
+            kept_entry_fns.entry(tf).or_default().insert(ti);
             let summary = &solved[target];
             let completeness = Completeness::of(summary);
             if summary.trust == Trust::Exact {
@@ -400,8 +580,19 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> R
             }
             report.library.summaries.push(summary);
         }
-        for (file, facts) in joined.files.into_iter().enumerate() {
+        for (file, mut facts) in joined.files.into_iter().enumerate() {
             if files.contains_key(&file) {
+                // Only entry functions' `FlowBody`s are ever inspected later (`ignored_pure_return`);
+                // drop non-entry internal `FlowBody`s so gigabytes of transitive `node_modules` IR aren't pinned in RAM.
+                let keep = kept_entry_fns.get(&file);
+                if facts.flows.iter().enumerate().any(|(i, f)| f.is_some() && !keep.is_some_and(|s| s.contains(&i))) {
+                    for (i, flow) in facts.flows.iter_mut().enumerate() {
+                        if !keep.is_some_and(|s| s.contains(&i)) {
+                            *flow = None;
+                        }
+                    }
+                    facts.initializer = None;
+                }
                 report.library.files.push(facts);
             }
         }
@@ -425,16 +616,16 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> R
     lib.files_loaded = paths.len() as u32;
     report.stats.requested = demands.len();
     report.stats.parsed = cache.blobs.values().flatten().filter(|(_, m)| m.is_some()).count();
-    report.stats.reached = lib.files.iter().flat_map(|f| f.flows.iter().flatten()).count();
+    report.stats.reached = reached_flows_total;
     let mut disk_paths: BTreeSet<PathBuf> = paths;
     for manifest in disk.manifests.values() {
         disk_paths.insert(manifest.clone());
     }
-    let disk_files: Vec<(PathBuf, u64)> = disk_paths
+    let disk_files: Vec<(PathBuf, u64, u128)> = disk_paths
         .into_par_iter()
         .filter_map(|p| {
-            let bytes = std::fs::read(&p).ok()?;
-            Some((p, xxh3_64(&bytes)))
+            let (len, mtime) = disk_stamp(&p)?;
+            Some((p, len, mtime))
         })
         .collect();
     report.blobs = cache.blobs;
@@ -445,7 +636,7 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> R
         manifests,
         disk_files,
         unresolved,
-        has_higher_order,
+        lib_touches_user,
         user_deps,
         user_file_count: program.files.len(),
         user_fn_count: program.calls.functions.len(),
@@ -836,7 +1027,7 @@ impl Graph {
         let imports = link::imports(&lib_files, &resolutions, vec![Vec::new(); count], |_| false);
         let calls = calls::graph(&lib_files, &link::Linker::new(&lib_files, &imports));
         let joined = Program {
-            workspace: Workspace::discover(&program.snapshot),
+            workspace: program.workspace.clone(),
             files: lib_files,
             local: Vec::new(),
             checker: Default::default(),

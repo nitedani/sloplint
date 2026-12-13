@@ -20,7 +20,7 @@ struct Inputs {
 
 pub(crate) struct Local {
     inputs: Inputs,
-    pub(super) findings: Arc<[Finding]>,
+    pub(crate) findings: Arc<[Finding]>,
 }
 
 pub(super) fn analyze(

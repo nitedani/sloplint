@@ -32,10 +32,19 @@ fn local_check(base: &Program, cx: &PlanCx, patch: &Patch) -> Result<(), Blocker
         let Some(file) = base.file(&change.path) else { continue };
         let Some(after) = &change.after else { continue };
         let local = recheck::analyze_as(base, cx.policy, file, after);
-        let before = recheck::analyze_as(base, cx.policy, file, change.before.as_deref().unwrap());
+        if !local.facts.parsed {
+            return Err(Blocker::Regression(format!("cannot parse {}", change.path)));
+        }
         let mut old = BTreeMap::new();
-        for f in before.findings {
-            *old.entry(f.rule).or_insert(0usize) += 1;
+        if let Some(cached) = base.local.get(file) {
+            for f in cached.findings.iter() {
+                *old.entry(f.rule).or_insert(0usize) += 1;
+            }
+        } else {
+            let before = recheck::analyze_as(base, cx.policy, file, change.before.as_deref().unwrap());
+            for f in before.findings {
+                *old.entry(f.rule).or_insert(0usize) += 1;
+            }
         }
         for f in local.findings {
             let count = old.entry(f.rule).or_default();
@@ -83,7 +92,9 @@ pub(super) fn together(base: &Program, patches: &[Patch], ids: &[usize]) -> Resu
 fn intersect(a: &Patch, b: &Patch) -> bool {
     a.ops.iter().any(|op| {
         b.ops.iter().any(|other| match (op, other) {
-            (FileOp::Replace(p, r, _), FileOp::Replace(q, s, _)) => p == q && r.start < s.end && s.start < r.end,
+            (FileOp::Replace(p, r, _), FileOp::Replace(q, s, _)) => {
+                p == q && ((r.start < s.end && s.start < r.end) || (r.start == s.start && r.end == s.end))
+            }
             (FileOp::Create(p, _), FileOp::Create(q, _)) => p.as_str().eq_ignore_ascii_case(q.as_str()),
             (FileOp::Remove(p), _) => b.preimage.contains_key(p),
             (_, FileOp::Remove(q)) => a.preimage.contains_key(q),
@@ -224,6 +235,7 @@ struct CandidateMeta {
     finding_ids: BTreeSet<usize>,
     finding_keys: BTreeSet<Key>,
     changes_cycles: bool,
+    local_semantic: bool,
     file_count: usize,
     line_est: usize,
 }
@@ -257,6 +269,9 @@ fn build_metas(cx: &PlanCx, dag: &dag::RefactorDag, origin: &[usize], proposals:
             }
             let finding_ids: BTreeSet<usize> = mv.mv.aims.iter().chain(&mv.clears).copied().collect();
             let finding_keys: BTreeSet<Key> = finding_ids.iter().map(|&idx| cx.reported[idx].finding.key()).collect();
+            let local_semantic = matches!(mv.mv.proof, super::Proof::Semantic { .. })
+                && mv.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. }))
+                && mv.payoff.cyclic_files == 0;
             CandidateMeta {
                 old,
                 writes,
@@ -265,6 +280,7 @@ fn build_metas(cx: &PlanCx, dag: &dag::RefactorDag, origin: &[usize], proposals:
                 finding_ids,
                 finding_keys,
                 changes_cycles: mv.payoff.cyclic_files != 0,
+                local_semantic,
                 file_count: patch.files.len(),
                 line_est: endstate::review::line_bound(patch),
             }
@@ -273,18 +289,30 @@ fn build_metas(cx: &PlanCx, dag: &dag::RefactorDag, origin: &[usize], proposals:
 }
 
 fn independent_pair(a: &CandidateMeta, b: &CandidateMeta, dag: &dag::RefactorDag, pa: &Patch, pb: &Patch) -> bool {
-    a.writes.is_disjoint(&b.writes)
-        && a.writes.is_disjoint(&b.reads)
-        && b.writes.is_disjoint(&a.reads)
-        && a.decls.is_disjoint(&b.decls)
-        && a.finding_ids.is_disjoint(&b.finding_ids)
+    let basic_disjoint = a.finding_ids.is_disjoint(&b.finding_ids)
         && a.finding_keys.is_disjoint(&b.finding_keys)
         && !(a.changes_cycles && b.changes_cycles)
         && !dag.nodes[a.old].conflicts.contains(&b.old)
         && !dag.nodes[b.old].conflicts.contains(&a.old)
         && !dag.nodes[a.old].benefits_after.contains(&b.old)
         && !dag.nodes[b.old].benefits_after.contains(&a.old)
-        && !intersect(pa, pb)
+        && !intersect(pa, pb);
+    if !basic_disjoint {
+        return false;
+    }
+    // Non-overlapping pure syntax-rewrite semantic fixes can safely batch together across files,
+    // and within the same file when neither introduces a top-level import/helper binding.
+    if a.local_semantic && b.local_semantic {
+        let inserts_binding = |p: &Patch| {
+            p.ops.iter().any(|op| {
+                matches!(op, FileOp::Replace(_, r, t) if r.is_empty() && (t.contains("import ") || t.contains("function ") || t.contains("const ")))
+            })
+        };
+        if a.writes.is_disjoint(&b.writes) || (!inserts_binding(pa) && !inserts_binding(pb)) {
+            return true;
+        }
+    }
+    a.writes.is_disjoint(&b.writes) && a.writes.is_disjoint(&b.reads) && b.writes.is_disjoint(&a.reads) && a.decls.is_disjoint(&b.decls)
 }
 
 fn package_key(path: &RepoPath) -> &str {
@@ -353,7 +381,15 @@ fn pack_next_batch(
             next_remaining.push(id);
         }
     }
+    // Keep a batch within one package/tsconfig once we have >= 4 moves so `tsrs` reuses 35/36 projects.
+    let spill_allowed = batch.len() < 4;
     for id in deferred {
+        if !spill_allowed {
+            if !fast_lane {
+                next_remaining.push(id);
+            }
+            continue;
+        }
         let fits_size =
             batch.is_empty() || (batch_files + metas[id].file_count <= MAX_FILES && batch_lines + metas[id].line_est <= MAX_LINES);
         if batch.len() < lane_cap
@@ -390,15 +426,26 @@ struct PoolState {
     stopped: bool,
 }
 
+struct PoolView<'a> {
+    cx: &'a PlanCx<'a>,
+    proposals: &'a [Scored],
+    patches: &'a [Patch],
+    metas: &'a [CandidateMeta],
+}
+
+struct BatchOutcome {
+    ids: Vec<usize>,
+    observed: Result<Observation, Blocker>,
+    reg_paths: BTreeSet<RepoPath>,
+    partial_obs: Option<Observation>,
+}
+
 impl PoolState {
-    fn commit_outcome(
-        &mut self,
-        cx: &PlanCx,
-        proposals: &[Scored],
-        metas: &[CandidateMeta],
-        ids: Vec<usize>,
-        observed: Result<Observation, Blocker>,
-    ) {
+    fn commit_outcome(&mut self, view: &PoolView<'_>, outcome: BatchOutcome) {
+        let PoolView { cx, proposals, patches, metas } = *view;
+        let BatchOutcome { ids, observed, reg_paths, partial_obs } = outcome;
+        let reg_paths = &reg_paths;
+        let partial_obs = partial_obs.as_ref();
         let ok = match observed {
             Ok(obs) => {
                 if let [id] = ids[..] {
@@ -416,22 +463,37 @@ impl PoolState {
                     let mut credited = false;
                     if obs.cycles == 0 || cycle_owner.is_some() {
                         let mut per_move = Vec::with_capacity(ids.len());
-                        let mut all_credited = true;
+                        let mut uncredited = Vec::new();
                         for &id in &ids {
                             let (gain, _) = obs.marginal(&Observation::default(), cx, &proposals[id]);
                             let cyc = if cycle_owner == Some(id) { obs.cycles } else { 0 };
                             if gain.is_empty() && cyc >= 0 {
-                                all_credited = false;
-                                break;
+                                uncredited.push(id);
+                            } else {
+                                per_move.push((id, gain, cyc));
                             }
-                            per_move.push((id, gain, cyc));
                         }
-                        if all_credited {
+                        if uncredited.is_empty() {
                             for (id, gain, cyc) in per_move {
                                 self.verified.insert(id, (gain, cyc));
                             }
                             self.verified_batches.push(ids.clone());
                             credited = true;
+                        } else if !per_move.is_empty() {
+                            // Zero-regression batch where only a few moves had NoBenefit: re-verify
+                            // the passing subset in one shot instead of binary-splitting everything.
+                            let passing_ids: Vec<usize> = per_move.iter().map(|&(id, _, _)| id).collect();
+                            self.bisect_queue.push_front(passing_ids);
+                            for uid in uncredited {
+                                let shares_write =
+                                    ids.iter().any(|&other| other != uid && !metas[uid].writes.is_disjoint(&metas[other].writes));
+                                if shares_write {
+                                    self.bisect_queue.push_back(vec![uid]);
+                                } else {
+                                    self.failed.insert(uid, Blocker::NoBenefit);
+                                }
+                            }
+                            return;
                         }
                     }
                     credited
@@ -440,12 +502,60 @@ impl PoolState {
             Err(why) => {
                 if let [id] = ids[..] {
                     self.failed.insert(id, why);
+                } else if !reg_paths.is_empty() {
+                    // Culprit attribution: eject only moves touching the failing file(s) (or exporting into them)
+                    // and immediately re-queue the remaining clean moves as one batch instead of blind binary split.
+                    let mut bad_closure: BTreeSet<RepoPath> = reg_paths.clone();
+                    for p in reg_paths {
+                        if let Some(bf) = cx.program.file(p) {
+                            for (_, to, _) in cx.program.imports.of(bf) {
+                                bad_closure.insert(cx.program.files[to].path.clone());
+                            }
+                        }
+                    }
+                    let (culprits, clean): (Vec<usize>, Vec<usize>) = ids.iter().copied().partition(|&id| {
+                        patches[id].files.iter().any(|f| reg_paths.contains(&f.path)) || !metas[id].writes.is_disjoint(&bad_closure)
+                    });
+                    if !culprits.is_empty() && !clean.is_empty() {
+                        // Also drop file-disjoint NoBenefit moves from `clean` before re-submitting.
+                        let mut clean_pass = Vec::with_capacity(clean.len());
+                        for cid in clean {
+                            if let Some(obs) = partial_obs {
+                                let (gain, _) = obs.marginal(&Observation::default(), cx, &proposals[cid]);
+                                if gain.is_empty() && !metas[cid].changes_cycles {
+                                    let shares_write =
+                                        ids.iter().any(|&other| other != cid && !metas[cid].writes.is_disjoint(&metas[other].writes));
+                                    if !shares_write {
+                                        self.failed.insert(cid, Blocker::NoBenefit);
+                                        continue;
+                                    }
+                                }
+                            }
+                            clean_pass.push(cid);
+                        }
+                        if !clean_pass.is_empty() {
+                            self.bisect_queue.push_front(clean_pass);
+                        }
+                        if culprits.len() == 1 {
+                            let c = culprits[0];
+                            let isolated = ids.iter().all(|&other| other == c || metas[c].writes.is_disjoint(&metas[other].writes));
+                            if isolated {
+                                self.failed.insert(c, why);
+                            } else {
+                                self.bisect_queue.push_back(culprits);
+                            }
+                        } else {
+                            self.bisect_queue.push_back(culprits);
+                        }
+                        self.target_batch = (self.target_batch.saturating_sub(2)).max(4);
+                        return;
+                    }
                 }
                 false
             }
         };
         if ok {
-            self.target_batch = (self.target_batch + 2).min(16);
+            self.target_batch = (self.target_batch + 4).min(24);
         } else {
             if ids.len() > 1 {
                 let mid = ids.len() / 2;
@@ -469,9 +579,27 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let model = Model::new(cx.program);
     let judge = Judge::at(cx.program, cx.policy, raw).with_delta_targets(cx.reported);
 
-    let mut materialized = Vec::new();
-    for (old, m) in std::mem::take(&mut plan.moves).into_iter().enumerate() {
-        match materialize_lazy(cx.program, &m.mv.edits) {
+    #[cfg(feature = "profiling")]
+    let t_mat = std::time::Instant::now();
+    let raw_moves = std::mem::take(&mut plan.moves);
+    let mat_results: Vec<(usize, Scored, Result<Patch, Blocker>)> = raw_moves
+        .into_par_iter()
+        .enumerate()
+        .map(|(old, m)| {
+            let res = materialize_lazy(cx.program, &m.mv.edits).and_then(|p| {
+                // Fast parallel per-move syntax & local-rule pre-filter (~0.2ms/move) so local
+                // regressions never poison a multi-move Judge batch.
+                if p.files.len() == 1 && p.mapping.is_empty() {
+                    local_check(cx.program, cx, &p)?;
+                }
+                Ok(p)
+            });
+            (old, m, res)
+        })
+        .collect();
+    let mut materialized = Vec::with_capacity(mat_results.len());
+    for (old, m, res) in mat_results {
+        match res {
             Ok(p) => materialized.push((old, m, p)),
             Err(e) => {
                 reject(plan, &m.mv, e);
@@ -479,6 +607,13 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             }
         }
     }
+    #[cfg(feature = "profiling")]
+    eprintln!(
+        "{{\"stage\":\"verify-materialize\",\"ms\":{},\"ok\":{},\"rejected\":{}}}",
+        t_mat.elapsed().as_millis(),
+        materialized.len(),
+        rejected_count
+    );
     // Pre-rank all candidate moves by impact::Score descending before judging.
     materialized.sort_by(|a, b| {
         search::compare(&a.1.payoff, &b.1.payoff).then_with(|| a.1.mv.edits.cmp(&b.1.mv.edits)).then_with(|| a.0.cmp(&b.0))
@@ -506,27 +641,27 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         (0..proposals.len()).partition(|&i| plan.dag.nodes[origin[i]].requirements.is_empty());
     let metas = build_metas(cx, &plan.dag, &origin, &proposals, &patches);
 
-    // Phase 1: Continuous barrier-free worker pool saturating available cores without waiting
-    // on slower core refactors before starting the next fast leaf trial.
+    // Phase 1: Continuous barrier-free worker pool bounded to 4 concurrent rebuilds so
+    // each Judge worker saturates Rayon + tsrs without spiking peak RSS or thrashing cores.
     let cores = rayon::current_num_threads();
     let max_workers = if !cx.budget.is_limited() {
-        cores.div_ceil(2).clamp(2, 12)
+        cores.div_ceil(4).clamp(2, 4)
     } else if cx.budget.left().is_some_and(|l| l < Duration::from_secs(2)) {
         1
-    } else if cx.budget.left().is_some_and(|l| l < Duration::from_secs(6)) {
-        cores.div_ceil(4).clamp(2, 4)
+    } else if cx.budget.left().is_some_and(|l| l < Duration::from_secs(5)) {
+        2
     } else {
-        cores.div_ceil(2).clamp(2, 12)
+        cores.div_ceil(4).clamp(2, 4)
     }
     .min(standalone_queue.len().max(1));
-    let initial_batch: usize = if cx.budget.expired() || cx.budget.left().is_some_and(|l| l < Duration::from_secs(3)) {
+    let initial_batch: usize = if cx.budget.expired() || cx.budget.left().is_some_and(|l| l < Duration::from_secs(2)) {
         1
     } else if standalone_queue.len() >= 16 {
         8
     } else {
         4
     };
-    let tight_budget = cx.budget.left().is_some_and(|l| l < Duration::from_secs(3));
+    let tight_budget = cx.budget.left().is_some_and(|l| l < Duration::from_secs(2));
     let pool_state = Mutex::new(PoolState {
         remaining: standalone_queue,
         bisect_queue: VecDeque::new(),
@@ -544,96 +679,174 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let judge_ref = &trials.judge;
     let base_cycles = trials.cycles;
     let dag_ref = &plan.dag;
-    let proposals_ref = &proposals;
-    let patches_ref = &patches;
-    let metas_ref = &metas;
+    let pool_view = PoolView { cx, proposals: &proposals, patches: &patches, metas: &metas };
+    let run_judge = |ids: &[usize], patch: &Patch| {
+        let started = Instant::now();
+        let mut reg_paths = BTreeSet::new();
+        let mut partial_obs = None;
+        let res = judge_ref.judge(patch).and_then(|checked| {
+            let cycles = cyclic_files(&checked.program);
+            let obs = Observation { closed: checked.closed, cycles: cycles - base_cycles };
+            if let Some((_, why)) = checked.regressions.first() {
+                for (p, _) in &checked.regressions {
+                    reg_paths.insert(p.clone());
+                }
+                partial_obs = Some(obs);
+                return Err(Blocker::Regression(why.clone()));
+            }
+            Ok(obs)
+        });
+        let elapsed = started.elapsed();
+        #[cfg(feature = "profiling")]
+        eprintln!(
+            "{{\"stage\":\"batch-outcome\",\"n\":{},\"ms\":{},\"ok\":{},\"reg_paths\":{},\"why\":{:?}}}",
+            ids.len(),
+            elapsed.as_millis(),
+            res.is_ok(),
+            reg_paths.len(),
+            res.as_ref().err().map(Blocker::reason).unwrap_or_default()
+        );
+        let _ = ids;
+        (elapsed, res, reg_paths, partial_obs)
+    };
 
-    std::thread::scope(|scope| {
-        for _ in 0..max_workers {
-            scope.spawn(|| {
-                loop {
-                    let (ids, rev, patch) = {
-                        let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            let reserve = st.escrow.endstate_escrow(st.verified.len(), !st.verified.is_empty());
-                            let admit_margin = st.escrow.ema_judge().max(Duration::from_millis(400));
-                            let budget_ok = !cx.budget.is_limited()
-                                || st.dispatched == 0
-                                || cx.budget.left().is_some_and(|left| left > reserve.saturating_add(admit_margin));
-                            if st.stopped || !budget_ok {
-                                st.stopped = true;
-                                pool_cvar.notify_all();
-                                return;
-                            }
-                            let ids = if let Some(half) = st.bisect_queue.pop_front() {
-                                half
-                            } else if !st.remaining.is_empty() {
-                                // Interleave fast low-blast-radius leaf batches with high-impact core refactors
-                                // under limited budgets so quick wins commit continuously across workers.
-                                let fast_lane = cx.budget.is_limited() && (tight_budget || (st.dispatched % 2 == 1));
-                                let lane_cap = if tight_budget || (cx.budget.is_limited() && st.dispatched == 1 && st.remaining.len() >= 12)
-                                {
-                                    1
-                                } else if fast_lane {
-                                    st.target_batch.min(4)
+    let PoolState { remaining, bisect_queue, seen, mut verified, mut failed, verified_batches, escrow, .. } = if !cx.budget.is_limited() {
+        // Unlimited mode runs deterministic parallel waves: batches are packed and committed
+        // in canonical order so output (including `judge_runs`) is bit-for-bit reproducible.
+        let mut st = pool_state.into_inner().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let mut wave: Vec<(Vec<usize>, Revision, Patch)> = Vec::with_capacity(max_workers);
+            while wave.len() < max_workers {
+                let ids = if let Some(half) = st.bisect_queue.pop_front() {
+                    half
+                } else if !st.remaining.is_empty() {
+                    pack_next_batch(&mut st.remaining, &proposals, &metas, dag_ref, &patches, false, st.target_batch)
+                } else {
+                    break;
+                };
+                if ids.is_empty() {
+                    continue;
+                }
+                let built = if let [id] = ids[..] { Ok(patches[id].clone()) } else { together(cx.program, &patches, &ids) };
+                let patch = match built {
+                    Ok(p) => p,
+                    Err(why) => {
+                        st.commit_outcome(
+                            &pool_view,
+                            BatchOutcome { ids, observed: Err(why), reg_paths: BTreeSet::new(), partial_obs: None },
+                        );
+                        continue;
+                    }
+                };
+                let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                if let Some(cached) = st.seen.get(&rev).cloned() {
+                    st.commit_outcome(&pool_view, BatchOutcome { ids, observed: cached, reg_paths: BTreeSet::new(), partial_obs: None });
+                    continue;
+                }
+                st.dispatched += 1;
+                wave.push((ids, rev, patch));
+            }
+            if wave.is_empty() {
+                break;
+            }
+            let outcomes: Vec<_> = wave
+                .into_par_iter()
+                .map(|(ids, rev, patch)| {
+                    let (elapsed, res, reg_paths, partial_obs) = run_judge(&ids, &patch);
+                    (ids, rev, elapsed, res, reg_paths, partial_obs)
+                })
+                .collect();
+            for (ids, rev, elapsed, res, reg_paths, partial_obs) in outcomes {
+                st.escrow.record_judge(elapsed);
+                st.seen.insert(rev, res.clone());
+                st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
+            }
+        }
+        let _ = pool_cvar;
+        st
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..max_workers {
+                scope.spawn(|| {
+                    let PoolView { proposals: proposals_ref, patches: patches_ref, metas: metas_ref, .. } = pool_view;
+                    loop {
+                        let (ids, rev, patch) = {
+                            let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                let reserve = st.escrow.endstate_escrow(st.verified.len(), !st.verified.is_empty());
+                                let admit_margin = st.escrow.ema_judge().max(Duration::from_millis(400));
+                                let budget_ok =
+                                    st.dispatched == 0 || cx.budget.left().is_some_and(|left| left > reserve.saturating_add(admit_margin));
+                                if st.stopped || !budget_ok {
+                                    st.stopped = true;
+                                    pool_cvar.notify_all();
+                                    return;
+                                }
+                                let ids = if let Some(half) = st.bisect_queue.pop_front() {
+                                    half
+                                } else if !st.remaining.is_empty() {
+                                    // Interleave fast low-blast-radius leaf batches with high-impact core refactors
+                                    // under limited budgets so quick wins commit continuously across workers.
+                                    let fast_lane = tight_budget || (st.dispatched % 2 == 1);
+                                    let lane_cap = if tight_budget {
+                                        st.target_batch.min(4)
+                                    } else if fast_lane && cx.budget.left().is_some_and(|l| l < Duration::from_secs(12)) {
+                                        st.target_batch.min(3)
+                                    } else {
+                                        st.target_batch
+                                    };
+                                    pack_next_batch(&mut st.remaining, proposals_ref, metas_ref, dag_ref, patches_ref, fast_lane, lane_cap)
+                                } else if st.in_flight > 0 {
+                                    st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                                    continue;
                                 } else {
-                                    st.target_batch
+                                    st.stopped = true;
+                                    pool_cvar.notify_all();
+                                    return;
                                 };
-                                pack_next_batch(&mut st.remaining, proposals_ref, metas_ref, dag_ref, patches_ref, fast_lane, lane_cap)
-                            } else if st.in_flight > 0 {
-                                st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
-                                continue;
-                            } else {
-                                st.stopped = true;
-                                pool_cvar.notify_all();
-                                return;
-                            };
-                            if ids.is_empty() {
-                                continue;
-                            }
-                            let built =
-                                if let [id] = ids[..] { Ok(patches_ref[id].clone()) } else { together(cx.program, patches_ref, &ids) };
-                            let patch = match built {
-                                Ok(p) => p,
-                                Err(why) => {
-                                    st.commit_outcome(cx, proposals_ref, metas_ref, ids, Err(why));
+                                if ids.is_empty() {
+                                    continue;
+                                }
+                                let built =
+                                    if let [id] = ids[..] { Ok(patches_ref[id].clone()) } else { together(cx.program, patches_ref, &ids) };
+                                let patch = match built {
+                                    Ok(p) => p,
+                                    Err(why) => {
+                                        st.commit_outcome(
+                                            &pool_view,
+                                            BatchOutcome { ids, observed: Err(why), reg_paths: BTreeSet::new(), partial_obs: None },
+                                        );
+                                        pool_cvar.notify_all();
+                                        continue;
+                                    }
+                                };
+                                let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                                if let Some(cached) = st.seen.get(&rev).cloned() {
+                                    st.commit_outcome(
+                                        &pool_view,
+                                        BatchOutcome { ids, observed: cached, reg_paths: BTreeSet::new(), partial_obs: None },
+                                    );
                                     pool_cvar.notify_all();
                                     continue;
                                 }
-                            };
-                            let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
-                            if let Some(cached) = st.seen.get(&rev).cloned() {
-                                st.commit_outcome(cx, proposals_ref, metas_ref, ids, cached);
-                                pool_cvar.notify_all();
-                                continue;
+                                st.dispatched += 1;
+                                st.in_flight += 1;
+                                break (ids, rev, patch);
                             }
-                            st.dispatched += 1;
-                            st.in_flight += 1;
-                            break (ids, rev, patch);
-                        }
-                    };
-                    let started = Instant::now();
-                    let res = judge_ref.judge(&patch).and_then(|checked| {
-                        if let Some((_, why)) = checked.regressions.first() {
-                            return Err(Blocker::Regression(why.clone()));
-                        }
-                        let cycles = cyclic_files(&checked.program);
-                        Ok(Observation { closed: checked.closed, cycles: cycles - base_cycles })
-                    });
-                    let elapsed = started.elapsed();
-                    let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.in_flight -= 1;
-                    st.escrow.record_judge(elapsed);
-                    st.seen.insert(rev, res.clone());
-                    st.commit_outcome(cx, proposals_ref, metas_ref, ids, res);
-                    pool_cvar.notify_all();
-                }
-            });
-        }
-    });
-
-    let PoolState { remaining, bisect_queue, seen, mut verified, mut failed, verified_batches, escrow, .. } =
-        pool_state.into_inner().unwrap_or_else(|e| e.into_inner());
+                        };
+                        let (elapsed, res, reg_paths, partial_obs) = run_judge(&ids, &patch);
+                        let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight -= 1;
+                        st.escrow.record_judge(elapsed);
+                        st.seen.insert(rev, res.clone());
+                        st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
+                        pool_cvar.notify_all();
+                    }
+                });
+            }
+        });
+        pool_state.into_inner().unwrap_or_else(|e| e.into_inner())
+    };
     trials.seen = seen;
     trials.escrow = escrow;
     let mut not_reached: BTreeSet<usize> = BTreeSet::new();

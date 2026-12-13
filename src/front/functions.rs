@@ -25,11 +25,21 @@ use oxc_syntax::operator::{LogicalOperator, UnaryOperator};
 use std::collections::BTreeMap;
 
 pub fn functions(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
+    functions_inner(cx, bindings, true)
+}
+
+/// Extract function facts for installed `node_modules` summaries without clone elements,
+/// complexity scores, or content/anchor fingerprints that library analysis discards.
+pub fn functions_for_library(cx: &Cx, bindings: &ImportBindings) -> Vec<Function> {
+    functions_inner(cx, bindings, false)
+}
+
+fn functions_inner(cx: &Cx, bindings: &ImportBindings, full: bool) -> Vec<Function> {
     let index = cx.index();
     let by_symbol: BTreeMap<SymbolId, usize> =
         index.functions().iter().enumerate().filter_map(|(i, n)| Some((binding(cx, *n)?, i))).collect();
     let resolve = Resolve { cx, by_symbol: &by_symbol, bindings };
-    let mut functions: Vec<Function> = index.functions().iter().map(|n| function(cx, *n)).collect();
+    let mut functions: Vec<Function> = index.functions().iter().map(|n| function(cx, *n, full)).collect();
     // Per function, the values a lazy cache checks before filling itself: what the tests of
     // `if (…) return`, the targets of `??=` and `||=`, and the objects of `.get(…)` and `.has(…)`
     // lookups so far read.
@@ -348,7 +358,7 @@ fn is_chain_head(cx: &Cx, call: NodeId) -> bool {
     matches!(cx.parent(call).1, AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_))
 }
 
-fn function(cx: &Cx, node: NodeId) -> Function {
+fn function(cx: &Cx, node: NodeId, full: bool) -> Function {
     let kind = cx.semantic.nodes().kind(node);
     let span = kind.span();
     let scoping = cx.semantic.scoping();
@@ -392,9 +402,9 @@ fn function(cx: &Cx, node: NodeId) -> Function {
     };
     Function {
         name: cx.function_name(node).map(String::from),
-        anchor: fingerprint::anchor(cx.semantic, node),
+        anchor: if full { fingerprint::anchor(cx.semantic, node) } else { String::new() },
         span: cx.span(span.start, span.end),
-        content: fingerprint::content(cx.semantic, node),
+        content: if full { fingerprint::content(cx.semantic, node) } else { 0 },
         class,
         parent: cx.index().owner(node),
         inline: matches!(cx.parent(node).1, AstKind::CallExpression(_) | AstKind::NewExpression(_)),
@@ -403,7 +413,7 @@ fn function(cx: &Cx, node: NodeId) -> Function {
         used_as_value,
         test,
         statements: statements as u32,
-        cognitive: cognitive_complexity::score(cx, node),
+        cognitive: if full { cognitive_complexity::score(cx, node) } else { 0 },
         is_async,
         is_generator,
         returns: returns.map(|t| squashed(cx, t.type_annotation.span())),
@@ -417,7 +427,7 @@ fn function(cx: &Cx, node: NodeId) -> Function {
         warnings: 0,
         empty_returns: 0,
         invariants: Vec::new(),
-        elements: if cx.kind == FileKind::Source { elements::elements(cx, node) } else { Vec::new() },
+        elements: if full && cx.kind == FileKind::Source { elements::elements(cx, node) } else { Vec::new() },
     }
 }
 

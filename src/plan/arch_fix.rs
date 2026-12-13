@@ -161,7 +161,14 @@ impl Generator for CleanArchitecture {
             if cx.budget.expired() {
                 break;
             }
-            if facts.kind != FileKind::Source || !intent.module(file).runtime.is_edge {
+            if facts.kind != FileKind::Source
+                || !intent.module(file).runtime.is_edge
+                || facts
+                    .path
+                    .as_str()
+                    .split('/')
+                    .any(|s| matches!(s, "node" | "cli" | "bin" | "scripts" | "test" | "tests" | "fixtures" | "__tests__"))
+            {
                 continue;
             }
             for import in &facts.imports {
@@ -913,14 +920,10 @@ fn fix_prop_drilling(program: &Program, file: FileId, finding: &Finding, aim: us
 }
 
 fn fix_n03_module_state(program: &Program, intent: &IntentMap, file: FileId, finding: &Finding, aim: usize) -> Option<Move> {
-    let (helper_name, helper_path) = intent.conventions.global_object_helper.as_ref()?;
-    let helper_file = program.file(helper_path)?;
-    if helper_file == file {
-        return None;
-    }
+    let helper = intent.conventions.global_object_helper.as_ref()?;
+    let (helper_name, spec) = intent.convention_import(program, file, helper)?;
     let fcx = file_cx(program, file)?;
-    let spec = relative_spec(program, file, helper_file);
-    let cand = arch::migrate_module_state_to_global_object(&fcx, finding.span, helper_name, &spec)?;
+    let cand = arch::migrate_module_state_to_global_object(&fcx, finding.span, &helper_name, &spec)?;
     semantic_move(program, MoveKind::CleanArchitecture, vec![aim], cand)
 }
 

@@ -5,6 +5,7 @@ use super::{Generator, Move, MoveKind, PlanCx, semantic_move};
 use crate::front::rewrite::FileRewriteCx;
 use crate::front::rewrite::safety::{SafetyErrorStyle, SafetyFunctionIntent, SafetyModuleIntent, SafetyTarget, synthesize_file};
 use crate::model::{FileId, Program};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 /// S9:RepairSafety rules (41 registered rules + N11).
@@ -101,41 +102,40 @@ impl Generator for RepairSafetyAndResource {
             return Vec::new();
         }
         let intent = IntentMap::build(program);
-        let mut moves = Vec::new();
-        for (file, items) in by_file {
-            let facts = &program.files[file];
-            let Some(text) = program.snapshot.text(&facts.path) else { continue };
-            let module_intent = build_module_intent(program, &intent, file);
-            let targets: Vec<SafetyTarget<'_>> =
-                items.iter().map(|&(aim, _)| build_target(program, &intent, file, &cx.reported[aim].finding)).collect();
-            let file_cx = FileRewriteCx { file, path: &facts.path, text, facts };
-            let batches = synthesize_file(&file_cx, &module_intent, &targets);
-            let mut file_moves: Vec<Move> = Vec::new();
-            for ((aim, kind), candidates) in items.into_iter().zip(batches) {
-                for cand in candidates {
-                    if let Some(mv) = semantic_move(program, kind, vec![aim], cand) {
-                        if let Some(existing) = file_moves.iter_mut().find(|e| e.edits == mv.edits) {
-                            if !existing.aims.contains(&aim) {
-                                existing.aims.push(aim);
+        let by_file_vec: Vec<(FileId, Vec<(usize, MoveKind)>)> = by_file.into_iter().collect();
+        by_file_vec
+            .into_par_iter()
+            .flat_map(|(file, items)| {
+                let mut file_moves: Vec<Move> = Vec::new();
+                let facts = &program.files[file];
+                let Some(text) = program.snapshot.text(&facts.path) else { return file_moves };
+                let module_intent = build_module_intent(program, &intent, file);
+                let targets: Vec<SafetyTarget<'_>> =
+                    items.iter().map(|&(aim, _)| build_target(program, &intent, file, &cx.reported[aim].finding)).collect();
+                let file_cx = FileRewriteCx { file, path: &facts.path, text, facts };
+                let batches = synthesize_file(&file_cx, &module_intent, &targets);
+                for ((aim, kind), candidates) in items.into_iter().zip(batches) {
+                    for cand in candidates {
+                        if let Some(mv) = semantic_move(program, kind, vec![aim], cand) {
+                            if let Some(existing) = file_moves.iter_mut().find(|e| e.edits == mv.edits) {
+                                if !existing.aims.contains(&aim) {
+                                    existing.aims.push(aim);
+                                }
+                            } else {
+                                file_moves.push(mv);
                             }
-                        } else {
-                            file_moves.push(mv);
                         }
                     }
                 }
-            }
-            moves.extend(file_moves);
-        }
-        moves
+                file_moves
+            })
+            .collect()
     }
 }
 
 fn build_module_intent(program: &Program, intent: &IntentMap, file: FileId) -> SafetyModuleIntent {
     let mod_intent = intent.module(file);
-    let path = &program.files[file].path;
-    let assert_helper = intent.conventions.assert_helper.as_ref().and_then(|(name, helper_path)| {
-        if helper_path == path { None } else { Some((name.clone(), intent.relative_import(program, file, helper_path))) }
-    });
+    let assert_helper = intent.conventions.assert_helper.as_ref().and_then(|h| intent.convention_import(program, file, h));
     SafetyModuleIntent {
         supports_object_has_own: mod_intent.runtime.supports_object_has_own,
         supports_structured_clone: mod_intent.runtime.supports_structured_clone,

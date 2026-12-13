@@ -332,8 +332,14 @@ fn check_rewritten_file(
     };
     let mut checked = BTreeSet::new();
     for &(old_span, written) in mapped {
-        let Some(index) = legality::around(facts, old_span) else { continue };
+        let Some(mut index) = legality::around(facts, old_span) else { continue };
         let Some(index_after) = legality::around(new, written) else { continue };
+        // Replacing an entire nested callback expression with an extracted helper name resolves
+        // `around(facts, old_span)` to the inner callback while `around(new, written)` resolves to its parent.
+        if facts.functions[index].span == old_span && new.functions[index_after].span != written {
+            let Some(parent) = facts.functions[index].parent else { continue };
+            index = parent;
+        }
         if !checked.insert((index, index_after)) {
             continue;
         }
