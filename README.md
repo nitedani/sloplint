@@ -61,6 +61,19 @@ Every list uses one number. A finding's impact is `severity × proof × blast ×
 
 A refactor target or cluster scores the sum of its findings. A refactor is worth the impact it cures plus half of what each move it unlocks cures, per step. A traced production P1 ranks above a P1 in an example script and above thirty P3 style findings.
 
+## Speed and precision
+
+Full scans on real TypeScript repositories (byte-identical output at 1 and 32 threads):
+
+| Repository | Wall time | Size | Cyclic files cut | Proven moves |
+|---|---:|---:|---:|---:|
+| [telefunc](https://github.com/brillout/telefunc) | 1.0 s | 741 files | 3 → 0 | 24 |
+| [vike-react](https://github.com/vikejs/vike-react) | 1.0 s | 389 files | 0 → 0 | 4 |
+| [vike](https://github.com/vikejs/vike) | 8.5 s | 1,682 files | 31 → 2 | 21 |
+| openagent | 4.5 s | 1,801 files | 15 → 8 | 30 |
+
+Across 18 open [telefunc](https://github.com/brillout/telefunc) pull requests (`--diff`), 3 of 4 reported P1 findings are real bugs (75% precision, 16 of 18 PRs pass the default P1 gate).
+
 ## Install
 
 ```sh
