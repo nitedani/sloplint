@@ -23,7 +23,6 @@ use oxc_span::{GetSpan, SourceType};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use tsrs_core::collections::OrderedMap;
 use tsrs_core::json::{JsonMap, Value};
 use tsrs_lint::engine::{self, Options};
 use tsrs_lint::payload::{Config, ConfiguredRule, Payload};
@@ -654,7 +653,6 @@ static NEED_EVERY_TYPE: [&Rule; 16] = [
 
 /// Each type-aware rule's findings in the program's `Source` files, where the policy turns it on.
 pub fn check(program: &Program, policy: &Policy) -> Result<Vec<Finding>, String> {
-    let snapshot = &program.snapshot;
     let root = root(program);
     // Every file is checked, for the types it cannot find; only `Source` files are linted.
     let mut configs: BTreeMap<Vec<&'static str>, Vec<String>> = BTreeMap::new();
@@ -675,13 +673,7 @@ pub fn check(program: &Program, policy: &Policy) -> Result<Vec<Finding>, String>
     if configs.keys().all(|rules| rules.is_empty()) {
         return Ok(Vec::new());
     }
-    let mut source_overrides = OrderedMap::default();
-    for (path, text) in snapshot.texts().filter(|(path, _)| !markdown::is_doc(path)) {
-        source_overrides.insert(format!("{root}/{path}"), text.to_string());
-    }
-    if let Some(tsconfig) = default_tsconfig(program) {
-        source_overrides.insert(format!("{root}/tsconfig.json"), tsconfig);
-    }
+    let source_overrides = sources(program, &root).into_iter().collect();
     let configs = configs
         .into_iter()
         .map(|(rules, file_paths)| Config {
@@ -712,6 +704,25 @@ fn options(tsrs: &str) -> Value {
         "no-misused-spread" => Value::Object(JsonMap::from_iter([("allow".into(), Value::Array(vec![Value::String("string".into())]))])),
         _ => Value::Null,
     }
+}
+
+/// The snapshot, including in-tree symlinks, as both checker entry points see it.
+pub(super) fn sources(program: &Program, root: &str) -> BTreeMap<String, String> {
+    let snapshot = &program.snapshot;
+    let mut files: BTreeMap<_, _> = snapshot
+        .texts()
+        .filter(|(path, _)| !markdown::is_doc(path))
+        .map(|(path, text)| (format!("{root}/{path}"), text.to_string()))
+        .collect();
+    for (link, target) in snapshot.links() {
+        if let Some(text) = snapshot.text(target) {
+            files.insert(format!("{root}/{link}"), text.to_string());
+        }
+    }
+    if let Some(tsconfig) = default_tsconfig(program) {
+        files.insert(format!("{root}/tsconfig.json"), tsconfig);
+    }
+    files
 }
 
 /// A strict root config that lists the TypeScript files no `tsconfig.json` above them governs, so
@@ -977,10 +988,54 @@ fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call
     let Some(caller) = program.function_at(path, span) else { return false };
     let calls = &program.function(caller).calls;
     let Some(index) = calls.iter().position(|c| c.span.start == span.start && c.span.end == span.end) else { return false };
-    let Some(callee) = program.calls.targets[caller][index] else { return false };
+    let facts = &program.files[program.calls.functions[caller].0];
+    let by_type = || facts.oracle_types.get(&(span.start, span.end))?.callee.and_then(|d| super::oracle::implementation(program, d));
+    let Some(callee) = program.calls.targets[caller][index].or_else(by_type) else { return false };
     let summary = &program.summaries[callee];
     let handled = summary.effects.has(Effects::HANDLES_PROMISE.with(Effects::RETURNS_ARG));
-    summary.trust == Trust::Exact && !program.function(callee).is_async && handled
+    if summary.trust != Trust::Exact || program.function(callee).is_async {
+        return false;
+    }
+    if handled {
+        return true;
+    }
+    // A union signature permits a promise even when this implementation only falls through.
+    let actuals = &calls[index].shapes;
+    let (file, index) = program.calls.functions[callee];
+    let Some(body) = &program.files[file].flows[index] else { return false };
+    if body.opaque || body.order.is_empty() {
+        return false;
+    }
+    let mut pending = vec![0];
+    let mut seen = BTreeSet::new();
+    while let Some(block) = pending.pop() {
+        if !seen.insert(block) {
+            continue;
+        }
+        let b = &body.blocks[block as usize];
+        pending.extend(b.unwind);
+        match b.term {
+            crate::model::Term::Return(Some(local)) => {
+                if !matches!(body.locals[local as usize].tag, crate::model::TyTag::Undefined | crate::model::TyTag::Null) {
+                    return false;
+                }
+            }
+            crate::model::Term::Branch { on, test: crate::model::Test::Truthy, then, otherwise }
+                if on < body.this()
+                    && !body.locals[on as usize].captured
+                    && !body.ops.iter().any(|op| op.defines() == Some(on))
+                    && matches!(actuals.get(on as usize),Some(crate::model::ArgShape::Literal(v)) if matches!(v.as_str(),"true"|"false")) =>
+            {
+                pending.push(if matches!(&actuals[on as usize],crate::model::ArgShape::Literal(v) if v=="true") {
+                    then
+                } else {
+                    otherwise
+                });
+            }
+            _ => pending.extend(body.successors(block)),
+        }
+    }
+    true
 }
 
 /// A callback whose returned promise already handles its rejection: `(task) => remove(task).catch(report)`.
