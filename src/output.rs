@@ -346,11 +346,28 @@ fn plan_section(out: &mut String, report: &Report) {
                         }
                     }
                 }
+                let node = &plan.dag.nodes[entry.mv];
+                let label = |id: &usize| format!("#{}", id + 1);
+                if !scored.explanation.is_empty() {
+                    let _ = writeln!(out, "{indent}{}  {}", label(&entry.mv), scored.explanation);
+                }
+                if !node.requirements.is_empty() {
+                    let terms =
+                        node.requirements.iter().map(|ids| ids.iter().map(label).collect::<Vec<_>>().join(" and ")).collect::<Vec<_>>();
+                    let _ = writeln!(out, "{indent}Requires {}", terms.join(" or "));
+                }
+                if !node.benefits_after.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "{indent}Also benefits after {}",
+                        node.benefits_after.iter().map(label).collect::<Vec<_>>().join(", ")
+                    );
+                }
                 if !report.summary
-                    && let Some(files) = patch::files(report, entry.mv)
+                    && let Some(patch) = plan.patches.get(entry.mv)
                 {
-                    for file in files {
-                        out.push_str(&file.unified)
+                    for file in &patch.files {
+                        out.push_str(&file.unified);
                     }
                 }
             }
@@ -374,11 +391,7 @@ fn advice_section(out: &mut String, report: &Report) {
     let _ = writeln!(out, "== Advice: {} suggestion(s) without a proven edit ==\n", advice.len());
     for (n, a) in advice.iter().enumerate().take(report.top.unwrap_or(usize::MAX)) {
         let path = a.aims.first().map_or(".", |&i| report.reported[i].finding.path.as_str());
-        let why = match a.unproven {
-            Unproven::NoEdits => "no edit to check",
-            Unproven::NoGain => "clears nothing on its own",
-        };
-        let _ = writeln!(out, "{}. {}: {path} ({why})", n + 1, a.kind.as_str());
+        let _ = writeln!(out, "{}. {}: {path} ({} · {})", n + 1, a.kind.as_str(), a.classification.replace('_', " "), a.reason);
         for step in &a.steps {
             let _ = writeln!(out, "   {}", step.text);
         }
@@ -878,12 +891,8 @@ fn json_report(report: &Report) -> Value {
         .enumerate()
         .map(|(index, scored)| {
             let m = &scored.mv;
-            let patch_id = patch::files(report, index).map(|files| {
-                let data = files.iter().map(patch::File::data).collect::<Vec<_>>();
-                let id = format!("patch-{:016x}", xxhash_rust::xxh3::xxh3_64(&serde_json::to_vec(&data).expect("file data")));
-                patches.push(json!({"id":id,"files":data}));
-                id
-            });
+            let score = report.rank.score(plan, index);
+            let patch_id = plan.patches.get(index).and_then(|p| patch::register(&mut patches, p));
             let proof = proof_json(&m.proof);
             let certificate_id = format!("certificate-{:016x}", xxhash_rust::xxh3::xxh3_64(format!("{proof}{patch_id:?}").as_bytes()));
             certificates.entry(certificate_id.clone()).or_insert_with(|| json!({"id":certificate_id,"patchId":patch_id,"proof":proof}));
@@ -906,7 +915,8 @@ fn json_report(report: &Report) -> Value {
                 "value": report.rank.value[index],
                 "leverage": report.rank.leverage[index],
                 "roi": report.rank.roi[index],
-                "proof": proof, "explanation":proof_text(&m.proof),
+                "score": {"band":score.band,"value":score.value,"expense":score.expense,"source":score.source},
+                "proof": proof, "explanation":scored.explanation, "postcondition":proof_text(&m.proof),
                 "payoff": payoff_json(&scored.payoff),
                 "clears": keys(&scored.clears),
                 "carries": keys(&scored.carries),
@@ -914,6 +924,7 @@ fn json_report(report: &Report) -> Value {
             })
         })
         .collect();
+    let endstate_patch = patch::register(&mut patches, &plan.endstate.patch);
     let lines: Vec<Value> = plan
         .lines
         .iter()
@@ -999,21 +1010,23 @@ fn json_report(report: &Report) -> Value {
         "moves": moves,
         "plan": {
             "patches":patches, "certificates":certificates.values().collect::<Vec<_>>(),
-            "coverage":{"moves":moves.len(),"withPatch":patches.len(),"advice":plan.advice.len(),"unplayed":plan.dag.unplayed},
-            "constraints":plan.dag.nodes.iter().map(|n|json!({"node":n.id,"requiresAny":n.requires.iter().map(|id|[*id]).collect::<Vec<_>>(),"conflicts":n.conflicts})).collect::<Vec<_>>(),
+            "coverage":{"moves":moves.len(),"withPatch":plan.patches.len(),"advice":plan.advice.len(),"unplayed":plan.dag.unplayed},
+            "constraintVersion":2,
+            "constraints":plan.dag.nodes.iter().map(|n|json!({"node":n.id,"requiresAny":n.requirements,"benefitsAfter":n.benefits_after,"conflicts":n.conflicts})).collect::<Vec<_>>(),
+            "forbidden":plan.dag.forbidden.iter().map(|c|json!({"all":c.all,"absent":c.absent})).collect::<Vec<_>>(),
             "endstateSummary":refactors::endstate_line(report),
             "lines": lines,
             "dag": dag_json(plan),
             "groups": refactors::all_groups(report).iter().map(|g| {
                 g.iter().map(|e| json!({ "move": e.mv, "parent": e.parent, "relation": format!("{:?}", e.relation).to_lowercase() })).collect::<Vec<_>>()
             }).collect::<Vec<_>>(),
-            "endstate": endstate_json(plan),
+            "endstate": endstate_json(plan, endstate_patch),
             "advice": plan.advice.iter().map(|a| json!({
                 "kind": a.kind.as_str(), "path":a.aims.first().map(|&i|report.reported[i].finding.path.as_str()),
                 "aims": keys(&a.aims),
                 "steps": a.steps.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
                 "edits": a.edits.iter().map(|e| edit_json(report.program, e)).collect::<Vec<_>>(),
-                "text": a.text,
+                "text": a.text, "classification":a.classification, "reason":a.reason,
                 "unproven": match a.unproven { Unproven::NoEdits => "no_edits", Unproven::NoGain => "no_gain" },
             })).collect::<Vec<_>>(),
             "stats": {
@@ -1038,16 +1051,21 @@ fn dag_json(plan: &Plan) -> Value {
         .dag
         .nodes
         .iter()
-        .map(|n| json!({ "id": n.id, "move": n.move_index, "conflicts": n.conflicts, "requires": n.requires, "unlocks": n.unlocks }))
+        .map(|n| {
+            // The original field accepts any single provider. A conjunction cannot be flattened.
+            let simple = n.requirements.iter().all(|term| term.len() == 1).then_some(&n.requires);
+            json!({ "id": n.id, "move": n.move_index, "conflicts": n.conflicts, "requires": simple, "unlocks": n.unlocks,
+                    "requiresAny":n.requirements, "benefitsAfter":n.benefits_after })
+        })
         .collect();
     json!({ "nodes": nodes, "roots": plan.dag.roots, "waves": plan.dag.waves, "unplayed": plan.dag.unplayed })
 }
 
-fn endstate_json(plan: &Plan) -> Value {
+fn endstate_json(plan: &Plan, patch_id: Option<String>) -> Value {
     let end = &plan.endstate;
     let excluded: Vec<Value> = end.excluded_for_regression.iter().map(|(node, why)| json!({ "node": node, "reason": why })).collect();
     json!({
-        "included": end.included,
+        "included": end.included, "patchId":patch_id, "filesChanged":end.patch.files.len(),
         "excluded": excluded,
         "cyclic_files_before": end.cyclic_files_before,
         "cyclic_files_after": end.cyclic_files_after,
@@ -1151,8 +1169,11 @@ fn sarif(report: &Report) -> Value {
     let location = |path: &RepoPath, span: Span| evidence::location(report, path, span);
     let mut fixes: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
     for (index, scored) in report.plan.moves.iter().enumerate() {
-        let Some(files) = patch::files(report, index) else { continue };
-        let Some(replacements) = patch::fix(&files) else { continue };
+        let Some(patch) = report.plan.patches.get(index) else { continue };
+        if !report.plan.dag.nodes[index].requirements.is_empty() {
+            continue;
+        }
+        let Some(replacements) = patch::fix(&patch.files) else { continue };
         let fix =
             json!({ "description": { "text": scored.mv.steps.first().map_or("", |s| s.text.as_str()) }, "artifactChanges": replacements });
         for &i in &scored.clears {
@@ -1218,6 +1239,7 @@ fn sarif(report: &Report) -> Value {
         })
         .collect();
     let mut data = json_report(report);
+    let endstate = data["plan"]["endstate"].clone();
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -1230,7 +1252,7 @@ fn sarif(report: &Report) -> Value {
             } },
             "columnKind":"utf16CodeUnits",
             "results": results,
-            "properties": { "plan":data["plan"].take(),"moves":data["moves"].take(),"endstate": endstate_json(report.plan), "dag": dag_json(report.plan) },
+            "properties": { "plan":data["plan"].take(),"moves":data["moves"].take(),"endstate": endstate, "dag": dag_json(report.plan) },
         }],
     })
 }

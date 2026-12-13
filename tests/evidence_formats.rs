@@ -80,6 +80,12 @@ fn patch_bytes_apply_and_match_sarif_and_html() {
     let table = &json["plan"]["patches"];
     assert_eq!(embedded(&render("html"))["plan"]["patches"], *table);
     assert_eq!(sarif["runs"][0]["properties"]["plan"]["patches"], *table);
+    let end = &json["plan"]["endstate"];
+    assert_eq!(end["zero_regressions"], true);
+    assert_eq!(end["filesChanged"], 1);
+    assert_eq!(end["patchId"], table[0]["id"]);
+    assert_eq!(json["plan"]["constraintVersion"], 2);
+    assert!(json["moves"][0]["explanation"].as_str().unwrap().contains("file changed"));
     let file = &table[0]["files"][0];
     let mut diff = file["header"].as_str().unwrap().to_string();
     for hunk in file["hunks"].as_array().unwrap() {

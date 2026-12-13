@@ -50,12 +50,11 @@ pub(super) fn all_groups(report: &Report) -> Vec<Vec<Entry>> {
     let plan = report.plan;
     let dag = &plan.dag;
     let rank = &report.rank;
-    let roi = |n: usize| rank.roi[dag.nodes[n].move_index];
-    let worth = |n: usize| rank.value[dag.nodes[n].move_index] + rank.leverage[dag.nodes[n].move_index];
-    let mut by_return: Vec<usize> = (0..dag.nodes.len()).collect();
-    by_return.sort_by_key(|&n| (std::cmp::Reverse(roi(n)), dag.nodes[n].move_index));
-    let mut by_worth = by_return.clone();
-    by_worth.sort_by_key(|&n| (std::cmp::Reverse(worth(n)), std::cmp::Reverse(roi(n)), dag.nodes[n].move_index));
+    let mut ordered: Vec<usize> = (0..dag.nodes.len()).collect();
+    ordered.sort_by_cached_key(|&n| {
+        let i = dag.nodes[n].move_index;
+        (std::cmp::Reverse(rank.score(plan, i)), i)
+    });
     let mut before: Vec<Vec<usize>> = vec![Vec::new(); dag.nodes.len()];
     for node in &dag.nodes {
         for &u in &node.unlocks {
@@ -65,13 +64,13 @@ pub(super) fn all_groups(report: &Report) -> Vec<Vec<Entry>> {
     let mut placed = vec![false; dag.nodes.len()];
     let mut groups = Vec::new();
     for pass in [false, true] {
-        for &root in &by_worth {
+        for &root in &ordered {
             if placed[root] || (!pass && !dag.nodes[root].requires.is_empty()) {
                 continue;
             }
             placed[root] = true;
             let mut group = vec![Entry { mv: dag.nodes[root].move_index, parent: None, depth: 0, relation: Relation::Root }];
-            grow(report, &before, &by_return, &mut placed, &mut group, root, 0);
+            grow(report, &before, &ordered, &mut placed, &mut group, root, 0);
             groups.push(group);
         }
     }

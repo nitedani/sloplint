@@ -1,186 +1,59 @@
-//! A move is one atomic patch. All formats consume the same file images.
-use super::{Edit, Report};
+//! Render the checked file images directly. Every format uses the same unified bytes.
+use crate::plan::patch::{FileChange, FileOp, Patch};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fmt::Write;
+use xxhash_rust::xxh3::xxh3_128;
 
-pub(super) struct File {
-    pub old_path: Option<String>,
-    pub path: Option<String>,
-    pub before: String,
-    pub after: String,
-    pub unified: String,
+fn digest(bytes: &str) -> String {
+    format!("{:032x}", xxh3_128(bytes.as_bytes()))
 }
 
-/// The planner owns the bytes. A partial set of edits is never an applicable fix.
-pub(super) fn files(report: &Report, index: usize) -> Option<Vec<File>> {
-    let mut edits = BTreeMap::new();
-    for edit in &report.plan.moves[index].mv.edits {
-        match edit {
-            Edit::Rewrite { file, span, text } => edits.entry(*file).or_insert_with(Vec::new).push((*span, text.as_str())),
-            Edit::Delete { decls } => {
-                for &id in decls {
-                    let (file, _) = report.program.symbols.decls[id];
-                    edits.entry(file).or_default().push((report.program.decl(id).span, ""));
-                }
-            }
-            _ => return None,
-        }
+/// An identifier binds the full file images, including lines outside the displayed hunks.
+pub(super) fn register(table: &mut Vec<Value>, patch: &Patch) -> Option<String> {
+    if patch.files.is_empty() {
+        return None;
     }
-    let mut result = Vec::new();
-    for (file, mut changes) in edits {
-        let path = &report.program.files[file].path;
-        let before = report.head.text(path)?;
-        changes.sort_by_key(|(span, _)| *span);
-        let mut after = String::new();
-        let mut last = 0;
-        for (span, text) in changes {
-            after.push_str(before.get(last..span.start as usize)?);
-            before.get(span.start as usize..span.end as usize)?;
-            after.push_str(text);
-            last = span.end as usize;
-        }
-        after.push_str(before.get(last..)?);
-        if after != before.as_ref() {
-            let mut file = File {
-                old_path: Some(path.to_string()),
-                path: Some(path.to_string()),
-                before: before.to_string(),
-                after,
-                unified: String::new(),
-            };
-            file.unified = file.header();
-            for hunk in hunks(&file.before.split_inclusive('\n').collect::<Vec<_>>(), &file.after.split_inclusive('\n').collect::<Vec<_>>())
-            {
-                file.unified.push_str(&hunk);
-            }
-            result.push(file);
-        }
+    let renamed: BTreeMap<_, _> = patch
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            FileOp::Rename(from, to) => Some((to, from.as_str())),
+            _ => None,
+        })
+        .collect();
+    let files = patch
+        .files
+        .iter()
+        .map(|file| {
+            let mut offsets = file.unified.match_indices("\n@@ ").map(|(i, _)| i + 1).collect::<Vec<_>>();
+            offsets.push(file.unified.len());
+            let header = &file.unified[..offsets[0]];
+            let hunks = offsets.windows(2).map(|w| &file.unified[w[0]..w[1]]).collect::<Vec<_>>();
+            let name = file.path.as_str();
+            json!({
+                "oldPath":file.before.as_ref().map(|_| name), "path":file.after.as_ref().map(|_| name),
+                "renamedFrom":renamed.get(&file.path), "beforeHash":file.before.as_deref().map(digest),
+                "afterHash":file.after.as_deref().map(digest), "header":header, "hunks":hunks
+            })
+        })
+        .collect::<Vec<_>>();
+    let id = format!("patch-{:032x}", xxh3_128(&serde_json::to_vec(&files).expect("patch data")));
+    if !table.iter().any(|entry| entry["id"] == id) {
+        table.push(json!({"id":id, "files":files}));
     }
-    (!result.is_empty()).then_some(result)
+    Some(id)
 }
 
-fn quote(path: &str) -> String {
-    if !path.contains(['"', '\\', '\r', '\n', '\t']) {
-        return path.to_string();
-    }
-    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\"").replace('\t', "\\t").replace('\r', "\\r").replace('\n', "\\n"))
-}
-
-impl File {
-    fn header(&self) -> String {
-        let old = self.old_path.as_deref();
-        let new = self.path.as_deref();
-        let a = quote(&format!("a/{}", old.or(new).expect("a path")));
-        let b = quote(&format!("b/{}", new.or(old).expect("a path")));
-        let mut header = format!("diff --git {a} {b}\n");
-        match (old, new) {
-            (None, _) => header.push_str("new file mode 100644\n"),
-            (_, None) => header.push_str("deleted file mode 100644\n"),
-            (Some(from), Some(to)) if from != to => {
-                let _ = writeln!(header, "rename from {}\nrename to {}", quote(from), quote(to));
-            }
-            _ => {}
-        }
-        if self.before != self.after {
-            let _ = writeln!(
-                header,
-                "--- {}\n+++ {}",
-                if old.is_some() { &a } else { "/dev/null" },
-                if new.is_some() { &b } else { "/dev/null" }
-            );
-        }
-        header
-    }
-
-    pub(super) fn data(&self) -> Value {
-        let mut offsets = self.unified.match_indices("\n@@ ").map(|(i, _)| i + 1).collect::<Vec<_>>();
-        offsets.push(self.unified.len());
-        let header = &self.unified[..offsets[0]];
-        let hunks = offsets.windows(2).map(|w| &self.unified[w[0]..w[1]]).collect::<Vec<_>>();
-        json!({"oldPath":self.old_path,"path":self.path,"header":header,"hunks":hunks})
-    }
-}
-
-/// Match in-order equal lines, including repeated context on either side of an edit.
-fn hunks(before: &[&str], after: &[&str]) -> Vec<String> {
-    let mut positions = BTreeMap::new();
-    for (i, &line) in after.iter().enumerate() {
-        positions.entry(line).or_insert_with(Vec::new).push(i)
-    }
-    let mut changes = Vec::new();
-    let (mut a, mut b) = (0, 0);
-    while a < before.len() || b < after.len() {
-        if a < before.len() && before.get(a) == after.get(b) {
-            a += 1;
-            b += 1;
-            continue;
-        }
-        let (start, end) = (a, b);
-        let mut best = (before.len(), after.len());
-        for (i, &line) in before.iter().enumerate().skip(a) {
-            if i - a >= best.0 - a + best.1 - b {
-                break;
-            }
-            if let Some(matches) = positions.get(line)
-                && let Some(&j) = matches.get(matches.partition_point(|&j| j < b))
-                && i - a + j - b < best.0 - a + best.1 - b
-            {
-                best = (i, j);
-            }
-        }
-        (a, b) = best;
-        changes.push((start, end, a, b));
-    }
-    let mut result = Vec::new();
-    let mut rest = changes.as_slice();
-    while let Some(&(a, b, _, _)) = rest.first() {
-        let mut n = 1;
-        while n < rest.len() && rest[n].0 - rest[n - 1].2 <= 6 {
-            n += 1
-        }
-        let (_, _, x, y) = rest[n - 1];
-        let context = a.min(3);
-        let tail = (before.len() - x).min(3);
-        let first = a - context;
-        let second = b - context;
-        let removed = x + tail - first;
-        let added = y + tail - second;
-        let mut h = format!("@@ -{},{} +{},{} @@\n", first + usize::from(removed > 0), removed, second + usize::from(added > 0), added);
-        let mut at = first;
-        for &(start, end, x, y) in &rest[..n] {
-            lines(&mut h, ' ', &before[at..start]);
-            lines(&mut h, '-', &before[start..x]);
-            lines(&mut h, '+', &after[end..y]);
-            at = x;
-        }
-        lines(&mut h, ' ', &before[at..x + tail]);
-        result.push(h);
-        rest = &rest[n..];
-    }
-    result
-}
-
-fn lines(out: &mut String, prefix: char, lines: &[&str]) {
-    for line in lines {
-        out.push(prefix);
-        out.push_str(line);
-        if !line.ends_with('\n') {
-            out.push_str("\n\\ No newline at end of file\n")
-        }
-    }
-}
-
-pub(super) fn fix(files: &[File]) -> Option<Vec<Value>> {
+/// SARIF replacements apply to existing artifacts only. Creations, renames and removals
+/// remain available as complete git patches in the run properties.
+pub(super) fn fix(files: &[FileChange]) -> Option<Vec<Value>> {
     files
         .iter()
         .map(|file| {
-            let path = file.path.as_ref()?;
-            if file.old_path.as_ref() != Some(path) {
-                return None;
-            }
-            let mut a = file.before.as_str();
-            let mut b = file.after.as_str();
+            let path = file.path.as_str();
+            let before = file.before.as_deref()?;
+            let mut a = before;
+            let mut b = file.after.as_deref()?;
             while let (Some(x), Some(y)) = (a.chars().next(), b.chars().next()) {
                 if x != y {
                     break;
@@ -188,7 +61,7 @@ pub(super) fn fix(files: &[File]) -> Option<Vec<Value>> {
                 a = &a[x.len_utf8()..];
                 b = &b[y.len_utf8()..];
             }
-            let start = file.before.len() - a.len();
+            let start = before.len() - a.len();
             while let (Some(x), Some(y)) = (a.chars().next_back(), b.chars().next_back()) {
                 if x != y {
                     break;
@@ -199,11 +72,11 @@ pub(super) fn fix(files: &[File]) -> Option<Vec<Value>> {
             let span = super::Span {
                 start: start as u32,
                 end: (start + a.len()) as u32,
-                line: 1 + file.before[..start].matches('\n').count() as u32,
+                line: 1 + before[..start].matches('\n').count() as u32,
                 column: 1,
             };
             Some(json!({"artifactLocation":super::evidence::artifact(path),"replacements":[{
-                "deletedRegion":super::evidence::region(Some(&file.before),span),"insertedContent":{"text":b}
+                "deletedRegion":super::evidence::region(Some(before),span),"insertedContent":{"text":b}
             }]}))
         })
         .collect()
@@ -212,19 +85,58 @@ pub(super) fn fix(files: &[File]) -> Option<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::RepoPath;
+    use crate::plan::{Plan, dag::DagNode};
+    use crate::snapshot::Snapshot;
+
     #[test]
-    fn headers_and_hunks_round_trip_including_crlf_and_missing_final_newlines() {
-        let before = "a\r\nb\r\nc\nd\ne\nf\ng\nh\ni\nj\nk".to_owned();
-        let after = "ä\r\nb\r\nc\nd\ne\nf\ng\nh\ni\nj\n🍎".to_owned();
-        let mut file = File { old_path: Some("old.ts".into()), path: Some("new.ts".into()), before, after, unified: String::new() };
-        file.unified = file.header()
-            + &hunks(&file.before.split_inclusive('\n').collect::<Vec<_>>(), &file.after.split_inclusive('\n').collect::<Vec<_>>())
-                .concat();
-        let data = file.data();
-        assert_eq!(data["hunks"].as_array().unwrap().len(), 2);
-        assert!(data["header"].as_str().unwrap().contains("rename from old.ts\nrename to new.ts"));
-        assert!(data["hunks"][0].as_str().unwrap().contains("-a\r\n+ä\r\n"));
-        assert!(data["hunks"][1].as_str().unwrap().ends_with("+🍎\n\\ No newline at end of file\n"));
-        assert!(fix(&[file]).is_none());
+    fn constraints_preserve_conjunctions_and_distinguish_optional_gains() {
+        let mut plan = Plan::default();
+        plan.dag.nodes = (0..5).map(|id| DagNode { id, move_index: id, ..Default::default() }).collect();
+        let node = &mut plan.dag.nodes[4];
+        node.requirements = vec![vec![0, 1], vec![2]];
+        node.requires = vec![0, 1, 2];
+        node.benefits_after = vec![3];
+        let dag = super::super::dag_json(&plan);
+        let row = &dag["nodes"][4];
+        assert_eq!(row["requiresAny"], json!([[0, 1], [2]]));
+        assert_eq!(row["benefitsAfter"], json!([3]));
+        assert_eq!(row["requires"], Value::Null);
+    }
+
+    #[test]
+    fn the_registered_patch_is_exact_and_includes_renames_and_unedited_context() {
+        let a = RepoPath::new("one.ts");
+        let b = RepoPath::new("two.ts");
+        let c = RepoPath::new("three.ts");
+        let original = Snapshot::from_texts(&[("one.ts", "old\r\nA\nB\nC\nD\nE\nF\nG\nH\nI\nlast"), ("two.ts", "export const x = 1")]);
+        let patch = Patch::from_ops(
+            &original,
+            vec![FileOp::Replace(a.clone(), 0..3, "ä".into()), FileOp::Replace(a.clone(), 23..27, "🍎".into()), FileOp::Rename(b, c)],
+        )
+        .unwrap();
+        let mut table = vec![];
+        let id = register(&mut table, &patch);
+        assert!(id.is_some());
+        assert_eq!(register(&mut table, &patch), id);
+        assert_eq!(table.len(), 1);
+        let files = table[0]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        assert!(files.iter().any(|f| f["renamedFrom"] == "two.ts"));
+        for (f, actual) in files.iter().zip(&patch.files) {
+            let mut raw = f["header"].as_str().unwrap().to_string();
+            for hunk in f["hunks"].as_array().unwrap() {
+                raw.push_str(hunk.as_str().unwrap());
+            }
+            assert_eq!(raw, actual.unified);
+        }
+        let hunks = files[0]["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), 2);
+        assert!(hunks[0].as_str().unwrap().contains("-old\r\n+ä\r\n"));
+        assert!(hunks[1].as_str().unwrap().ends_with("+🍎\n\\ No newline at end of file\n"));
+        assert!(fix(&patch.files).is_none());
+        let mut changed = patch.clone();
+        changed.files[0].before = Some(original.text(&a).unwrap().replace('E', "Z").into());
+        assert_ne!(register(&mut table, &changed), id);
     }
 }

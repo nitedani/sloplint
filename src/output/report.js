@@ -340,7 +340,8 @@ function diff(file, hunks = file.hunks) {
   const path = file.path ?? file.oldPath;
   const label = el('div', 'tools', pathLabel(path));
   if (!file.path) label.append('Removed');
-  if (!file.oldPath) label.append('New file');
+  if (file.renamedFrom) label.append('Renamed from ',pathLabel(file.renamedFrom));
+  else if (!file.oldPath) label.append('New file');
   if (file.oldPath && file.path && file.path !== file.oldPath) label.append('Renamed from ',pathLabel(file.oldPath));
   const container = el('div', 'changes');
   const split = button('Before / After', () => render(false));
@@ -377,7 +378,22 @@ function patchView(files, parent) {
 function move(entry, group) {
   const m = moves[entry.move];
   const files = patches.get(m.patchId);
-  const view = el('div','move',el('p','proof',prose(m.explanation)));
+  const view = el('div','move',el('p','proof','#' + (entry.move+1) + '  ' + (m.explanation || m.postcondition)));
+  const node = plan.constraints[entry.move];
+  function related(label, groups, separator) {
+    if (!groups.length) return;
+    const row = el('p','',label + ' ');
+    groups.forEach((ids,i) => {
+      if (i) row.append(separator);
+      ids.forEach((id,j) => {
+        if (j) row.append(' and ');
+        row.append(link('m-'+id,'#'+(id+1)));
+      });
+    });
+    view.append(row);
+  }
+  related('Requires',node.requiresAny,' or ');
+  related('Also benefits after',node.benefitsAfter.map(id => [id]),', ');
   if (entry.relation !== 'root') view.append(pathLabel(m.path));
   const steps = entry.steps ?? m.steps.map(s => s.text);
   for (const step of steps) view.append(el('p','',prose(step)));
@@ -409,7 +425,7 @@ function advice(item) {
   const box = el('article','',el('div','meta',item.kind,pathLabel(item.path ?? '.')));
   for (const step of item.steps) box.append(el('p','',prose(step)));
   if (item.text) box.append(el('pre','excerpt',item.text));
-  box.append(el('p','help',item.reason ?? item.unproven.replaceAll('_',' ')));
+  box.append(el('p','help',item.classification.replaceAll('_',' ')+' · '+item.reason));
   return box;
 }
 
@@ -515,7 +531,11 @@ function renderPage(view, page, selected) {
   const title = el('h2','sectionTitle',view.title + ' (' + rows.length + ')');
   host.replaceChildren();
   if (view.section !== 'problems') host.append(title);
-  if (view.section === 'plan' && plan.endstateSummary) host.append(el('p','lede',plan.endstateSummary));
+  if (view.section === 'plan' && plan.endstateSummary) {
+    host.append(el('p','lede',plan.endstateSummary));
+    const files = patches.get(plan.endstate.patchId);
+    if (files) host.append(expand('Review the combined patch',() => patchView(files,[]),false));
+  }
   if (!view.rows.length) host.append(emptyState());
   else if (!rows.length) host.append(el('p','lede','No matches.'),button('Clear filters',reset));
   const start = page * pageSize;
