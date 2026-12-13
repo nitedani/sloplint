@@ -10,7 +10,7 @@ use crate::flow::platform::Returns;
 use crate::flow::{interp, query};
 use crate::model::{
     Accessor, AllocKind, BinOp, BlockId, CalleeRef, Const, Effects, FunctionId, Invoked, Key, Local, MutationKind, Op, Program, Summary,
-    Term, Test, UnOp,
+    Term, Test, TyTag, UnOp,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -136,6 +136,7 @@ pub fn check(model: &Semantics, query: Observation) -> Answer {
 
 struct Solver<'p> {
     program: &'p Program,
+    summaries: &'p [Summary],
     needs: Needs,
     model: Semantics,
     work: VecDeque<Arc<Context>>,
@@ -186,6 +187,7 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
     let queued: BTreeSet<_> = roots.iter().filter(|c| !model.cases.contains_key(*c)).cloned().collect();
     let mut solver = Solver {
         program,
+        summaries: &summaries,
         needs: demand::backward(program),
         work: queued.iter().cloned().collect(),
         queued,
@@ -266,6 +268,7 @@ struct State {
     scheduled: BTreeSet<(Site, FunctionId, Option<Site>)>,
     /// Direct linked async calls, through copies up to the await that consumes each one.
     promises: BTreeMap<Local, Arc<Context>>,
+    present: BTreeSet<Local>,
     phase: Phase,
 }
 
@@ -275,6 +278,7 @@ impl State {
     }
 
     fn set(&mut self, local: Local, value: Value, reasons: Vec<Site>) {
+        self.present.remove(&local);
         self.promises.remove(&local);
         if value == Value::Unknown {
             self.locals.remove(&local);
@@ -314,6 +318,7 @@ impl State {
         self.deferred.extend(other.deferred.iter().cloned());
         self.scheduled.extend(other.scheduled.iter().copied());
         self.promises.retain(|local, call| other.promises.get(local) == Some(call));
+        self.present.retain(|local| other.present.contains(local));
         self.phase = self.phase.max(other.phase);
     }
 
@@ -335,6 +340,11 @@ impl State {
 
     fn test(&self, on: Local, test: &Test) -> Option<bool> {
         let value = self.get(on);
+        if let Test::Eq { other, strict: true } = test
+            && (value.nullish() && self.present.contains(other) || self.present.contains(&on) && self.get(*other).nullish())
+        {
+            return Some(false);
+        }
         if value == Value::Unknown {
             return None;
         }
@@ -465,12 +475,23 @@ impl Solver<'_> {
                 Term::Branch { on, test, then, otherwise } => {
                     let answer = match test {
                         Test::Call(at) => body.ops[*at as usize].defines().and_then(|v| state.get(v).truthy()),
+                        Test::TypeOf(atom) => {
+                            let expected = &self.program.files[context.body.file(self.program)].atoms[*atom as usize];
+                            type_of(self.program, &state.get(*on)).map(|actual| actual == expected)
+                        }
                         _ => state.test(*on, test),
                     };
                     if answer != Some(false) {
-                        enqueue(&mut inputs, &mut work, *then, state.clone());
+                        let mut yes = state.clone();
+                        if *test == Test::Truthy {
+                            yes.present.insert(*on);
+                        }
+                        enqueue(&mut inputs, &mut work, *then, yes);
                     }
                     if answer != Some(true) {
+                        if *test == Test::Nullish {
+                            state.present.insert(*on);
+                        }
                         enqueue(&mut inputs, &mut work, *otherwise, state);
                     }
                 }
@@ -559,6 +580,9 @@ impl Solver<'_> {
             }
             Op::Unary { op: UnOp::Not, a, .. } => state.get(*a).truthy().map_or(Value::Unknown, |v| Value::Bool(!v)),
             Op::Unary { op: UnOp::Void, .. } => Value::Undefined,
+            Op::Unary { op: UnOp::TypeOf, a, .. } => {
+                type_of(self.program, &state.get(*a)).map_or(Value::Unknown, |name| Value::Text(name.into()))
+            }
             Op::Binary { op, a, b, .. } if matches!(op, BinOp::Eq | BinOp::NotEq | BinOp::StrictEq | BinOp::StrictNotEq) => {
                 let strict = matches!(op, BinOp::StrictEq | BinOp::StrictNotEq);
                 let negate = matches!(op, BinOp::NotEq | BinOp::StrictNotEq);
@@ -573,6 +597,7 @@ impl Solver<'_> {
                         value = Value::Function(function, None);
                     } else if let Root::Module(source) = place.0
                         && context.body != Body::Module(source)
+                        && !(self.needs.reassigned.contains(&place) && (context.entry.is_none() || context.phase == Phase::Later))
                     {
                         let module = Arc::new(Context::root(Body::Module(source)));
                         self.readers.entry(module.clone()).or_default().insert(context.clone());
@@ -779,6 +804,19 @@ impl Solver<'_> {
                             Returns::Arg(i) => arguments.get(i as usize).cloned().unwrap_or_default(),
                             _ => Value::Unknown,
                         };
+                        if row.of == crate::flow::platform::Of::Namespace("Array") && row.member == "isArray" {
+                            result = match arguments.first() {
+                                Some(Value::Unknown) => Value::Unknown,
+                                Some(Value::Object(root)) => {
+                                    if state.heap.0.contains_key(&Place(root.clone(), Selector::ArrayLength)) {
+                                        Value::Bool(true)
+                                    } else {
+                                        Value::Unknown
+                                    }
+                                }
+                                _ => Value::Bool(false),
+                            };
+                        }
                         (row.effects, row.throws)
                     }
                     Some(interp::Target::Function { summary, .. }) => {
@@ -800,8 +838,13 @@ impl Solver<'_> {
                 if !writes.is_empty() {
                     let escaped = state.heap.reachable(writes.iter().cloned());
                     writes.extend(escaped.0.values().filter_map(|v| object(&v.value)));
+                    for version in escaped.0.values() {
+                        if let Value::Function(id, enclosing) = version.value {
+                            self.escape(state, site, id, enclosing);
+                        }
+                    }
                     for root in writes {
-                        state.heap.write(Place(root, Selector::Unknown), version(Value::Unknown));
+                        state.invalidate(Place(root, Selector::Unknown), site);
                     }
                 }
                 for (i, arg) in args.iter().enumerate() {
@@ -809,15 +852,8 @@ impl Solver<'_> {
                     let Some((cx, timing)) = cx.and_then(|cx| Some((cx, timing(cx, site.op, i)?))) else {
                         // The observer can invoke it now or later, with its own inputs.
                         let body = Body::Function(id);
-                        if let Some(flow) = body.flow(self.program).filter(|b| !b.opaque) {
-                            for op in &flow.ops {
-                                if let Op::StoreOuter { slot, .. } = op
-                                    && let Some(place) = Place::binding(self.program, body.file(self.program), slot, enclosing)
-                                {
-                                    state.deferred.insert(place.clone());
-                                    state.invalidate(place, site);
-                                }
-                            }
+                        if body.flow(self.program).is_some_and(|b| !b.opaque) {
+                            self.escape(state, site, id, enclosing);
                             let callback = Arc::new(Context { entry: Some(site), phase: Phase::Later, ..Context::root(body) });
                             case.calls.insert((site, callback.clone()));
                             if !self.model.cases.contains_key(&callback) && self.queued.insert(callback.clone()) {
@@ -893,6 +929,38 @@ impl Solver<'_> {
         step
     }
 
+    /// An opaque observer can run a callback before it returns or on a later turn.
+    /// A mutation through a captured reference is also visible through its aliases.
+    fn escape(&self, state: &mut State, site: Site, id: FunctionId, enclosing: Option<Site>) {
+        let summary = &self.summaries[id];
+        let mut roots = BTreeSet::new();
+        for fact in &summary.outer {
+            let writes = fact.access != crate::model::Access::Read;
+            if !writes && !summary.effects.has(Effects::UNKNOWN) {
+                continue;
+            }
+            let Some(place) = Place::binding(self.program, fact.file, &fact.slot, enclosing) else { continue };
+            let value = match &place {
+                Place(Root::Closure(owner, _), Selector::Captured(local)) if site.body == Body::Function(*owner) => state.get(*local),
+                _ => state.heap.read(&place),
+            };
+            roots.extend(object(&value));
+            if writes {
+                state.deferred.insert(place.clone());
+                state.invalidate(place, site);
+            }
+        }
+        if !roots.is_empty() {
+            let escaped = state.heap.reachable(roots.iter().cloned());
+            roots.extend(escaped.0.values().filter_map(|v| object(&v.value)));
+            for root in roots {
+                let place = Place(root, Selector::Unknown);
+                state.deferred.insert(place.clone());
+                state.invalidate(place, site);
+            }
+        }
+    }
+
     /// A callback scheduled for later observes the state at the end of this turn.
     fn dispatch(&mut self, parent: &Arc<Context>, state: &mut State, case: &mut Case) {
         for (site, id, enclosing) in std::mem::take(&mut state.scheduled) {
@@ -944,27 +1012,6 @@ impl Solver<'_> {
             }
         }
         let source = site.body.flow(self.program).expect("caller");
-        let captures = std::iter::once(call.id)
-            .chain(call.args.iter().filter_map(|arg| if let Value::Function(id, _) = arg { Some(*id) } else { None }))
-            .filter_map(|id| self.needs.environments.get(&id));
-        for cells in captures {
-            if let Body::Function(caller) = site.body {
-                for &(_, i) in cells.range((caller, 0)..=(caller, Local::MAX)) {
-                    let value = state.get(i);
-                    let place = Place(Root::Closure(caller, parent.entry), Selector::Captured(i));
-                    roots.extend(object(&value));
-                    heap.write(place, Version { value, definition: site, phase });
-                }
-            }
-            for (place, version) in &state.heap.0 {
-                if let Place(Root::Closure(owner, _), Selector::Captured(local)) = place
-                    && cells.contains(&(*owner, *local))
-                {
-                    roots.extend(object(&version.value));
-                    heap.0.entry(place.clone()).or_insert_with(|| version.clone());
-                }
-            }
-        }
         for place in self.needs.bindings.get(&body).into_iter().flatten() {
             if let Some(version) = state.heap.0.get(place) {
                 roots.extend(object(&version.value));
@@ -1002,6 +1049,38 @@ impl Solver<'_> {
             }
         }
         heap.0.extend(state.heap.reachable(roots).0);
+        // A callback passed as an object property needs the same cells as a bare callback.
+        let mut roots = BTreeSet::new();
+        let callbacks = call
+            .args
+            .iter()
+            .chain(heap.0.values().map(|v| &v.value))
+            .filter_map(|value| match value {
+                Value::Function(id, _) if self.needs.environments.contains_key(id) => Some(*id),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for cells in std::iter::once(call.id).chain(callbacks).filter_map(|id| self.needs.environments.get(&id)) {
+            if let Body::Function(caller) = site.body {
+                for &(_, i) in cells.range((caller, 0)..=(caller, Local::MAX)) {
+                    let value = state.get(i);
+                    let place = Place(Root::Closure(caller, parent.entry), Selector::Captured(i));
+                    roots.extend(object(&value));
+                    heap.write(place, Version { value, definition: site, phase });
+                }
+            }
+            for (place, version) in &state.heap.0 {
+                if let Place(Root::Closure(owner, _), Selector::Captured(local)) = place
+                    && cells.contains(&(*owner, *local))
+                {
+                    roots.extend(object(&version.value));
+                    heap.0.entry(place.clone()).or_insert_with(|| version.clone());
+                }
+            }
+        }
+        if !roots.is_empty() {
+            heap.0.extend(state.heap.reachable(roots).0);
+        }
         let input = Context { body, entry: Some(site), enclosing: call.enclosing, args, heap, phase };
         let context = self
             .model
@@ -1107,6 +1186,25 @@ fn output_heap(context: &Context, heap: &Heap, result: Option<&Value>) -> Heap {
 
 fn object(value: &Value) -> Option<Root> {
     if let Value::Object(root) = value { Some(root.clone()) } else { None }
+}
+
+fn type_of(program: &Program, value: &Value) -> Option<&'static str> {
+    Some(match value {
+        Value::Unknown => return None,
+        Value::Undefined | Value::Absent => "undefined",
+        Value::Text(_) => "string",
+        Value::Number(_) => "number",
+        Value::Bool(_) => "boolean",
+        Value::Function(..) => "function",
+        Value::Object(Root::Allocation(site, _))
+            if let Some(flow) = site.body.flow(program)
+                && let Op::Alloc { kind: AllocKind::Class, to } = flow.ops[site.op as usize]
+                && flow.locals[to as usize].tag == TyTag::Function =>
+        {
+            "function"
+        }
+        Value::Object(_) | Value::Null => "object",
+    })
 }
 
 fn method(state: &State, receiver: &Value, name: &str) -> Value {

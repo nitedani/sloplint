@@ -87,6 +87,7 @@ pub struct Needs {
     /// Outer cells read or written by each closure or its nested consumers.
     pub environments: BTreeMap<FunctionId, BTreeSet<(FunctionId, Local)>>,
     pub bindings: BTreeMap<Body, BTreeSet<Place>>,
+    pub reassigned: BTreeSet<Place>,
 }
 
 pub fn backward(program: &Program) -> Needs {
@@ -142,6 +143,12 @@ pub fn backward(program: &Program) -> Needs {
                     Op::LoadOuter { slot, .. } => {
                         if let Some(place @ Place(Root::Module(_) | Root::Global, _)) = Place::binding(program, file, slot, None) {
                             needs.bindings.entry(body).or_default().insert(place);
+                        }
+                    }
+                    Op::StoreOuter { slot, from } => {
+                        observe(*from, Some(Selector::Unknown));
+                        if let Some(place @ Place(Root::Module(_), _)) = Place::binding(program, file, slot, None) {
+                            needs.reassigned.insert(place);
                         }
                     }
                     Op::Load { to, base, key } => {

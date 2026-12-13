@@ -304,3 +304,34 @@ fn an_imported_class_getter_observes_the_constructed_receiver() {
     assert!(rules(&run(&main.replace("null", "{name:'ok'}"))).is_empty());
     assert!(rules(&run("import {Account} from './state'; export const name = Account.user.name")).is_empty());
 }
+
+#[test]
+fn type_and_presence_guards_follow_the_value_supplied_by_the_caller() {
+    let source = "function use(x: any) { if (typeof x !== 'object' || x === null) return; return x.name } use(undefined); use(null)";
+    assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
+    assert_eq!(rules(&scan(&[("main.ts", &source.replace(" || x === null", ""))], NULL)), [NULL]);
+    let array = "function read(x: any) { if (!Array.isArray(x)) return; return x.length } read(undefined)";
+    assert!(rules(&scan(&[("main.ts", array)], NULL)).is_empty());
+    let cache = "function read(file: any, cached: any) { if (!file) return; if (cached?.file === file) return cached.found } read(input(), undefined)";
+    assert!(rules(&scan(&[("main.ts", cache)], NULL)).is_empty());
+    let bad = cache.replace("input()", "undefined").replace("if (!file) return;", "");
+    assert_eq!(rules(&scan(&[("main.ts", &bad)], NULL)), [NULL]);
+}
+
+#[test]
+fn an_escaping_method_can_update_a_capture_and_its_aliases() {
+    let source = "async function run() { const lines: any[] = []; const alias = lines; const other: any[] = []; await host({save: (v:any) => lines.push(v)}); return alias[0].name } run()";
+    assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
+    assert_eq!(rules(&scan(&[("main.ts", &source.replace("return alias", "return other"))], NULL)), [NULL]);
+    let source = "function run() { let out: any; host({save: (v:any) => {out = v}}); return out.name } run()";
+    assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
+}
+
+#[test]
+fn a_linked_host_passes_the_environment_of_a_callback_in_an_object() {
+    let host = "export function host(io: any) { io.save({name:'ok'}) }";
+    let main = "import {host} from './host'; function run() { let out:any; host({save: (v:any) => {out = v}}); return out.name } run()";
+    assert!(rules(&scan(&[("main.ts", main), ("host.ts", host)], NULL)).is_empty());
+    let ignored = "export function host(io: any) { return 1 }";
+    assert_eq!(rules(&scan(&[("main.ts", main), ("host.ts", ignored)], NULL)), [NULL]);
+}
