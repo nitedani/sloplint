@@ -28,7 +28,7 @@ pub struct EndState {
 }
 
 pub fn compose(start: &Position, dag: &mut RefactorDag, moves: &[Scored], cx: &PlanCx, links: &[Link]) -> EndState {
-    compose_with(start, dag, moves, cx, links, |d| select(d, moves))
+    compose_with(start, dag, moves, cx, links, |d| select_with_budget(d, moves, cx.budget).0)
 }
 
 pub(super) fn compose_with(
@@ -88,35 +88,87 @@ pub(super) fn compose_with(
 
 impl RefactorDag {
     pub fn forbid(&mut self, chosen: &[usize]) {
-        let set: BTreeSet<_> = chosen.iter().copied().collect();
-        let absent = (0..self.nodes.len()).filter(|n| !set.contains(n)).collect();
-        self.forbidden.push(Conflict { all: set.into_iter().collect(), absent });
+        let all: Vec<usize> = chosen.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+        if !all.is_empty() {
+            self.forbidden.push(Conflict { all, absent: Vec::new() });
+        }
     }
 }
 
+#[allow(dead_code, reason = "called by closure tests")]
 pub fn select(dag: &RefactorDag, moves: &[Scored]) -> Vec<usize> {
-    let mut chosen = Vec::new();
-    for component in components(dag, moves, &[]) {
-        let mut solver = Solver { dag, moves, order: &component, best: None };
-        solver.branch(0, &mut BTreeSet::new());
-        if let Some((_, set)) = solver.best {
-            chosen.extend(set);
-        }
+    select_with_budget(dag, moves, super::Budget::unlimited()).0
+}
+
+/// Exact selection within each connected constraint component, bounded by `budget`.
+/// Returns `(selected_ids, used_fallback)` where `used_fallback` is true if any component stopped
+/// early on budget expiration and returned its best incumbent.
+pub(super) fn select_with_budget(dag: &RefactorDag, moves: &[Scored], budget: super::Budget) -> (Vec<usize>, bool) {
+    let comps = components(dag, moves, &[]);
+    let (dependent, independent): (Vec<_>, Vec<_>) = comps.into_iter().partition(|comp| {
+        dag.forbidden.iter().any(|f| {
+            f.all.first().is_some_and(|id| comp.binary_search(id).is_ok()) && f.absent.iter().any(|id| comp.binary_search(id).is_err())
+        })
+    });
+    let mut chosen = BTreeSet::new();
+    let mut fallback = false;
+    let empty = BTreeSet::new();
+    for component in independent {
+        let (set, stopped) = solve_component(dag, moves, &component, &empty, budget);
+        fallback |= stopped;
+        chosen.extend(set);
     }
-    chosen.sort_unstable();
-    chosen
+    let snapshot = chosen.clone();
+    for component in dependent {
+        let (set, stopped) = solve_component(dag, moves, &component, &snapshot, budget);
+        fallback |= stopped;
+        chosen.extend(set);
+    }
+    (chosen.into_iter().collect(), fallback)
+}
+
+fn solve_component(
+    dag: &RefactorDag,
+    moves: &[Scored],
+    component: &[usize],
+    external_present: &BTreeSet<usize>,
+    budget: super::Budget,
+) -> (Vec<usize>, bool) {
+    let mut solver = Solver { dag, moves, order: component, external_present, budget, visits: 0, stopped: false, best: None };
+    if (component.len() > 12 || budget.is_limited())
+        && let Some((score, ids)) = solver.greedy_incumbent(true)
+    {
+        solver.best = Some((score, ids));
+    }
+    solver.branch(0, &mut BTreeSet::new());
+    let stopped = solver.stopped;
+    if let Some((_, set)) = solver.best {
+        (set, stopped)
+    } else if let Some((_, set)) = solver.greedy_incumbent(false) {
+        (set, true)
+    } else {
+        (Vec::new(), stopped)
+    }
 }
 
 struct Solver<'a> {
     dag: &'a RefactorDag,
     moves: &'a [Scored],
     order: &'a [usize],
+    external_present: &'a BTreeSet<usize>,
+    budget: super::Budget,
+    visits: usize,
+    stopped: bool,
     best: Option<(Score, Vec<usize>)>,
 }
 
 impl Solver<'_> {
+    fn excludes(&self, f: &Conflict, set: &BTreeSet<usize>) -> bool {
+        f.all.iter().all(|i| set.contains(i)) && f.absent.iter().all(|i| !set.contains(i) && !self.external_present.contains(i))
+    }
+
     fn admissible(&self, chosen: &BTreeSet<usize>) -> bool {
-        if self.dag.forbidden.iter().any(|f| f.excludes(chosen)) {
+        if self.dag.forbidden.iter().any(|f| self.excludes(f, chosen)) {
             return false;
         }
         let mut pending = chosen.clone();
@@ -136,6 +188,70 @@ impl Solver<'_> {
             }
         }
         true
+    }
+
+    /// Fast high-impact greedy incumbent within `self.order`.
+    /// When `require_complete` is true, returns `Some` only if the greedy set is maximal
+    /// (safe as a branch-and-bound lower bound for exact search).
+    fn greedy_incumbent(&self, require_complete: bool) -> Option<(Score, Vec<usize>)> {
+        let mut ranked: Vec<usize> = self.order.iter().copied().filter(|&id| !self.provider_only(id)).collect();
+        ranked.sort_by(|&a, &b| {
+            search::compare(&self.moves[self.dag.nodes[a].move_index].payoff, &self.moves[self.dag.nodes[b].move_index].payoff)
+                .then_with(|| a.cmp(&b))
+        });
+        let mut set = BTreeSet::new();
+        loop {
+            let mut added = false;
+            for &id in &ranked {
+                if set.contains(&id) || self.dag.nodes[id].conflicts.iter().any(|n| set.contains(n)) {
+                    continue;
+                }
+                let node = &self.dag.nodes[id];
+                if node.ready(&set) {
+                    set.insert(id);
+                    if self.admissible(&set) {
+                        added = true;
+                        continue;
+                    }
+                    set.remove(&id);
+                } else {
+                    for term in &node.requirements {
+                        let mut cand = set.clone();
+                        cand.insert(id);
+                        let mut ok = true;
+                        for &p in term {
+                            if !cand.contains(&p) {
+                                if self.order.binary_search(&p).is_err() || self.dag.nodes[p].conflicts.iter().any(|n| cand.contains(n)) {
+                                    ok = false;
+                                    break;
+                                }
+                                cand.insert(p);
+                            }
+                        }
+                        if ok && self.admissible(&cand) {
+                            set = cand;
+                            added = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        for &id in self.order {
+            if self.provider_only(id) && set.remove(&id) && !self.admissible(&set) {
+                set.insert(id);
+            }
+        }
+        if !self.admissible(&set) {
+            return None;
+        }
+        if require_complete && !self.complete(&mut set) {
+            return None;
+        }
+        Some((self.rank(&set, &[]), set.into_iter().collect()))
     }
 
     /// Optimistic bound when rest is nonempty. Every remaining cause is credited,
@@ -228,7 +344,7 @@ impl Solver<'_> {
             }
             let ready = node.ready(set);
             set.insert(id);
-            let feasible = if ready { !self.dag.forbidden.iter().any(|f| f.excludes(set)) } else { self.can_complete_term(set) };
+            let feasible = if ready { !self.dag.forbidden.iter().any(|f| self.excludes(f, set)) } else { self.can_complete_term(set) };
             set.remove(&id);
             if feasible {
                 return false;
@@ -245,6 +361,14 @@ impl Solver<'_> {
     }
 
     fn branch(&mut self, k: usize, set: &mut BTreeSet<usize>) {
+        if self.stopped {
+            return;
+        }
+        self.visits += 1;
+        if self.visits & 63 == 0 && self.budget.expired() {
+            self.stopped = true;
+            return;
+        }
         if let Some((best, _)) = &self.best
             && self.rank(set, &self.order[k..]) < *best
         {
@@ -263,10 +387,17 @@ impl Solver<'_> {
         let node = &self.dag.nodes[id];
         if self.supported(id, id, set) && !node.conflicts.iter().any(|n| set.contains(n)) {
             set.insert(id);
-            if !self.dag.forbidden.iter().any(|f| f.absent.is_empty() && f.excludes(set)) {
+            let permanently_excluded = self.dag.forbidden.iter().any(|f| {
+                f.all.iter().all(|i| set.contains(i))
+                    && f.absent.iter().all(|n| !self.external_present.contains(n) && self.order.binary_search(n).is_err())
+            });
+            if !permanently_excluded {
                 self.branch(k + 1, set);
             }
             set.remove(&id);
+        }
+        if self.stopped {
+            return;
         }
         // Omitting this provider can invalidate the last term of a prior choice.
         if node.unlocks.iter().any(|&consumer| set.contains(&consumer) && !self.supported(consumer, id, set)) {
@@ -285,7 +416,7 @@ impl Solver<'_> {
                 || self.dag.forbidden.iter().any(|f| {
                     f.all.contains(&omitted)
                         && f.all.iter().all(|i| *i == omitted || possible(i))
-                        && !f.absent.iter().any(|n| set.contains(n))
+                        && !f.absent.iter().any(|n| set.contains(n) || self.external_present.contains(n))
                 })
         };
         if self.order[..=k].iter().all(justified) {
@@ -328,8 +459,10 @@ fn components(dag: &RefactorDag, moves: &[Scored], patches: &[super::patch::Patc
         }
     }
     for f in &dag.forbidden {
-        for &id in f.all.iter().chain(&f.absent) {
-            join(f.all[0], id);
+        if let Some(&first) = f.all.first() {
+            for &id in &f.all[1..] {
+                join(first, id);
+            }
         }
     }
     let mut out = BTreeMap::<_, Vec<_>>::new();

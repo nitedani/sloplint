@@ -64,6 +64,7 @@ pub struct Conflict {
 }
 
 impl Conflict {
+    #[allow(dead_code, reason = "called by closure and verify tests")]
     pub fn excludes(&self, set: &BTreeSet<usize>) -> bool {
         self.all.iter().all(|i| set.contains(i)) && self.absent.iter().all(|i| !set.contains(i))
     }
@@ -151,12 +152,25 @@ pub fn isolate(mut ids: Vec<usize>, mut fails: impl FnMut(&[usize]) -> bool) -> 
 /// Every inclusion-minimal sufficient conjunction among the observed providers.
 /// Breadth-first order tests every proper subset (including each withdrawal)
 /// before admitting a term. No superset of an accepted term can be minimal.
-pub fn prove_terms(providers: &[Vec<usize>], mut sufficient: impl FnMut(&[usize]) -> bool) -> Vec<Vec<usize>> {
+#[allow(dead_code, reason = "called by closure tests")]
+pub fn prove_terms(providers: &[Vec<usize>], sufficient: impl FnMut(&[usize]) -> bool) -> Vec<Vec<usize>> {
+    prove_terms_bounded(providers, |_| true, sufficient)
+}
+
+/// Same as `prove_terms`, stopping before testing any non-empty subset that `admit` declines.
+pub fn prove_terms_bounded(
+    providers: &[Vec<usize>],
+    mut admit: impl FnMut(&[usize]) -> bool,
+    mut sufficient: impl FnMut(&[usize]) -> bool,
+) -> Vec<Vec<usize>> {
     let mut minimal = Vec::<Vec<usize>>::new();
     let mut pending = BTreeSet::from([Vec::<usize>::new()]);
     while !pending.is_empty() {
         let mut next = BTreeSet::new();
         for term in pending {
+            if !term.is_empty() && !admit(&term) {
+                return minimal;
+            }
             if minimal.iter().any(|t| t.iter().all(|i| term.binary_search(i).is_ok())) {
                 continue;
             }
@@ -193,7 +207,7 @@ pub fn build(start: &Position, moves: &[Scored], cx: &PlanCx, links: &[Link], cl
     let mut by_key = BTreeMap::<(u8, usize), Vec<usize>>::new();
     for n in &nodes {
         let mv = &moves[n.id];
-        for &f in n.footprint.files.iter().chain(&n.footprint.reads) {
+        for &f in &n.footprint.files {
             by_key.entry((0, f)).or_default().push(n.id);
         }
         for &d in &n.footprint.decls {

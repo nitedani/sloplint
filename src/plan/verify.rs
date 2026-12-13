@@ -438,7 +438,11 @@ fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, a
     let mut exclusions = std::mem::take(&mut plan.endstate.excluded_for_regression);
     let checked = loop {
         let select = |dag: &dag::RefactorDag| {
-            if trials.review { endstate::review::select(dag, &plan.moves, &plan.patches, cx) } else { endstate::select(dag, &plan.moves) }
+            if trials.review {
+                endstate::review::select(dag, &plan.moves, &plan.patches, cx)
+            } else {
+                endstate::select_with_budget(dag, &plan.moves, cx.budget).0
+            }
         };
         let mut end = if after_first {
             let selected = select(&plan.dag);
@@ -458,6 +462,13 @@ fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, a
             break None;
         }
         let reviewing = trials.review;
+        if !reviewing
+            && let Ok(probe) = together(cx.program, &plan.patches, ids)
+            && endstate::review::exceeds_limits(&probe, cx)
+        {
+            trials.review = true;
+            continue;
+        }
         let mut check = |ids: &[usize], need_program| -> Result<_, Blocker> {
             let patch = together(cx.program, &plan.patches, ids)?;
             let (evidence, checked) = trials.check(&patch, need_program)?;
@@ -501,12 +512,8 @@ fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, a
                 for &id in &failing {
                     exclusions.push((id, why.clone()));
                 }
-                // Other proposals might repair a failing set. Block this exact
-                // assignment, allowing any alternative to be reconsidered.
-                plan.dag.forbid(ids);
-                if failing.len() != ids.len() {
-                    plan.dag.forbid(&failing);
-                }
+                // Record only the minimal failing clause so unrelated conflict groups stay split.
+                plan.dag.forbid(&failing);
             }
         }
     };
@@ -712,10 +719,17 @@ fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked
             for &i in &requires {
                 plan.dag.nodes[i].unlocks.push(id);
             }
-            // The new proposal was absent when each old failure was learned.
-            // Test any composition containing this possible repair afresh.
+            // Only offer this newly discovered proposal as a potential repair for conflicts
+            // whose files overlap it, keeping unrelated conflict groups decoupled.
+            let patch_paths: BTreeSet<&RepoPath> = patch.files.iter().map(|f| &f.path).collect();
             for f in &mut plan.dag.forbidden {
-                f.absent.push(id);
+                let overlaps = f
+                    .all
+                    .iter()
+                    .any(|&other| plan.patches.get(other).is_some_and(|p| p.files.iter().any(|pf| patch_paths.contains(&pf.path))));
+                if overlaps {
+                    f.absent.push(id);
+                }
             }
             plan.dag.nodes.push(dag::DagNode { id, move_index: id, requirements, conflicts, footprint, requires, ..Default::default() });
             plan.moves.push(scored);
@@ -775,7 +789,8 @@ mod tests {
         let file = program.file(&r.finding.path).unwrap();
         let start = values[..r.finding.span.start as usize].rfind("export ").unwrap();
         let targets = targets::Targets { list: vec![], of: vec![None; reported.len()], health: None };
-        let cx = PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
+        let cx =
+            PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
         let proposal = |range, text: &str, aim| Scored {
             mv: Move {
                 kind: MoveKind::Delete,
