@@ -251,6 +251,8 @@ struct State {
     locals: BTreeMap<Local, Value>,
     reasons: BTreeMap<Local, Vec<Site>>,
     heap: Heap,
+    /// Cells a registered callback can change once this turn yields.
+    deferred: BTreeSet<Place>,
     phase: Phase,
 }
 
@@ -294,7 +296,24 @@ impl State {
         self.locals.retain(|local, value| other.locals.get(local) == Some(value));
         self.reasons.retain(|local, why| self.locals.contains_key(local) && other.reasons.get(local) == Some(why));
         join_heap(&mut self.heap, &other.heap);
+        self.deferred.extend(other.deferred.iter().cloned());
         self.phase = self.phase.max(other.phase);
+    }
+
+    fn invalidate(&mut self, place: Place, site: Site) {
+        if let Place(Root::Closure(owner, _), Selector::Captured(local)) = place
+            && site.body == Body::Function(owner)
+        {
+            self.set(local, Value::Unknown, Vec::new());
+        }
+        self.heap.write(place, Version { value: Value::Unknown, definition: site, phase: self.phase });
+    }
+
+    fn suspend(&mut self, site: Site) {
+        self.phase = Phase::Later;
+        for place in self.deferred.clone() {
+            self.invalidate(place, site);
+        }
     }
 
     fn test(&self, on: Local, test: &Test) -> Option<bool> {
@@ -732,9 +751,17 @@ impl Solver<'_> {
                 for (i, arg) in args.iter().enumerate() {
                     let Value::Function(id, enclosing) = state.get(arg.value) else { continue };
                     let Some((cx, timing)) = cx.and_then(|cx| Some((cx, timing(cx, site.op, i)?))) else {
-                        // An external observer may invoke this callback with its own inputs.
+                        // The observer can invoke it now or later, with its own inputs.
                         let body = Body::Function(id);
-                        if body.flow(self.program).is_some_and(|b| !b.opaque) {
+                        if let Some(flow) = body.flow(self.program).filter(|b| !b.opaque) {
+                            for op in &flow.ops {
+                                if let Op::StoreOuter { slot, .. } = op
+                                    && let Some(place) = Place::binding(self.program, body.file(self.program), slot, enclosing)
+                                {
+                                    state.deferred.insert(place.clone());
+                                    state.invalidate(place, site);
+                                }
+                            }
                             let callback = Arc::new(Context { entry: Some(site), phase: Phase::Later, ..Context::root(body) });
                             case.calls.insert((site, callback.clone()));
                             if !self.model.cases.contains_key(&callback) && self.queued.insert(callback.clone()) {
@@ -767,7 +794,7 @@ impl Solver<'_> {
             }
             Op::Await { .. } | Op::Yield { .. } => {
                 case.events.insert(Site { continuation: Edge::Suspend, ..site });
-                state.phase = Phase::Later;
+                state.suspend(site);
                 step.throws = true;
                 Value::Unknown
             }
@@ -886,6 +913,13 @@ impl Solver<'_> {
             return Step { normal: call.later, ..Step::NORMAL };
         };
         if call.later {
+            for heap in [&answer.heap].into_iter().chain(&answer.thrown) {
+                for (place, version) in &heap.0 {
+                    if context.heap.0.get(place) != Some(version) {
+                        state.deferred.insert(place.clone());
+                    }
+                }
+            }
             return Step::NORMAL;
         }
         let asynchronous = self.program.function(call.id).is_async;

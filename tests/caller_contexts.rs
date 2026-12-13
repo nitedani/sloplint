@@ -241,3 +241,22 @@ fn one_descriptor_can_both_read_and_write_the_receiver() {
     let safe = main.replace("undefined", "{name:'safe'}");
     assert!(rules(&scan(&[("main.ts", &safe), ("state.ts", source)], NULL)).is_empty());
 }
+
+#[test]
+fn an_escaping_writer_can_rebind_only_its_own_captures() {
+    let source = "let user: any; register(() => { user = make() }); export function read() { return user.name } read()";
+    assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
+    let source =
+        "async function run() { let user: any; let other: any; register(v => { user = v }); await tick(); return user.name } run()";
+    assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
+    let bad = source.replace("return user", "return other");
+    assert_eq!(rules(&scan(&[("main.ts", &bad)], NULL)), [NULL]);
+}
+
+#[test]
+fn a_scheduled_write_can_change_the_heap_only_after_suspension() {
+    let source = "async function run(x: any) { setTimeout(() => { x.user = make() }, 1); await tick(); return x.user.name } run({})";
+    assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
+    let bad = source.replace("await tick();", "");
+    assert_eq!(rules(&scan(&[("main.ts", &bad)], NULL)), [NULL]);
+}
