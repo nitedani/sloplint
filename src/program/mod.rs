@@ -74,21 +74,26 @@ fn build_from(
     let workspace = Workspace::discover(snapshot);
     let resolver = Resolver::new(snapshot, &workspace);
     let workspace = workspace.with_bins(|package, target| resolver.source_of(package, target));
+    let prev = previous.map(|(base, _)| base);
     let inputs: Vec<_> = snapshot.texts().filter(|(path, _)| workspace::is_source(path) && !policy.is_excluded(path)).collect();
-    let (files, local): (Vec<FileFacts>, Vec<Local>) = inputs
-        .par_iter()
-        .map(|(path, text)| {
-            let base = previous.and_then(|(base, changed)| (!changed.contains(path)).then_some(base));
-            reuse::analyze(path, text, &workspace, policy, base)
-        })
-        .unzip();
+    let ((files, local), (docs, doc_findings)) = rayon::join(
+        || {
+            inputs
+                .par_iter()
+                .map(|(path, text)| {
+                    let base = previous.and_then(|(base, changed)| (!changed.contains(path)).then_some(base));
+                    reuse::analyze(path, text, &workspace, policy, base)
+                })
+                .unzip::<_, _, Vec<FileFacts>, Vec<Local>>()
+        },
+        || read_docs(snapshot, policy, prev),
+    );
     let mut findings: Vec<Finding> = workspace
         .errors
         .iter()
         .map(|(path, error)| Finding::at_file(&PARSE_ERROR, path, format!("this manifest does not parse: {error}")))
         .collect();
     findings.extend(local.iter().flat_map(|run| run.findings.iter().cloned()));
-    let (docs, doc_findings) = read_docs(snapshot, policy, previous.map(|(base, _)| base));
     findings.extend(doc_findings);
     profile.mark("extract");
     let resolutions: Vec<Vec<Resolution>> =
@@ -154,18 +159,28 @@ fn build_from(
     program.flow.findings.retain(|f| !sites.contains(&(f.kind, f.function, f.span)));
     program.flow.findings.extend(linked);
     profile.mark("flow");
-    program.evolution = evolution::trace(&program, policy, previous.map(|(base, _)| base));
-    profile.mark("history");
-    program.geometry = geometry::measure(&program);
-    profile.mark("geometry");
-    findings.extend(checks.finish(&program)?);
-    profile.mark("typecheck");
-    program.machines = relations::MachineIndex::build_from(&program, previous.map(|(base, _)| base));
-    profile.mark("state-participants");
-    for rule in RULES {
-        if let Run::Program(run) | Run::LocalAndProgram(_, run) = rule.run {
-            run(&program, &mut findings);
-        }
+    let ((evolution, geometry), (typecheck_findings, machines)) = rayon::join(
+        || rayon::join(|| evolution::trace(&program, policy, prev), || geometry::measure(&program)),
+        || rayon::join(|| checks.finish(&program), || relations::MachineIndex::build_from(&program, prev)),
+    );
+    program.evolution = evolution;
+    program.geometry = geometry;
+    findings.extend(typecheck_findings?);
+    program.machines = machines;
+    profile.mark("post-flow");
+    let rule_findings: Vec<Vec<Finding>> = RULES
+        .par_iter()
+        .filter_map(|rule| match rule.run {
+            Run::Program(run) | Run::LocalAndProgram(_, run) => {
+                let mut out = Vec::new();
+                run(&program, &mut out);
+                Some(out)
+            }
+            _ => None,
+        })
+        .collect();
+    for batch in rule_findings {
+        findings.extend(batch);
     }
     summaries::resolve_pending(&program, &mut findings);
     profile.mark("rules");

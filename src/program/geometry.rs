@@ -2,24 +2,43 @@
 
 use crate::graph::{self, UnionFind};
 use crate::model::{Cluster, Crossing, EdgeKind, FileFacts, FileId, FileKind, FunctionId, Geometry, PackageCycle, Program, Slice};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn measure(program: &Program) -> Geometry {
-    let mut geometry =
-        Geometry { package_cycles: package_cycles(program), clusters: Vec::with_capacity(program.files.len()), slices: Vec::new() };
-    let mut first = 0;
-    for (file, facts) in program.files.iter().enumerate() {
-        let count = facts.functions.len();
-        if facts.kind == FileKind::Source && count > 0 {
-            let references = &facts.references;
-            geometry.clusters.push(clusters(facts, first, &program.calls.targets, &references.state_users));
-            slices(program, file, first, &references.module_calls, &mut geometry.slices);
-        } else {
-            geometry.clusters.push(Vec::new());
-        }
-        first += count;
+    let mut first = Vec::with_capacity(program.files.len());
+    let mut offset = 0;
+    for facts in &program.files {
+        first.push(offset);
+        offset += facts.functions.len();
     }
-    geometry
+    let (package_cycles, per_file) = rayon::join(
+        || package_cycles(program),
+        || {
+            program
+                .files
+                .par_iter()
+                .enumerate()
+                .map(|(file, facts)| {
+                    if facts.kind == FileKind::Source && !facts.functions.is_empty() {
+                        let references = &facts.references;
+                        let mut file_slices = Vec::new();
+                        slices(program, file, first[file], &references.module_calls, &mut file_slices);
+                        (clusters(facts, first[file], &program.calls.targets, &references.state_users), file_slices)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    }
+                })
+                .collect::<Vec<_>>()
+        },
+    );
+    let mut all_clusters = Vec::with_capacity(per_file.len());
+    let mut all_slices = Vec::new();
+    for (c, s) in per_file {
+        all_clusters.push(c);
+        all_slices.extend(s);
+    }
+    Geometry { package_cycles, clusters: all_clusters, slices: all_slices }
 }
 
 /// Groups of packages whose source files import each other at load or on demand: a package that

@@ -270,68 +270,76 @@ fn stands(cx: &interp::Cx, pending: &Pending) -> Verdict {
 /// Finish the syntax rules after linking, with one obligation per actual lowered call.
 pub fn resolve_pending(program: &Program, findings: &mut Vec<Finding>) {
     use crate::front::local::{ignored_pure_return, unthrowing_try};
-    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    let mut candidates = vec![Vec::new(); program.calls.functions.len()];
     let mut ready = Vec::new();
     for finding in findings.drain(..) {
         if finding.rule.name() == ignored_pure_return::RULE.id
             && let Some(id) = program.function_at(&finding.path, finding.span)
         {
-            candidates.entry(id).or_default().push(finding);
+            candidates[id].push(finding);
         } else {
             ready.push(finding);
         }
     }
-    for (id, &(file, index)) in program.calls.functions.iter().enumerate() {
-        let Some(Some(body)) = program.files[file].flows.get(index) else { continue };
-        if body.handlers.is_empty() && !candidates.contains_key(&id) {
-            continue;
-        }
-        let Some(cx) = interp::Cx::new(program, &program.summaries, id) else { continue };
-        let site = |op| Site::new(Body::Function(id), op);
-        let mut pending = Vec::new();
-        for finding in candidates.remove(&id).into_iter().flatten() {
-            let unless = body
-                .ops
-                .iter()
-                .enumerate()
-                .filter(|&(i, op)| matches!(op, Op::Call { .. }) && body.spans[i] == finding.span)
-                .map(|(i, _)| Unless::Impure { site: site(i as u32) })
-                .collect();
-            pending.push(Pending { finding, unless });
-        }
-        for &(handler, span) in &body.handlers {
-            let mut unless = Vec::new();
-            let mut other_throw = false;
-            for &(block, _) in &body.order {
-                let block = &body.blocks[block as usize];
-                if block.unwind != Some(handler) {
-                    continue;
-                }
-                other_throw |= matches!(block.term, Term::Throw(_));
-                for op in block.ops.clone() {
-                    let instr = &body.ops[op as usize];
-                    if matches!(instr, Op::Call { .. }) {
-                        unless.push(Unless::Throws { site: site(op) });
-                    } else {
-                        other_throw |= query::implicit_throw(instr);
-                    }
-                }
+    let resolved: Vec<Vec<Finding>> = candidates
+        .into_par_iter()
+        .enumerate()
+        .map(|(id, id_candidates)| {
+            let (file, index) = program.calls.functions[id];
+            let Some(Some(body)) = program.files[file].flows.get(index) else { return Vec::new() };
+            if body.handlers.is_empty() && id_candidates.is_empty() {
+                return Vec::new();
             }
-            if !other_throw && !unless.is_empty() {
-                let path = program.function_path(id);
-                let text = &program.snapshot.text(path).expect("source")[span.start as usize..span.end as usize];
-                let finding = Finding::new(
-                    &unthrowing_try::RULE,
-                    path,
-                    span,
-                    &cx.function.anchor,
-                    text,
-                    "the calls in this `try` cannot throw into its handler".into(),
-                );
+            let Some(cx) = interp::Cx::new(program, &program.summaries, id) else { return Vec::new() };
+            let site = |op| Site::new(Body::Function(id), op);
+            let mut pending = Vec::new();
+            for finding in id_candidates {
+                let unless = body
+                    .ops
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, op)| matches!(op, Op::Call { .. }) && body.spans[i] == finding.span)
+                    .map(|(i, _)| Unless::Impure { site: site(i as u32) })
+                    .collect();
                 pending.push(Pending { finding, unless });
             }
-        }
-        ready.extend(pending.into_iter().filter(|p| stands(&cx, p) == Verdict::Stands).map(|p| p.finding));
+            for &(handler, span) in &body.handlers {
+                let mut unless = Vec::new();
+                let mut other_throw = false;
+                for &(block, _) in &body.order {
+                    let block = &body.blocks[block as usize];
+                    if block.unwind != Some(handler) {
+                        continue;
+                    }
+                    other_throw |= matches!(block.term, Term::Throw(_));
+                    for op in block.ops.clone() {
+                        let instr = &body.ops[op as usize];
+                        if matches!(instr, Op::Call { .. }) {
+                            unless.push(Unless::Throws { site: site(op) });
+                        } else {
+                            other_throw |= query::implicit_throw(instr);
+                        }
+                    }
+                }
+                if !other_throw && !unless.is_empty() {
+                    let path = program.function_path(id);
+                    let text = &program.snapshot.text(path).expect("source")[span.start as usize..span.end as usize];
+                    let finding = Finding::new(
+                        &unthrowing_try::RULE,
+                        path,
+                        span,
+                        &cx.function.anchor,
+                        text,
+                        "the calls in this `try` cannot throw into its handler".into(),
+                    );
+                    pending.push(Pending { finding, unless });
+                }
+            }
+            pending.into_iter().filter(|p| stands(&cx, p) == Verdict::Stands).map(|p| p.finding).collect()
+        })
+        .collect();
+    for batch in resolved {
+        ready.extend(batch);
     }
     *findings = ready;
 }
