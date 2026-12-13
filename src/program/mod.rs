@@ -136,8 +136,8 @@ fn build_from(
     profile.mark("link");
     program.library = externals::load(&program, policy);
     profile.mark("libraries");
-    front::oracle::enrich(&mut program)?;
-    profile.mark("oracle");
+    let checks = front::oracle::enrich(&mut program, policy)?;
+    profile.mark("checker-projects");
     let solution = semantics::solve(&program, previous.map(|(base, _)| base));
     program.summaries = solution.summaries;
     program.calls.semantics = solution.semantics;
@@ -153,7 +153,7 @@ fn build_from(
     profile.mark("history");
     program.geometry = geometry::measure(&program);
     profile.mark("geometry");
-    findings.extend(front::typecheck::check(&program, policy)?);
+    findings.extend(checks.finish(&program)?);
     profile.mark("typecheck");
     program.machines = relations::MachineIndex::build(&program);
     profile.mark("state-participants");
@@ -164,6 +164,8 @@ fn build_from(
     }
     summaries::resolve_pending(&program, &mut findings);
     profile.mark("rules");
+    #[cfg(feature = "profiling")]
+    profile::program_size(&program, previous.map(|(_, changed)| changed));
     Ok((program, findings))
 }
 

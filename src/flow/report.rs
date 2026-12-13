@@ -63,10 +63,33 @@ pub fn report(program: &Program) -> FlowResults {
     FlowResults { findings, lowered, opaque }
 }
 
-/// The spans whose types the engines read from the checker. None of the engines asks yet, so the
-/// checker builds no second program; a domain that reads `FileFacts::oracle_types` adds its spans here.
-pub fn oracle_queries(_program: &Program) -> Queries {
-    Queries::new()
+/// Ask about receiver, result and parameter types at the same sites the solver can reach.
+/// Module initialization is an executable body, even in a file with no functions.
+pub fn oracle_queries(program: &Program) -> Queries {
+    use crate::model::Op;
+    let mut queries = Queries::new();
+    for (file, facts) in program.files.iter().enumerate() {
+        let spans = facts
+            .flows
+            .iter()
+            .flatten()
+            .chain(&facts.initializer)
+            .filter(|body| !body.opaque)
+            .flat_map(|body| {
+                let params = body.locals[..usize::from(body.params)].iter().map(|local| local.span);
+                let reads = body
+                    .ops
+                    .iter()
+                    .zip(&body.spans)
+                    .filter(|(op, _)| matches!(op, Op::Call { .. } | Op::Load { .. } | Op::Await { .. } | Op::Assert { .. }));
+                params.chain(reads.map(|(_, span)| *span)).filter(|span| span.end > span.start).map(|span| (span.start, span.end))
+            })
+            .collect::<Vec<_>>();
+        if !spans.is_empty() {
+            queries.insert(file, spans);
+        }
+    }
+    queries
 }
 
 /// The findings of `kind`, as `rule`'s.

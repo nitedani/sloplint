@@ -1,7 +1,7 @@
 //! TypeScript evidence for a snapshot. Only owned answers leave the checker pool.
 
 use super::typecheck;
-use crate::model::{FileFacts, FileId, Literal, Nullability, Op, OracleType, Program, Resolution, TyTag};
+use crate::model::{FileId, Literal, Nullability, OracleType, Program, Resolution, TyTag};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tsrs_ast::{Node, SourceFile};
@@ -49,26 +49,22 @@ const SCRIPTS: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs"
 
 /// Fills each file's `oracle_types` with the types of its lowered bodies' parameters, calls, member and
 /// index reads and awaits, and of the spans the flow engines ask for.
-pub fn enrich(program: &mut Program) -> Result<(), String> {
-    let mut queries = crate::flow::report::oracle_queries(program);
-    for (file, facts) in program.files.iter().enumerate() {
-        let spans: Vec<(u32, u32)> = lowered_spans(facts).collect();
-        if !spans.is_empty() {
-            queries.entry(file).or_default().extend(spans);
-        }
-    }
-    for (file, types) in types(program, &queries)? {
+pub fn enrich(program: &mut Program, policy: &crate::config::Policy) -> Result<typecheck::Checks, String> {
+    let queries = crate::flow::report::oracle_queries(program);
+    let mut checks = typecheck::Checks::schedule(program, policy);
+    // A project without a root config can use different inferred strictness for lint.
+    // In that case run each configuration independently.
+    let share = !checks.files.is_empty() && program.snapshot.text(&crate::model::RepoPath::new("tsconfig.json")).is_some();
+    let answers = if share {
+        collect(program, &queries, Some(&mut checks))?
+    } else {
+        checks.separate(program)?;
+        types(program, &queries)?
+    };
+    for (file, types) in answers {
         program.files[file].oracle_types = types;
     }
-    Ok(())
-}
-
-fn lowered_spans(facts: &FileFacts) -> impl Iterator<Item = (u32, u32)> + '_ {
-    facts.flows.iter().flatten().filter(|body| !body.opaque).flat_map(|body| {
-        let params = body.locals[..usize::from(body.params)].iter().map(|local| local.span);
-        let reads = body.ops.iter().zip(&body.spans).filter(|(op, _)| matches!(op, Op::Call { .. } | Op::Load { .. } | Op::Await { .. }));
-        params.chain(reads.map(|(_, span)| *span)).filter(|span| span.end > span.start).map(|span| (span.start, span.end))
-    })
+    Ok(checks)
 }
 
 pub fn types(program: &Program, queries: &Queries) -> Result<Types, String> {
@@ -77,10 +73,14 @@ pub fn types(program: &Program, queries: &Queries) -> Result<Types, String> {
 
 /// Group by the same solution, include globs and project references as the lint engine.
 pub fn evidence(program: &Program, queries: &Queries) -> Result<Evidence, String> {
+    collect(program, queries, None)
+}
+
+fn collect(program: &Program, queries: &Queries, mut checks: Option<&mut typecheck::Checks>) -> Result<Evidence, String> {
     let root = typecheck::root(program);
     let mut asked = queries.clone();
     asked.retain(|&file, spans| !spans.is_empty() && SCRIPTS.iter().any(|ext| program.files[file].path.as_str().ends_with(ext)));
-    if asked.is_empty() {
+    if asked.is_empty() && checks.is_none() {
         return Ok(BTreeMap::new());
     }
     for spans in asked.values_mut() {
@@ -100,7 +100,23 @@ pub fn evidence(program: &Program, queries: &Queries) -> Result<Evidence, String
     let mut out = Evidence::new();
     let selectors = Mutex::new(InitialFields::new());
     let methods = Mutex::new(Implementations::new());
-    with_projects(program, asked.keys().copied().collect(), false, |tsrs, sources, settings| {
+    let files_to_check = if let Some(batch) = checks.as_ref() {
+        let mut group = batch.files.clone();
+        group.extend(asked.keys().copied());
+        group.sort_unstable();
+        group.dedup();
+        group
+    } else {
+        asked.keys().copied().collect()
+    };
+    with_projects(program, files_to_check, false, |tsrs, sources, settings| {
+        if let Some(batch) = checks.as_deref_mut() {
+            batch.collect(tsrs, sources)?;
+        }
+        let sources: Vec<_> = sources.iter().copied().filter(|(id, _)| asked.contains_key(id)).collect();
+        if sources.is_empty() {
+            return Ok(());
+        }
         let list: Vec<_> = sources.iter().map(|&(_, source)| source).collect();
         let found: Vec<Mutex<BTreeMap<_, _>>> = sources.iter().map(|_| Mutex::default()).collect();
         let pooled = tsrs.for_each_checker_group(&Context::default(), &list, |checker, index, source| {
@@ -999,5 +1015,45 @@ mod tests {
         let answer = &program.files[0].oracle_types[&(at, at + 6)];
         assert_eq!(answer.callee_candidates.len(), 2, "{answer:?}");
         assert_eq!(answer.callee, None);
+    }
+}
+
+#[cfg(test)]
+mod shared_project_tests {
+    use super::*;
+    use crate::config::{Filters, Policy};
+    use crate::model::RepoPath;
+    use crate::snapshot::Snapshot;
+
+    #[test]
+    fn lint_and_oracle_sharing_matches_independent_checkers() {
+        let snapshot = Snapshot::from_texts(&[
+            ("tsconfig.json", r#"{"compilerOptions":{"strict":true,"target":"esnext","moduleResolution":"bundler","module":"esnext"}}"#),
+            ("lib.ts", "export async function fetchId(){return 1}\n"),
+            ("index.ts", "import { fetchId } from './lib'\nfetchId()\nexport async function read(){ fetchId(); return await fetchId() }\n"),
+            ("types.d.ts", "export declare const name: string\n"),
+        ]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let (program, raw) = crate::program::build(&snapshot, &policy).unwrap();
+        let file = program.file(&RepoPath::new("index.ts")).unwrap();
+        let calls = &program.files[file].oracle_types;
+        let source = snapshot.text(&RepoPath::new("index.ts")).unwrap();
+        let call = source.find("fetchId()").unwrap() as u32;
+        assert!(calls.contains_key(&(call, call + 9)), "module-level calls need the same evidence as function calls");
+        for (f, facts) in types(&program, &crate::flow::report::oracle_queries(&program)).unwrap() {
+            assert_eq!(program.files[f].oracle_types, facts);
+        }
+        let mut separate = typecheck::Checks::schedule(&program, &policy);
+        separate.separate(&program).unwrap();
+        let messages = |items: &[crate::finding::Finding]| {
+            items
+                .iter()
+                .filter(|f| matches!(f.rule.rule().run, crate::rules::Run::TypeAware(_)))
+                .map(|f| (f.key(), f.span, f.message.clone()))
+                .collect::<Vec<_>>()
+        };
+        let expected = messages(&separate.finish(&program).unwrap());
+        assert!(!expected.is_empty());
+        assert_eq!(messages(&raw), expected);
     }
 }

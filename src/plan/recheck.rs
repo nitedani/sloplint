@@ -407,9 +407,12 @@ impl<'a> Judge<'a> {
     }
 
     pub fn judge(&self, patch: &Patch) -> Result<Checked, Blocker> {
+        let mut profile = crate::program::profile::Clock::default();
         let snapshot = patch.apply(&self.base.snapshot)?;
+        profile.mark("overlay");
         let paths = patch.files.iter().map(|f| f.path.clone()).collect();
         let (head, mut raw) = program::rebuild(self.base, &snapshot, self.policy, &paths).map_err(Blocker::Unsupported)?;
+        profile.mark("rebuild");
         let mut regressions = Vec::new();
         for change in &patch.files {
             if change.after.is_none() && self.base.file(&change.path).is_some_and(|i| self.base.roots.contains(&i)) {
@@ -477,6 +480,7 @@ impl<'a> Judge<'a> {
                 *closed.entry(c.key).or_default() += 1;
             }
         }
+        profile.mark("verify");
         Ok(Checked { program: head, findings, closed, regressions })
     }
 }

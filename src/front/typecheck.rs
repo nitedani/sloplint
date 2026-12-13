@@ -650,33 +650,50 @@ static NEED_EVERY_TYPE: [&Rule; 16] = [
     &UNSORTED_ARRAY_SORT,
 ];
 
-/// Each type-aware rule's findings in the program's `Source` files, where the policy turns it on.
-pub fn check(program: &Program, policy: &Policy) -> Result<Vec<Finding>, String> {
-    let mut files = Vec::new();
-    let mut configs = BTreeMap::new();
-    for (id, facts) in program.files.iter().enumerate().filter(|(_, f)| f.parsed) {
-        files.push(id);
-        if facts.kind != FileKind::Source {
-            continue;
-        }
-        let profile = program.profile(&facts.path);
-        let mut rules = Vec::new();
-        for rule in RULES {
-            if let Run::TypeAware(names) = rule.run
-                && policy.priority(RuleId::of(rule), &facts.path, profile).is_some()
-            {
-                rules.extend(names.iter().map(|name| ConfiguredRule { name: name.to_string(), options: options(name) }));
+/// Prepare type-aware rules before opening a project. Only owned diagnostic
+/// frames survive it. Flow-sensitive filtering waits for the solved summaries.
+#[derive(Default)]
+pub struct Checks {
+    pub(super) files: Vec<FileId>,
+    configs: BTreeMap<FileId, Vec<ConfiguredRule>>,
+    frames: Vec<Frame>,
+}
+
+impl Checks {
+    pub(super) fn schedule(program: &Program, policy: &Policy) -> Self {
+        let mut files = Vec::new();
+        let mut configs = BTreeMap::new();
+        for (id, facts) in program.files.iter().enumerate().filter(|(_, f)| f.parsed) {
+            files.push(id);
+            if facts.kind != FileKind::Source {
+                continue;
+            }
+            let profile = program.profile(&facts.path);
+            let mut rules = Vec::new();
+            for rule in RULES {
+                if let Run::TypeAware(names) = rule.run
+                    && policy.priority(RuleId::of(rule), &facts.path, profile).is_some()
+                {
+                    rules.extend(names.iter().map(|name| ConfiguredRule { name: name.to_string(), options: options(name) }));
+                }
+            }
+            if !rules.is_empty() {
+                configs.insert(id, rules);
             }
         }
-        if !rules.is_empty() {
-            configs.insert(id, rules);
+        if configs.is_empty() {
+            files.clear();
         }
+        Self { files, configs, frames: Vec::new() }
     }
-    if configs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut frames = Vec::new();
-    super::oracle::with_projects(program, files, true, |project, sources, _| {
+
+    pub(super) fn collect(
+        &mut self,
+        project: &'static tsrs_compiler::Program,
+        sources: &[(FileId, tsrs_core::P<tsrs_ast::SourceFile>)],
+    ) -> Result<(), String> {
+        let configs = &self.configs;
+        let frames = &mut self.frames;
         project.bind_source_files();
         let list: Vec<_> = sources.iter().map(|&(_, source)| source).collect();
         let results: Vec<Mutex<Result<Vec<Frame>, String>>> = sources.iter().map(|_| Mutex::new(Ok(Vec::new()))).collect();
@@ -733,8 +750,21 @@ pub fn check(program: &Program, policy: &Policy) -> Result<Vec<Finding>, String>
             frames.extend(output.into_inner().unwrap_or_else(|e| e.into_inner())?);
         }
         Ok(())
-    })?;
-    findings(program, &root(program), frames)
+    }
+
+    pub(super) fn separate(&mut self, program: &Program) -> Result<(), String> {
+        if self.files.is_empty() {
+            return Ok(());
+        }
+        super::oracle::with_projects(program, self.files.clone(), true, |project, sources, _| self.collect(project, sources))
+    }
+
+    pub fn finish(self, program: &Program) -> Result<Vec<Finding>, String> {
+        if self.files.is_empty() {
+            return Ok(vec![]);
+        }
+        findings(program, &root(program), self.frames)
+    }
 }
 
 /// Use the native tsrs rule registry without its command-line engine, which always falls
@@ -1479,6 +1509,9 @@ mod tests {
         let filters = Filters { strict: false, only: &[], ignore: &ignore, allow: None };
         let policy = Policy::load(&snapshot, &filters).unwrap();
         let analysis = crate::program::analyze(&snapshot, &policy).unwrap();
-        assert!(check(&analysis.program, &policy).unwrap().is_empty());
+        let mut checks = Checks::schedule(&analysis.program, &policy);
+        checks.separate(&analysis.program).unwrap();
+        assert!(checks.finish(&analysis.program).unwrap().is_empty());
+        assert!(!analysis.findings.iter().any(|f| f.rule.name() == "floating-promise"));
     }
 }
