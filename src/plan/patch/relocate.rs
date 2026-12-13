@@ -444,11 +444,7 @@ impl Compiler<'_> {
         let fail =
             || Blocker::Unsupported(format!("no checked rewrite of every update and read of {} in {}", machine.name, p.files[file].path));
         let group = p.machines.groups(p, owner).into_iter().find(|g| g.slots == slots).ok_or_else(fail)?;
-        let proposal = crate::plan::states::union_move(p, &p.machines, owner, &group, vec![]).ok_or_else(fail)?;
-        // A standalone Unite uses the very same binding-aware, type-checked rewrite as the generator.
-        let [Edit::Unite { .. }, Edit::Rewrite { file, span, text }] = proposal.edits.as_slice() else {
-            return Err(fail());
-        };
-        self.replace(*file, range(*span), text.as_str())
+        let (file, span, text) = crate::plan::states::unite_rewrite(p, &p.machines, owner, &group).ok_or_else(fail)?;
+        self.replace(file, range(span), text.as_str())
     }
 }

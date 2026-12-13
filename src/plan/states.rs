@@ -2,6 +2,7 @@
 //! machine analysis gives for it.
 
 use super::{Edit, Generator, Move, MoveKind, PlanCx, Proof, Step};
+use crate::finding::Span;
 use crate::model::{FileId, MachineKind, Program, StateMachine};
 use crate::program::machines::Group;
 use crate::program::relations::{MachineIndex, Owner, UseRole};
@@ -44,7 +45,13 @@ impl Generator for SynthesizeUnion {
         }
         let index = &program.machines;
         for (owner, aims) in aims {
+            if cx.budget.expired() {
+                break;
+            }
             for group in index.groups(program, owner) {
+                if cx.budget.expired() {
+                    break;
+                }
                 if group.constrained()
                     && let Some(mv) = union_move(program, index, owner, &group, aims.clone())
                 {
@@ -53,6 +60,112 @@ impl Generator for SynthesizeUnion {
             }
         }
         moves
+    }
+}
+
+fn printed_machine(machine: &StateMachine, source: &str) -> Option<StateMachine> {
+    let mut printed = machine.clone();
+    for slot in &mut printed.slots {
+        if machine.kind == MachineKind::ObjectType {
+            let field = source.get(slot.span.start as usize..slot.span.end as usize)?;
+            if let Some((key, _)) = field.split_once(':') {
+                slot.name = key.trim().trim_end_matches('?').trim_end().to_owned();
+            }
+        } else if machine.kind == MachineKind::Class {
+            slot.name = slot.name.trim_start_matches('#').to_owned();
+        }
+    }
+    Some(printed)
+}
+
+fn render_union(type_name: &str, group: &Group, printed: &StateMachine, exclusive: bool) -> String {
+    let mut text = format!("type {type_name} =");
+    for cube in &group.union {
+        text.push_str(&format!("\n  | {}", group.variant(printed, cube, exclusive)));
+    }
+    text
+}
+
+struct ObjectRewrite {
+    span: Span,
+    exact: String,
+    replacement: String,
+    has_common_fields: bool,
+    site_files: BTreeSet<FileId>,
+}
+
+fn object_rewrite(
+    program: &Program,
+    index: &MachineIndex,
+    owner: Owner,
+    group: &Group,
+    source: &str,
+    type_name: &str,
+    printed: &StateMachine,
+) -> Option<ObjectRewrite> {
+    let (file, m) = owner;
+    let machine = &program.files[file].machines[m];
+    let sites = index.sites(program, owner)?;
+    let decl = &source[machine.span.start as usize..machine.span.end as usize];
+    let (name_end, first_member) = index.families.get(&owner)?.header?;
+    let body = decl.get(..first_member.checked_sub(machine.span.start)? as usize)?.rfind('{')?;
+    let start = name_end.checked_sub(machine.span.start)? as usize;
+    let generic = decl.get(start..body)?.trim().trim_end_matches('=').trim_end();
+    let mut common = decl[body..=decl.rfind('}')?].to_string();
+    for &i in group.slots.iter().rev() {
+        let slot = &machine.slots[i];
+        let base = machine.span.start as usize + body;
+        common.replace_range(slot.span.start as usize - base..slot.span.end as usize - base, "");
+    }
+    let prefix = format!("type {type_name}{generic} =");
+    let rhs = render_union(type_name, group, printed, true);
+    let rhs = rhs.strip_prefix(&format!("type {type_name} ="))?;
+    let fields = common.trim_matches(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | ';' | ','));
+    let exact = if fields.is_empty() { format!("{prefix}{rhs}") } else { format!("{prefix} {common} & ({rhs}\n)") };
+    let suffix = if decl.ends_with(';') { ";" } else { "" };
+    Some(ObjectRewrite {
+        span: machine.span,
+        replacement: format!("{exact}{suffix}"),
+        exact,
+        has_common_fields: !fields.is_empty(),
+        site_files: sites.files.clone(),
+    })
+}
+
+fn store_rewrite(
+    facts: &crate::model::FileFacts,
+    source: &str,
+    machine: &StateMachine,
+    group: &Group,
+    type_name: &str,
+    printed: &StateMachine,
+) -> Option<(Span, String)> {
+    let changes = machine.atomic_store(&facts.path, source, &group.slots, type_name, &render_union(type_name, group, printed, true))?;
+    // The declaration, writes and reads are inseparable. A partial application
+    // would reference a binding that does not exist in that version of the file.
+    let mut span = changes.first()?.0;
+    span.end = changes.last()?.0.end;
+    let mut replacement = source[span.start as usize..span.end as usize].to_owned();
+    for (at, value) in changes.into_iter().rev() {
+        replacement.replace_range((at.start - span.start) as usize..(at.end - span.start) as usize, &value);
+    }
+    Some((span, replacement))
+}
+
+/// Computes the rewrite span and replacement for a standalone `Edit::Unite` without re-running `tsrs`.
+pub(super) fn unite_rewrite(program: &Program, index: &MachineIndex, owner: Owner, group: &Group) -> Option<(FileId, Span, String)> {
+    let (file, m) = owner;
+    let facts = &program.files[file];
+    let machine = &facts.machines[m];
+    let type_name = union_name(machine);
+    let source = program.snapshot.text(&facts.path)?;
+    let printed = printed_machine(machine, source)?;
+    if machine.kind == MachineKind::ObjectType {
+        let obj = object_rewrite(program, index, owner, group, source, &type_name, &printed)?;
+        Some((file, obj.span, obj.replacement))
+    } else {
+        let (span, replacement) = store_rewrite(facts, source, machine, group, &type_name, &printed)?;
+        Some((file, span, replacement))
     }
 }
 
@@ -73,79 +186,38 @@ pub(super) fn union_move(program: &Program, index: &MachineIndex, owner: Owner, 
     let raw = group.raw.clone();
     let reachable = group.reachable.clone();
     let variants = group.union.len();
-    let mut edits = vec![Edit::Unite { file, machine: m, slots: group.slots.clone(), variants }];
+    let mut edits = Vec::new();
     let source = program.snapshot.text(&facts.path)?;
-    let mut printed = machine.clone();
-    for slot in &mut printed.slots {
-        if machine.kind == MachineKind::ObjectType {
-            let field = source.get(slot.span.start as usize..slot.span.end as usize)?;
-            if let Some((key, _)) = field.split_once(':') {
-                slot.name = key.trim().trim_end_matches('?').trim_end().to_owned();
-            }
-        } else if machine.kind == MachineKind::Class {
-            slot.name = slot.name.trim_start_matches('#').to_owned();
-        }
-    }
-    let render = |exclusive| {
-        let mut text = format!("type {type_name} =");
-        for cube in &group.union {
-            text.push_str(&format!("\n  | {}", group.variant(&printed, cube, exclusive)));
-        }
-        text
-    };
-    let mut text = render(false);
+    let printed = printed_machine(machine, source)?;
+    let mut text = render_union(&type_name, group, &printed, false);
     let mut files = BTreeSet::from([file]);
     files.extend(index.participants(owner).map(|p| p.file));
     if machine.kind == MachineKind::ObjectType {
-        let sites = index.sites(program, owner)?;
-        files.extend(&sites.files);
-        let decl = &source[machine.span.start as usize..machine.span.end as usize];
-        let (name_end, first_member) = index.families.get(&owner)?.header?;
-        let body = decl.get(..first_member.checked_sub(machine.span.start)? as usize)?.rfind('{')?;
-        let start = name_end.checked_sub(machine.span.start)? as usize;
-        let generic = decl.get(start..body)?.trim().trim_end_matches('=').trim_end();
-        let mut common = decl[body..=decl.rfind('}')?].to_string();
-        for &i in group.slots.iter().rev() {
-            let slot = &machine.slots[i];
-            let base = machine.span.start as usize + body;
-            common.replace_range(slot.span.start as usize - base..slot.span.end as usize - base, "");
-        }
-        let prefix = format!("type {type_name}{generic} =");
-        let rhs = render(true);
-        let rhs = rhs.strip_prefix(&format!("type {type_name} ="))?;
-        let fields = common.trim_matches(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | ';' | ','));
-        let exact = if fields.is_empty() { format!("{prefix}{rhs}") } else { format!("{prefix} {common} & ({rhs}\n)") };
-        let suffix = if decl.ends_with(';') { ";" } else { "" };
-        let changes = vec![(file, machine.span, format!("{exact}{suffix}"))];
+        let obj = object_rewrite(program, index, owner, group, source, &type_name, &printed)?;
+        files.extend(&obj.site_files);
+        let changes = vec![(file, obj.span, obj.replacement)];
         if !MachineIndex::check_edits(program, &files, &changes) {
             return None;
         }
+        edits.push(Edit::Unite { file, machine: m, slots: group.slots.clone(), variants });
         edits.extend(changes.into_iter().map(|(file, span, text)| Edit::Rewrite { file, span, text }));
-        if !machine.slots.iter().any(|s| s.domain == crate::model::SlotDomain::Bool) || !fields.is_empty() {
-            text = exact;
+        if !machine.slots.iter().any(|s| s.domain == crate::model::SlotDomain::Bool) || obj.has_common_fields {
+            text = obj.exact;
         }
         steps.push(Step {
             text: format!(
                 "proved: closed type, built in {} file(s), checked under strict TypeScript with exact optional properties both on and off",
-                sites.files.len()
+                obj.site_files.len()
             ),
             at: None,
         });
     } else {
-        if let Some(changes) = machine.atomic_store(&facts.path, source, &group.slots, &type_name, &render(true)) {
-            // The declaration, writes and reads are inseparable. A partial application
-            // would reference a binding that does not exist in that version of the file.
-            let mut span = changes.first()?.0;
-            span.end = changes.last()?.0.end;
-            let mut replacement = source[span.start as usize..span.end as usize].to_owned();
-            for (at, value) in changes.into_iter().rev() {
-                replacement.replace_range((at.start - span.start) as usize..(at.end - span.start) as usize, &value);
-            }
-            if MachineIndex::check_edits(program, &files, &[(file, span, replacement.clone())]) {
-                edits.push(Edit::Rewrite { file, span, text: replacement });
-                steps
-                    .push(Step { text: "assign each complete variant together and preserve null at every original read".into(), at: None });
-            }
+        if let Some((span, replacement)) = store_rewrite(facts, source, machine, group, &type_name, &printed)
+            && MachineIndex::check_edits(program, &files, &[(file, span, replacement.clone())])
+        {
+            edits.push(Edit::Unite { file, machine: m, slots: group.slots.clone(), variants });
+            edits.push(Edit::Rewrite { file, span, text: replacement });
+            steps.push(Step { text: "assign each complete variant together and preserve null at every original read".into(), at: None });
         }
         steps.push(Step { text: format!("proved at observable cuts across {} file(s)", files.len()), at: None });
     }
