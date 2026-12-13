@@ -10,4 +10,4 @@ permissions:
 
 jobs:
   review:
-    uses: nitedani/slopzero/.github/workflows/review.yml@2f5eaaa1aca2e4936c7d6952dc83f2aaa272fd61
+    uses: nitedani/slopzero/.github/workflows/review.yml@11d2201d8f096f8cbefb2733a514c62bb3f3359b
