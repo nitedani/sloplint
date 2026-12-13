@@ -2,6 +2,8 @@
 //! A contextual void signature says nothing about either. An adopted promise can
 //! reject after a surrounding try has finished, while an await uses its unwind edge.
 
+mod storage;
+
 use super::interp::{Cx, Target, resolve};
 use super::platform::Of;
 use super::protocol::{callee_name, closure_id, def, def_op, global, index, method, root, step, target};
@@ -268,20 +270,39 @@ enum ResultUse {
 fn use_of_result(cx: &Cx, at: u32) -> ResultUse {
     let Op::Call { to: result, .. } = cx.body.ops[at as usize] else { return ResultUse::Open };
     let Some(start) = cx.body.blocks.iter().position(|b| b.ops.contains(&at)) else { return ResultUse::Open };
-    let mut pending = vec![(start as u32, at + 1, result)];
+    let mut pending = vec![(start as u32, at + 1, result, false)];
     let mut seen = BTreeSet::new();
     let mut observed = false;
     let mut forwarded = false;
     let mut open = false;
     let lost = || ResultUse::Dropped(step(cx, cx.body.spans[at as usize], "The caller discards the returned promise"));
-    'path: while let Some((block, from, result)) = pending.pop() {
-        if !seen.insert((block, from, result)) {
+    'path: while let Some((block, from, result, batch)) = pending.pop() {
+        if !seen.insert((block, from, result, batch)) {
             continue;
         }
         let same = |v| root(cx, v) == result;
         let b = &cx.body.blocks[block as usize];
         for i in from..b.ops.end {
             let op = &cx.body.ops[i as usize];
+            if batch {
+                match op {
+                    Op::Call { args, to, .. }
+                        if args.first().is_some_and(|a| !a.spread && same(a.value))
+                            && matches!(resolve(cx, i), Target::Platform(r) if r.of == Of::Namespace("Promise") && r.member == "all") =>
+                    {
+                        pending.push((block, i + 1, *to, false));
+                        continue 'path;
+                    }
+                    Op::Call { .. } if method(cx, i).is_some_and(|(v, name)| same(v) && name == "push") => {}
+                    Op::Copy { from, to } | Op::Assert { from, to, .. } if same(*from) && same(*to) => {}
+                    _ if op.uses().into_iter().any(same) => {
+                        open = true;
+                        continue 'path;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match op {
                 Op::Await { of, .. } if same(*of) => {
                     observed = true;
@@ -318,7 +339,7 @@ fn use_of_result(cx: &Cx, at: u32) -> ResultUse {
                     }
                     // A chain with no rejection handler (including finally) carries
                     // the rejection to the next promise, which may itself be awaited.
-                    pending.push((block, i + 1, *to));
+                    pending.push((block, i + 1, *to, false));
                     continue 'path;
                 }
                 Op::Copy { from, to } | Op::Assert { from, to, .. } if same(*from) && same(*to) => {}
@@ -326,7 +347,21 @@ fn use_of_result(cx: &Cx, at: u32) -> ResultUse {
                     if args.first().is_some_and(|a| !a.spread && same(a.value))
                         && matches!(resolve(cx,i), Target::Platform(row) if row.of==Of::Namespace("Promise") && row.member=="resolve") =>
                 {
-                    pending.push((block, i + 1, *to));
+                    pending.push((block, i + 1, *to, false));
+                    continue 'path;
+                }
+                Op::Call { args, this: Some(array), .. }
+                    if args.iter().any(|a| !a.spread && same(a.value))
+                        && callee_name(cx, i) == Some("push")
+                        && matches!(def_op(cx, *array), Some(Op::Alloc { kind: crate::model::AllocKind::Array, .. })) =>
+                {
+                    pending.push((block, i + 1, root(cx, *array), true));
+                    continue 'path;
+                }
+                Op::Store { base, from, key: crate::model::Key::Index(_), .. }
+                    if same(*from) && matches!(def_op(cx, *base), Some(Op::Alloc { kind: crate::model::AllocKind::Array, .. })) =>
+                {
+                    pending.push((block, i + 1, root(cx, *base), true));
                     continue 'path;
                 }
                 Op::Store { from, .. } | Op::StoreOuter { from, .. } | Op::Copy { from, .. } | Op::Assert { from, .. } if same(*from) => {
@@ -340,7 +375,7 @@ fn use_of_result(cx: &Cx, at: u32) -> ResultUse {
                 _ => {}
             }
         }
-        if matches!(b.term,Term::Return(Some(local)) if same(local)) {
+        if !batch && matches!(b.term,Term::Return(Some(local)) if same(local)) {
             forwarded = true;
             continue;
         }
@@ -351,7 +386,7 @@ fn use_of_result(cx: &Cx, at: u32) -> ResultUse {
             if succ as usize == start {
                 return lost();
             }
-            pending.push((succ, cx.body.blocks[succ as usize].ops.start, result));
+            pending.push((succ, cx.body.blocks[succ as usize].ops.start, result, batch));
         }
     }
     if forwarded {
@@ -412,6 +447,12 @@ impl Binding {
 }
 
 pub fn consumption(cx: &Cx, at: u32, position: usize) -> Consumption {
+    if position == 1
+        && let Some((receiver, "set")) = method(cx, at)
+        && let Some(result) = storage::consumption(cx, at, receiver)
+    {
+        return result;
+    }
     let Some(id) = target(cx, at) else {
         return if host_drop(cx, at, position) {
             Consumption::Dropped(step(

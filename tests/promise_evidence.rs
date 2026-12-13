@@ -155,3 +155,45 @@ fn long_alias_chains_preserve_the_same_registration_and_rejection() {
     );
     check(&[("main.ts", &main)], &[3], &[3]);
 }
+
+#[test]
+fn stored_callbacks_follow_the_published_map_and_every_reader() {
+    let source = "import { publish } from './storage'
+export function install(owner: object) {
+  const handlers = new WeakMap<object, () => void>()
+  function attach(key: object) {
+    handlers.set(key, async () => { throw Error('failed') })
+  }
+  attach(owner)
+  publish(owner, handlers)
+}";
+    let storage = "type Table = WeakMap<object, () => void>
+const slot = Symbol.for('work')
+const other = Symbol.for('other')
+type Holder = { [slot]?: Table, [other]?: Table }
+export function publish(owner: object, map: Table) { (owner as Holder)[slot] = map }
+function read(owner: object) { return (owner as Holder)[slot] }
+export async function collect(owner: object) {
+  const table = read(owner)
+  if (!table) return
+  const task = table.get(owner)
+  if (!task) return
+  const pending: Promise<void>[] = []
+  pending.push(Promise.resolve(task()).then(() => undefined))
+  await Promise.all(pending)
+}";
+    check(&[("main.ts", source), ("storage.ts", storage)], &[], &[]);
+    for mutation in [
+        storage.replace("await Promise.all(pending)", "await Promise.all([])"),
+        storage.replace("await Promise.all(pending)", "Promise.all(pending)"),
+        storage.replace("await Promise.all(pending)", "await Promise.all(pending); task()"),
+        storage.replace("await Promise.all(pending)", "if (Math.random()) await Promise.all(pending)"),
+    ] {
+        check(&[("main.ts", source), ("storage.ts", &mutation)], &[5], &[5]);
+    }
+    let different = storage.replace("return (owner as Holder)[slot]", "return (owner as Holder)[other]");
+    check(&[("main.ts", source), ("storage.ts", &different)], &[5], &[]);
+    let escaped =
+        format!("declare function expose(x: unknown): void\n{}", source.replace("attach(owner)", "attach(owner); expose(handlers)"));
+    check(&[("main.ts", &escaped), ("storage.ts", storage)], &[6], &[]);
+}
