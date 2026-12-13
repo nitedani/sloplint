@@ -8,6 +8,7 @@ use crate::front::{self, FilePolicy};
 use crate::history::History;
 use crate::model::{DecisionKind, Delta, Evolution, FileFacts, FileKind, JsxRuntime, Lineage, Program, RepoPath, Step, Subject, TypeKind};
 use crate::snapshot;
+use crate::workspace::Workspace;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,49 +17,156 @@ const MIN_TOUCHES: usize = 3;
 /// Commits changing more files than this are sweeps: their revisions are read, but they are no step.
 const BULK: usize = 30;
 
-pub fn trace(program: &Program, policy: &Policy) -> Evolution {
+pub fn trace(program: &Program, policy: &Policy, previous: Option<&Program>) -> Evolution {
     let history = &program.snapshot.history;
     let Some(root) = program.snapshot.root.as_deref() else { return Evolution::default() };
+    let by_path = index_history(history);
     let mut revisions: Vec<(usize, Vec<Revision>)> = program
         .files
         .iter()
         .enumerate()
         .filter(|(_, f)| f.kind == FileKind::Source && f.parsed)
-        .map(|(file, f)| (file, revisions(history, &f.path)))
+        .map(|(file, f)| (file, revisions(&by_path, history, &f.path)))
         .filter(|(_, revs)| revs.iter().filter(|r| !is_bulk(history, r.commit)).count() >= MIN_TOUCHES)
         .collect();
     if revisions.is_empty() {
         return Evolution { lineages: vec![Vec::new(); program.files.len()], ..Evolution::default() };
     }
-    // The most changed files first, each newest first: a budget cut keeps the most recent history.
+    if let Some(prev) = previous
+        && program.snapshot.root == prev.snapshot.root
+        && same_history(history, &prev.snapshot.history)
+        && same_tracked_paths(program, prev, &revisions, &by_path, history)
+    {
+        let mut lineages = vec![Vec::new(); program.files.len()];
+        let mut dirty = Vec::new();
+        for (file, revs) in revisions {
+            let path = &program.files[file].path;
+            let reusable = prev.file(path).is_some_and(|old_file| {
+                std::ptr::eq(&*prev.files[old_file], &*program.files[file])
+                    && revs.iter().all(|r| pkg_flags(&program.workspace, &r.path) == pkg_flags(&prev.workspace, &r.path))
+            });
+            if reusable {
+                let old_file = prev.file(path).unwrap();
+                lineages[file] = prev.evolution.lineages[old_file].clone();
+            } else {
+                dirty.push((file, revs));
+            }
+        }
+        if !dirty.is_empty() {
+            let (parsed, _) = read_and_parse(root, program, policy, &dirty);
+            let computed: Vec<(usize, Vec<Lineage>)> = dirty
+                .par_iter()
+                .map(|(file, revs)| {
+                    let chain: Vec<(usize, Option<&Reduced>)> = revs.iter().map(|r| (r.commit, parsed.get(r.blob.as_str()))).collect();
+                    (*file, lineages_of(history, &program.files[*file], &chain))
+                })
+                .collect();
+            for (file, items) in computed {
+                lineages[file] = items;
+            }
+        }
+        return Evolution { lineages, blobs_read: prev.evolution.blobs_read, blobs_skipped: prev.evolution.blobs_skipped };
+    }
     revisions.sort_by_key(|(file, revs)| (std::cmp::Reverse(revs.len()), *file));
-    let mut wanted: Vec<(&str, &RepoPath)> = Vec::new();
+    let (parsed, (blobs_read, blobs_skipped)) = read_and_parse(root, program, policy, &revisions);
+    let mut lineages = vec![Vec::new(); program.files.len()];
+    let computed: Vec<(usize, Vec<Lineage>)> = revisions
+        .par_iter()
+        .map(|(file, revs)| {
+            let chain: Vec<(usize, Option<&Reduced>)> = revs.iter().map(|r| (r.commit, parsed.get(r.blob.as_str()))).collect();
+            (*file, lineages_of(history, &program.files[*file], &chain))
+        })
+        .collect();
+    for (file, items) in computed {
+        lineages[file] = items;
+    }
+    Evolution { lineages, blobs_read, blobs_skipped }
+}
+
+fn read_and_parse<'a>(
+    root: &std::path::Path,
+    program: &Program,
+    policy: &Policy,
+    revisions: &'a [(usize, Vec<Revision>)],
+) -> (BTreeMap<&'a str, Reduced>, (usize, usize)) {
+    let mut wanted: Vec<(&'a str, &'a RepoPath)> = Vec::new();
     let mut seen = BTreeSet::new();
     for rev in revisions.iter().flat_map(|(_, revs)| revs) {
         if seen.insert(rev.blob.as_str()) {
             wanted.push((rev.blob.as_str(), &rev.path));
         }
     }
-    let objects: Vec<String> = wanted.iter().map(|(blob, _)| blob.to_string()).collect();
+    let objects: Vec<String> = wanted.iter().map(|(blob, _)| (*blob).to_string()).collect();
     let texts = snapshot::read_blobs(root, &objects);
     // Each revision is reduced to its declarations at once, so the pass never holds every revision's facts.
-    let parsed: BTreeMap<&str, Reduced> = wanted
+    let parsed: BTreeMap<&'a str, Reduced> = wanted
         .par_iter()
         .filter_map(|(blob, path)| {
             let text = texts.get(*blob)?;
-            let package = program.workspace.package_of(path);
-            let jsx = package.map_or(JsxRuntime::Unknown, |p| p.jsx);
-            let released = package.is_some_and(|p| p.released());
+            let (jsx, released) = pkg_flags(&program.workspace, path);
             let facts = front::facts(path, text, &FilePolicy { kind: FileKind::Source, jsx, released, bin: false, policy })?;
             Some((*blob, Reduced::of(&facts)))
         })
         .collect();
-    let mut lineages = vec![Vec::new(); program.files.len()];
-    for (file, revs) in &revisions {
-        let chain: Vec<(usize, Option<&Reduced>)> = revs.iter().map(|r| (r.commit, parsed.get(r.blob.as_str()))).collect();
-        lineages[*file] = lineages_of(history, &program.files[*file], &chain);
+    (parsed, (texts.len(), wanted.len() - texts.len()))
+}
+
+fn pkg_flags(workspace: &Workspace, path: &RepoPath) -> (JsxRuntime, bool) {
+    let package = workspace.package_of(path);
+    (package.map_or(JsxRuntime::Unknown, |p| p.jsx), package.is_some_and(|p| p.released()))
+}
+
+fn same_history(a: &History, b: &History) -> bool {
+    a.state == b.state
+        && a.commits.len() == b.commits.len()
+        && a.commits.iter().zip(&b.commits).all(|(ca, cb)| {
+            ca.sha == cb.sha
+                && ca.changes.len() == cb.changes.len()
+                && ca.changes.iter().zip(&cb.changes).all(|(xa, xb)| {
+                    xa.path == xb.path && xa.blob == xb.blob && xa.renamed_from == xb.renamed_from
+                })
+        })
+}
+
+fn same_tracked_paths(
+    program: &Program,
+    prev: &Program,
+    current: &[(usize, Vec<Revision>)],
+    by_path: &BTreeMap<&RepoPath, Vec<(usize, usize)>>,
+    history: &History,
+) -> bool {
+    let mut current_paths = BTreeSet::new();
+    for &(file, _) in current {
+        let path = &program.files[file].path;
+        let Some(old) = prev.file(path) else { return false };
+        if prev.files[old].kind != FileKind::Source || !prev.files[old].parsed {
+            return false;
+        }
+        current_paths.insert(path);
     }
-    Evolution { lineages, blobs_read: texts.len(), blobs_skipped: wanted.len() - texts.len() }
+    for old_f in prev.files.iter().filter(|f| f.kind == FileKind::Source && f.parsed) {
+        if current_paths.contains(&old_f.path) {
+            continue;
+        }
+        if revisions(by_path, history, &old_f.path).iter().filter(|r| !is_bulk(history, r.commit)).count() >= MIN_TOUCHES {
+            return false;
+        }
+    }
+    true
+}
+
+/// Index each path's history commits newest-first in O(Commits * Changes).
+fn index_history(history: &History) -> BTreeMap<&RepoPath, Vec<(usize, usize)>> {
+    let mut by_path: BTreeMap<&RepoPath, Vec<(usize, usize)>> = BTreeMap::new();
+    for (commit, c) in history.commits.iter().enumerate() {
+        for (idx, ch) in c.changes.iter().enumerate() {
+            let entry = by_path.entry(&ch.path).or_default();
+            if entry.last().is_none_or(|&(last_commit, _)| last_commit != commit) {
+                entry.push((commit, idx));
+            }
+        }
+    }
+    by_path
 }
 
 /// One revision of a file: the commit that wrote it, newest first, under the path it had then.
@@ -74,15 +182,19 @@ fn is_bulk(history: &History, commit: usize) -> bool {
 
 /// The revisions of `path` in the window, newest first, following renames back to where the file
 /// started or was last deleted.
-fn revisions(history: &History, path: &RepoPath) -> Vec<Revision> {
-    let mut current = path.clone();
+fn revisions(by_path: &BTreeMap<&RepoPath, Vec<(usize, usize)>>, history: &History, path: &RepoPath) -> Vec<Revision> {
+    let mut current = path;
+    let mut next_commit = 0usize;
     let mut out = Vec::new();
-    for (commit, c) in history.commits.iter().enumerate() {
-        let Some(change) = c.changes.iter().find(|ch| ch.path == current) else { continue };
+    while let Some(entries) = by_path.get(current) {
+        let pos = entries.partition_point(|&(c, _)| c < next_commit);
+        let Some(&(commit, idx)) = entries.get(pos) else { break };
+        let change = &history.commits[commit].changes[idx];
         let Some(blob) = &change.blob else { break };
         out.push(Revision { commit, blob: blob.clone(), path: current.clone() });
+        next_commit = commit + 1;
         if let Some(from) = &change.renamed_from {
-            current = from.clone();
+            current = from;
         }
     }
     out
@@ -276,9 +388,35 @@ fn minus<T: Ord + Clone>(a: &[T], b: &[T]) -> Vec<T> {
 
 #[cfg(test)]
 mod tests {
+    use crate::history::{Change, Commit, History, HistoryState};
+    use crate::model::RepoPath;
+
     #[test]
     fn minus_counts_repeats() {
         assert_eq!(super::minus(&[1, 1, 2, 3], &[1, 3, 4]), [1, 2]);
         assert_eq!(super::minus::<u8>(&[], &[1]), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn indexed_revisions_follow_renames_and_stop_at_deletion() {
+        let change = |path: &str, blob: Option<&str>, renamed_from: Option<&str>| Change {
+            path: RepoPath::new(path),
+            blob: blob.map(str::to_owned),
+            renamed_from: renamed_from.map(RepoPath::new),
+        };
+        let history = History {
+            state: HistoryState::Complete,
+            commits: vec![
+                Commit { sha: "c0".into(), subject: "edit".into(), time: 4, changes: vec![change("b.ts", Some("b0"), None)] },
+                Commit { sha: "c1".into(), subject: "rename".into(), time: 3, changes: vec![change("b.ts", Some("b1"), Some("a.ts"))] },
+                Commit { sha: "c2".into(), subject: "old".into(), time: 2, changes: vec![change("a.ts", Some("a2"), None)] },
+                Commit { sha: "c3".into(), subject: "delete".into(), time: 1, changes: vec![change("a.ts", None, None)] },
+                Commit { sha: "c4".into(), subject: "before delete".into(), time: 0, changes: vec![change("a.ts", Some("a4"), None)] },
+            ],
+        };
+        let index = super::index_history(&history);
+        let revs = super::revisions(&index, &history, &RepoPath::new("b.ts"));
+        let got: Vec<_> = revs.iter().map(|r| (r.commit, r.blob.as_str(), r.path.as_str())).collect();
+        assert_eq!(got, [(0, "b0", "b.ts"), (1, "b1", "b.ts"), (2, "a2", "a.ts")]);
     }
 }

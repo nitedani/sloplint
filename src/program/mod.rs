@@ -151,7 +151,7 @@ fn build_from(
     program.flow.findings.retain(|f| !sites.contains(&(f.kind, f.function, f.span)));
     program.flow.findings.extend(linked);
     profile.mark("flow");
-    program.evolution = evolution::trace(&program, policy);
+    program.evolution = evolution::trace(&program, policy, previous.map(|(base, _)| base));
     profile.mark("history");
     program.geometry = geometry::measure(&program);
     profile.mark("geometry");
