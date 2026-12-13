@@ -919,6 +919,7 @@ fn findings(program: &Program, root: &str, out: &[u8]) -> Result<Vec<Finding>, S
                     .into_iter()
                     .map(|l| Witness { path: path.clone(), span: lines.span(l.range.pos, l.range.end), note: l.label })
                     .collect(),
+                evidence: Default::default(),
                 trace: Vec::new(),
             });
         }

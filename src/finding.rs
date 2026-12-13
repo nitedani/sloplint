@@ -131,6 +131,25 @@ pub struct Finding {
     pub witness: Vec<Witness>,
     /// The path a flow finding proves; empty for every other finding.
     pub trace: Vec<TraceStep>,
+    pub evidence: Evidence,
+}
+
+/// Step indices refer to execution order within their own path.
+#[derive(Clone, Debug, Default)]
+pub struct Evidence {
+    pub input: Option<String>,
+    pub changes: Changes,
+    pub safe: Option<Box<SafeCase>>,
+    pub reason: Option<String>,
+}
+
+pub type Changes = std::collections::BTreeMap<usize, std::collections::BTreeMap<String, serde_json::Value>>;
+
+#[derive(Clone, Debug, Default)]
+pub struct SafeCase {
+    pub input: Option<String>,
+    pub steps: Vec<TraceStep>,
+    pub changes: Changes,
 }
 
 impl Finding {
@@ -145,6 +164,7 @@ impl Finding {
             measure: 1,
             message,
             witness: Vec::new(),
+            evidence: Default::default(),
             trace: Vec::new(),
         }
     }

@@ -2,7 +2,7 @@
 //! the rule that reports it.
 
 use super::{protocol, react, settle, taint, tick, value};
-use crate::finding::{Finding, TraceStep};
+use crate::finding::Finding;
 use crate::front::oracle::Queries;
 use crate::model::{FlowFinding, FlowKind, FlowResults, Program};
 use crate::rules::Rule;
@@ -29,27 +29,17 @@ const ENGINES: &[fn(&Program) -> Vec<FlowFinding>] = &[
     taint::analyze,
 ];
 
-/// Runs every engine over the program's lowered bodies, in parallel. A fault is reported once: by
-/// the first engine that proves its kind on a line of a function, which a later engine's finding
-/// is on or traces through; and an engine's copies of one finding (a `finally` is lowered once per
-/// way into it) are one.
+/// Deduplicate unwind copies at the operation, keeping separate faults on a single line.
 pub fn report(program: &Program) -> FlowResults {
     let bodies = program.files.iter().flat_map(|f| f.flows.iter().flatten());
     let (lowered, opaque) = bodies.fold((0u32, 0u32), |(lowered, opaque), body| (lowered + 1, opaque + u32::from(body.opaque)));
     let found: Vec<Vec<FlowFinding>> = ENGINES.par_iter().map(|engine| engine(program)).collect();
     let mut findings = Vec::new();
-    let (mut copies, mut earlier) = (BTreeSet::new(), BTreeSet::new());
-    for engine in found {
-        let lines: Vec<_> = engine.iter().map(|f| (f.kind, f.function, f.span.line)).collect();
-        for f in engine {
-            let path = program.function_path(f.function);
-            let traced = f.trace.steps.iter().filter(|s| &s.path == path).map(|s| s.span.line);
-            let proved = std::iter::once(f.span.line).chain(traced).any(|line| earlier.contains(&(f.kind, f.function, line)));
-            if !proved && copies.insert((f.kind, f.function, f.span.start, f.message.clone())) {
-                findings.push(f);
-            }
+    let mut copies = BTreeSet::new();
+    for f in found.into_iter().flatten() {
+        if copies.insert((f.kind, f.function, f.span, f.message.clone())) {
+            findings.push(f);
         }
-        earlier.extend(lines);
     }
     FlowResults { findings, lowered, opaque }
 }
@@ -70,8 +60,15 @@ pub fn findings<'p>(program: &'p Program, kind: FlowKind, rule: &'static Rule) -
     program.flow.findings.iter().filter(move |f| f.kind == kind).map(move |found| {
         let function = program.function(found.function);
         let path = program.function_path(found.function);
-        let mut finding = Finding::new(rule, path, found.span, &function.anchor, &found.message, found.message.clone());
-        finding.trace = found.trace.steps.iter().take(crate::model::Trace::MAX_STEPS).cloned().collect::<Vec<TraceStep>>();
+        let subject = found
+            .trace
+            .input
+            .as_ref()
+            .and_then(|input| found.message.strip_suffix(&format!(" (breaks on `{input}`)")))
+            .unwrap_or(&found.message);
+        let mut finding = Finding::new(rule, path, found.span, &function.anchor, subject, found.message.clone());
+        finding.trace.clone_from(&found.trace.steps);
+        finding.evidence.input.clone_from(&found.trace.input);
         finding
     })
 }

@@ -300,6 +300,7 @@ impl<'s, 'a> Cx<'s, 'a> {
             measure: 1,
             message,
             witness: Vec::new(),
+            evidence: Default::default(),
             trace: Vec::new(),
         }
     }

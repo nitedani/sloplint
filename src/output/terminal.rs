@@ -87,6 +87,11 @@ impl Terminal {
     }
 
     fn evidence(&mut self, finding: &Finding) {
+        let mut text = String::new();
+        super::evidence::text(&mut text, finding, "");
+        for line in text.lines() {
+            self.row(PROOF, "    ", line)
+        }
         for w in &finding.witness {
             self.row(MUTED, "    │ ", &format!("{}:{}:{}  {}", w.path, w.span.line, w.span.column, w.note));
         }
@@ -244,6 +249,7 @@ impl Terminal {
         let counts = nonzero(report.by_priority());
         let title = if counts.is_empty() { total } else { format!("{total}  {counts}") };
         self.row(ACCENT, "∅ slopzero  ", &title);
+        self.row(MUTED, "  ", &super::identity(report));
         let mut blockers = String::new();
         super::blockers(&mut blockers, report);
         if !blockers.is_empty() {

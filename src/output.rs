@@ -1,8 +1,12 @@
 //! Renders a run for a person (`text`, or `html` as one self-contained page), an agent loop
 //! (`json`) or code scanning (`sarif`).
 
+#[path = "output/evidence.rs"]
+mod evidence;
 #[path = "output/html.rs"]
 mod html;
+#[path = "output/patch.rs"]
+mod patch;
 #[path = "output/refactors.rs"]
 mod refactors;
 #[path = "output/terminal.rs"]
@@ -132,7 +136,7 @@ pub fn render(format: Format, report: &Report) -> String {
         Format::Text => text(report),
         Format::Json => pretty(&json_report(report)),
         Format::Sarif => pretty(&sarif(report)),
-        Format::Html => html(report),
+        Format::Html => html::render(report),
     }
 }
 
@@ -155,6 +159,7 @@ fn text(report: &Report) -> String {
     } else {
         by_lane(&mut out, report);
     }
+    let _ = writeln!(out, "{}", identity(report));
     footer(&mut out, report);
     out
 }
@@ -274,9 +279,7 @@ fn target_block(out: &mut String, report: &Report, t: usize, target: &RefactorTa
         for w in &f.witness {
             let _ = writeln!(out, "      = note: {}:{}:{}: {}", w.path, w.span.line, w.span.column, w.note);
         }
-        for (step, t) in f.trace.iter().enumerate() {
-            let _ = writeln!(out, "      = trace {}: {}:{}:{}: {}", step + 1, t.path, t.span.line, t.span.column, t.note);
-        }
+        evidence::text(out, f, "      ");
     }
     let inside = target.inside_total();
     if inside > 0 {
@@ -317,7 +320,6 @@ fn plan_section(out: &mut String, report: &Report) {
                 match entry.relation {
                     refactors::Relation::Root => {
                         let _ = writeln!(out, "{}. {}: {}", n + 1, move_path(report, &scored.mv), payoff_text(&scored.payoff));
-                        let _ = writeln!(out, "   impact {}", move_value(report, entry.mv));
                         move_steps(out, &scored.mv, "   ", "   ");
                     }
                     refactors::Relation::OrInstead => {
@@ -344,6 +346,13 @@ fn plan_section(out: &mut String, report: &Report) {
                         }
                     }
                 }
+                if !report.summary
+                    && let Some(files) = patch::files(report, entry.mv)
+                {
+                    for file in files {
+                        out.push_str(&file.unified)
+                    }
+                }
             }
             out.push('\n');
         }
@@ -354,11 +363,6 @@ fn plan_section(out: &mut String, report: &Report) {
         let _ = writeln!(out, "not offered: {}\n", parts.join(", "));
     }
     advice_section(out, report);
-}
-
-/// `value + leverage` of a plan move, its worth in findings' impact.
-fn move_value(report: &Report, m: usize) -> u64 {
-    report.rank.value[m] + report.rank.leverage[m]
 }
 
 /// Recommendations without an edit the Board could prove, apart from the proven refactors.
@@ -589,9 +593,7 @@ fn finding(out: &mut String, report: &Report, r: &Reported) {
     for w in &f.witness {
         let _ = writeln!(out, "   = note: {}:{}:{}: {}", w.path, w.span.line, w.span.column, w.note);
     }
-    for (step, t) in f.trace.iter().enumerate() {
-        let _ = writeln!(out, "   = trace {}: {}:{}:{}: {}", step + 1, t.path, t.span.line, t.span.column, t.note);
-    }
+    evidence::text(out, f, "   ");
     let _ = writeln!(out, "   = help: {}\n", f.rule.rule().help);
 }
 
@@ -761,97 +763,25 @@ fn measures(report: &Report, mut line: impl FnMut(&str, String)) {
     }
 }
 
-/// A self-contained report, including the styles and the local finding filters.
-fn html(report: &Report) -> String {
-    let mut out = String::from("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>slopzero report</title>\n");
-    let _ = writeln!(out, "<style>{HTML_STYLE}</style>\n</head>\n<body>\n<aside><header>");
-    let local = local_listed(report);
-    let _ = writeln!(
-        out,
-        r#"<h1><svg aria-hidden="true" viewBox="-54 -54 108 108"><g transform="rotate(37)">
-<path d="M-13 -47.24A49 49 0 0 0-13 47.24V24.37A27.6 27.6 0 0 1-13-24.37Z
-M13 -47.24A49 49 0 0 1 13 47.24V24.37A27.6 27.6 0 0 0 13-24.37ZM-6.5-57H6.5V57H-6.5Z"/>
-</g></svg>slopzero</h1><span>v{}</span></header>"#,
-        env!("CARGO_PKG_VERSION")
-    );
-    html_summary(&mut out, report, local.len());
-    let mut blockers_text = String::new();
-    blockers(&mut blockers_text, report);
-    if !blockers_text.is_empty() {
-        let _ = writeln!(out, "<details class=\"blockers\"><summary>P1 blockers</summary>{}</details>", esc(blockers_text.trim_end()));
-    }
-    let _ = writeln!(out, "<p class=\"revision\">{}</p></aside>\n<main>", origin(report));
-    if report.reported.is_empty() && report.base.is_none() {
-        out.push_str("<h2>No findings</h2>\n");
-    } else if report.listed().next().is_none() && report.closures.is_none() && report.plan.moves.is_empty() {
-        out.push_str("<h2>No findings in this lane</h2>\n");
-    }
-    html::plan(&mut out, report);
-    if report.lane.admits(Lane::Shape) {
-        html_clusters(&mut out, report);
-        html_targets(&mut out, report);
-    }
-    if let Some([cured, rewrite, masked, relocated]) = report.closed() {
-        let _ = writeln!(
-            out,
-            r#"<section id="audit"><h2>Closure audit</h2>
-<p class="audit"><span>{cured} cured</span><span>{masked} masked</span><span>{relocated} relocated</span></p>
-<p>{rewrite} cured by a rewrite. {} left out of the diff.</p>"#,
-            count(report.inherited as u32, "inherited finding")
-        );
-        if let Some(mass) = report.mass {
-            out.push_str("<dl class=\"mass\">");
-            for (name, before, after) in mass_rows(mass) {
-                let _ = write!(out, "<div><dt>{name}</dt><dd>{before} → {after}</dd></div>");
-            }
-            out.push_str("</dl>");
+fn identity(report: &Report) -> String {
+    let short = |sha: &str| sha.chars().take(7).collect::<String>();
+    let revision = match (&report.head.rev, &report.commit) {
+        (Some(rev), _) => short(rev),
+        (None, Some(sha)) => {
+            let dirty = report
+                .head
+                .root
+                .as_ref()
+                .and_then(|root| {
+                    crate::snapshot::git(root, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]).ok()
+                })
+                .is_some_and(|s| !s.is_empty());
+            format!("{} {}{}", report.branch.as_deref().unwrap_or("detached"), short(sha), if dirty { " (modified)" } else { "" })
         }
-        for closure in report.closures.into_iter().flatten() {
-            let key = closure.key.as_str();
-            let subject = key.rsplit_once(':').map_or(key, |(name, _)| name);
-            let _ = writeln!(
-                out,
-                "<p class=\"closure\"><b>{}</b> <code title=\"{}\">{}</code></p>",
-                closure.verdict.as_str(),
-                esc(key),
-                esc(subject)
-            );
-        }
-        out.push_str("</section>\n");
-    }
-    html_local(&mut out, report, &local);
-    let mut footer_text = String::new();
-    footer(&mut footer_text, report);
-    let _ = writeln!(
-        out,
-        "<footer><p>{} · slopzero {}</p><details><summary>Run details</summary><pre>{}</pre></details></footer>\n</main>",
-        origin(report),
-        env!("CARGO_PKG_VERSION"),
-        esc(&footer_text)
-    );
-    let _ = writeln!(
-        out,
-        "<script type=\"application/json\" id=\"slopzero-data\">{}</script>\n<script>{HTML_SCRIPT}</script>\n</body>\n</html>",
-        html::data(report, &local)
-    );
-    out
-}
-
-/// `vike @ main (3f2a9c1)`, or the revisions a diff compares.
-fn origin(report: &Report) -> String {
-    let repo = esc(&report.repo);
-    let short = |sha: &str| revision(sha);
-    let head = match (&report.head.rev, &report.branch, &report.commit) {
-        (Some(rev), _, _) => short(rev),
-        (None, Some(branch), Some(sha)) => format!("{} ({})", esc(branch), short(sha)),
-        (None, None, Some(sha)) => short(sha),
-        (None, _, None) => "working tree".to_string(),
+        _ => return report.repo.clone(),
     };
-    match report.base {
-        Some(base) => format!("{repo} · {} → {head}", short(rev_name(base))),
-        None => format!("{repo} @ {head}"),
-    }
+    let base = report.base.map(|s| format!("{} → ", short(rev_name(s)))).unwrap_or_default();
+    format!("{} / {base}{revision}", report.repo)
 }
 
 /// Text for HTML content and attribute values.
@@ -869,383 +799,6 @@ fn esc(text: &str) -> String {
     }
     out
 }
-
-fn revision(value: &str) -> String {
-    if value.len() == 40 && value.bytes().all(|c| c.is_ascii_hexdigit()) {
-        format!("<code title=\"{value}\">{}</code>", &value[..7])
-    } else {
-        esc(value)
-    }
-}
-
-fn badge(priority: Priority) -> String {
-    format!("<span class=\"badge {}\">{}</span>", priority.as_str().to_ascii_lowercase(), priority.as_str())
-}
-
-fn html_summary(out: &mut String, report: &Report, local_shown: usize) {
-    let total = report.reported.len();
-    let [shape, local] = report.by_lane();
-    let noun = if total == 1 { "finding" } else { "findings" };
-    let _ = writeln!(
-        out,
-        r#"<section id="summary">
-<div class="overview"><h2><strong>{total}</strong> {noun}</h2>
-<p>{shape} shape, {local} local</p></div>
-<dl class="priorities">"#
-    );
-    for (p, n) in Priority::ALL.into_iter().zip(report.by_priority()) {
-        let _ = writeln!(out, "<div><dt>{} {}</dt><dd>{n}</dd></div>", badge(p), p.label());
-    }
-    let plan = report.plan;
-    let shape_shown = report.lane.admits(Lane::Shape);
-    out.push_str("</dl><nav aria-label=\"Report sections\">\n");
-    for (id, label, n, visible) in [
-        ("plan", "Refactors", refactors::groups(report).len(), !plan.moves.is_empty() || !plan.advice.is_empty()),
-        ("clusters", "Clusters", plan.clusters.len(), shape_shown && !plan.clusters.is_empty()),
-        ("targets", "Refactor targets", report.targets.list.len(), shape_shown && !report.targets.list.is_empty()),
-        ("audit", "Closure audit", report.closures.map_or(0, <[_]>::len), report.closures.is_some()),
-        ("local", "Local findings", local_shown, local_shown > 0),
-    ] {
-        if visible {
-            let _ = writeln!(out, "<a href=\"#{id}\">{label}<span>{n}</span></a>");
-        }
-    }
-    let _ = writeln!(
-        out,
-        r#"</nav><details class="scope" open><summary>Analysis</summary>
-<p>Files analyzed <b>{}</b></p><p>Suppressions <b>{}</b></p>"#,
-        report.files.analyzed, report.suppressions
-    );
-    let coverage = &report.coverage;
-    let mut meters: Vec<(&str, u64, u64)> = Vec::new();
-    if let Some(health) = report.targets.health {
-        meters.push(("Health", health.into(), 100));
-    }
-    meters.push(("Closed functions", coverage.closed_functions.into(), coverage.functions.into()));
-    meters.push(("Closed types", coverage.closed_types.into(), coverage.types.into()));
-    meters.push(("Calls resolved", coverage.resolved_calls.into(), coverage.calls.into()));
-    for (label, part, whole) in meters.into_iter().filter(|(_, _, whole)| *whole > 0) {
-        let percent = 100 * part / whole;
-        let _ =
-            writeln!(out, r#"<label><span>{label}</span> <meter min="0" max="{whole}" value="{part}"></meter><b>{percent}%</b></label>"#);
-    }
-    out.push_str("</details></section>\n");
-}
-
-/// A rule's backtick-delimited identifiers, escaped like the rest of the message.
-fn prose(text: &str) -> String {
-    let mut rest = text;
-    let mut html = String::new();
-    while let Some((before, code)) = rest.split_once('`')
-        && let Some((code, after)) = code.split_once('`')
-    {
-        let _ = write!(html, "{}<code>{}</code>", esc(before), esc(code));
-        rest = after;
-    }
-    html.push_str(&esc(rest));
-    html
-}
-
-fn html_clusters(out: &mut String, report: &Report) {
-    let clusters = &report.plan.clusters;
-    if clusters.is_empty() {
-        return;
-    }
-    let _ = writeln!(out, "<section id=\"clusters\">\n<h2>Clusters ({})</h2>", clusters.len());
-    for (index, cluster) in clusters.iter().enumerate() {
-        let rules = rule_counts(cluster.findings.iter().map(|&i| &report.reported[i]));
-        let counts: Vec<String> = rules.iter().map(|(rule, n)| format!("{rule} ×{n}")).collect();
-        let (path, name) = declaration_name(report.program, cluster.root);
-        let open = if index == 0 { " open" } else { "" };
-        let _ = write!(
-            out,
-            r#"<details class="cluster"{open}><summary><code>{}</code> {} <span>{} in {}, impact {}</span></summary>
-<p><code class="proof">{}</code> <code>{}</code></p><ul>"#,
-            esc(name),
-            html::short_path(path),
-            count(cluster.findings.len() as u32, "finding"),
-            count(cluster.files, "file"),
-            cluster_score(report, cluster),
-            cluster.relation.as_str(),
-            esc(&counts.join(", "))
-        );
-        for &i in &cluster.findings {
-            let f = &report.reported[i].finding;
-            let _ = write!(
-                out,
-                "<li><p>{} {}<span>:{}</span> <code>{}</code></p><p>{}</p>",
-                badge(report.reported[i].priority),
-                html::short_path(f.path.as_str()),
-                f.span.line,
-                f.rule.name(),
-                prose(&f.message)
-            );
-            if let Some(line) = report.head.text(&f.path).and_then(|source| source.lines().nth(f.span.line.saturating_sub(1) as usize)) {
-                let _ = write!(out, "<pre>{}</pre>", esc(line.trim()));
-            }
-            out.push_str("</li>");
-        }
-        out.push_str("</ul></details>\n");
-    }
-    out.push_str("</section>\n");
-}
-
-fn html_targets(out: &mut String, report: &Report) {
-    let list = &report.targets.list;
-    if list.is_empty() {
-        return;
-    }
-    let _ = writeln!(out, "<section id=\"targets\">\n<h2>Refactor targets ({})</h2>", list.len());
-    for (t, target) in list.iter().enumerate().take(report.top.unwrap_or(usize::MAX)) {
-        let _ = write!(
-            out,
-            "<details class=\"target\"><summary>{} {} <code>{}</code> <span>{}, impact {}</span></summary><ul class=\"causes\">",
-            badge(target.priority),
-            html::short_path(target.path.as_str()),
-            esc(&target.subject),
-            count(target.lines, "line"),
-            target.score
-        );
-        for &i in &target.causes {
-            let r = &report.reported[i];
-            let f = &r.finding;
-            let _ = write!(out, "<li><code>{}</code> :{} {}{}", f.rule.name(), f.span.line, prose(&f.message), esc(&worsened(r)));
-            html_witness(out, f);
-            html::trace(out, report, f);
-            out.push_str("</li>");
-        }
-        out.push_str("</ul>");
-        let plan = report.plan;
-        if let Some(m) = plan.best.get(t).copied().flatten() {
-            out.push_str("<h3>Move</h3>");
-            html::html_move(out, report, &plan.moves[m]);
-        } else if let Some(Some(blunder)) = plan.blocked.get(t) {
-            let _ = write!(out, "<p class=\"blocked\">move: none yet: {}</p>", esc(&blocked_reason(report, t, blunder)));
-        }
-        let inside = target.inside_total();
-        if inside > 0 && report.lane.admits(Lane::Local) {
-            let _ = write!(
-                out,
-                "<details class=\"inside\" data-target=\"{t}\"><summary>{} inside</summary><div class=\"rows\"></div></details>",
-                count(inside as u32, "local finding")
-            );
-        }
-        out.push_str("<ul class=\"help\">");
-        for help in &target.help {
-            let _ = write!(out, "<li>{}</li>", prose(help));
-        }
-        out.push_str("</ul></details>\n");
-    }
-    out.push_str("</section>\n");
-}
-
-fn html_witness(out: &mut String, f: &crate::finding::Finding) {
-    if !f.witness.is_empty() {
-        out.push_str("<ul class=\"notes\">");
-        for w in &f.witness {
-            let _ = write!(out, "<li><code>{}:{}:{}</code> {}</li>", esc(w.path.as_str()), w.span.line, w.span.column, prose(&w.note));
-        }
-        out.push_str("</ul>");
-    }
-}
-
-/// The local findings outside the targets: a search box and filters over rows the page renders
-/// from the embedded data, a page at a time.
-fn html_local(out: &mut String, report: &Report, listed: &[usize]) {
-    if listed.is_empty() {
-        return;
-    }
-    let _ = writeln!(
-        out,
-        "<section id=\"local\">\n<h2>Local findings <span id=\"count\" aria-live=\"polite\">{}</span></h2>\n<div class=\"filters\">",
-        listed.len()
-    );
-    out.push_str("<input type=\"search\" id=\"q\" placeholder=\"Search rules, paths and messages\" aria-label=\"Filter\">\n");
-    out.push_str("<select id=\"priority\" aria-label=\"Priority\"><option value=\"\">All priorities</option>");
-    for p in Priority::ALL.iter().filter(|p| listed.iter().any(|&i| report.reported[i].priority == **p)) {
-        let _ = write!(out, "<option>{}</option>", p.as_str());
-    }
-    out.push_str("</select>\n<select id=\"rule\" aria-label=\"Rule\"><option value=\"\">All rules</option>");
-    let mut rules: Vec<&str> = listed.iter().map(|&i| report.reported[i].finding.rule.name()).collect();
-    rules.sort_unstable();
-    rules.dedup();
-    for rule in rules {
-        let _ = write!(out, "<option>{rule}</option>");
-    }
-    out.push_str("</select>\n<button type=\"button\" id=\"reset\" disabled>Reset</button>\n</div>\n<p id=\"empty\" hidden>No findings match these filters.</p>\n");
-    out.push_str("<div id=\"findings\"></div><button type=\"button\" id=\"more\" hidden>Show more</button>\n</section>\n");
-}
-
-const HTML_STYLE: &str = include_str!("output/report.css");
-
-const HTML_SCRIPT: &str = r#"
-const data = JSON.parse(document.getElementById('slopzero-data').textContent);
-const PAGE = 100;
-
-function el(tag, attrs, ...children) {
-  const node = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs || {})) {
-    if (k === 'class') node.className = v; else node.setAttribute(k, v);
-  }
-  for (const child of children) if (child != null) node.append(child);
-  return node;
-}
-
-function shortPath(path) {
-  const parts = path.split('/');
-  const code = el('code', {}, parts.length > 3 ? '…/' + parts.slice(-2).join('/') : path);
-  if (parts.length > 3) code.title = path;
-  return code;
-}
-
-function prose(text) {
-  const out = document.createDocumentFragment();
-  text.split('`').forEach((part, i) => out.append(i % 2 ? el('code', {}, part) : part));
-  return out;
-}
-
-function stepper(steps) {
-  const box = el('div', { class: 'trace' });
-  const n = el('span', { class: 'trace-n' });
-  const prev = el('button', { type: 'button', class: 'prev' }, 'Previous');
-  const next = el('button', { type: 'button', class: 'next' }, 'Next');
-  box.append(el('div', { class: 'trace-bar' }, el('b', {}, 'Trace'), n, prev, next));
-  const list = el('ol');
-  for (const [path, line, note, source] of steps) {
-    list.append(el('li', {}, el('p', {}, shortPath(path), el('span', {}, ':' + line), ' ', prose(note)), el('pre', {}, el('i', {}, String(line)), source)));
-  }
-  box.append(list);
-  wireTrace(box);
-  return box;
-}
-
-function wireTrace(box) {
-  const items = Array.from(box.querySelectorAll('ol > li'));
-  const n = box.querySelector('.trace-n');
-  const prev = box.querySelector('.prev');
-  const next = box.querySelector('.next');
-  let at = 0;
-  const show = () => {
-    items.forEach((item, i) => item.classList.toggle('on', i === at));
-    n.textContent = (at + 1) + ' / ' + items.length;
-    prev.disabled = at === 0;
-    next.disabled = at === items.length - 1;
-  };
-  prev.onclick = () => { at = Math.max(0, at - 1); show(); };
-  next.onclick = () => { at = Math.min(items.length - 1, at + 1); show(); };
-  show();
-}
-
-function row(r) {
-  const [priority, rule, path, line, column, message, help, , impact, source, notes, steps] = r;
-  const open = priority === 'P1' || priority === 'P2';
-  const item = el('details', { class: 'finding' });
-  item.open = open;
-  item.append(el('summary', {},
-    el('span', { class: 'badge ' + priority.toLowerCase() }, priority),
-    el('code', { class: 'rule' }, rule),
-    el('span', { class: 'msg' }, prose(message)),
-    el('span', { class: 'where' }, shortPath(path), ':' + line)));
-  const body = el('div', { class: 'body' });
-  if (source) body.append(el('pre', {}, el('i', {}, String(line)), source));
-  if (notes.length) {
-    const ul = el('ul', { class: 'notes' });
-    for (const [p, l, note] of notes) {
-      const li = el('li', {}, shortPath(p), el('span', {}, ':' + l), ' ', prose(note));
-      if (note.length > 240) {
-        li.className = 'long';
-        li.title = 'Click to show all';
-        li.onclick = () => li.classList.toggle('long');
-      }
-      ul.append(li);
-    }
-    body.append(ul);
-  }
-  if (steps.length) body.append(stepper(steps));
-  body.append(el('p', { class: 'help' }, prose(data.help[help])), el('p', { class: 'meta' }, 'impact ' + impact + ' · ' + path + ':' + line + ':' + column));
-  item.append(body);
-  return item;
-}
-
-function copyText(button) {
-  const figure = button.closest('figure');
-  const source = figure.querySelector('textarea') || figure.querySelector('pre.after') || figure.querySelector('pre');
-  const text = source.value ?? source.textContent;
-  const done = label => { button.textContent = label; setTimeout(() => { button.textContent = 'Copy'; }, 1600); };
-  if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done('Copied'), () => done('Copy failed'));
-  else done('Copy failed');
-}
-
-function openReport() {
-  const links = Array.from(document.querySelectorAll('nav a'));
-  const show = () => {
-    const active = links.find(link => link.hash === location.hash) ?? links[0];
-    for (const link of links) {
-      document.getElementById(link.hash.slice(1)).hidden = link !== active;
-      if (link === active) link.setAttribute('aria-current', 'location');
-      else link.removeAttribute('aria-current');
-    }
-  };
-  window.onhashchange = () => { show(); document.querySelector('main').scrollIntoView(); };
-  if (links.length) show();
-  for (const button of document.querySelectorAll('.copy')) button.onclick = () => copyText(button);
-  for (const button of document.querySelectorAll('.mode')) {
-    button.onclick = () => {
-      const figure = button.closest('figure');
-      const unified = figure.classList.toggle('unified');
-      figure.classList.toggle('split', !unified);
-      button.setAttribute('aria-pressed', String(unified));
-      button.textContent = unified ? 'Side by side' : 'Unified';
-    };
-  }
-  for (const box of document.querySelectorAll('.trace')) wireTrace(box);
-  for (const inside of document.querySelectorAll('details.inside')) {
-    inside.addEventListener('toggle', () => {
-      const rows = inside.querySelector('.rows');
-      if (!inside.open || rows.childElementCount) return;
-      const t = Number(inside.dataset.target);
-      for (const r of data.rows) if (r[7] === t) rows.append(row(r));
-    });
-  }
-  const list = document.getElementById('findings');
-  if (!list) return;
-  const local = data.rows.filter(r => r[7] === null);
-  const q = document.getElementById('q');
-  const priority = document.getElementById('priority');
-  const rule = document.getElementById('rule');
-  const count = document.getElementById('count');
-  const reset = document.getElementById('reset');
-  const empty = document.getElementById('empty');
-  const more = document.getElementById('more');
-  let matches = local;
-  let shown = 0;
-  const page = () => {
-    const end = Math.min(matches.length, shown + PAGE);
-    const frag = document.createDocumentFragment();
-    for (; shown < end; shown++) frag.append(row(matches[shown]));
-    list.append(frag);
-    more.hidden = shown >= matches.length;
-    more.textContent = 'Show ' + Math.min(PAGE, matches.length - shown) + ' more of ' + (matches.length - shown);
-  };
-  const apply = () => {
-    const text = q.value.trim().toLowerCase();
-    matches = local.filter(r => (!priority.value || r[0] === priority.value)
-      && (!rule.value || r[1] === rule.value)
-      && (!text || (r[1] + ' ' + r[2] + ' ' + r[5]).toLowerCase().includes(text)));
-    list.replaceChildren();
-    shown = 0;
-    page();
-    reset.disabled = !q.value && !priority.value && !rule.value;
-    empty.hidden = matches.length !== 0;
-    count.textContent = reset.disabled ? local.length : matches.length + ' of ' + local.length;
-  };
-  more.onclick = page;
-  reset.addEventListener('click', () => { q.value = priority.value = rule.value = ''; apply(); q.focus(); });
-  for (const input of [q, priority, rule]) input.addEventListener('input', apply);
-  apply();
-}
-openReport();
-"#;
 
 fn position(span: Span) -> Value {
     json!({ "line": span.line, "column": span.column, "start": span.start, "end": span.end })
@@ -1267,7 +820,7 @@ fn json_report(report: &Report) -> Value {
                 f.witness.iter().map(|w| json!({ "path": w.path.as_str(), "span": position(w.span), "note": w.note })).collect();
             let rule = f.rule.rule();
             let mut finding = json!({
-                "rule": f.rule.name(),
+                "index":i, "rule": f.rule.name(),
                 "priority": r.priority.as_str(),
                 "lane": rule.lane.as_str(),
                 "target": report.target_id(i),
@@ -1285,11 +838,7 @@ fn json_report(report: &Report) -> Value {
                 "links": links.get(&i).cloned().unwrap_or_default(),
                 "impact": report.impacts[i],
             });
-            if !f.trace.is_empty() {
-                let trace: Vec<Value> =
-                    f.trace.iter().map(|t| json!({ "path": t.path.as_str(), "span": position(t.span), "note": t.note })).collect();
-                finding["trace"] = json!(trace);
-            }
+            evidence::project(report, f, &mut finding);
             finding
         })
         .collect();
@@ -1313,7 +862,7 @@ fn json_report(report: &Report) -> Value {
                 "priority": t.priority.as_str(),
                 "lines": t.lines,
                 "score": t.score,
-                "causes": causes,
+                "causes": causes, "causeIndices": t.causes,
                 "inside": t.inside_local,
                 "help": t.help,
                 "move": target_move_json(plan, i),
@@ -1321,12 +870,23 @@ fn json_report(report: &Report) -> Value {
         })
         .collect();
     let keys = |findings: &[usize]| -> Vec<String> { findings.iter().map(|&i| key(i)).collect() };
+    let mut patches = Vec::new();
+    let mut certificates = BTreeMap::new();
     let moves: Vec<Value> = plan
         .moves
         .iter()
         .enumerate()
         .map(|(index, scored)| {
             let m = &scored.mv;
+            let patch_id = patch::files(report, index).map(|files| {
+                let data = files.iter().map(patch::File::data).collect::<Vec<_>>();
+                let id = format!("patch-{:016x}", xxhash_rust::xxh3::xxh3_64(&serde_json::to_vec(&data).expect("file data")));
+                patches.push(json!({"id":id,"files":data}));
+                id
+            });
+            let proof = proof_json(&m.proof);
+            let certificate_id = format!("certificate-{:016x}", xxhash_rust::xxh3::xxh3_64(format!("{proof}{patch_id:?}").as_bytes()));
+            certificates.entry(certificate_id.clone()).or_insert_with(|| json!({"id":certificate_id,"patchId":patch_id,"proof":proof}));
             let steps: Vec<Value> = m
                 .steps
                 .iter()
@@ -1337,6 +897,8 @@ fn json_report(report: &Report) -> Value {
                 .collect();
             json!({
                 "kind": m.kind.as_str(),
+                "path":move_path(report,m), "outcome":payoff_summary(&scored.payoff),
+                "patchId":patch_id,"certificateId":certificate_id,
                 "aims": keys(&m.aims),
                 "steps": steps,
                 "edits": m.edits.iter().map(|e| edit_json(report.program, e)).collect::<Vec<_>>(),
@@ -1344,7 +906,7 @@ fn json_report(report: &Report) -> Value {
                 "value": report.rank.value[index],
                 "leverage": report.rank.leverage[index],
                 "roi": report.rank.roi[index],
-                "proof": proof_json(&m.proof),
+                "proof": proof, "explanation":proof_text(&m.proof),
                 "payoff": payoff_json(&scored.payoff),
                 "clears": keys(&scored.clears),
                 "carries": keys(&scored.carries),
@@ -1369,7 +931,7 @@ fn json_report(report: &Report) -> Value {
                 "root": declaration(report.program, c.root),
                 "relation": c.relation.as_str(),
                 "priority": priority,
-                "findings": findings,
+                "findings": findings,"indices": c.findings,
                 "files": c.files,
                 "score": cluster_score(report, c),
             })
@@ -1436,14 +998,18 @@ fn json_report(report: &Report) -> Value {
         "closures": closures,
         "moves": moves,
         "plan": {
+            "patches":patches, "certificates":certificates.values().collect::<Vec<_>>(),
+            "coverage":{"moves":moves.len(),"withPatch":patches.len(),"advice":plan.advice.len(),"unplayed":plan.dag.unplayed},
+            "constraints":plan.dag.nodes.iter().map(|n|json!({"node":n.id,"requiresAny":n.requires.iter().map(|id|[*id]).collect::<Vec<_>>(),"conflicts":n.conflicts})).collect::<Vec<_>>(),
+            "endstateSummary":refactors::endstate_line(report),
             "lines": lines,
             "dag": dag_json(plan),
-            "groups": refactors::groups(report).iter().map(|g| {
+            "groups": refactors::all_groups(report).iter().map(|g| {
                 g.iter().map(|e| json!({ "move": e.mv, "parent": e.parent, "relation": format!("{:?}", e.relation).to_lowercase() })).collect::<Vec<_>>()
             }).collect::<Vec<_>>(),
             "endstate": endstate_json(plan),
             "advice": plan.advice.iter().map(|a| json!({
-                "kind": a.kind.as_str(),
+                "kind": a.kind.as_str(), "path":a.aims.first().map(|&i|report.reported[i].finding.path.as_str()),
                 "aims": keys(&a.aims),
                 "steps": a.steps.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
                 "edits": a.edits.iter().map(|e| edit_json(report.program, e)).collect::<Vec<_>>(),
@@ -1582,37 +1148,11 @@ fn sarif(report: &Report) -> Value {
             })
         })
         .collect();
-    let location = |path: &RepoPath, span: Span| {
-        json!({
-            "physicalLocation": {
-                "artifactLocation": { "uri": path.as_str(), "uriBaseId": "%SRCROOT%" },
-                "region": { "startLine": span.line, "startColumn": span.column },
-            }
-        })
-    };
+    let location = |path: &RepoPath, span: Span| evidence::location(report, path, span);
     let mut fixes: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
-    for scored in &report.plan.moves {
-        let replacements: Vec<Value> = scored
-            .mv
-            .edits
-            .iter()
-            .filter_map(|edit| match edit {
-                Edit::Rewrite { file, span, text } => Some((&report.program.files[*file].path, *span, text)),
-                _ => None,
-            })
-            .map(|(path, span, text)| {
-                json!({
-                    "artifactLocation": { "uri": path.as_str(), "uriBaseId": "%SRCROOT%" },
-                    "replacements": [{
-                        "deletedRegion": { "byteOffset": span.start, "byteLength": span.end - span.start },
-                        "insertedContent": { "text": text },
-                    }],
-                })
-            })
-            .collect();
-        if replacements.is_empty() {
-            continue;
-        }
+    for (index, scored) in report.plan.moves.iter().enumerate() {
+        let Some(files) = patch::files(report, index) else { continue };
+        let Some(replacements) = patch::fix(&files) else { continue };
         let fix =
             json!({ "description": { "text": scored.mv.steps.first().map_or("", |s| s.text.as_str()) }, "artifactChanges": replacements });
         for &i in &scored.clears {
@@ -1641,6 +1181,7 @@ fn sarif(report: &Report) -> Value {
                 "lane": rule.lane.as_str(),
                 "status": r.status.as_str(),
             });
+            evidence::project(report, f, &mut properties);
             if let Some(target) = report.target_id(i) {
                 properties["target"] = json!(target);
             }
@@ -1656,16 +1197,7 @@ fn sarif(report: &Report) -> Value {
                 "partialFingerprints": { "slopzero/v1": f.key().as_str() },
             });
             if !f.trace.is_empty() {
-                let steps: Vec<Value> = f
-                    .trace
-                    .iter()
-                    .map(|t| {
-                        let mut l = location(&t.path, t.span);
-                        l["message"] = json!({ "text": t.note });
-                        json!({ "location": l })
-                    })
-                    .collect();
-                result["codeFlows"] = json!([{ "threadFlows": [{ "locations": steps }] }]);
+                result["codeFlows"] = evidence::flows(report, f);
             } else if f.rule.name().ends_with("-cycle") && !f.witness.is_empty() {
                 let steps: Vec<Value> = f
                     .witness
@@ -1685,6 +1217,7 @@ fn sarif(report: &Report) -> Value {
             result
         })
         .collect();
+    let mut data = json_report(report);
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -1695,8 +1228,9 @@ fn sarif(report: &Report) -> Value {
                 "informationUri": "https://github.com/nitedani/slopzero",
                 "rules": rules,
             } },
+            "columnKind":"utf16CodeUnits",
             "results": results,
-            "properties": { "endstate": endstate_json(report.plan), "dag": dag_json(report.plan) },
+            "properties": { "plan":data["plan"].take(),"moves":data["moves"].take(),"endstate": endstate_json(report.plan), "dag": dag_json(report.plan) },
         }],
     })
 }

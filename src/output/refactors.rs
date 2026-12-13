@@ -41,6 +41,12 @@ pub struct Entry {
 /// impact their first move cures and unlocks, the highest first, like targets and clusters; inside
 /// a group, siblings by return on cost. `--top n` keeps the first `n` groups.
 pub fn groups(report: &Report) -> Vec<Vec<Entry>> {
+    let mut groups = all_groups(report);
+    groups.truncate(report.top.unwrap_or(usize::MAX));
+    groups
+}
+
+pub(super) fn all_groups(report: &Report) -> Vec<Vec<Entry>> {
     let plan = report.plan;
     let dag = &plan.dag;
     let rank = &report.rank;
@@ -69,7 +75,6 @@ pub fn groups(report: &Report) -> Vec<Vec<Entry>> {
             groups.push(group);
         }
     }
-    groups.truncate(report.top.unwrap_or(usize::MAX));
     groups
 }
 

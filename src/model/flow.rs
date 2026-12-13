@@ -774,7 +774,6 @@ pub enum Unless {
 pub struct Trace {
     pub steps: Vec<TraceStep>,
     /// The input that triggers the fault: `"throw null"`, `"constructor"`, `"#a#b"`.
-    #[expect(dead_code, reason = "no projection prints the triggering input yet")]
     pub input: Option<String>,
 }
 

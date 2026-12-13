@@ -1,273 +1,181 @@
-//! The HTML report's refactors, diffs, trace stepper and the data its local findings render from.
-
-use super::refactors::{self, Relation};
-use super::{Report, count, esc, move_path, payoff_summary, proof_text, prose, rules_of};
-use crate::finding::{Finding, Span};
-use crate::plan::{Edit, Scored, Unproven};
-use crate::view;
-use serde_json::{Value, json};
+//! An offline index with a readable first result even when scripting is disabled.
+use super::{Report, blockers, count, esc, footer, identity, json_report, listing, refactors};
+use crate::finding::Span;
+use crate::model::RepoPath;
+use crate::rules::Lane;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-/// `…/runtime/globalContext.ts` with the whole path on hover, for paths of more than three parts.
-pub fn short_path(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').collect();
-    match parts.len() {
-        0..=3 => format!("<code>{}</code>", esc(path)),
-        n => format!("<code title=\"{}\">…/{}</code>", esc(path), esc(&parts[n - 2..].join("/"))),
-    }
-}
-
-/// The refactors, grouped by independent problem, the composed end state and the advice.
-pub fn plan(out: &mut String, report: &Report) {
-    let plan = report.plan;
-    if plan.moves.is_empty() && plan.advice.is_empty() {
-        return;
-    }
-    let groups = refactors::groups(report);
-    let _ = writeln!(
-        out,
-        r#"<section id="plan"><h2>Refactors</h2><p class="lede">{} independent {}. Apply them in any order or in parallel.</p>"#,
-        groups.len(),
-        if groups.len() == 1 { "group" } else { "groups" }
-    );
-    if let Some(line) = refactors::endstate_line(report) {
-        let (head, rest) = line.split_once(": ").unwrap_or((&line, ""));
-        let _ = writeln!(out, r#"<p class="endstate"><b>{}</b> {}</p>"#, esc(head), esc(rest));
-    }
-    for (n, group) in groups.iter().enumerate() {
-        let root = &plan.moves[group[0].mv];
-        let _ = write!(
-            out,
-            r#"<article class="refactor"><header><span class="index">{:02}</span><h3>{}</h3><span class="impact" title="impact of what it clears and unlocks">{}</span></header><p class="result">{}</p>"#,
-            n + 1,
-            short_path(move_path(report, &root.mv)),
-            report.rank.value[group[0].mv] + report.rank.leverage[group[0].mv],
-            esc(&payoff_summary(&root.payoff))
-        );
-        html_move(out, report, root);
-        for (i, entry) in group.iter().enumerate().skip(1) {
-            let scored = &plan.moves[entry.mv];
-            let depth = entry.depth.min(3);
-            match entry.relation {
-                Relation::OrInstead => {
-                    let parent = &plan.moves[group[entry.parent.unwrap_or(0)].mv];
-                    let _ = write!(
-                        out,
-                        r#"<details class="follow alt d{depth}"><summary><span class="rel">Or instead</span> <b>{}</b> {}<span class="delta">{}</span></summary>"#,
-                        scored.mv.kind.as_str(),
-                        short_path(move_path(report, &scored.mv)),
-                        esc(&refactors::delta(&scored.payoff, &parent.payoff))
-                    );
-                    out.push_str("<ul class=\"steps\">");
-                    for step in refactors::own_steps(&scored.mv, &parent.mv) {
-                        let _ = write!(out, "<li>{}</li>", prose(step));
-                    }
-                    out.push_str("</ul></details>");
-                }
-                relation => {
-                    let open = if i < 3 { " open" } else { "" };
-                    let _ = write!(
-                        out,
-                        r#"<details class="follow d{depth}"{open}><summary><span class="rel">{}</span> <b>{}</b> {}<span class="delta">{}</span></summary>"#,
-                        relation.label(),
-                        scored.mv.kind.as_str(),
-                        short_path(move_path(report, &scored.mv)),
-                        esc(&payoff_summary(&scored.payoff))
-                    );
-                    html_move(out, report, scored);
-                    out.push_str("</details>");
-                }
-            }
-        }
-        out.push_str("</article>\n");
-    }
-    if !plan.advice.is_empty() {
-        let _ = writeln!(
-            out,
-            r#"<h2 class="sub">Advice <span>{}</span></h2><p class="lede">Suggestions without an edit the checker could prove.</p>"#,
-            plan.advice.len()
-        );
-        for a in &plan.advice {
-            let path = a.aims.first().map_or(".", |&i| report.reported[i].finding.path.as_str());
-            let why = match a.unproven {
-                Unproven::NoEdits => "no edit to check",
-                Unproven::NoGain => "clears nothing on its own",
-            };
-            let _ = write!(
-                out,
-                r#"<details class="follow advice"><summary><b>{}</b> {} <span class="delta">{why}</span></summary>"#,
-                a.kind.as_str(),
-                short_path(path)
-            );
-            for step in &a.steps {
-                let _ = write!(out, "<p>{}</p>", prose(&step.text));
-            }
-            if let Some(text) = &a.text {
-                let _ = write!(
-                    out,
-                    r#"<figure class="diff"><figcaption><span>Suggested text</span><span class="tools"><button type="button" class="copy">Copy</button></span></figcaption><pre class="after">{}</pre></figure>"#,
-                    esc(text)
-                );
-            }
-            out.push_str("</details>");
+fn suffixes(paths: BTreeSet<&str>) -> BTreeMap<&str, &str> {
+    let mut counts = BTreeMap::new();
+    let parts = |path: &str| std::iter::once(0).chain(path.match_indices('/').map(|(i, _)| i + 1).collect::<Vec<_>>());
+    for path in &paths {
+        for i in parts(path) {
+            *counts.entry(path[i..].to_lowercase()).or_insert(0) += 1;
         }
     }
-    out.push_str("</section>\n");
+    paths
+        .into_iter()
+        .map(|path| {
+            let i = parts(path).rfind(|&i| counts[&path[i..].to_lowercase()] == 1).unwrap_or(0);
+            (path, &path[i..])
+        })
+        .collect()
 }
 
-/// A move's kind, proof, steps and a before/after view of each text edit.
-pub fn html_move(out: &mut String, report: &Report, scored: &Scored) {
-    let mv = &scored.mv;
-    let _ = write!(
-        out,
-        r#"<div class="move"><p class="kind"><b>{}</b><span class="proof">{}</span></p>"#,
-        mv.kind.as_str(),
-        esc(&proof_text(&mv.proof))
-    );
-    if let Some((step, conditions)) = mv.steps.split_first() {
-        let _ = write!(out, "<p>{}</p>", prose(&step.text));
-        if !conditions.is_empty() {
-            out.push_str("<ul class=\"steps\">");
-            for condition in conditions {
-                let _ = write!(out, "<li>{}</li>", prose(&condition.text));
-            }
-            out.push_str("</ul>");
-        }
-    }
-    let mut diffs = 0;
-    for edit in &mv.edits {
-        if let Edit::Rewrite { file, span, text } = edit {
-            let path = &report.program.files[*file].path;
-            if let Some(source) = report.head.text(path) {
-                diff(out, path.as_str(), source, *span, text);
-                diffs += 1;
-            }
-        }
-    }
-    if diffs == 0
-        && let Some(text) = &mv.text
-    {
-        let _ = write!(
-            out,
-            r#"<figure class="diff"><figcaption><span>New text</span><span class="tools"><button type="button" class="copy">Copy</button></span></figcaption><pre class="after">{}</pre></figure>"#,
-            esc(text)
-        );
-    }
-    let names = rules_of(report, &scored.clears);
-    if !names.is_empty() {
-        let _ = write!(out, "<p class=\"cleared\">Clears <code>{}</code></p>", esc(&names.join(", ")));
-    }
-    if scored.payoff.carried != 0 {
-        let _ = write!(out, "<p class=\"cleared\">Carries {} with the code</p>", count(scored.payoff.carried, "finding"));
-    }
-    out.push_str("</div>");
-}
-
-/// The whole lines a span covers.
-fn line_span(source: &str, span: Span) -> Span {
-    let start = source[..(span.start as usize).min(source.len())].rfind('\n').map_or(0, |i| i + 1);
-    let end = source[(span.end as usize).min(source.len())..].find('\n').map_or(source.len(), |i| span.end as usize + i);
-    Span { start: start as u32, end: end as u32, line: span.line, column: 1 }
-}
-
-/// Before and after of replacing `span` of `source` by `text`, side by side or unified.
-fn diff(out: &mut String, path: &str, source: &str, span: Span, text: &str) {
-    let whole = line_span(source, span);
-    let before_text = &source[whole.start as usize..whole.end as usize];
-    let after_text =
-        format!("{}{}{}", &source[whole.start as usize..span.start as usize], text, &source[span.end as usize..whole.end as usize]);
-    let before: Vec<&str> = before_text.lines().collect();
-    let after: Vec<&str> = after_text.lines().collect();
-    let first = whole.line;
-    let _ = write!(
-        out,
-        r#"<figure class="diff split"><figcaption>{}<span class="where">:{first}</span><span class="tools"><button type="button" class="mode" aria-pressed="false">Unified</button><button type="button" class="copy">Copy</button></span></figcaption><div class="sides"><pre class="before" aria-label="Before">"#,
-        short_path(path)
-    );
-    for (i, line) in before.iter().enumerate() {
-        let _ = write!(out, "<del><i>{}</i>{}</del>", first as usize + i, esc(line));
-    }
-    out.push_str(r#"</pre><pre class="after" aria-label="After">"#);
-    for (i, line) in after.iter().enumerate() {
-        let _ = write!(out, "<ins><i>{}</i>{}</ins>", first as usize + i, esc(line));
-    }
-    let _ = write!(out, r#"</pre></div><textarea hidden>{}</textarea></figure>"#, esc(&after_text));
-}
-
-/// A flow finding's path, one step at a time, with each step's source line.
-pub fn trace(out: &mut String, report: &Report, f: &Finding) {
-    if f.trace.is_empty() {
-        return;
-    }
-    let _ = write!(
-        out,
-        r#"<div class="trace" data-step="0"><div class="trace-bar"><b>Trace</b><span class="trace-n">1 / {}</span><button type="button" class="prev" disabled>Previous</button><button type="button" class="next">Next</button></div><ol>"#,
-        f.trace.len()
-    );
-    for (n, step) in f.trace.iter().enumerate() {
-        let line = report.head.text(&step.path).and_then(|t| t.lines().nth(step.span.line.saturating_sub(1) as usize)).unwrap_or("");
-        let _ = write!(
-            out,
-            r#"<li{}><p>{}<span>:{}</span> {}</p><pre><i>{}</i>{}</pre></li>"#,
-            if n == 0 { " class=\"on\"" } else { "" },
-            short_path(step.path.as_str()),
-            step.span.line,
-            prose(&step.note),
-            step.span.line,
-            esc(line.trim_end())
-        );
-    }
-    out.push_str("</ol></div>");
-}
-
-/// Every local finding as compact rows the page renders on demand: `[priority, rule, path, line,
-/// column, message, help index, target, impact, source line, witness, trace]`.
-pub fn data(report: &Report, listed: &[usize]) -> String {
-    let mut helps: Vec<&str> = Vec::new();
+fn data(report: &Report) -> String {
+    let mut data = json_report(report);
+    let list = listing(report);
+    let mut paths = BTreeSet::new();
+    let mut lines = BTreeMap::new();
+    let mut sources = BTreeMap::new();
     let mut rows = Vec::new();
-    let mut folded: Vec<usize> = Vec::new();
-    if report.lane.admits(crate::rules::Lane::Local) {
-        folded = (0..report.reported.len())
-            .filter(|&i| {
-                report.targets.of[i].is_some() && view::lane(&report.reported[i]) == crate::rules::Lane::Local && !listed.contains(&i)
-            })
-            .collect();
-    }
-    for &i in listed.iter().chain(&folded) {
-        let r = &report.reported[i];
+    for (_, r) in report.listed() {
         let f = &r.finding;
-        let help = f.rule.rule().help;
-        let h = helps.iter().position(|&x| x == help).unwrap_or_else(|| {
-            helps.push(help);
-            helps.len() - 1
-        });
-        let line = report.head.text(&f.path).and_then(|t| t.lines().nth(f.span.line.saturating_sub(1) as usize)).unwrap_or("");
-        let notes: Vec<Value> = f.witness.iter().map(|w| json!([w.path.as_str(), w.span.line, w.note])).collect();
-        let steps: Vec<Value> = f
-            .trace
-            .iter()
-            .map(|t| {
-                let source = report.head.text(&t.path).and_then(|s| s.lines().nth(t.span.line.saturating_sub(1) as usize)).unwrap_or("");
-                json!([t.path.as_str(), t.span.line, t.note, source.trim_end()])
-            })
-            .collect();
-        let target = if listed.contains(&i) { Value::Null } else { json!(report.targets.of[i]) };
-        rows.push(json!([
-            r.priority.as_str(),
-            f.rule.name(),
-            f.path.as_str(),
-            f.span.line,
-            f.span.column,
-            f.message,
-            h,
-            target,
-            report.impacts[i],
-            line.trim_end(),
-            notes,
-            steps
-        ]));
+        paths.insert(f.path.as_str());
+        paths.extend(f.witness.iter().map(|w| w.path.as_str()));
+        let mut source = |path: &RepoPath, span: Span| {
+            let text = report.head.text(path).map_or("", |t| t.as_ref());
+            let starts = lines
+                .entry(path.clone())
+                .or_insert_with(|| std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect::<Vec<_>>());
+            let i = span.line.saturating_sub(1) as usize;
+            let start = starts.get(i).copied().unwrap_or(text.len());
+            let line = text[start..starts.get(i + 1).copied().unwrap_or(text.len())].trim_end_matches(['\n', '\r']);
+            let id = sources.len();
+            let value = match sources.get(line) {
+                Some(index) => json!(index),
+                None => {
+                    sources.insert(line, id);
+                    json!(line)
+                }
+            };
+            let column = |byte: u32| {
+                let offset = (byte as usize).saturating_sub(start).min(line.len());
+                line.get(..offset).map_or(0, |s| s.encode_utf16().count())
+            };
+            (value, [column(span.start), column(span.end)])
+        };
+        let mut marks = Vec::new();
+        let mut trace = Vec::new();
+        for t in f.trace.iter().chain(f.evidence.safe.iter().flat_map(|s| &s.steps)) {
+            paths.insert(t.path.as_str());
+            let (line, mark) = source(&t.path, t.span);
+            marks.push(mark);
+            trace.push(json!([t.path.as_str(), t.span.line, t.note, line]));
+        }
+        let (line, mark) = source(&f.path, f.span);
+        rows.push(json!([r.priority.as_str(), f.rule.name(), f.path.as_str(), trace, line, marks, mark]));
     }
-    let data = json!({ "help": helps, "rows": rows });
-    // `</script` and `<!--` in source lines would end or change the script element the data sits in.
-    serde_json::to_string(&data).expect("JSON values serialize").replace('<', "\\u003c")
+    paths.extend(report.targets.list.iter().take(list.shape_shown).map(|t| t.path.as_str()));
+    for step in report.plan.moves.iter().flat_map(|m| &m.mv.steps).chain(report.plan.advice.iter().flat_map(|a| &a.steps)) {
+        if let Some((file, _)) = step.at {
+            paths.insert(report.program.files[file].path.as_str());
+        }
+        for token in step.text.split([' ', ':', '(', ')', ',', '`']) {
+            if token.contains('/')
+                && let Some(file) = report.program.file(&RepoPath::new(token))
+            {
+                paths.insert(report.program.files[file].path.as_str());
+            }
+        }
+    }
+    let mut all = paths;
+    for file in data["plan"]["patches"].as_array().into_iter().flatten().flat_map(|p| p["files"].as_array().into_iter().flatten()) {
+        all.extend([file["path"].as_str(), file["oldPath"].as_str()].into_iter().flatten());
+    }
+    data["paths"] = json!(suffixes(all));
+    data["rows"] = rows.into();
+    data["scope"] = json!({"targets":list.shape_shown,"local":&list.listed[..list.local_shown],"shape":report.lane.admits(Lane::Shape),"top":report.top});
+    for group in data["plan"]["groups"].as_array_mut().unwrap() {
+        let mut indices = Vec::new();
+        for e in group.as_array_mut().unwrap() {
+            let index = e["move"].as_u64().unwrap() as usize;
+            if e["relation"] == "orinstead" {
+                let parent: usize = indices[e["parent"].as_u64().unwrap() as usize];
+                let (ours, theirs) = (&report.plan.moves[index], &report.plan.moves[parent]);
+                e["delta"] = json!(refactors::delta(&ours.payoff, &theirs.payoff));
+                e["steps"] = json!(refactors::own_steps(&ours.mv, &theirs.mv));
+            }
+            indices.push(index);
+        }
+    }
+    serde_json::to_string(&data)
+        .expect("JSON values serialize")
+        .replace('<', "\\u003c")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+pub(super) fn render(report: &Report) -> String {
+    let mut out = String::new();
+    let mut details = String::new();
+    blockers(&mut details, report);
+    footer(&mut details, report);
+    let _ = write!(out, r#"<section id="summary"><details><summary>Run details</summary><p>{} files analyzed</p>"#, report.files.analyzed);
+    let c = &report.coverage;
+    for (name, n, total) in [
+        ("Health", report.targets.health.unwrap_or_default() as u64, if report.targets.health.is_some() { 100 } else { 0 }),
+        ("Closed functions", c.closed_functions as u64, c.functions as u64),
+        ("Closed types", c.closed_types as u64, c.types as u64),
+        ("Resolved calls", c.resolved_calls as u64, c.calls as u64),
+    ] {
+        if total > 0 {
+            let _ = write!(out, r#"<label>{name} {n}/{total}<meter min="0" max="{total}" value="{n}"></meter></label>"#);
+        }
+    }
+    let _ = write!(out, "<pre>{}</pre></details></section></aside><main>", esc(&details));
+    out.push_str("<section id=\"problems\"><noscript>");
+    let list = listing(report);
+    if let Some((_, r)) = report.listed().max_by_key(|(i, _)| report.impacts[*i])
+        && report.top != Some(0)
+    {
+        let f = &r.finding;
+        let _ = write!(out, "<h2>{}</h2><code>{}:{}</code>", esc(&f.message), esc(f.path.as_str()), f.span.line);
+        if let Some(input) = &f.evidence.input {
+            let _ = write!(out, "<p>Input <code>{}</code></p>", esc(input));
+        }
+    }
+    let _ = write!(
+        out,
+        "<p>{} in {} files. Enable scripting to explore the report.</p></noscript></section>",
+        count(report.reported.len() as u32, "finding"),
+        report.files.analyzed
+    );
+    out.push_str("<section id=\"plan\"><noscript>");
+    if let Some(group) = refactors::groups(report).first() {
+        out.push_str("<h3>Move</h3>");
+        for e in group {
+            let m = &report.plan.moves[e.mv].mv;
+            let _ = write!(out, "<p><b>{}</b> {}</p>", m.kind.as_str(), esc(m.steps.first().map_or("", |s| s.text.as_str())));
+        }
+    }
+    out.push_str("</noscript></section><section id=\"targets\"><noscript>");
+    if let Some(t) = report.targets.list[..list.shape_shown].first() {
+        let p = t.priority.as_str();
+        let _ = write!(
+            out,
+            r#"<details class="target"><summary><span class="badge {}">{p}</span> <code>{}</code> {}</summary>"#,
+            p.to_ascii_lowercase(),
+            esc(t.path.as_str()),
+            esc(&t.subject)
+        );
+        if t.inside_total() > 0 && report.lane.admits(Lane::Local) {
+            let _ = write!(out, "<details><summary>{} inside</summary></details>", count(t.inside_total() as u32, "local finding"));
+        }
+        out.push_str("</details>");
+    }
+    out.push_str("</noscript></section><section id=\"local\"></section><section id=\"clusters\"></section><section id=\"audit\"></section><section id=\"advice\"></section></main></div>");
+    let mut page = format!(
+        include_str!("index.html"),
+        repo = esc(&report.repo),
+        identity = esc(&identity(report)),
+        style = include_str!("report.css"),
+        body = out,
+        data = data(report)
+    );
+    let at = page.rfind(" src=\"report.js\">").expect("module entry");
+    page.replace_range(at..at + " src=\"report.js\">".len(), concat!(">", include_str!("report.js")));
+    page
 }
