@@ -1082,8 +1082,7 @@ fn collect_raw_frames<'a>(frames: &'a [Frame], root: &str, target: &RepoPath) ->
 }
 
 fn filter_file(program: &Program, partial: &[bool], path: RepoPath, mut frames: Vec<(&'static Rule, &Frame)>) -> Vec<Finding> {
-    let blind: Vec<&Rule> =
-        frames.iter().filter(|(_, frame)| frame.message.id == NO_STRICT_NULL_CHECKS).map(|(rule, _)| *rule).collect();
+    let blind: Vec<&Rule> = frames.iter().filter(|(_, frame)| frame.message.id == NO_STRICT_NULL_CHECKS).map(|(rule, _)| *rule).collect();
     frames.retain(|(rule, _)| !blind.iter().any(|r| std::ptr::eq(*r, *rule)));
     let file = program.file(&path);
     if file.is_some_and(|file| partial[file]) {
@@ -1106,9 +1105,10 @@ fn filter_file(program: &Program, partial: &[bool], path: RepoPath, mut frames: 
         let range = frame.range.unwrap_or(Range { pos: 0, end: 0 });
         if std::ptr::eq(rule, &FILTER_FIRST)
             && !file.is_some_and(|file| {
-                program.files[file].rewrites.get(&(range.pos, range.end)).is_some_and(|pass| {
-                    pass.usage == crate::model::ArrayUse::Find && crate::flow::arrays::equivalent(program, file, pass)
-                })
+                program.files[file]
+                    .rewrites
+                    .get(&(range.pos, range.end))
+                    .is_some_and(|pass| pass.usage == crate::model::ArrayUse::Find && crate::flow::arrays::equivalent(program, file, pass))
             })
         {
             continue;

@@ -122,9 +122,11 @@ fn same_history(a: &History, b: &History) -> bool {
         && a.commits.iter().zip(&b.commits).all(|(ca, cb)| {
             ca.sha == cb.sha
                 && ca.changes.len() == cb.changes.len()
-                && ca.changes.iter().zip(&cb.changes).all(|(xa, xb)| {
-                    xa.path == xb.path && xa.blob == xb.blob && xa.renamed_from == xb.renamed_from
-                })
+                && ca
+                    .changes
+                    .iter()
+                    .zip(&cb.changes)
+                    .all(|(xa, xb)| xa.path == xb.path && xa.blob == xb.blob && xa.renamed_from == xb.renamed_from)
         })
 }
 

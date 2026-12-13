@@ -83,7 +83,13 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
 
 impl Fixture {
     fn cx(&self) -> PlanCx<'_> {
-        PlanCx { program: &self.program, policy: &self.policy, reported: &self.reported, targets: &self.targets, budget: crate::plan::Budget::unlimited() }
+        PlanCx {
+            program: &self.program,
+            policy: &self.policy,
+            reported: &self.reported,
+            targets: &self.targets,
+            budget: crate::plan::Budget::unlimited(),
+        }
     }
 
     fn compose(&self, generators: &[&dyn Generator]) -> plan::Plan {
@@ -600,7 +606,8 @@ fn a_trace_prints_in_every_format_and_only_when_present() {
     assert_eq!(steps[1]["location"]["physicalLocation"]["region"]["startLine"], 2);
 
     let html = output::render(Format::Html, &report);
-    assert!(html.contains(r#"[["src/main.ts",1,"`a` enters","export function main(a: unknown, b: unknown) {"],["src/main.ts",2,"compared loosely","  return a == b"]]"#), "{html}");
+    assert!(html.contains(r#""note":"`a` enters""#) && html.contains(r#""note":"compared loosely""#), "{html}");
+    assert!(html.contains(r#"["export function main(a: unknown, b: unknown) {","  return a == b"]"#), "{html}");
 }
 
 /// Moves aimed at the finding of `rule`.

@@ -586,7 +586,9 @@ fn replay_adaptive_batching_commits_clean_moves_and_bisects_failing_culprit() {
     assert!(plan.endstate.verified_zero_regressions);
     assert!(plan.moves.iter().all(|m| !m.clears.contains(&culprit_aim)));
     assert!(
-        plan.advice.iter().any(|a| a.aims.contains(&culprit_aim) && a.classification == "real_regression" && a.reason.contains("long-comment")),
+        plan.advice
+            .iter()
+            .any(|a| a.aims.contains(&culprit_aim) && a.classification == "real_regression" && a.reason.contains("long-comment")),
         "{:?}",
         plan.advice
     );

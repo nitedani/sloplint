@@ -54,10 +54,7 @@ pub fn compute_reached(program: &Program, roots: &BTreeSet<FunctionId>) -> Vec<S
     for (i, &id) in nodes.iter().enumerate() {
         dense.insert(id, i);
     }
-    let sub_edges: Vec<Vec<usize>> = nodes
-        .iter()
-        .map(|id| adj[id].iter().map(|t| dense[t]).collect())
-        .collect();
+    let sub_edges: Vec<Vec<usize>> = nodes.iter().map(|id| adj[id].iter().map(|t| dense[t]).collect()).collect();
     let components = crate::graph::scc(&sub_edges);
     let mut component_of = vec![0usize; nodes.len()];
     for (c, members) in components.iter().enumerate() {

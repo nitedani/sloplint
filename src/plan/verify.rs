@@ -513,11 +513,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         cores.div_ceil(2).clamp(2, 12)
     }
     .min(standalone_queue.len().max(1));
-    let initial_batch: usize = if cx.budget.expired() || cx.budget.left().is_some_and(|l| l < Duration::from_secs(3)) {
-        1
-    } else {
-        4
-    };
+    let initial_batch: usize = if cx.budget.expired() || cx.budget.left().is_some_and(|l| l < Duration::from_secs(3)) { 1 } else { 4 };
     let tight_budget = cx.budget.left().is_some_and(|l| l < Duration::from_secs(3));
     let pool_state = Mutex::new(PoolState {
         remaining: standalone_queue,
@@ -561,12 +557,14 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 half
                             } else if !st.remaining.is_empty() {
                                 // Interleave fast low-blast-radius leaf batches with high-impact core refactors
-                                // so quick wins commit continuously across workers.
-                                let fast_lane = tight_budget || (st.dispatched % 2 == 1);
-                                let lane_cap = if tight_budget || (st.dispatched == 1) {
+                                // under limited budgets so quick wins commit continuously across workers.
+                                let fast_lane = cx.budget.is_limited() && (tight_budget || (st.dispatched % 2 == 1));
+                                let lane_cap = if tight_budget {
+                                    1
+                                } else if cx.budget.is_limited() && st.dispatched == 1 && st.remaining.len() >= 12 {
                                     1
                                 } else if fast_lane {
-                                    2.min(st.target_batch)
+                                    st.target_batch.min(4)
                                 } else {
                                     st.target_batch
                                 };
@@ -582,11 +580,8 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                             if ids.is_empty() {
                                 continue;
                             }
-                            let built = if let [id] = ids[..] {
-                                Ok(patches_ref[id].clone())
-                            } else {
-                                together(cx.program, patches_ref, &ids)
-                            };
+                            let built =
+                                if let [id] = ids[..] { Ok(patches_ref[id].clone()) } else { together(cx.program, patches_ref, &ids) };
                             let patch = match built {
                                 Ok(p) => p,
                                 Err(why) => {

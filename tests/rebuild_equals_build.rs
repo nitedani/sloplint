@@ -57,8 +57,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-const PKG: (&str, &str) =
-    ("package.json", r#"{ "name": "app", "private": true, "type": "module", "main": "src/main.ts" }"#);
+const PKG: (&str, &str) = ("package.json", r#"{ "name": "app", "private": true, "type": "module", "main": "src/main.ts" }"#);
 const TSCONFIG: (&str, &str) = ("tsconfig.json", r#"{ "compilerOptions": { "strict": true } }"#);
 
 fn policy(snapshot: &Snapshot) -> Policy {
@@ -193,10 +192,7 @@ fn rebuild_matches_build_on_adding_and_removing_functions() {
     // Add a function in src/a.ts (shifting FunctionIds in src/main.ts).
     let added_fn = apply(
         &base_snap,
-        &[(
-            "src/a.ts",
-            "export function zero(x: number) { return x * 2 }\nexport function first(x: number) { return zero(x) + 1 }\n",
-        )],
+        &[("src/a.ts", "export function zero(x: number) { return x * 2 }\nexport function first(x: number) { return zero(x) + 1 }\n")],
         &[],
     );
     let after_add = assert_rebuild_equals_build(&base, &added_fn, &["src/a.ts"]);
@@ -216,13 +212,8 @@ fn rebuild_matches_build_on_state_machine_and_unrelated_edits() {
          export async function run() {\n  const s = await send(['a'], 'hi')\n  return (s.sent ?? s.unsent ?? s.start?.title ?? '') + util(1)\n}\n";
     let unrelated = "export function util(n: number) { return String(n) }\n";
 
-    let base_snap = Snapshot::from_texts(&[
-        PKG,
-        TSCONFIG,
-        ("src/main.ts", main),
-        ("src/sending.ts", sending),
-        ("src/z_unrelated.ts", unrelated),
-    ]);
+    let base_snap =
+        Snapshot::from_texts(&[PKG, TSCONFIG, ("src/main.ts", main), ("src/sending.ts", sending), ("src/z_unrelated.ts", unrelated)]);
     let (base, _) = program::build(&base_snap, &policy(&base_snap)).unwrap();
 
     // 1. Edit an unrelated file that does not import the state machine.
@@ -266,9 +257,7 @@ fn rebuild_matches_build_with_git_evolution_history() {
     fs::write(dir.join("src/other.ts"), "export function other(x: number) { return x + 1 }\n").unwrap();
     let loader = |guards: &[&str]| {
         let gs: String = guards.iter().map(|g| format!("  {g}\n")).collect();
-        format!(
-            "export function load(read: (p: string) => string, p: string) {{\n{gs}  const text = read(p)\n  return text.trim()\n}}\n"
-        )
+        format!("export function load(read: (p: string) => string, p: string) {{\n{gs}  const text = read(p)\n  return text.trim()\n}}\n")
     };
     write_and_commit("src/load.ts", &loader(&[]), "init");
     write_and_commit("src/load.ts", &loader(&["if (!p) return ''"]), "guard 1");
@@ -303,11 +292,8 @@ fn rebuild_matches_build_with_installed_node_modules() {
     fs::write(lib.join("index.js"), "exports.assign = function (target, value) { target.value = value }\n").unwrap();
     fs::write(dir.join("package.json"), PKG.1).unwrap();
     fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(
-        dir.join("src/app.ts"),
-        "import { assign } from 'mylib'\nexport function setIt(o: { value?: number }) { assign(o, 1) }\n",
-    )
-    .unwrap();
+    fs::write(dir.join("src/app.ts"), "import { assign } from 'mylib'\nexport function setIt(o: { value?: number }) { assign(o, 1) }\n")
+        .unwrap();
     fs::write(dir.join("src/helper.ts"), "export function helper(x: number) { return x + 1 }\n").unwrap();
 
     let base_snap = Snapshot::from_worktree(&snapshot::locate(dir).unwrap()).unwrap();

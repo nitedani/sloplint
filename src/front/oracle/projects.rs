@@ -106,9 +106,7 @@ impl Batch {
                 }
                 continue;
             }
-            let by_path = path_to_id.get_or_insert_with(|| {
-                program.files.iter().enumerate().map(|(id, facts)| (&facts.path, id)).collect()
-            });
+            let by_path = path_to_id.get_or_insert_with(|| program.files.iter().enumerate().map(|(id, facts)| (&facts.path, id)).collect());
             let remap: Vec<Option<FileId>> = project.origin_files.iter().map(|path| by_path.get(path).copied()).collect();
             for (&old_id, facts) in &answers.types {
                 let Some(new_id) = remap.get(old_id).copied().flatten() else { continue };

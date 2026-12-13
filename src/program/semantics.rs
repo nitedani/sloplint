@@ -97,11 +97,7 @@ impl Context {
     }
 
     fn is_root(&self) -> bool {
-        self.entry.is_none()
-            && self.enclosing.is_none()
-            && self.phase == Phase::Now
-            && self.args.is_empty()
-            && self.heap.is_empty()
+        self.entry.is_none() && self.enclosing.is_none() && self.phase == Phase::Now && self.args.is_empty() && self.heap.is_empty()
     }
 
     fn root(body: Body) -> Self {
@@ -746,9 +742,8 @@ fn join_heap(into: &mut Heap, other: &Heap) -> bool {
                 changed = true;
             }
         } else {
-            let needs_mut = left_arc
-                .iter()
-                .any(|(sel, ver)| ver.value != Value::Unknown && other.read(&Place(root.clone(), sel.clone())) != ver.value);
+            let needs_mut =
+                left_arc.iter().any(|(sel, ver)| ver.value != Value::Unknown && other.read(&Place(root.clone(), sel.clone())) != ver.value);
             if needs_mut {
                 let left = Arc::make_mut(left_arc);
                 for (sel, ver) in left.iter_mut() {
@@ -791,9 +786,7 @@ impl Solver<'_> {
         while let Some(context) = self.work.pop_front() {
             self.queued.remove(&context);
             let cx = match context.body {
-                Body::Function(id) => {
-                    interpreters.entry(id).or_insert_with(|| interp::Cx::new(self.program, self.summaries, id)).as_ref()
-                }
+                Body::Function(id) => interpreters.entry(id).or_insert_with(|| interp::Cx::new(self.program, self.summaries, id)).as_ref(),
                 Body::Module(_) => None,
             };
             let mut next = self.evaluate(&context, cx);

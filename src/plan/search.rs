@@ -13,8 +13,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-/// Maximum multi-ply positions explored when a time budget is active.
+/// Maximum multi-ply positions explored under a finite time budget.
 const MAX_MULTI_PLY_POSITIONS: u32 = 256;
+
+/// Hard ceiling on multi-ply positions even when `--budget none` is set.
+const MAX_MULTI_PLY_POSITIONS_HARD: u32 = 1_024;
+
+/// Maximum causal continuation depth (plies) explored regardless of budget.
+const MAX_MULTI_PLY_DEPTH: usize = 6;
 
 /// A Board and its runtime cycles, computed once.
 #[derive(Clone)]
@@ -54,13 +60,7 @@ impl<'p> Position<'p> {
         }
         let syntax_only = mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. }));
         let cycles = if syntax_only { self.cycles.clone() } else { board.components() };
-        Position {
-            impacts: self.impacts.clone(),
-            by_file: self.by_file.clone(),
-            baseline_rechecks: Default::default(),
-            board,
-            cycles,
-        }
+        Position { impacts: self.impacts.clone(), by_file: self.by_file.clone(), baseline_rechecks: Default::default(), board, cycles }
     }
 
     /// Modules inside a runtime cycle.
@@ -442,21 +442,18 @@ pub fn search<'p>(
 
     // Cap multi-ply lookahead so ply-1 verification gets the bulk of any limited budget.
     let limited = cx.budget.is_limited();
-    let multi_ply_deadline = cx
-        .budget
-        .left()
-        .and_then(|left| Instant::now().checked_add(left.min(std::time::Duration::from_secs(2)) / 2));
+    let multi_ply_deadline = cx.budget.left().and_then(|left| Instant::now().checked_add(left.min(std::time::Duration::from_secs(2)) / 2));
     let mut multi_ply_positions: u32 = 0;
     let stop_multi_ply = |positions: u32| {
         cx.budget.expired()
             || multi_ply_deadline.is_some_and(|d| Instant::now() >= d)
-            || (limited && positions >= MAX_MULTI_PLY_POSITIONS)
+            || positions >= if limited { MAX_MULTI_PLY_POSITIONS } else { MAX_MULTI_PLY_POSITIONS_HARD }
     };
 
     survivors.extend(enablers);
     let mut plies: Vec<Vec<Node>> = vec![survivors];
     let mut capped = false;
-    while plies.last().is_some_and(|p| !p.is_empty()) {
+    while plies.len() < MAX_MULTI_PLY_DEPTH && plies.last().is_some_and(|p| !p.is_empty()) {
         let mut next: Vec<Node> = Vec::new();
         for node in plies.last().into_iter().flatten() {
             if node.key.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. })) {

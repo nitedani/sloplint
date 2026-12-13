@@ -2045,11 +2045,7 @@ mod participants {
         targets
     }
 
-    fn remap_if_unchanged(
-        program: &Program,
-        prev: &Program,
-        relevant: &BTreeSet<crate::model::RepoPath>,
-    ) -> Option<MachineIndex> {
+    fn remap_if_unchanged(program: &Program, prev: &Program, relevant: &BTreeSet<crate::model::RepoPath>) -> Option<MachineIndex> {
         for path in relevant.iter().chain(&prev.machines.extra_paths) {
             let old_f = prev.file(path)?;
             let new_f = program.file(path)?;
@@ -2088,12 +2084,7 @@ mod participants {
             for obs in &protocol.observations {
                 observations.push(remap_participant(obs)?);
             }
-            protocols.push(Protocol {
-                owner: protocol.owner.clone(),
-                at,
-                observations,
-                conclusions: protocol.conclusions.clone(),
-            });
+            protocols.push(Protocol { owner: protocol.owner.clone(), at, observations, conclusions: protocol.conclusions.clone() });
         }
         Some(MachineIndex {
             families,
@@ -2113,15 +2104,9 @@ mod participants {
         }
 
         pub fn build_from(program: &Program, previous: Option<&Program>) -> Self {
-            let paths: BTreeMap<_, _> = program
-                .files
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| included(f))
-                .map(|(i, f)| (format!("/{}", f.path), i))
-                .collect();
-            let triggers: Vec<FileId> =
-                program.files.iter().enumerate().filter(|(_, f)| has_trigger(f)).map(|(i, _)| i).collect();
+            let paths: BTreeMap<_, _> =
+                program.files.iter().enumerate().filter(|(_, f)| included(f)).map(|(i, f)| (format!("/{}", f.path), i)).collect();
+            let triggers: Vec<FileId> = program.files.iter().enumerate().filter(|(_, f)| has_trigger(f)).map(|(i, _)| i).collect();
             if paths.is_empty() || triggers.is_empty() {
                 return Self { built: true, ..Self::default() };
             }

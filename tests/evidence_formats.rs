@@ -189,9 +189,8 @@ fn html_data_matches_json_whole_document_including_cycle_plan() {
         ("src/a.ts", "import { helperB } from './b'\nexport function helperA() { return 1 }\nexport function a() { return helperB() }\n"),
         ("src/b.ts", "import { helperA } from './a'\nexport function helperB() { return 2 }\nexport function b() { return helperA() }\n"),
     ]);
-    let render = |format: &str| {
-        String::from_utf8(support::slopzero(dir.path(), &["--format", format, "--fail-on", "none"]).stdout).unwrap()
-    };
+    let render =
+        |format: &str| String::from_utf8(support::slopzero(dir.path(), &["--format", format, "--fail-on", "none"]).stdout).unwrap();
     let json: Value = serde_json::from_str(&render("json")).unwrap();
     let html = embedded(&render("html"));
     assert_eq!(strip_timings(html), strip_timings(json.clone()));

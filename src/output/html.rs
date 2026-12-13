@@ -256,11 +256,7 @@ mod tests {
                 text: None,
                 proof: Proof::OrderKept,
             },
-            payoff: Payoff {
-                cleared: [0, 1, 0, 0],
-                cost: crate::plan::Cost { files_edited, ..Default::default() },
-                ..Default::default()
-            },
+            payoff: Payoff { cleared: [0, 1, 0, 0], cost: crate::plan::Cost { files_edited, ..Default::default() }, ..Default::default() },
             clears: vec![0],
             carries: vec![],
             touches: vec![],
@@ -332,24 +328,14 @@ mod tests {
         );
 
         let html = output::render(Format::Html, &report);
-        let embedded_data = html
-            .split_once("<script type=\"application/json\" id=\"slopzero-data\">")
-            .unwrap()
-            .1
-            .split_once("</script>")
-            .unwrap()
-            .0;
+        let embedded_data =
+            html.split_once("<script type=\"application/json\" id=\"slopzero-data\">").unwrap().1.split_once("</script>").unwrap().0;
         let parsed_data: Value = serde_json::from_str(embedded_data).unwrap();
         assert_eq!(parsed_data, json, "HTML #slopzero-data must be 1:1 identical to --format json");
         assert!(parsed_data.get("paths").is_none() && parsed_data.get("rows").is_none() && parsed_data.get("scope").is_none());
 
-        let embedded_view = html
-            .split_once("<script type=\"application/json\" id=\"slopzero-view\">")
-            .unwrap()
-            .1
-            .split_once("</script>")
-            .unwrap()
-            .0;
+        let embedded_view =
+            html.split_once("<script type=\"application/json\" id=\"slopzero-view\">").unwrap().1.split_once("</script>").unwrap().0;
         let parsed_view: Value = serde_json::from_str(embedded_view).unwrap();
         assert!(parsed_view["paths"].is_object() && parsed_view["rows"].is_array());
         assert!(!html.contains("<section id=\"local\">"));

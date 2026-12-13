@@ -46,8 +46,9 @@ impl Snapshot {
             for path in utf8_entries(&listing) {
                 snapshot.read_file(root, RepoPath::new(path))?;
             }
-            snapshot.dirty_worktree =
-                git(root, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]).ok().is_some_and(|s| !s.is_empty());
+            snapshot.dirty_worktree = git(root, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"])
+                .ok()
+                .is_some_and(|s| !s.is_empty());
         } else {
             let walk = ignore::WalkBuilder::new(root)
                 .hidden(false)

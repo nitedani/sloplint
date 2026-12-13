@@ -158,10 +158,8 @@ fn try_reuse(program: &Program, prev: &Program, sigs: &[DemandSig], manifests: &
             }
         }
     }
-    let disk_unchanged = key
-        .disk_files
-        .par_iter()
-        .all(|(path, expected)| std::fs::read(path).ok().is_some_and(|bytes| xxh3_64(&bytes) == *expected));
+    let disk_unchanged =
+        key.disk_files.par_iter().all(|(path, expected)| std::fs::read(path).ok().is_some_and(|bytes| xxh3_64(&bytes) == *expected));
     if !disk_unchanged {
         return None;
     }

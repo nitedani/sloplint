@@ -197,7 +197,8 @@ fn closure_six_distinct_cycle_solutions() {
     let a = program::analyze(&snap, &policy).unwrap();
     let reported = diff::full_scan(&a.program, a.findings, &policy);
     let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
-    let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
+    let cx =
+        PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
     let board = Board::new(&a.program);
     let mut cuts = BTreeSet::new();
     for mv in plan::GENERATORS.iter().flat_map(|g| g.on(&board, &cx)).filter(|m| m.kind == MoveKind::BreakCycle) {
@@ -277,7 +278,8 @@ fn closure_interaction_filter_matches_full_generator_expansion() {
     let a = program::analyze(&snap, &policy).unwrap();
     let reported = diff::full_scan(&a.program, a.findings, &policy);
     let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
-    let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
+    let cx =
+        PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() };
     let search = |generators: &[&dyn plan::Generator]| {
         let (mut p, start) = search::search(Board::new(&a.program), &cx, generators, vec![], vec![]);
         assert!(p.dag.waves.is_empty() && p.endstate.included.is_empty());

@@ -153,11 +153,8 @@ fn collect(
         if work.is_empty() {
             return Ok(out);
         }
-        let lint_indices: Vec<usize> = work
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (id, _))| lint_set.as_ref().is_some_and(|set| set.contains(id)).then_some(i))
-            .collect();
+        let lint_indices: Vec<usize> =
+            work.iter().enumerate().filter_map(|(i, (id, _))| lint_set.as_ref().is_some_and(|set| set.contains(id)).then_some(i)).collect();
         let lint_results = if let Some(checks) = checks_ref
             && !lint_indices.is_empty()
         {
@@ -1171,7 +1168,12 @@ mod shared_project_tests {
             .collect()
     }
 
-    fn assert_matches_cold(rebuilt: &Program, rebuilt_raw: &[crate::finding::Finding], cold: &Program, cold_raw: &[crate::finding::Finding]) {
+    fn assert_matches_cold(
+        rebuilt: &Program,
+        rebuilt_raw: &[crate::finding::Finding],
+        cold: &Program,
+        cold_raw: &[crate::finding::Finding],
+    ) {
         assert_eq!(rebuilt.files.len(), cold.files.len());
         for (got, want) in rebuilt.files.iter().zip(&cold.files) {
             assert_eq!(got.path, want.path);
@@ -1206,7 +1208,8 @@ mod shared_project_tests {
         let helper_base_id = base.file(&RepoPath::new("pkg-b/helper.ts")).unwrap();
 
         let added_path = RepoPath::new("pkg-a/added.ts");
-        let add_changes = BTreeMap::from([(added_path.clone(), Some(Arc::<str>::from("export async function extra() { return 1 }\nextra()\n")))]);
+        let add_changes =
+            BTreeMap::from([(added_path.clone(), Some(Arc::<str>::from("export async function extra() { return 1 }\nextra()\n")))]);
         let add_snapshot = base_snapshot.with_changes(&add_changes).unwrap();
         let add_changed = BTreeSet::from([added_path.clone()]);
         let (rebuilt_add, raw_add) = crate::program::rebuild(&base, &add_snapshot, &policy, &add_changed).unwrap();

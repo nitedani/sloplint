@@ -115,12 +115,7 @@ impl IdMap {
             };
             accesses.insert(
                 self.site(s)?,
-                Arc::new(Access {
-                    place,
-                    receiver: self.value(&acc.receiver)?,
-                    version: self.version(&acc.version)?,
-                    write: acc.write,
-                }),
+                Arc::new(Access { place, receiver: self.value(&acc.receiver)?, version: self.version(&acc.version)?, write: acc.write }),
             );
         }
         let mut calls = BTreeSet::new();
@@ -306,9 +301,10 @@ impl Dependencies {
             } else {
                 program.resolutions[file] == old.resolutions[old_file]
                     && program.imports.globs[file].len() == old.imports.globs[old_file].len()
-                    && program.imports.globs[file].iter().zip(&old.imports.globs[old_file]).all(|((nf, ns), (of, os))| {
-                        ns == os && map.old_to_new_file.get(*of).copied().flatten() == Some(*nf)
-                    })
+                    && program.imports.globs[file]
+                        .iter()
+                        .zip(&old.imports.globs[old_file])
+                        .all(|((nf, ns), (of, os))| ns == os && map.old_to_new_file.get(*of).copied().flatten() == Some(*nf))
                     && ids.clone().zip(old_ids.clone()).all(|(nid, oid)| {
                         let nt = &program.calls.targets[nid];
                         let ot = &old.calls.targets[oid];
@@ -550,7 +546,8 @@ fn same_evidence(new: &TypeEvidence, old: &TypeEvidence, map: &IdMap) -> bool {
         && same_file_pair(new.callee, old.callee, map)
         && same_file_pair(new.initial_state, old.initial_state, map)
         && new.callee_candidates.len() == old.callee_candidates.len()
-        && new.callee_candidates
+        && new
+            .callee_candidates
             .iter()
             .zip(&old.callee_candidates)
             .all(|(&(nf, no), &(of, oo))| no == oo && map.old_to_new_file.get(of).copied().flatten() == Some(nf))

@@ -596,10 +596,7 @@ fn budget_line(b: &crate::plan::Spent) -> Option<String> {
         String::from("No fixes to check.")
     } else if !b.complete || b.not_reached > 0 {
         let next = if b.limit_ms.is_some_and(|ms| ms < 60_000) { "60s" } else { "none" };
-        format!(
-            "Checked {evaluated} of {} fixes; {} not reached (run with --budget {next} to check more).",
-            b.found, b.not_reached
-        )
+        format!("Checked {evaluated} of {} fixes; {} not reached (run with --budget {next} to check more).", b.found, b.not_reached)
     } else {
         format!("Checked {evaluated} of {} fixes.", b.found)
     };
@@ -913,9 +910,8 @@ fn groups_json(report: &Report) -> Vec<Value> {
 /// Shared by JSON and SARIF so SARIF builds moves, plan, endstate and DAG once.
 fn plan_and_moves_json(report: &Report) -> (Value, Value, Value, Value) {
     let plan = report.plan;
-    let keys = |findings: &[usize]| -> Vec<String> {
-        findings.iter().map(|&i| report.reported[i].finding.key().as_str().to_string()).collect()
-    };
+    let keys =
+        |findings: &[usize]| -> Vec<String> { findings.iter().map(|&i| report.reported[i].finding.key().as_str().to_string()).collect() };
     let mut patches = Vec::new();
     let mut certificates = BTreeMap::new();
     let moves: Vec<Value> = plan

@@ -8,7 +8,7 @@ use crate::rules::module_cycle;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Per-SCC node expansion guard applied when a time budget is active.
+/// Per-SCC node expansion ceiling (always enforced so pathological graphs never explode).
 const MAX_NODES: u32 = 4_000;
 
 pub struct BreakCycle;
@@ -555,7 +555,7 @@ impl<'b, 'p> Search<'b, 'p> {
     }
 
     fn stopped(&self) -> bool {
-        self.budget.expired() || (self.budget.is_limited() && self.searched >= MAX_NODES)
+        self.budget.expired() || self.searched >= MAX_NODES
     }
 
     fn pruned(&self, key: &Key) -> bool {
@@ -878,7 +878,7 @@ impl Fas<'_> {
     /// Every acyclic remainder removes an edge of each cycle left, so branching on one shortest
     /// cycle's edges is exhaustive; the weight so far bounds it.
     fn branch(&mut self, removed: &mut Vec<(usize, usize)>, weight: u32) {
-        if self.interrupted || self.budget.expired() || (self.budget.is_limited() && self.nodes >= MAX_NODES) {
+        if self.interrupted || self.budget.expired() || self.nodes >= MAX_NODES {
             self.interrupted = true;
             return;
         }
@@ -961,7 +961,16 @@ mod tests {
     fn moves(files: &[(&str, &str)]) -> Vec<Move> {
         let (program, policy, reported) = analyzed(files);
         let targets = targets::synthesize(&reported, &vec![1; reported.len()], &Extents::default(), &program.snapshot);
-        BreakCycle.on(&Board::new(&program), &PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets, budget: crate::plan::Budget::unlimited() })
+        BreakCycle.on(
+            &Board::new(&program),
+            &PlanCx {
+                program: &program,
+                policy: &policy,
+                reported: &reported,
+                targets: &targets,
+                budget: crate::plan::Budget::unlimited(),
+            },
+        )
     }
 
     fn steps(m: &Move) -> Vec<&str> {
