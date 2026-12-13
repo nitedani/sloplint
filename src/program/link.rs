@@ -380,7 +380,7 @@ export const use = (s: Shape, o: Other) => [value, loaded, s, o]
 }
 
 #[cfg(test)]
-mod tests {
+mod namespace_tests {
     use crate::config::{Filters, Policy};
     use crate::model::{Program, RepoPath};
     use crate::snapshot::Snapshot;

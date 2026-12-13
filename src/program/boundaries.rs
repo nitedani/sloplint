@@ -178,35 +178,37 @@ impl Index {
                 continue;
             }
             let (file, i) = program.calls.functions[id];
-            let facts = &mut program.files[file];
+            let body = program.files[file].flows[i].as_ref().unwrap();
+            if let Op::Call { callee: CalleeRef::Site(site), .. } = body.ops[at] {
+                program.calls.targets[id][site as usize] = targets.first().copied();
+                continue;
+            }
+            let facts: &mut crate::model::SourceFacts = &mut program.files[file];
             let body = facts.flows[i].as_mut().unwrap();
             let Op::Call { callee, args, this, .. } = &mut body.ops[at] else { continue };
-            let site = match callee {
-                CalleeRef::Site(s) => *s as usize,
-                _ => {
-                    // An immediate call of a returned closure, e.g. factory()(arg), has no syntax name.
-                    let calls = &mut facts.functions[i].calls;
-                    let site = calls.iter().position(|c| c.span == body.spans[at]).unwrap_or_else(|| {
-                        let site = calls.len();
-                        calls.push(Call {
-                            callee: Callee::Unknown,
-                            name: String::new(),
-                            root: None,
-                            args: vec![None; args.len()],
-                            receiver: if this.is_some() { Owner::Local } else { Owner::NoReceiver },
-                            memo_guarded: false,
-                            step: false,
-                            span: body.spans[at],
-                            shapes: vec![crate::model::ArgShape::Other; args.len()],
-                            spreads: args.iter().any(|a| a.spread),
-                            discarded: false,
-                        });
-                        program.calls.targets[id].push(None);
-                        site
+            let site = {
+                // An immediate call of a returned closure, e.g. factory()(arg), has no syntax name.
+                let calls = &mut facts.functions[i].calls;
+                let site = calls.iter().position(|c| c.span == body.spans[at]).unwrap_or_else(|| {
+                    let site = calls.len();
+                    calls.push(Call {
+                        callee: Callee::Unknown,
+                        name: String::new(),
+                        root: None,
+                        args: vec![None; args.len()],
+                        receiver: if this.is_some() { Owner::Local } else { Owner::NoReceiver },
+                        memo_guarded: false,
+                        step: false,
+                        span: body.spans[at],
+                        shapes: vec![crate::model::ArgShape::Other; args.len()],
+                        spreads: args.iter().any(|a| a.spread),
+                        discarded: false,
                     });
-                    *callee = CalleeRef::Site(site as u32);
+                    program.calls.targets[id].push(None);
                     site
-                }
+                });
+                *callee = CalleeRef::Site(site as u32);
+                site
             };
             program.calls.targets[id][site] = targets.first().copied();
         }
