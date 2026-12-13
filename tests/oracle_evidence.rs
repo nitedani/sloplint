@@ -858,3 +858,27 @@ fn the_witness_for_a_captured_code_point_is_in_the_capture_language() {
     assert_eq!(fs.len(), 1, "{fs:#?}");
     assert!(fs[0]["message"].as_str().unwrap().contains("NaN"), "{fs:#?}");
 }
+
+#[test]
+fn raw_member_checks_survive_an_unchecked_input_cast() {
+    let source = "type Row={node:{at:string},woken:true};export function read(raw:unknown){const v=raw as Partial<Row>|null;if(typeof v!=='object'||v===null)return false;return (v.node===undefined || (typeof v.node==='object' && v.node!==null && typeof v.node.at==='string')) && (v.woken===undefined || v.woken===true)}";
+    let rule = "unnecessary-condition";
+    let hits = findings(
+        rule,
+        &[
+            ("raw.ts", source),
+            ("typed.ts", &source.replace("raw:unknown", "raw:Row")),
+            ("repeat.ts", &source.replace("v.node!==null", "v.node!==null && v.node!==null")),
+            ("checked.ts", &source.replace("typeof v.node==='object'", "!!v.node")),
+        ],
+    );
+    for (path, count) in [("raw.ts", 0), ("typed.ts", 2), ("repeat.ts", 1), ("checked.ts", 1)] {
+        assert_eq!(hits.iter().filter(|f| f["path"] == path).count(), count, "{path}: {hits:#?}");
+    }
+}
+
+#[test]
+fn an_unchecked_input_needs_one_null_test() {
+    let source = "export function read(raw:unknown){const v=raw as Record<string,unknown>; if(v===null)return; return v.name}";
+    pairs("unnecessary-condition", &[("raw-null", source, "return v.name", "if(v===null)return; return v.name")]);
+}

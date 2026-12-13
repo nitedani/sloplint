@@ -24,7 +24,14 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
         let Some(local) = cx.body.locals.iter().position(|l| l.span.start == declaration.start && l.span.end == declaration.end) else {
             return mutable;
         };
-        if unchecked_cast(&cx, local as Local, r.span.start) {
+        if let Some(version) = unchecked_cast(&cx, local as Local, r.span.start)
+            && !cx.body.blocks.iter().any(|b| {
+                use crate::model::Test;
+                version <= b.span.start
+                    && b.span.end <= r.span.start
+                    && matches!(b.term,Term::Branch{on,test:Test::Truthy|Test::Null|Test::Nullish,..} if on==local as Local)
+            })
+        {
             return true;
         }
         if !mutable {
@@ -87,7 +94,7 @@ pub fn blind_spot(program: &Program, file: FileId, semantic: &Semantic, node: No
 
 /// Checking the runtime representation of an untyped input is useful even if a
 /// cast has promised a narrower type. A later assignment replaces that input.
-fn unchecked_cast(cx: &Cx, local: Local, before: u32) -> bool {
+fn unchecked_cast(cx: &Cx, local: Local, before: u32) -> Option<u32> {
     let write = cx
         .body
         .ops
@@ -95,12 +102,17 @@ fn unchecked_cast(cx: &Cx, local: Local, before: u32) -> bool {
         .zip(&cx.body.spans)
         .filter(|(op, span)| op.defines() == Some(local) && span.end <= before)
         .max_by_key(|(_, span)| span.end);
-    let Some((Op::Copy { from, .. }, _)) = write else { return false };
-    let Some(at) = cx.defs[*from as usize] else { return false };
-    let Op::Assert { from, claim: crate::model::Claim::As(_), .. } = cx.body.ops[at as usize] else { return false };
-    let Some(input) = cx.defs[from as usize] else { return false };
-    let span = cx.body.spans[input as usize];
-    cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|ty| ty.is_any || ty.is_unknown)
+    let (Op::Copy { from, .. }, assignment) = write? else { return None };
+    let at = cx.defs[*from as usize]?;
+    let Op::Assert { from, claim: crate::model::Claim::As(_), .. } = cx.body.ops[at as usize] else { return None };
+    let span = if from < cx.body.this() && !cx.body.ops.iter().any(|op| op.defines() == Some(from)) {
+        cx.body.locals[from as usize].span
+    } else if let Some(input) = cx.defs[from as usize] {
+        cx.body.spans[input as usize]
+    } else {
+        return None;
+    };
+    cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|ty| ty.is_any || ty.is_unknown).then_some(assignment.end)
 }
 
 fn context(program: &Program, file: FileId, read: oxc_span::Span) -> Option<Cx<'_>> {
@@ -140,38 +152,86 @@ fn location(cx: &Cx, mut base: Local) -> (Root, Vec<Key>) {
     (Root::Local(base), path)
 }
 
+/// On unchecked input, "object" still includes null and "defined" still
+/// includes false. A repeat of the same test needs no such exception.
+fn distinct_checks(cx: &Cx, earlier: Local, read: Local) -> bool {
+    use crate::model::{BinOp, Const, Test, UnOp};
+    let checked_against = |value: Local| {
+        cx.body.ops.iter().find_map(|op| {
+            let Op::Binary { op: BinOp::StrictEq | BinOp::StrictNotEq, a, b, .. } = *op else { return None };
+            let other = if a == value {
+                b
+            } else if b == value {
+                a
+            } else {
+                return None;
+            };
+            match &cx.body.ops[cx.defs[other as usize]? as usize] {
+                Op::Const { value, .. } => Some(value),
+                _ => None,
+            }
+        })
+    };
+    let current = checked_against(read);
+    let branch = |value: Local| {
+        cx.body.blocks.iter().find_map(|block| match &block.term {
+            Term::Branch { on, test, .. } if *on == value => Some(test),
+            _ => None,
+        })
+    };
+    let null_check = matches!(current, Some(Const::Null)) || matches!(branch(read), Some(Test::Null));
+    let truth_check = matches!(current, Some(Const::Bool(_)))
+        || matches!(branch(read), Some(Test::Truthy))
+        || cx.body.ops.iter().any(|op| matches!(op, Op::Unary{op:UnOp::Not,a,..} if *a==read));
+    if null_check || truth_check {
+        if matches!(checked_against(earlier), Some(Const::Undefined)) || matches!(branch(earlier), Some(Test::Undefined)) {
+            return true;
+        }
+        let object = |a| cx.atom(a) == "object";
+        if null_check {
+            return matches!(branch(earlier),Some(Test::TypeOf(a)) if object(*a))
+                || cx.body.ops.iter().any(|op| {
+                    matches!(op, Op::Unary{to,op:UnOp::TypeOf,a} if *a==earlier &&
+                matches!(checked_against(*to),Some(Const::String(s)) if object(*s)))
+                });
+        }
+    }
+    false
+}
+
 fn unstable_member(program: &Program, file: FileId, semantic: &Semantic, read: oxc_span::Span) -> bool {
     let Some(cx) = context(program, file, read) else { return true };
     let body = cx.body;
-    let Some((at, base, key)) = body.ops.iter().enumerate().find_map(|(i, op)| match op {
-        Op::Load { base, key, .. } if body.spans[i].start == read.start && body.spans[i].end == read.end => Some((i, *base, key)),
+    let Some((at, base, key, read_value)) = body.ops.iter().enumerate().find_map(|(i, op)| match op {
+        Op::Load { base, key, to } if body.spans[i].start == read.start && body.spans[i].end == read.end => Some((i, *base, key, *to)),
         _ => None,
     }) else {
         return true;
     };
     let receiver = location(&cx, base);
-    let Some(first) = body
-        .ops
-        .iter()
-        .enumerate()
-        .filter_map(|(i, op)| match op {
-            Op::Load { to, base, key: earlier }
-                if body.spans[i].end <= read.start
-                    && earlier == key
-                    && location(&cx, *base) == receiver
-                    && body.blocks.iter().any(|b| {
-                        matches!(b.term,Term::Branch {on,..} if on == *to)
-                            || b.span.contains(body.spans[i]) && matches!(b.term, Term::Branch { .. })
-                    }) =>
-            {
-                Some(body.spans[i])
-            }
-            _ => None,
-        })
-        .max_by_key(|span| span.end)
-    else {
+    let checks = body.ops.iter().enumerate().filter_map(|(i, op)| match op {
+        Op::Load { to, base, key: earlier }
+            if body.spans[i].end <= read.start
+                && earlier == key
+                && location(&cx, *base) == receiver
+                && body.blocks.iter().any(|b| {
+                    matches!(b.term,Term::Branch {on,..} if on == *to)
+                        || b.span.contains(body.spans[i]) && matches!(b.term, Term::Branch { .. })
+                }) =>
+        {
+            Some((body.spans[i], *to))
+        }
+        _ => None,
+    });
+    let Some((first, _)) = checks.clone().max_by_key(|(span, _)| span.end) else {
         return true;
     };
+    if let Root::Local(local) = receiver.0
+        && let Some(version) = unchecked_cast(&cx, local, read.start)
+        && checks.filter(|(span, _)| span.start >= version).all(|(_, prior)| distinct_checks(&cx, prior, read_value))
+    {
+        return true;
+    }
     let last = body.spans[at];
     if clobbered_between(body, first, last, key, |at| effects(&cx, at)) {
         return true;
