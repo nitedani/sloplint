@@ -125,14 +125,19 @@ pub(super) fn render(report: &Report) -> String {
             let _ = write!(out, r#"<label>{name} {n}/{total}<meter min="0" max="{total}" value="{n}"></meter></label>"#);
         }
     }
-    let _ = write!(out, "<pre>{}</pre></details></section></aside><main>", esc(&details));
+    let _ = write!(out, r#"<pre>{}</pre></details></section></aside><main id="results" tabindex="-1">"#, esc(&details));
     out.push_str("<section id=\"problems\"><noscript>");
     let list = listing(report);
-    if let Some((_, r)) = report.listed().max_by_key(|(i, _)| report.impacts[*i])
-        && report.top != Some(0)
+    let locals = report.top.map(|_| list.listed[..list.local_shown].iter().copied().collect::<BTreeSet<_>>());
+    if let Some((_, r)) = report
+        .listed()
+        .filter(|(i, _)| {
+            locals.as_ref().is_none_or(|shown| shown.contains(i) || report.targets.of[*i].is_some_and(|t| t < list.shape_shown))
+        })
+        .min_by_key(|(i, _)| std::cmp::Reverse(report.impacts[*i]))
     {
         let f = &r.finding;
-        let _ = write!(out, "<h2>{}</h2><code>{}:{}</code>", esc(&f.message), esc(f.path.as_str()), f.span.line);
+        let _ = write!(out, "<h2>{}</h2><code>{}:{}:{}</code>", esc(&f.message), esc(f.path.as_str()), f.span.line, f.span.column);
         if let Some(input) = &f.evidence.input {
             let _ = write!(out, "<p>Input <code>{}</code></p>", esc(input));
         }
@@ -143,15 +148,22 @@ pub(super) fn render(report: &Report) -> String {
         count(report.reported.len() as u32, "finding"),
         report.files.analyzed
     );
-    out.push_str("<section id=\"plan\"><noscript>");
+    out.push_str(r#"<section id="plan"><noscript>"#);
     if let Some(group) = refactors::groups(report).first() {
-        out.push_str("<h3>Move</h3>");
+        out.push_str("<details><summary>Refactors</summary><h3>Move</h3>");
         for e in group {
             let m = &report.plan.moves[e.mv].mv;
-            let _ = write!(out, "<p><b>{}</b> {}</p>", m.kind.as_str(), esc(m.steps.first().map_or("", |s| s.text.as_str())));
+            let _ = write!(
+                out,
+                "<p>{} <b>{}</b> {}</p>",
+                e.relation.label(),
+                m.kind.as_str(),
+                esc(m.steps.first().map_or("", |s| s.text.as_str()))
+            );
         }
+        out.push_str("</details>");
     }
-    out.push_str("</noscript></section><section id=\"targets\"><noscript>");
+    out.push_str(r#"</noscript></section><section id="diffs"></section><section id="targets"><noscript>"#);
     if let Some(t) = report.targets.list[..list.shape_shown].first() {
         let p = t.priority.as_str();
         let _ = write!(

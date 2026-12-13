@@ -5,18 +5,27 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>{repo} | slopzero</title><style>{style}</style></head>
-<body><header><h1><svg aria-hidden="true" viewBox="-54 -54 108 108"><g transform="rotate(37)">
+<body>
+<a class="skip" href="#results">Skip to results</a>
+<header><h1><svg id="symbol" aria-hidden="true" viewBox="-54 -54 108 108"><g transform="rotate(37)">
 <path d="M-13 -47.24A49 49 0 0 0-13 47.24V24.37A27.6 27.6 0 0 1-13-24.37Z
 M13 -47.24A49 49 0 0 1 13 47.24V24.37A27.6 27.6 0 0 0 13-24.37ZM-6.5-57H6.5V57H-6.5Z"/>
-</g></svg>slopzero</h1><bdi>{identity}</bdi>
-<div id="theme" role="group" aria-label="Appearance"><button>System</button><button>Light</button><button>Dark</button></div></header>
+</g></svg>slopzero</h1><bdi id="identity">{identity}</bdi>
+<div id="theme" class="switch" role="group" aria-label="Appearance">
+<button title="System"><span class="sr">System</span></button>
+<button title="Light"><span class="sr">Light</span></button>
+<button title="Dark"><span class="sr">Dark</span></button>
+</div></header>
 <div id="layout"><aside>
-<button id="options" aria-expanded="false" aria-controls="sections filters summary">Sections and filters</button>
+<button id="options" aria-expanded="false" aria-controls="sections filters summary">Sections</button>
 <nav id="sections" aria-label="Report sections"></nav>
-<div id="filters"><input type="search" id="q" aria-label="Search report" placeholder="Search report">
+<div id="filters">
+<label id="search"><input type="search" id="q" aria-label="Search report" placeholder="Search report"></label>
 <select id="priority" aria-label="Priority"><option value="">All priorities</option><option>P1</option><option>P2</option><option>P3</option><option>P4</option></select>
-<select id="rule" aria-label="Rule"><option value="">All rules</option></select><button id="reset">Clear filters</button></div>
+<select id="rule" aria-label="Rule"><option value="">All rules</option></select>
+<button id="reset">Clear filters</button></div>
 {body}
+<div id="feedback" role="status" class="sr"></div>
 <script type="application/json" id="slopzero-data">{data}</script>
 <script type="module" src="report.js"></script>
 </body>
