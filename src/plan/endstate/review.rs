@@ -247,9 +247,9 @@ impl Candidate {
         let a = &self.causes;
         let other = &b.causes;
         let source = if a.source.is_empty() || !other.source.is_empty() && other.source < a.source { &other.source } else { &a.source };
-        let mut effects = self.effects;
+        let mut effects = self.effects.clone();
         effects.cycles = effects.cycles.saturating_add(b.effects.cycles);
-        effects.states = effects.states.saturating_add(b.effects.states);
+        effects.states.add(&b.effects.states);
         let mut work = self.work.clone();
         work.files_edited += b.work.files_edited;
         work.callers += b.work.callers;
@@ -306,7 +306,7 @@ pub(crate) fn select(dag: &RefactorDag, moves: &[Scored], patches: &[Patch], cx:
             for (prev, candidate) in &states {
                 let Some(combined) = prev.combine(&space, &budget) else { continue };
                 let new = candidate.append(&option);
-                let key = (combined, new.causes.band, new.effects.cycles, new.effects.states);
+                let key = (combined, new.causes.band, new.effects.cycles, new.effects.states.clone());
                 let best = next.entry(key).or_default();
                 if !best.iter().any(|b| b.dominates(&new)) {
                     best.retain(|b| !new.dominates(b));

@@ -386,9 +386,16 @@ pub(super) struct Judge<'a> {
 
 pub(super) struct Checked {
     pub program: Program,
+    raw: BTreeMap<Key, usize>,
     pub findings: Vec<Finding>,
     pub closed: BTreeMap<Key, usize>,
     pub regressions: Vec<(crate::model::RepoPath, String)>,
+}
+
+impl Checked {
+    pub fn follow_up<'a>(&'a self, policy: &'a Policy) -> Judge<'a> {
+        Judge { base: &self.program, policy, visible: self.findings.clone(), raw: self.raw.clone() }
+    }
 }
 
 fn counts(findings: &[Finding]) -> BTreeMap<Key, usize> {
@@ -490,7 +497,7 @@ impl<'a> Judge<'a> {
             }
         }
         profile.mark("verify");
-        Ok(Checked { program: head, findings, closed, regressions })
+        Ok(Checked { program: head, raw: current, findings, closed, regressions })
     }
 }
 
@@ -513,6 +520,35 @@ mod tests {
         let judge = super::Judge::at(&program, &policy, raw);
         let patch = Patch::from_ops(&snapshot, vec![FileOp::Replace(RepoPath::new("a.ts"), 0..18, "const = )".into())]).unwrap();
         assert!(matches!(judge.judge(&patch), Err(Blocker::Regression(why)) if why.contains("parse")));
+    }
+
+    #[test]
+    fn a_full_review_can_still_surface_an_alternative_for_an_unedited_file() {
+        use crate::plan::patch::{Blocker, FileOp, Patch};
+        let snapshot = Snapshot::from_texts(&[
+            ("package.json", r#"{"private":true,"main":"main.ts"}"#),
+            ("main.ts", "import { read } from './values'\nconsole.log(read())\n"),
+            ("values.ts", "export const x = 1\nexport function read() { return x }\n"),
+        ]);
+        let policy = Policy::load(
+            &snapshot,
+            &Filters { strict: false, only: &["unused-export".into(), "pr-oversized".into()], ignore: &[], allow: None },
+        )
+        .unwrap();
+        let (program, raw) = crate::program::build(&snapshot, &policy).unwrap();
+        let judge = super::Judge::at(&program, &policy, raw);
+        let full = (0..100).map(|i| FileOp::Create(RepoPath::new(format!("part{i}.ts")), "export {}\n".into())).collect();
+        let selected = judge.judge(&Patch::from_ops(&snapshot, full).unwrap()).unwrap();
+        let edit = FileOp::Replace(RepoPath::new("values.ts"), 0..7, "".into());
+        let next = &selected.program.snapshot;
+        let patch = Patch::from_ops(next, vec![edit.clone()]).unwrap();
+        let whole = Patch::between(&snapshot, &patch.apply(next).unwrap()).unwrap();
+        assert!(matches!(judge.judge(&whole), Err(Blocker::Oversized(_))));
+        let extra = selected.follow_up(&policy).judge(&patch).unwrap();
+        let alone = judge.judge(&Patch::from_ops(&snapshot, vec![edit]).unwrap()).unwrap();
+        assert!(extra.regressions.is_empty() && alone.regressions.is_empty());
+        assert_eq!(extra.closed.len(), 1);
+        assert_eq!(extra.closed, alone.closed);
     }
 
     /// The program of `files` and its findings of `rule`.

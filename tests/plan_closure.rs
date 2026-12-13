@@ -355,17 +355,17 @@ fn closure_over_a_hundred_real_patches_respects_the_configured_gate() {
             only.push("pr-oversized".to_string());
         }
         let policy = config::Policy::load(&s, &config::Filters { strict: false, only: &only, ignore: &[], allow: None }).unwrap();
-        let a = program::analyze(&s, &policy).unwrap();
-        let reported = diff::full_scan(&a.program, a.findings, &policy);
+        let (base, raw) = program::build(&s, &policy).unwrap();
+        let reported = diff::full_scan(&base, gate::gate(&base, raw.clone(), &policy), &policy);
         assert_eq!(reported.len(), 101);
-        let plan = plan::run(&a.program, &policy, &reported, &targets);
+        let plan = plan::run(&base, &policy, &reported, &targets, raw);
         assert_eq!(plan.patches.len(), 101);
         assert_eq!(plan.endstate.included.len(), expected);
         assert_eq!(plan.endstate.patch.files.len(), expected);
         assert!(plan.endstate.verified_zero_regressions);
         let after = plan.endstate.patch.apply(&s).unwrap();
         let head = program::analyze(&after, &policy).unwrap().program;
-        assert_eq!(diff::delta(&head, &a.program).iter().any(|f| f.rule.name() == "pr-oversized"), !enabled);
+        assert_eq!(diff::delta(&head, &base).iter().any(|f| f.rule.name() == "pr-oversized"), !enabled);
     }
 }
 

@@ -581,6 +581,10 @@ fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked
     let count = plan.moves.len();
     let keys: BTreeMap<Key, usize> = cx.reported.iter().enumerate().map(|(i, f)| (f.finding.key(), i)).collect();
 
+    // Appending one more file to a full review would hide alternatives that
+    // could replace an earlier choice. Probe the new change at this position.
+    // The prerequisite proof and final check still start from the original.
+    let follow_up = trials.review.then(|| checked.follow_up(cx.policy));
     let after = &checked.program;
     let reported = diff::full_scan(after, checked.findings.clone(), cx.policy);
     let model = Model::new(after);
@@ -622,20 +626,26 @@ fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked
             if !reads.iter().any(changed) && plan.advice.iter().any(|a| a.aims == aims && a.edits == mv.edits) {
                 continue;
             }
-            let Ok(snapshot) = patch.apply(&after.snapshot) else { continue };
-            let Ok(total) = Patch::between(&cx.program.snapshot, &snapshot) else { continue };
-            let Ok(candidate) = trials.observe(&total) else { continue };
-            if !checked.closed.iter().all(|(k, n)| candidate.closed.get(k) >= Some(n)) {
-                continue;
-            }
-            let clears: Vec<_> = aims
-                .into_iter()
-                .filter(|&i| {
-                    let key = cx.reported[i].finding.key();
-                    candidate.closed.get(&key) > checked.closed.get(&key)
-                })
-                .collect();
-            drop(candidate);
+            let clears: Vec<_> = if let Some(judge) = &follow_up {
+                let Ok(candidate) = judge.judge(&patch) else { continue };
+                if !candidate.regressions.is_empty() {
+                    continue;
+                }
+                aims.into_iter().filter(|&i| candidate.closed.contains_key(&cx.reported[i].finding.key())).collect()
+            } else {
+                let Ok(snapshot) = patch.apply(&after.snapshot) else { continue };
+                let Ok(total) = Patch::between(&cx.program.snapshot, &snapshot) else { continue };
+                let Ok(candidate) = trials.observe(&total) else { continue };
+                if !checked.closed.iter().all(|(k, n)| candidate.closed.get(k) >= Some(n)) {
+                    continue;
+                }
+                aims.into_iter()
+                    .filter(|&i| {
+                        let key = cx.reported[i].finding.key();
+                        candidate.closed.get(&key) > checked.closed.get(&key)
+                    })
+                    .collect()
+            };
             if clears.is_empty() {
                 continue;
             }
