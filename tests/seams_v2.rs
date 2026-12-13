@@ -87,7 +87,7 @@ fn leaky_seam_joins_the_return_with_each_mutating_caller() {
 }
 
 #[test]
-fn optional_spread_ritual_counts_per_package_and_lists_the_top_files() {
+fn optional_spread_ritual_lists_all_contributing_files_in_count_then_path_order() {
     let spreads = |n: usize| {
         let lines: Vec<String> = (0..n).map(|i| format!("    ...(p{i} !== undefined ? {{ p{i} }} : {{}}),")).collect();
         let params: Vec<String> = (0..n).map(|i| format!("p{i}?: string")).collect();
@@ -102,7 +102,8 @@ fn optional_spread_ritual_counts_per_package_and_lists_the_top_files() {
     write(td.path(), ".slopzero.toml", "[rules]\n\"optional-spread-ritual\" = { max = 22 }\n");
     assert_eq!(findings(td.path(), "optional-spread-ritual"), []);
     write(td.path(), "src/e.ts", &spreads(2));
-    let notes = ["src/b.ts:3 6 here", "src/d.ts:3 5 here", "src/f.ts:3 4 here", "src/c.ts:3 3 here", "src/a.ts:3 2 here"];
+    let notes =
+        ["src/b.ts:3 6 here", "src/d.ts:3 5 here", "src/f.ts:3 4 here", "src/c.ts:3 3 here", "src/a.ts:3 2 here", "src/e.ts:3 2 here"];
     assert_eq!(findings(td.path(), "optional-spread-ritual"), [("src/b.ts".to_string(), 3, notes.map(String::from).to_vec())]);
 }
 
