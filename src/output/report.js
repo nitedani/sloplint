@@ -951,16 +951,22 @@ function advice(items) {
 
 const targets = data.targets;
 const visible = findings;
+const PRIORITY_ORDER = {P1:0,P2:1,P3:2,P4:3};
+function compareReadings(a,b) {
+  return (PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority]) || (b.impact - a.impact);
+}
+function proofSignature(f) {
+  return JSON.stringify([f.path,f.status,f.lane,f.target,f.message,f.traceInput,f.trace,f.evidence,forFinding.get(f.key)]);
+}
 // A type diagnostic can point to the argument while the flow proof points to
-// the call. Share a reading only for the same complete path and outcome.
+// the call. Share a reading only for the same complete path, outcome, and move.
 function readings() {
   const aliases = new Map();
   const proofs = new Map();
   const items = [];
-  const priorityRank = {P1:0,P2:1,P3:2,P4:3};
-  for (const f of visible.slice().sort((a,b) => (priorityRank[a.priority] ?? 9) - (priorityRank[b.priority] ?? 9) || b.impact - a.impact)) {
+  for (const f of visible.slice().sort(compareReadings)) {
     if (f.trace?.length) {
-      const signature = JSON.stringify([f.path,f.status,f.lane,f.target,f.message,f.traceInput,f.trace,f.evidence,forFinding.get(f.key) ?? []]);
+      const signature = proofSignature(f);
       const prior = proofs.get(signature);
       if (prior && prior.rule !== f.rule && !prior.also?.some(other => other.rule === f.rule)) {
         (prior.also ??= []).push(f);
