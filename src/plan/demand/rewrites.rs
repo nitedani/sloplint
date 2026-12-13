@@ -2,9 +2,11 @@
 
 use super::{At, alone_in_statement, decl_at};
 use crate::finding::Span;
+use crate::front::local::LineIndex;
 use crate::model::{ArgShape, FileId, FunctionId, Program};
 use crate::plan::Edit;
 use crate::plan::syntax::{Token, drop_item, list, pair, parameters, span, tokens};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 pub(super) fn source(p: &Program, f: FileId) -> Option<&str> {
@@ -16,6 +18,10 @@ pub(super) fn bytes(s: Span) -> Range<usize> {
 
 pub(super) fn rewrite(file: FileId, text: &str, r: Range<usize>, value: impl Into<String>) -> Edit {
     Edit::Rewrite { file, span: span(text, r), text: value.into() }
+}
+
+fn rewrite_with(file: FileId, lines: &LineIndex<'_>, r: Range<usize>, value: impl Into<String>) -> Edit {
+    Edit::Rewrite { file, span: lines.span(r.start as u32, r.end as u32), text: value.into() }
 }
 
 pub(super) fn unlist(text: &str, s: Span) -> Option<Span> {
@@ -155,6 +161,7 @@ impl At<'_, '_> {
             return None;
         }
         let mut value = None;
+        let mut line_cache: BTreeMap<FileId, LineIndex<'_>> = BTreeMap::new();
         for &(caller, site) in &p.demand.callers[id] {
             let file = p.calls.functions[caller].0;
             let call = &p.function(caller).calls[site];
@@ -174,7 +181,8 @@ impl At<'_, '_> {
             if !matches!(expr, "undefined" | "void 0") && Some(expr) != value {
                 return None;
             }
-            edits.push(rewrite(file, src, remove_argument(src, &args, arg), ""));
+            let lines = line_cache.entry(file).or_insert_with(|| LineIndex::new(src));
+            edits.push(rewrite_with(file, lines, remove_argument(src, &args, arg), ""));
         }
         let rhs = value.or_else(|| default.map(|eq| &text[t[eq + 1].start..t[r.end - 1].end])).unwrap_or("undefined");
         let ty = written(text, &t, &r, default.unwrap_or(r.end))
@@ -305,6 +313,7 @@ impl At<'_, '_> {
                 continue;
             }
             let src = source(p, file)?;
+            let mut file_lines: Option<LineIndex<'_>> = None;
             let t = tokens(src, 0..src.len());
             for i in 1..t.len() - 1 {
                 if t[i].text != name || file == f && bytes(s).contains(&t[i].start) {
@@ -343,7 +352,8 @@ impl At<'_, '_> {
                         })
                 };
                 if !write && matches!(t[i - 1].text, "." | "?.") && typed_receiver() && matches!(t[i + 1].text, "??" | "||") {
-                    edits.push(rewrite(file, src, t[i - 2].start..t[i + 1].end, ""));
+                    let lines = file_lines.get_or_insert_with(|| LineIndex::new(src));
+                    edits.push(rewrite_with(file, lines, t[i - 2].start..t[i + 1].end, ""));
                 } else if write && matches!(t[i - 1].text, "{" | ",") && t[i + 1].text == ":" {
                     let typed_result = fun
                         .and_then(|fun| fun.returns.as_deref())
@@ -362,13 +372,15 @@ impl At<'_, '_> {
                         end += 1;
                     }
                     let rhs = &src[t[i + 2].start..t[end - 1].end];
+                    let lines = file_lines.get_or_insert_with(|| LineIndex::new(src));
                     if end > i + 3 || rhs.starts_with('`') {
-                        edits.push(rewrite(file, src, t[i].start..t[end - 1].end, format!("...(({rhs}), {{}})")));
+                        edits.push(rewrite_with(file, lines, t[i].start..t[end - 1].end, format!("...(({rhs}), {{}})")));
                     } else {
-                        edits.push(rewrite(file, src, drop_item(&t, i..end), ""));
+                        edits.push(rewrite_with(file, lines, drop_item(&t, i..end), ""));
                     }
                 } else if write && t[i - 1].text == "." && typed_receiver() && t[i + 1].text == "=" {
-                    edits.push(rewrite(file, src, t[i - 2].start..t[i + 1].end, ""));
+                    let lines = file_lines.get_or_insert_with(|| LineIndex::new(src));
+                    edits.push(rewrite_with(file, lines, t[i - 2].start..t[i + 1].end, ""));
                 } else {
                     return None;
                 }

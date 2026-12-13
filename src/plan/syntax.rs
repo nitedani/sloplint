@@ -1,7 +1,6 @@
 //! Byte ranges within a declaration or list already identified by the front end.
 
 use crate::finding::Span;
-use crate::front::local::LineIndex;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug)]
@@ -107,7 +106,18 @@ pub(super) fn drop_item(t: &[Token], item: Range<usize>) -> Range<usize> {
 }
 
 pub(super) fn span(text: &str, r: Range<usize>) -> Span {
-    LineIndex::new(text).span(r.start as u32, r.end as u32)
+    let start = r.start;
+    let prefix = &text.as_bytes()[..start.min(text.len())];
+    let mut line = 1u32;
+    let mut line_start = 0usize;
+    for (i, &b) in prefix.iter().enumerate() {
+        if b == b'\n' {
+            line += 1;
+            line_start = i + 1;
+        }
+    }
+    let column = text.get(line_start..start).map_or(0, |s| s.chars().count()) + 1;
+    Span { start: start as u32, end: r.end as u32, line, column: column as u32 }
 }
 
 pub(super) fn parameters(t: &[Token]) -> Option<usize> {

@@ -250,34 +250,100 @@ fn satellite(after: &Position, candidate: &Move, program: &Program) -> Option<Bl
 /// from the lowered bodies before and after it and the summaries of the functions they call.
 fn behavior_kept(candidate: &Move, cx: &PlanCx) -> Option<Blunder> {
     let program = cx.program;
-    candidate.edits.iter().find_map(|edit| {
-        let Edit::Rewrite { file, span, text } = edit else { return None };
-        let facts = &program.files[*file];
-        let index = legality::around(facts, *span)?;
-        let first = program.functions_of(*file).start;
-        let before =
-            legality::behavior(program, facts, index, |f, site| program.calls.targets[first + f].get(site as usize).copied().flatten())?;
-        let source = program.snapshot.text(&facts.path)?;
-        let edited = format!("{}{text}{}", &source[..span.start as usize], &source[span.end as usize..]);
-        let analysis = recheck::analyze_as(program, cx.policy, *file, &edited);
-        let written = Span { end: span.start + text.len() as u32, ..*span };
-        let new = &analysis.facts;
-        let index_after = legality::around(new, written)?;
-        // A call keeps the callee of the call it was before the rewrite: the same name, calling the same way.
-        let callee = |f: usize, site: u32| {
-            let call = &new.functions[f].calls[site as usize];
-            let old = (first..program.functions_of(*file).end).find_map(|id| {
-                let calls = &facts.functions[id - first].calls;
-                let at = calls.iter().position(|c| c.name == call.name && same_callee(facts, &c.callee, new, &call.callee))?;
-                Some(program.calls.targets[id].get(at).copied().flatten())
-            });
-            old.flatten()
+    let mut by_file: Vec<(crate::model::FileId, Vec<(Span, &str)>)> = Vec::new();
+    for edit in &candidate.edits {
+        if let Edit::Rewrite { file, span, text } = edit {
+            if let Some((_, list)) = by_file.iter_mut().find(|(f, _)| f == file) {
+                list.push((*span, text.as_str()));
+            } else {
+                by_file.push((*file, vec![(*span, text.as_str())]));
+            }
+        }
+    }
+    for (file, mut rewrites) in by_file {
+        let facts = &program.files[file];
+        if !rewrites.iter().any(|(span, _)| legality::around(facts, *span).is_some()) {
+            continue;
+        }
+        let Some(source) = program.snapshot.text(&facts.path) else { continue };
+        rewrites.sort_by_key(|(span, _)| (span.start, span.end));
+        let mut edited = String::with_capacity(source.len());
+        let mut mapped = Vec::with_capacity(rewrites.len());
+        let mut cursor = 0usize;
+        let mut valid = true;
+        for &(span, text) in &rewrites {
+            let (start, end) = (span.start as usize, span.end as usize);
+            if start < cursor || end < start || end > source.len() || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
+                valid = false;
+                break;
+            }
+            edited.push_str(&source[cursor..start]);
+            let new_start = edited.len() as u32;
+            edited.push_str(text);
+            let new_end = edited.len() as u32;
+            mapped.push((span, Span { start: new_start, end: new_end, ..span }));
+            cursor = end;
+        }
+        if valid {
+            edited.push_str(&source[cursor..]);
+            if let Some(blunder) = check_rewritten_file(program, cx, file, &edited, &mapped) {
+                return Some(blunder);
+            }
+            continue;
+        }
+        for (span, text) in rewrites {
+            let Some(prefix) = source.get(..span.start as usize) else { continue };
+            let Some(suffix) = source.get(span.end as usize..) else { continue };
+            let single = format!("{prefix}{text}{suffix}");
+            let written = Span { end: span.start + text.len() as u32, ..span };
+            if let Some(blunder) = check_rewritten_file(program, cx, file, &single, &[(span, written)]) {
+                return Some(blunder);
+            }
+        }
+    }
+    None
+}
+
+fn check_rewritten_file(
+    program: &Program,
+    cx: &PlanCx,
+    file: crate::model::FileId,
+    edited: &str,
+    mapped: &[(Span, Span)],
+) -> Option<Blunder> {
+    let facts = &program.files[file];
+    let first = program.functions_of(file).start;
+    let analysis = recheck::analyze_as(program, cx.policy, file, edited);
+    let new = &analysis.facts;
+    // A call keeps the callee of the call it was before the rewrite: the same name, calling the same way.
+    let callee = |f: usize, site: u32| {
+        let call = &new.functions[f].calls[site as usize];
+        let old = (first..program.functions_of(file).end).find_map(|id| {
+            let calls = &facts.functions[id - first].calls;
+            let at = calls.iter().position(|c| c.name == call.name && same_callee(facts, &c.callee, new, &call.callee))?;
+            Some(program.calls.targets[id].get(at).copied().flatten())
+        });
+        old.flatten()
+    };
+    let mut checked = BTreeSet::new();
+    for &(old_span, written) in mapped {
+        let Some(index) = legality::around(facts, old_span) else { continue };
+        let Some(index_after) = legality::around(new, written) else { continue };
+        if !checked.insert((index, index_after)) {
+            continue;
+        }
+        let Some(before) =
+            legality::behavior(program, facts, index, |f, site| program.calls.targets[first + f].get(site as usize).copied().flatten())
+        else {
+            continue;
         };
-        let after = legality::behavior(program, new, index_after, callee)?;
-        let what = before.changed(&after)?;
-        let name = facts.functions[index].name.clone().unwrap_or_else(|| "the function".to_string());
-        Some(Blunder::BehaviorChanged { name, what })
-    })
+        let Some(after) = legality::behavior(program, new, index_after, callee) else { continue };
+        if let Some(what) = before.changed(&after) {
+            let name = facts.functions[index].name.clone().unwrap_or_else(|| "the function".to_string());
+            return Some(Blunder::BehaviorChanged { name, what });
+        }
+    }
+    None
 }
 
 /// Two calls' static callees, of a file before and after a rewrite, are one: the same kind, and a
