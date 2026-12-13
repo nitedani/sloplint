@@ -9,6 +9,10 @@ repository = "https://github.com/nitedani/slopzero"
 keywords = ["linter", "static-analysis", "anti-slop", "typescript", "oxc"]
 categories = ["development-tools", "command-line-utilities"]
 
+[features]
+# Emit per-phase measurements on stderr in profiling builds.
+profiling = []
+
 [dependencies]
 clap = { version = "4", features = ["derive", "wrap_help"] }
 globset = "0.4"

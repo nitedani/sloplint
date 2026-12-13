@@ -259,6 +259,8 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
     let mut work = BTreeSet::from([0usize]);
     let mut budget = body.blocks.len() * VISITS_PER_BLOCK + 64;
     let mut truncated = false;
+    #[cfg(feature = "profiling")]
+    let mut processed = vec![false; body.blocks.len()];
     while let Some(pos) = work.pop_first() {
         if budget == 0 {
             truncated = true;
@@ -267,6 +269,15 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
         budget -= 1;
         let (block, _) = body.order[pos];
         let Some(mut state) = inputs[block as usize].clone() else { continue };
+        #[cfg(feature = "profiling")]
+        {
+            use crate::program::profile;
+            use std::sync::atomic::Ordering::Relaxed;
+            profile::BLOCKS.fetch_add(1, Relaxed);
+            if std::mem::replace(&mut processed[block as usize], true) {
+                profile::REVISITS.fetch_add(1, Relaxed);
+            }
+        }
         let mut out: Vec<(BlockId, State<D>)> = Vec::new();
         let mut exits: Vec<(Exit, State<D>)> = Vec::new();
         let unwind = body.blocks[block as usize].unwind;
@@ -307,6 +318,8 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
                     true
                 }
                 Some(current) => {
+                    #[cfg(feature = "profiling")]
+                    crate::program::profile::JOINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     visits[index] += 1;
                     let widen = head && visits[index] > WIDEN_AFTER;
                     merge(domain, current, &state, widen)

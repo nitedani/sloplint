@@ -252,6 +252,15 @@ impl Policy {
         configured.or(self.rules.max.get(&rule)).copied().unwrap_or(default)
     }
 
+    /// The local checks consult only strictness and the limits effective at their file.
+    pub(crate) fn limits(&self, path: &RepoPath) -> BTreeMap<RuleId, u32> {
+        let mut limits = self.rules.max.clone();
+        for package in self.packages_of(path) {
+            limits.extend(&package.rules.max);
+        }
+        limits
+    }
+
     fn packages_of(&self, path: &RepoPath) -> impl DoubleEndedIterator<Item = &PackagePolicy> {
         self.packages.iter().filter(|p| p.path.is_match(path.as_str()))
     }

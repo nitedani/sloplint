@@ -177,6 +177,7 @@ fn summarize(
     Program {
         workspace: Workspace::discover(&program.snapshot),
         files: lib_files,
+        local: Vec::new(),
         resolutions,
         imports,
         roots: BTreeSet::new(),

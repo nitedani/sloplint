@@ -78,7 +78,7 @@ mod tests {
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
         let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, bin: false, policy: &policy };
         let facts = crate::front::facts(&RepoPath::new("src/a.ts"), text, &file).unwrap();
-        facts.casts.into_iter().map(|c| (c.function, c.target)).collect()
+        facts.casts.iter().map(|c| (c.function, c.target.clone())).collect()
     }
 
     /// A type named `name`, through `import` when given.

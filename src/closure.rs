@@ -519,7 +519,7 @@ mod tests {
 
     #[test]
     fn module_statements_carry_masks_without_function_bodies() {
-        let statements = facts("void save()\nexport function run() {\n  save() as any\n}\n").statements;
+        let statements = &facts("void save()\nexport function run() {\n  save() as any\n}\n").statements;
         assert_eq!(statements.iter().map(|s| s.masks.clone()).collect::<Vec<_>>(), [vec![Mask::Void], vec![]]);
     }
 

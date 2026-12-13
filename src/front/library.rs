@@ -6,7 +6,9 @@ use super::extract::{self, ImportBindings};
 use super::local::{self, Cx, LineIndex};
 use super::{FilePolicy, flow, functions};
 use crate::config::Policy;
-use crate::model::{Export, ExportSource, FileFacts, FileKind, Function, Import, ImportKind, JsxRuntime, NameUses, RepoPath, Seams};
+use crate::model::{
+    Export, ExportSource, FileFacts, FileKind, Function, Import, ImportKind, JsxRuntime, NameUses, RepoPath, Seams, SourceFacts,
+};
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -65,7 +67,7 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<FileFacts> 
     module.exports.extend(exports);
     module.stars.extend(stars);
     let lowered = flow::lower(&cx, &functions, &module.bindings);
-    Some(FileFacts {
+    Some(FileFacts::from(SourceFacts {
         path: path.clone(),
         kind: FileKind::Source,
         parsed: true,
@@ -99,13 +101,12 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<FileFacts> 
         flows: lowered.flows,
         atoms: lowered.atoms,
         regexes: lowered.regexes,
-        oracle_types: Default::default(),
         imported_sites: Vec::new(),
         type_exposers: Vec::new(),
         references: Default::default(),
         lines: (0, 0),
         rewrites: Default::default(),
-    })
+    }))
 }
 
 /// The bindings `require()` of a literal creates, as an `import` declaration's would: `const m =

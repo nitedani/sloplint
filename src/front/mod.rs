@@ -28,7 +28,7 @@ mod unions;
 
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR};
-use crate::model::{FileFacts, FileKind, JsxRuntime, NameUses, RepoPath, Seams};
+use crate::model::{FileFacts, FileKind, JsxRuntime, NameUses, RepoPath, Seams, SourceFacts};
 use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
 use oxc_allocator::Allocator;
 use oxc_parser::{Parser, ParserReturn};
@@ -84,7 +84,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
         let span = lines.span(start, start);
         let message = format!("the parser rejects this file: {}", error.message);
         let finding = Finding::new(&PARSE_ERROR, path, span, MODULE_ANCHOR, &error.message, message);
-        let facts = FileFacts {
+        let facts = FileFacts::from(SourceFacts {
             path: path.clone(),
             kind: policy.kind,
             parsed: false,
@@ -118,13 +118,12 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             flows: Vec::new(),
             atoms: Vec::new(),
             regexes: Vec::new(),
-            oracle_types: Default::default(),
             imported_sites: Vec::new(),
             type_exposers: Vec::new(),
             references: Default::default(),
             lines: (0, 0),
             rewrites: Default::default(),
-        };
+        });
         return FileAnalysis { facts, findings: vec![finding] };
     }
     let semantic = SemanticBuilder::new().with_build_nodes(true).with_cfg(true).build(&parsed.program).semantic;
@@ -186,7 +185,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
     let lowered = if lower { flow::lower(cx, &functions, &module.bindings) } else { flow::Lowered::default() };
     let source = cx.kind == FileKind::Source;
     let references = if source { local::low_cohesion_module::module_references(cx, &functions) } else { Default::default() };
-    FileFacts {
+    FileFacts::from(SourceFacts {
         path: path.clone(),
         kind: cx.kind,
         parsed: true,
@@ -212,7 +211,6 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         flows: lowered.flows,
         atoms: lowered.atoms,
         regexes: lowered.regexes,
-        oracle_types: Default::default(),
         imported_sites: machines::imported_sites(cx, &module.bindings),
         type_exposers: if source { extract::type_exposers(cx, &module.exports) } else { Vec::new() },
         references,
@@ -226,7 +224,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         stars: module.stars,
         globs: module.globs,
         open_imports: module.open_imports,
-    }
+    })
 }
 
 #[cfg(test)]

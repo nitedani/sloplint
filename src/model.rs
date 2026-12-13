@@ -190,6 +190,41 @@ pub struct Doc {
 
 #[derive(Clone, Debug)]
 pub struct FileFacts {
+    source: std::sync::Arc<SourceFacts>,
+    /// By the span `[start, end)` of an expression or binding: what the TypeScript checker infers for it.
+    pub oracle_types: BTreeMap<(u32, u32), OracleType>,
+}
+
+impl From<SourceFacts> for FileFacts {
+    fn from(source: SourceFacts) -> Self {
+        Self { source: source.into(), oracle_types: BTreeMap::new() }
+    }
+}
+
+impl FileFacts {
+    /// A declaration in a different file can change a type without changing any source facts here.
+    pub fn untyped(&self) -> Self {
+        Self { source: self.source.clone(), oracle_types: BTreeMap::new() }
+    }
+}
+
+impl std::ops::Deref for FileFacts {
+    type Target = SourceFacts;
+
+    fn deref(&self) -> &SourceFacts {
+        &self.source
+    }
+}
+
+impl std::ops::DerefMut for FileFacts {
+    fn deref_mut(&mut self) -> &mut SourceFacts {
+        std::sync::Arc::make_mut(&mut self.source)
+    }
+}
+
+/// Facts derived solely from one path, source text and parsing environment.
+#[derive(Clone, Debug)]
+pub struct SourceFacts {
     pub path: RepoPath,
     pub kind: FileKind,
     pub parsed: bool,
@@ -251,8 +286,6 @@ pub struct FileFacts {
     /// Regex literals of function bodies, in source order, which `AllocKind::Regex` indexes; then
     /// those module-level `const`s hold.
     pub regexes: Vec<RegexLiteral>,
-    /// By the span `[start, end)` of an expression or binding: what the TypeScript checker infers for it.
-    pub oracle_types: BTreeMap<(u32, u32), OracleType>,
     /// Types imported from another file whose every value here the file follows to the object
     /// literals that build it. A type named here in a way the walk cannot follow has no entry.
     pub imported_sites: Vec<ImportedSites>,
@@ -1376,6 +1409,7 @@ pub struct Program {
     pub workspace: Workspace,
     /// Sorted by path.
     pub files: Vec<FileFacts>,
+    pub(crate) local: Vec<crate::program::Local>,
     /// Per file, per import, in the same order.
     pub resolutions: Vec<Vec<Resolution>>,
     pub imports: ImportGraph,

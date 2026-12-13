@@ -177,6 +177,7 @@ pub fn run() -> ExitCode {
 }
 
 fn lint(cli: &Cli) -> Result<ExitCode, String> {
+    let mut profile = program::profile::Clock::default();
     let location = snapshot::locate(&cli.path)?;
     let root = &location.root;
     let (head_snapshot, base_snapshot) = match &cli.diff {
@@ -206,9 +207,19 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         // The base's policy applies, but a head that breaks it would fail every run once merged.
         Policy::load(&head_snapshot, &filters).map_err(|e| format!("{e} (in the change)"))?;
     }
-    let (head, base) =
-        rayon::join(|| program::build(&head_snapshot, &policy), || base_snapshot.as_ref().map(|s| program::analyze(s, &policy)));
-    let ((program, mut raw), base) = (head?, base.transpose()?);
+    profile.mark("snapshot");
+    let base = base_snapshot.as_ref().map(|s| program::analyze(s, &policy)).transpose()?;
+    let (program, mut raw) = match &base {
+        Some(base) => {
+            let changed = head_snapshot
+                .texts()
+                .filter(|(path, text)| base.program.snapshot.text(path) != Some(text))
+                .map(|(path, _)| path.clone())
+                .collect();
+            program::rebuild(&base.program, &head_snapshot, &policy, &changed)?
+        }
+        None => program::build(&head_snapshot, &policy)?,
+    };
     if let Some(base) = &base {
         raw.extend(diff::delta(&program, &base.program));
     }
@@ -218,6 +229,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    profile.mark("analysis");
     let shown = |path: &RepoPath| path.is_under(&location.prefix);
     let files = file_counts(&head.program, &head_snapshot, &shown);
     let extents = Extents::of(&head.program, shown);
@@ -262,8 +274,10 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     }
 
     let targets = targets::synthesize(&reported, &impacts, &extents, &head_snapshot);
+    profile.mark("compare-rank");
     let mut plan = plan::run(&program, &policy, &reported, &targets);
     plan.clusters.sort_by_cached_key(|c| (Reverse(c.findings.iter().map(|&i| impacts[i]).sum::<u64>()), c.root));
+    profile.mark("plan");
     let report = Report {
         reported: &reported,
         impacts: &impacts,
@@ -296,6 +310,7 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         Format::Text if let Some(terminal) = Terminal::stdout() => terminal.report(&report),
         format => output::render(format, &report),
     };
+    profile.mark("render");
     print!("{output}");
 
     let fail_on = match (cli.fail_on, policy.strict) {

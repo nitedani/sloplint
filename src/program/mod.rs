@@ -9,21 +9,25 @@ mod frontier;
 mod geometry;
 mod link;
 pub mod machines;
+pub(crate) mod profile;
+mod reuse;
 mod roots;
 mod summaries;
 mod symbols;
 
 use crate::config::Policy;
 use crate::finding::{Finding, Span};
-use crate::front::{self, FileAnalysis, FilePolicy, PARSE_ERROR, Resolver};
+use crate::front::{self, PARSE_ERROR, Resolver};
 use crate::gate;
 use crate::markdown::{self, Markdown};
-use crate::model::{Demand, Doc, Evolution, FileFacts, FileId, Frontier, Geometry, JsxRuntime, Program, Resolution};
+use crate::model::{Demand, Doc, Evolution, FileFacts, FileId, Frontier, Geometry, Program, RepoPath, Resolution};
 use crate::rules::{RULES, Run};
 use crate::snapshot::Snapshot;
 use crate::workspace::{self, Workspace};
 use globset::GlobBuilder;
 use rayon::prelude::*;
+pub(crate) use reuse::Local;
+use std::collections::BTreeSet;
 
 pub struct Analysis {
     pub program: Program,
@@ -40,34 +44,45 @@ pub fn analyze(snapshot: &Snapshot, policy: &Policy) -> Result<Analysis, String>
 
 /// The snapshot's program, and every finding its rules make before the policy picks.
 pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Finding>), String> {
+    build_from(snapshot, policy, None)
+}
+
+/// Reuse local extractions from this exact base, including their raw diagnostics.
+/// Import resolution, type information and whole-program checks see the new snapshot.
+pub fn rebuild(
+    base: &Program,
+    snapshot: &Snapshot,
+    policy: &Policy,
+    changed: &BTreeSet<RepoPath>,
+) -> Result<(Program, Vec<Finding>), String> {
+    build_from(snapshot, policy, Some((base, changed)))
+}
+
+fn build_from(
+    snapshot: &Snapshot,
+    policy: &Policy,
+    previous: Option<(&Program, &BTreeSet<RepoPath>)>,
+) -> Result<(Program, Vec<Finding>), String> {
+    let mut profile = profile::Clock::default();
     let workspace = Workspace::discover(snapshot);
     let resolver = Resolver::new(snapshot, &workspace);
     let workspace = workspace.with_bins(|package, target| resolver.source_of(package, target));
     let inputs: Vec<_> = snapshot.texts().filter(|(path, _)| workspace::is_source(path) && !policy.is_excluded(path)).collect();
-    let analyses: Vec<FileAnalysis> = inputs
+    let (files, local): (Vec<FileFacts>, Vec<Local>) = inputs
         .par_iter()
         .map(|(path, text)| {
-            let package = workspace.package_of(path);
-            let jsx = package.map_or(JsxRuntime::Unknown, |p| p.jsx);
-            let released = package.is_some_and(|p| p.released());
-            front::analyze_file(
-                path,
-                text,
-                &FilePolicy { kind: workspace.kind(path, text), jsx, released, bin: workspace.is_bin(path), policy },
-            )
+            let base = previous.and_then(|(base, changed)| (!changed.contains(path)).then_some(base));
+            reuse::analyze(path, text, &workspace, policy, base)
         })
-        .collect();
-    let mut files = Vec::with_capacity(analyses.len());
+        .unzip();
     let mut findings: Vec<Finding> = workspace
         .errors
         .iter()
         .map(|(path, error)| Finding::at_file(&PARSE_ERROR, path, format!("this manifest does not parse: {error}")))
         .collect();
-    for analysis in analyses {
-        files.push(analysis.facts);
-        findings.extend(analysis.findings);
-    }
+    findings.extend(local.iter().flat_map(|run| run.findings.iter().cloned()));
     let docs = read_docs(snapshot, policy, &mut findings);
+    profile.mark("extract");
     let resolutions: Vec<Vec<Resolution>> =
         files.par_iter().map(|f| f.imports.iter().map(|i| resolver.resolve(&f.path, &i.specifier)).collect()).collect();
     let roots = roots::find(snapshot, &workspace, &resolver, &files, policy)?;
@@ -87,6 +102,7 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
     let mut program = Program {
         workspace,
         files,
+        local,
         resolutions,
         imports,
         roots: roots.files,
@@ -110,20 +126,29 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
         library: Default::default(),
         flow: Default::default(),
     };
+    profile.mark("link");
     program.library = externals::load(&program, policy);
+    profile.mark("libraries");
     program.summaries = summaries::compute(&program);
+    profile.mark("summaries");
     front::oracle::enrich(&mut program)?;
+    profile.mark("oracle");
     program.flow = crate::flow::report::report(&program);
+    profile.mark("flow");
     program.evolution = evolution::trace(&program, policy);
+    profile.mark("history");
     program.geometry = geometry::measure(&program);
     program.demand = demand::index(&program);
     program.frontier = frontier::find(&program);
+    profile.mark("geometry-demand");
     findings.extend(front::typecheck::check(&program, policy)?);
+    profile.mark("typecheck");
     for rule in RULES {
         if let Run::Program(run) | Run::LocalAndProgram(_, run) = rule.run {
             run(&program, &mut findings);
         }
     }
+    profile.mark("rules");
     Ok((program, findings))
 }
 

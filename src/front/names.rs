@@ -186,7 +186,7 @@ mod tests {
         let snapshot = Snapshot::from_texts(&[("src/a.tsx", text)]);
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
         let program = crate::program::analyze(&snapshot, &policy).unwrap().program;
-        program.files.into_iter().next().unwrap().names
+        program.files[0].names.clone()
     }
 
     fn has(list: &[String], name: &str) -> bool {
