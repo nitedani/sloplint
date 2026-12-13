@@ -5,74 +5,34 @@
   </picture>
 </p>
 
-<p align="center"><strong>A whole-program TypeScript and JavaScript linter that proves refactors before it suggests them.</strong></p>
-
-<p align="center">
-  <a href="https://www.npmjs.com/package/slopzero"><img alt="npm version" src="https://img.shields.io/npm/v/slopzero?style=flat-square&amp;color=f06a35&amp;labelColor=343b44"></a>
-  <a href="https://github.com/nitedani/slopzero/actions/workflows/ci.yml"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/nitedani/slopzero/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;labelColor=343b44&amp;color=427453"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-586675?style=flat-square&amp;labelColor=343b44"></a>
-</p>
-
 ```sh
 pnpm dlx slopzero                          # lint the repository you are in
 pnpm dlx slopzero --format html > lint.html
 pnpm dlx slopzero --diff main              # only what this branch adds or makes worse
 ```
 
-One binary reads every file, links imports, calls and types across the repository and reports two kinds of results. Bugs it can show a path for, such as an unhandled promise or a resolver that never settles. Refactors it played on a model of the repository first, such as breaking an import cycle, splitting a module or replacing flag fields with a union.
+## What is this?
 
-## On a real repository
+slopzero checks TypeScript and JavaScript across a repository. It follows calls between files, shows how a bug can happen and checks proposed refactors on a copy in memory.
 
-[vike](https://github.com/vikejs/vike) at `d0259b6`, 1,682 files, shortened:
+Run it yourself or have a coding agent run it. The CLI reports findings and proposed edits. You decide what to apply. It runs locally and uses no AI service.
 
-```text
-== Refactors: 18 independent group(s); apply in any order or in parallel ==
+It also reads Markdown. It flags broken tables, stray citation markers and repeated filler in documentation and code comments.
 
-Applying all 19 non-conflicting move(s) together: files in a cycle 31 → 2, cures 24 finding(s),
-cuts 6 impossible state(s), 0 regressions
+## slopzero vs ESLint, Biome, and Oxlint
 
-1. packages/vike/src/server/runtime/globalContext.ts: clears 2 finding(s) (P2 ×2), 20 file(s) leave a cycle
-   impact 87005
-   break-cycle: 11 declarations in 3 files call each other, so moving code alone leaves this knot …   cycle 20 → 0 files
-   move `debug`, `globalObject`, … (5 declarations, 41 lines) from globalContext.ts to a new module beside it
-   invert `renderPageServer_universal` → `renderPageServer`: it takes `renderPageServer` as a parameter
-      Or instead: break-cycle at packages/vike/src/server/runtime/globalContext.ts: 4 more file(s) edited, 138 more line(s) moved
-```
+[ESLint](https://eslint.org/docs/latest/use/core-concepts/) lets you assemble rules and plugins. [Biome](https://biomejs.dev/guides/linter/) includes a formatter and linter. [Oxlint](https://oxc.rs/docs/guide/usage/linter/type-aware) supports type-aware checks. Use slopzero when you want to trace a failure across files or see how several refactors work together.
 
-Each refactor is listed once. `Unlocks:` follows a move that pays more after it, and `Or instead:` shows only how an alternative differs. Moves that the checker could not prove are listed separately under `Advice`.
+## Reading a report
 
-The HTML report is one offline file. It shows each refactor's edits as before and after (side by side or unified, with Copy), steps through a bug's trace one source line at a time and loads 1,549 local findings a page at a time from data embedded in the page.
+Open `lint.html` in a browser. The report works offline. Step through a failure, compare edits side by side or copy a unified diff.
+
+`Unlocks:` lists refactors that depend on the proposed change. `Or instead:` shows how an alternative differs. Suggestions that still need a check appear under `Advice`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/showcase-html-dark.png">
-  <img alt="slopzero's HTML report on vike: the composed end state, then the global context cycle cut with its impact and proof." src="assets/showcase-html-light.png" width="100%">
+  <img alt="A proposed refactor in the offline report for vike." src="assets/showcase-html-light.png" width="100%">
 </picture>
-
-## Ranking
-
-Every list uses one number. A finding's impact is `severity × proof × blast × measure`:
-
-| Factor | Values |
-|---|---|
-| severity | P1 1000, P2 100, P3 10, P4 1 |
-| proof | traced path or exact graph fact 4, type checker 3, closed-world count 2, heuristic 1 |
-| blast | `1 + log2(1 + production users)`, ×2 when production code reaches it, ÷2 in tests and `examples/` |
-| measure | `1 + log2(measure)`: files in a cycle, states, complexity |
-
-A refactor target or cluster scores the sum of its findings. A refactor is worth the impact it cures plus half of what each move it unlocks cures, per step. A traced production P1 ranks above a P1 in an example script and above thirty P3 style findings.
-
-## Speed and precision
-
-Full scans on real TypeScript repositories (byte-identical output at 1 and 32 threads):
-
-| Repository | Wall time | Size | Cyclic files cut | Proven moves |
-|---|---:|---:|---:|---:|
-| [telefunc](https://github.com/brillout/telefunc) | 1.0 s | 741 files | 3 → 0 | 24 |
-| [vike-react](https://github.com/vikejs/vike-react) | 1.0 s | 389 files | 0 → 0 | 4 |
-| [vike](https://github.com/vikejs/vike) | 8.5 s | 1,682 files | 31 → 2 | 21 |
-| openagent | 4.5 s | 1,801 files | 15 → 8 | 30 |
-
-Across 18 open [telefunc](https://github.com/brillout/telefunc) pull requests (`--diff`), 3 of 4 reported P1 findings are real bugs (75% precision, 16 of 18 PRs pass the default P1 gate).
 
 ## Install
 
@@ -81,7 +41,9 @@ pnpm add -D slopzero                       # or npm, yarn, bun
 cargo install --git https://github.com/nitedani/slopzero
 ```
 
-Prebuilt binaries cover Linux and macOS (x64, arm64) and Windows (x64). The binary bundles the parser and type checker and runs without Node or `node_modules`. Installed dependencies give the checker their types.
+Prebuilt binaries cover Linux and macOS (x64, arm64) and Windows (x64).
+
+The binary includes a parser and type checker. It runs without Node or installed dependencies. When `node_modules` is present, slopzero reads declarations and summarizes the dependency code your project uses on demand.
 
 ## Usage
 
@@ -98,7 +60,7 @@ slopzero --explain param-mutation
 
 Every format carries every finding and move. `--top N` is the only limit and applies to text and HTML. Exit code 1 means a finding reached `--fail-on` (default `p1`), 0 means none did, and 2 is a usage, configuration or Git error.
 
-In CI:
+To check a pull request in CI, fetch the base branch.
 
 ```yaml
 - uses: actions/checkout@v4
@@ -111,7 +73,7 @@ In CI:
 
 ## Configuration
 
-`slopzero --init` writes a commented `.slopzero.toml`:
+`slopzero --init` writes a commented `.slopzero.toml`.
 
 ```toml
 fail_on = "p2"
@@ -129,7 +91,7 @@ name = "domain"
 paths = ["src/domain"]
 ```
 
-A suppression names the rule and gives a reason:
+A suppression names the rule and gives a reason.
 
 ```ts
 // slopzero-ignore swallowed-error: a missing file means "absent" here
