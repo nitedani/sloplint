@@ -1162,4 +1162,158 @@ mod shared_project_tests {
         assert!(!expected.is_empty());
         assert_eq!(messages(&raw), expected);
     }
+
+    fn type_aware(items: &[crate::finding::Finding]) -> Vec<(String, String, crate::finding::Span, String, u64, String)> {
+        items
+            .iter()
+            .filter(|f| matches!(f.rule.rule().run, crate::rules::Run::TypeAware(_)))
+            .map(|f| (f.rule.name().to_string(), f.path.to_string(), f.span, f.anchor.clone(), f.content, f.message.clone()))
+            .collect()
+    }
+
+    fn assert_matches_cold(rebuilt: &Program, rebuilt_raw: &[crate::finding::Finding], cold: &Program, cold_raw: &[crate::finding::Finding]) {
+        assert_eq!(rebuilt.files.len(), cold.files.len());
+        for (got, want) in rebuilt.files.iter().zip(&cold.files) {
+            assert_eq!(got.path, want.path);
+            assert_eq!(*got.oracle_types, *want.oracle_types, "oracle mismatch for {}", got.path);
+        }
+        assert_eq!(type_aware(rebuilt_raw), type_aware(cold_raw));
+    }
+
+    #[test]
+    fn adding_or_deleting_files_in_package_a_reuses_package_b_with_remapped_ordinals() {
+        let tsconfig = r#"{"compilerOptions":{"strict":true,"target":"esnext","moduleResolution":"bundler","module":"esnext"}}"#;
+        let base_snapshot = Snapshot::from_texts(&[
+            ("pkg-a/tsconfig.json", tsconfig),
+            ("pkg-a/a.ts", "export function alpha(x: string | null) { return x ?? 'a' }\n"),
+            ("pkg-b/tsconfig.json", tsconfig),
+            (
+                "pkg-b/helper.ts",
+                "export async function fetchItem(id: string): Promise<string> { return id }\nexport function greet(name: string) { return name ?? 'guest' }\n",
+            ),
+            (
+                "pkg-b/use.ts",
+                "import { fetchItem, greet } from './helper'\nexport function run(id: string, bad: any) { const s: string = bad; fetchItem(id); return greet(s) }\n",
+            ),
+        ]);
+        let filters = Filters { strict: false, only: &[], ignore: &[], allow: None };
+        let policy = Policy::load(&base_snapshot, &filters).unwrap();
+        let (base, _) = crate::program::build(&base_snapshot, &policy).unwrap();
+        let pkg_a_key = Some("/repo/pkg-a/tsconfig.json".to_string());
+        let pkg_b_key = Some("/repo/pkg-b/tsconfig.json".to_string());
+        let pkg_a_base = Arc::clone(&base.checker.oracle.projects[&pkg_a_key]);
+        let pkg_b_base = Arc::clone(&base.checker.oracle.projects[&pkg_b_key]);
+        let helper_base_id = base.file(&RepoPath::new("pkg-b/helper.ts")).unwrap();
+
+        let added_path = RepoPath::new("pkg-a/added.ts");
+        let add_changes = BTreeMap::from([(added_path.clone(), Some(Arc::<str>::from("export async function extra() { return 1 }\nextra()\n")))]);
+        let add_snapshot = base_snapshot.with_changes(&add_changes).unwrap();
+        let add_changed = BTreeSet::from([added_path.clone()]);
+        let (rebuilt_add, raw_add) = crate::program::rebuild(&base, &add_snapshot, &policy, &add_changed).unwrap();
+        let (cold_add, cold_raw_add) = crate::program::build(&add_snapshot, &policy).unwrap();
+
+        let helper_add_id = rebuilt_add.file(&RepoPath::new("pkg-b/helper.ts")).unwrap();
+        assert_ne!(helper_add_id, helper_base_id, "adding pkg-a/added.ts must shift pkg-b ordinals");
+        assert!(
+            Arc::ptr_eq(&pkg_b_base, &rebuilt_add.checker.oracle.projects[&pkg_b_key]),
+            "Package B must hit the saved cache without recompiling"
+        );
+        assert!(
+            !Arc::ptr_eq(&pkg_a_base, &rebuilt_add.checker.oracle.projects[&pkg_a_key]),
+            "Package A must recompile when a file is added to it"
+        );
+        assert_matches_cold(&rebuilt_add, &raw_add, &cold_add, &cold_raw_add);
+
+        let use_file = rebuilt_add.file(&RepoPath::new("pkg-b/use.ts")).unwrap();
+        let use_text = add_snapshot.text(&RepoPath::new("pkg-b/use.ts")).unwrap();
+        let call_at = use_text.find("fetchItem(id)").unwrap() as u32;
+        let call_ev = &rebuilt_add.files[use_file].oracle_types[&(call_at, call_at + 13)];
+        assert_eq!(call_ev.callee.map(|(f, _)| f), Some(helper_add_id));
+
+        let del_changes = BTreeMap::from([(added_path.clone(), None)]);
+        let del_snapshot = add_snapshot.with_changes(&del_changes).unwrap();
+        let (rebuilt_del, raw_del) = crate::program::rebuild(&rebuilt_add, &del_snapshot, &policy, &add_changed).unwrap();
+        let (cold_del, cold_raw_del) = crate::program::build(&del_snapshot, &policy).unwrap();
+
+        assert_eq!(rebuilt_del.file(&RepoPath::new("pkg-b/helper.ts")).unwrap(), helper_base_id);
+        assert!(
+            Arc::ptr_eq(&pkg_b_base, &rebuilt_del.checker.oracle.projects[&pkg_b_key]),
+            "Package B must still hit the saved cache after deleting a file in Package A"
+        );
+        assert_matches_cold(&rebuilt_del, &raw_del, &cold_del, &cold_raw_del);
+    }
+
+    #[test]
+    fn mixed_configured_and_unconfigured_files_share_configured_projects_once() {
+        let tsconfig = r#"{"compilerOptions":{"strict":true,"target":"esnext","moduleResolution":"bundler","module":"esnext"}}"#;
+        let snapshot = Snapshot::from_texts(&[
+            ("pkg-a/tsconfig.json", tsconfig),
+            (
+                "pkg-a/a.ts",
+                "export async function save() { return 1 }\nexport function run(name: string) { save(); return name ?? 'fallback' }\n",
+            ),
+            ("pkg-b/tsconfig.json", tsconfig),
+            ("pkg-b/b.ts", "export function leak(x: any): string { return x }\n"),
+            (
+                "standalone.ts",
+                "export async function ping() { return 1 }\nexport function check(xs: string[]) { ping(); if (xs[0] === undefined) return ''; return xs[0] }\n",
+            ),
+        ]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let (program, raw) = crate::program::build(&snapshot, &policy).unwrap();
+
+        let lint_keys: Vec<_> = program.checker.lint.projects.keys().cloned().collect();
+        assert_eq!(
+            lint_keys,
+            vec![Some("/repo/tsconfig.json".to_string())],
+            "configured tsconfig projects must not compile a second time in the lint batch"
+        );
+        assert!(program.checker.oracle.projects.contains_key(&Some("/repo/pkg-a/tsconfig.json".to_string())));
+        assert!(program.checker.oracle.projects.contains_key(&Some("/repo/pkg-b/tsconfig.json".to_string())));
+        assert!(program.checker.oracle.projects.contains_key(&None));
+
+        for (file, facts) in types(&program, &crate::flow::report::oracle_queries(&program)).unwrap() {
+            assert_eq!(*program.files[file].oracle_types, facts, "oracle mismatch for {}", program.files[file].path);
+        }
+
+        let mut separate = typecheck::Checks::schedule(&program, &policy);
+        separate.separate(&program, None).unwrap();
+        let expected = type_aware(&separate.finish(&program).unwrap());
+        let actual = type_aware(&raw);
+        assert_eq!(actual, expected);
+
+        assert!(actual.iter().any(|(r, p, ..)| r == "unnecessary-condition" && p == "pkg-a/a.ts"));
+        assert!(actual.iter().any(|(r, p, ..)| r == "floating-promise" && p == "pkg-a/a.ts"));
+        assert!(actual.iter().any(|(r, p, ..)| r == "unsafe-any-leak" && p == "pkg-b/b.ts"));
+        assert!(actual.iter().any(|(r, p, ..)| r == "floating-promise" && p == "standalone.ts"));
+        assert!(!actual.iter().any(|(r, p, ..)| r == "unnecessary-condition" && p == "standalone.ts"));
+    }
+
+    #[test]
+    fn editing_package_b_tsconfig_invalidates_only_package_b() {
+        let strict = r#"{"compilerOptions":{"strict":true,"target":"esnext","moduleResolution":"bundler","module":"esnext"}}"#;
+        let loose = r#"{"compilerOptions":{"strict":false,"target":"esnext","moduleResolution":"bundler","module":"esnext"}}"#;
+        let base_snapshot = Snapshot::from_texts(&[
+            ("pkg-a/tsconfig.json", strict),
+            ("pkg-a/a.ts", "export function alpha(x: string | null) { return x ?? 'a' }\n"),
+            ("pkg-b/tsconfig.json", strict),
+            ("pkg-b/b.ts", "export function greet({ name = 'you' }: { name: string }) { return name }\n"),
+        ]);
+        let policy = Policy::load(&base_snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let (base, _) = crate::program::build(&base_snapshot, &policy).unwrap();
+        let pkg_a_key = Some("/repo/pkg-a/tsconfig.json".to_string());
+        let pkg_b_key = Some("/repo/pkg-b/tsconfig.json".to_string());
+        let pkg_a_base = Arc::clone(&base.checker.oracle.projects[&pkg_a_key]);
+        let pkg_b_base = Arc::clone(&base.checker.oracle.projects[&pkg_b_key]);
+
+        let cfg_b = RepoPath::new("pkg-b/tsconfig.json");
+        let next_snapshot = base_snapshot.with_changes(&BTreeMap::from([(cfg_b.clone(), Some(Arc::<str>::from(loose)))])).unwrap();
+        let (rebuilt, raw) = crate::program::rebuild(&base, &next_snapshot, &policy, &BTreeSet::from([cfg_b])).unwrap();
+        let (cold, cold_raw) = crate::program::build(&next_snapshot, &policy).unwrap();
+
+        assert!(Arc::ptr_eq(&pkg_a_base, &rebuilt.checker.oracle.projects[&pkg_a_key]));
+        assert!(!Arc::ptr_eq(&pkg_b_base, &rebuilt.checker.oracle.projects[&pkg_b_key]));
+        assert_matches_cold(&rebuilt, &raw, &cold, &cold_raw);
+        assert!(!type_aware(&raw).iter().any(|(r, p, ..)| r == "useless-default-assignment" && p == "pkg-b/b.ts"));
+    }
 }
