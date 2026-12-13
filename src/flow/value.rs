@@ -9,6 +9,8 @@ mod shape;
 
 use super::interp::{self, Cx, Domain, State, Target};
 use super::numeric::{self, Arith, NONE, Num};
+use super::presence::{Presence, Producer};
+use super::representation::{self, Parser};
 use super::text::{self, Host, SplitRead, Text};
 use crate::finding::{Span, TraceStep};
 use crate::model::{
@@ -17,10 +19,11 @@ use crate::model::{
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// A witness that is a branch's test rather than an op: the block's index with this bit set.
 const ON_BLOCK: u32 = 1 << 31;
+const ON_PARAM: u32 = 1 << 30;
 
 // Bits of `AbsVal::bits`.
 /// The domain computed it; a local still holding `silent()` is the result of a call the
@@ -43,14 +46,38 @@ const HOLDS_LOSSY: u16 = 1 << 7;
 const TO_JSON: u16 = 1 << 8;
 /// A `Map` built from entries it was given (`new Map(pairs)`): which keys it holds is not known here.
 const FILLED: u16 = 1 << 9;
+const EXTERNAL_KEY: u16 = 1 << 10;
+const SPARSE: u16 = 1 << 11;
+const STORED_UNDEFINED: u16 = 1 << 12;
+const TUPLE: u16 = 1 << 13;
+const NORMAL_PROTOTYPE: u16 = 1 << 14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parameter {
+    None,
+    One(Local),
+    Several,
+}
+
+impl Parameter {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, p) | (p, Self::None) => p,
+            (a, b) if a == b => a,
+            _ => Self::Several,
+        }
+    }
+}
 
 /// What the domain knows about one value. Every witness is an op index, or a block with `ON_BLOCK`,
 /// or `NONE`; a join keeps a witness either side has, so each one is a path that exists.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AbsVal {
     pub tag: TyTag,
+    pub presence: Presence,
     pub bits: u16,
     pub host: Host,
+    closure: Option<usize>,
     /// Purposeful falsy values: an explicit `null`, `undefined`, `''`, `0` or `false`, or a callee's
     /// explicit `return` of one.
     pub null: u32,
@@ -85,8 +112,8 @@ pub struct AbsVal {
     pub elems: u32,
     /// The object whose keys this key, or array of keys, comes from.
     pub key_of: u32,
-    /// Bit `i`: parameter `i` itself.
-    pub params: u8,
+    /// An exact parameter identity survives copies and joins at any arity.
+    params: Parameter,
     pub num: Num,
     pub text: Text,
 }
@@ -94,8 +121,10 @@ pub struct AbsVal {
 impl AbsVal {
     const UNKNOWN: AbsVal = AbsVal {
         tag: TyTag::Unknown,
+        presence: Presence::UNKNOWN,
         bits: OTHER,
         host: Host::None,
+        closure: None,
         null: NONE,
         undef: NONE,
         empty: NONE,
@@ -115,21 +144,23 @@ impl AbsVal {
         len_off: 0,
         elems: NONE,
         key_of: NONE,
-        params: 0,
+        params: Parameter::None,
         num: Num::UNKNOWN,
         text: Text::NOTHING,
     };
 
     /// A value the domain computed, of origin `bits`.
     fn new(tag: TyTag, bits: u16) -> AbsVal {
-        AbsVal { tag, bits: bits | RESOLVED, ..AbsVal::UNKNOWN }
+        AbsVal { tag, presence: Presence::from_tag(tag), bits: bits | RESOLVED, ..AbsVal::UNKNOWN }
     }
 
     fn join(&self, b: &AbsVal) -> AbsVal {
         let same = |x: u32, y: u32| if x == y { x } else { NONE };
         AbsVal {
             tag: if self.tag == b.tag { self.tag } else { TyTag::Unknown },
+            presence: self.presence.join(b.presence),
             bits: self.bits | b.bits,
+            closure: self.closure.filter(|id| Some(*id) == b.closure),
             host: if self.host == b.host { self.host } else { Host::None },
             null: self.null.min(b.null),
             undef: self.undef.min(b.undef),
@@ -150,7 +181,7 @@ impl AbsVal {
             len_off: if self.len_of == b.len_of && self.len_off == b.len_off { self.len_off } else { 0 },
             elems: if self.elems == NONE || b.elems == NONE { NONE } else { self.elems.min(b.elems) },
             key_of: same(self.key_of, b.key_of),
-            params: self.params | b.params,
+            params: self.params.join(b.params),
             num: self.num.join(b.num),
             text: self.text.join(b.text),
         }
@@ -158,6 +189,7 @@ impl AbsVal {
 
     /// It holds `null` or `undefined` on no path this domain witnessed.
     fn clear_absent(&mut self) {
+        self.presence.exclude(true, true);
         self.null = NONE;
         self.undef = NONE;
         self.tested = NONE;
@@ -187,13 +219,21 @@ impl AbsVal {
         self.bits & MAYBE_EMPTY != 0 || self.elems == 0
     }
 
-    /// With the tag the checker infers for the op at `at`, where the syntax named none.
-    fn typed(mut self, cx: &Cx, at: u32) -> AbsVal {
-        if self.tag == TyTag::Unknown
-            && let Some(t) = oracle(cx, cx.body.spans[at as usize])
-        {
-            self.tag = oracle_tag(t);
+    /// Syntax and producer identity survive a missing declaration, a union or a cast.
+    fn typed(mut self, cx: &Cx, at: u32, producer: Producer) -> AbsVal {
+        let span = cx.body.spans[at as usize];
+        let Some(t) = oracle(cx, span) else { return self };
+        if self.tag == TyTag::Unknown {
+            self.tag = t.tag;
         }
+        if let Some(required) = t.tuple {
+            self.elems = required;
+            self.bits |= TUPLE;
+        }
+        if t.tag == TyTag::Map && t.index_element_nullable {
+            self.bits |= STORED_UNDEFINED;
+        }
+        self.presence = self.presence.join(Presence::typed(t, producer, at));
         self
     }
 }
@@ -201,11 +241,6 @@ impl AbsVal {
 /// What the checker infers for `span`, when it says something: `any`, `unknown` and `never` claim nothing.
 fn oracle<'c>(cx: &Cx<'c>, span: Span) -> Option<&'c OracleType> {
     cx.facts.oracle_types.get(&(span.start, span.end)).filter(|t| !(t.is_any || t.is_unknown || t.is_never))
-}
-
-/// The tag of `t`, except that a union of string literals is a closed set of keys, not outside text.
-fn oracle_tag(t: &OracleType) -> TyTag {
-    if t.tag == TyTag::String && !t.literals.is_empty() { TyTag::Unknown } else { t.tag }
 }
 
 /// A place a local's value was read from, so a test of the local narrows the place too.
@@ -224,9 +259,23 @@ impl Place {
     }
 }
 
-/// Facts about more than one local. Each list is bounded; a join keeps what both sides hold.
+/// A boolean implication names the operation that interned its test and the outcome that proves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Guard {
+    op: u32,
+    when: bool,
+    holds: bool,
+    subject: Local,
+}
+
+/// Only live definitions and their guard dependencies travel across control-flow edges.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Extra {
+    values: BTreeMap<Local, AbsVal>,
+    guards: BTreeMap<Local, BTreeSet<Guard>>,
+    impossible: BTreeSet<(Local, bool)>,
+    checked: BTreeSet<(Local, Local)>,
+    validation: BTreeMap<Local, representation::Validation>,
     /// `(local, place)`: the local holds what the place held when it was read.
     eq: Vec<(Local, Place)>,
     /// What reading a field through a local gives, after a test narrowed it.
@@ -241,8 +290,6 @@ pub struct Extra {
     last: u32,
 }
 
-const MAX_FACTS: usize = 16;
-
 impl Extra {
     fn min_len(&self, list: Local) -> u32 {
         self.min_len.iter().find(|(l, _)| *l == list).map_or(0, |(_, n)| *n)
@@ -250,7 +297,7 @@ impl Extra {
 
     fn set_min_len(&mut self, list: Local, n: u32) {
         self.min_len.retain(|(l, _)| *l != list);
-        if n > 0 && self.min_len.len() < MAX_FACTS {
+        if n > 0 {
             self.min_len.push((list, n));
         }
     }
@@ -261,13 +308,19 @@ impl Extra {
 
     fn set_field(&mut self, base: Local, key: Key, value: AbsVal) {
         self.fields.retain(|(b, k, _)| !(*b == base && *k == key));
-        if self.fields.len() < MAX_FACTS {
-            self.fields.push((base, key, value));
-        }
+        self.fields.push((base, key, value));
     }
 
     /// `local` gets a new value: every fact about its old one goes.
     fn forget(&mut self, local: Local) {
+        self.impossible.retain(|(l, _)| *l != local);
+        self.guards.remove(&local);
+        self.guards.retain(|_, guards| {
+            guards.retain(|g| g.subject != local);
+            !guards.is_empty()
+        });
+        self.validation.remove(&local);
+        self.checked.retain(|(m, k)| *m != local && *k != local);
         self.eq.retain(|(l, p)| *l != local && !p.mentions(local));
         self.fields.retain(|(b, k, _)| *b != local && *k != Key::Dynamic(local));
         self.has.retain(|(m, k)| *m != local && *k != local);
@@ -282,8 +335,47 @@ impl Extra {
         self.eq.retain(|(_, p)| !matches!(p, Place::Field(_, k) if dynamic || k == key));
     }
 
+    /// Exact copies keep the same collection identity until either binding is replaced.
+    fn aliases(&self, local: Local) -> BTreeSet<Local> {
+        let mut aliases = BTreeSet::from([local]);
+        let mut work = vec![local];
+        while let Some(l) = work.pop() {
+            for (to, place) in &self.eq {
+                let Place::Local(from) = place else { continue };
+                let next = if *from == l {
+                    *to
+                } else if *to == l {
+                    *from
+                } else {
+                    continue;
+                };
+                if aliases.insert(next) {
+                    work.push(next);
+                }
+            }
+        }
+        aliases
+    }
+
+    fn resize(&mut self, list: Local, value: AbsVal) {
+        for alias in self.aliases(list) {
+            self.invalidate_length(alias);
+            self.fields.retain(|(base, key, _)| *base != alias || matches!(key, Key::Static(_)));
+            self.values.insert(alias, value);
+        }
+    }
+
+    fn invalidate_length(&mut self, list: Local) {
+        self.min_len.retain(|(l, _)| *l != list);
+        self.below.retain(|(_, l)| *l != list);
+        for value in self.values.values_mut().filter(|v| v.len_of == list) {
+            value.len_of = NONE;
+        }
+    }
+
     fn forget_fields(&mut self) {
         self.fields.clear();
+        self.checked.clear();
         self.eq.retain(|(_, p)| matches!(p, Place::Local(_)));
     }
 }
@@ -299,6 +391,7 @@ struct Seen {
 
 /// What the domain needs to know about the file a function is in.
 struct FileInfo {
+    callers: super::presence::Callers,
     /// Module-level `const` bindings initialized by an object or array literal, by name.
     literals: HashMap<String, TyTag>,
     /// Functions passed to `.catch(f)` or as `.then`'s second argument of a promise some unresolved
@@ -332,7 +425,7 @@ impl FileInfo {
                 literals.insert(decl.names[0].clone(), tag);
             }
         }
-        FileInfo { literals, handlers: handlers(program, facts), exported_classes }
+        FileInfo { callers: Default::default(), literals, handlers: handlers(program, facts), exported_classes }
     }
 }
 
@@ -402,12 +495,35 @@ fn truthiness_of(cx: &Cx, local: Local) -> Option<Local> {
     }
 }
 
-/// `local` holds `f(x, …)` with `x` a named local: `x` and the call.
-fn predicate_of(cx: &Cx, local: Local) -> Option<(Local, u32)> {
-    let at = cx.defs[local as usize]?;
-    let Op::Call { args, .. } = &cx.body.ops[at as usize] else { return None };
-    let first = args.first().filter(|a| !a.spread)?.value;
-    cx.body.locals[first as usize].name.is_some().then_some((first, at))
+/// A short circuit resolves to one of two definitions of the same temporary.
+fn implications(cx: &Cx, x: &Extra, local: Local) -> BTreeSet<Guard> {
+    if let Some(guards) = x.guards.get(&local) {
+        return guards.clone();
+    }
+    let Some(op) = cx.defs[local as usize] else { return BTreeSet::new() };
+    let subject = match &cx.body.ops[op as usize] {
+        Op::Load { to, .. } => Some(*to),
+        Op::Binary { .. } => absence_comparison(cx, local).map(|(l, _, _)| l),
+        Op::Call { args, .. } => match named(cx, op) {
+            Named::Method("startsWith", receiver) => Some(receiver),
+            _ => args.first().filter(|a| !a.spread).map(|a| a.value),
+        },
+        _ => None,
+    };
+    subject.into_iter().flat_map(|subject| [true, false].map(|when| Guard { op, when, holds: when, subject })).collect()
+}
+
+fn original(cx: &Cx, mut local: Local) -> Local {
+    let mut seen = BTreeSet::new();
+    while seen.insert(local)
+        && let Some(i) = cx.defs[local as usize]
+    {
+        match cx.body.ops[i as usize] {
+            Op::Assert { from, .. } | Op::Copy { from, .. } => local = from,
+            _ => break,
+        }
+    }
+    local
 }
 
 /// How a call names what it calls, for the platform's semantics.
@@ -450,6 +566,44 @@ fn named<'c>(cx: &Cx<'c>, at: u32) -> Named<'c> {
     }
 }
 
+fn own_check(cx: &Cx, at: u32) -> bool {
+    match named(cx, at) {
+        Named::Namespace("Object", "hasOwn") => true,
+        Named::Method("call", f) => cx.defs[f as usize]
+            .is_some_and(|i| matches!(cx.body.ops[i as usize],Op::Load {key:Key::Static(k),..} if cx.atom(k)=="hasOwnProperty")),
+        _ => false,
+    }
+}
+
+fn target<'p>(cx: &Cx<'p>, at: u32) -> Target<'p> {
+    let resolved = interp::resolve(cx, at);
+    if !matches!(resolved, Target::Unknown) {
+        return resolved;
+    }
+    let span = cx.body.spans[at as usize];
+    let Some(declaration) = cx.facts.oracle_types.get(&(span.start, span.end)).and_then(|t| t.callee) else { return resolved };
+    let Some(id) = crate::front::oracle::implementation(cx.program, declaration) else { return resolved };
+    let summary = &cx.summaries[id];
+    if summary.trust == crate::model::Trust::Exact { Target::Function { id, summary } } else { resolved }
+}
+
+fn missing_argument(callers: &super::presence::Callers, cx: &Cx, at: u32) -> Option<TraceStep> {
+    let Target::Function { id, .. } = target(cx, at) else { return None };
+    callers.missing_field(cx, at, id)
+}
+
+fn predicate(cx: &Cx, at: u32) -> bool {
+    if let Target::Function { id, .. } = target(cx, at)
+        && id < cx.program.calls.functions.len()
+    {
+        let f = cx.program.function(id);
+        if let (Some(ret), Some(parameter)) = (&f.returns, f.params.first().and_then(|p| p.name.as_deref())) {
+            return ret.strip_prefix(parameter).is_some_and(|r| r.starts_with("is"));
+        }
+    }
+    false
+}
+
 /// A mutation of a parameter's own object, for `aliased-input-mutation`.
 #[derive(Clone, Debug)]
 pub struct ParamMutation {
@@ -475,6 +629,10 @@ enum Change<'k> {
 /// The value domain over one function, and what it reports there.
 struct ValueDomain<'p> {
     info: &'p FileInfo,
+    computed: HashSet<u32>,
+    live: Vec<BTreeSet<Local>>,
+    back_edges: HashSet<BlockId>,
+    initial: Vec<AbsVal>,
     text: &'p str,
     /// Per op, its block.
     op_block: Vec<BlockId>,
@@ -488,8 +646,6 @@ struct ValueDomain<'p> {
     error_copied: HashSet<Local>,
     /// Arrays a destructuring with a rest reads from.
     rested: HashSet<Local>,
-    /// The function's first parameter is a thrown value.
-    handler: bool,
     seen: RefCell<BTreeMap<BlockId, Seen>>,
     found: BTreeMap<(FlowKind, u32), FlowFinding>,
     mutations: Vec<ParamMutation>,
@@ -556,6 +712,24 @@ impl<'p> ValueDomain<'p> {
         let index = cx.program.calls.functions[cx.id].1;
         ValueDomain {
             info,
+            computed: body
+                .ops
+                .iter()
+                .enumerate()
+                .filter_map(|(i, op)| {
+                    let Op::Call { callee: CalleeRef::Value(method), this: Some(_), .. } = op else { return None };
+                    let d = cx.defs[*method as usize]?;
+                    (body.spans[d as usize] == body.spans[i]).then_some(d)
+                })
+                .collect(),
+            live: live_in(cx, &preds),
+            back_edges: body
+                .order
+                .iter()
+                .filter(|(_, head)| *head)
+                .flat_map(|(b, _)| preds[*b as usize].iter().copied().filter(|p| p >= b))
+                .collect(),
+            initial: (0..=body.this()).map(|local| initial(cx, local, info.handlers.contains(&index))).collect(),
             text,
             op_block,
             preds,
@@ -563,7 +737,6 @@ impl<'p> ValueDomain<'p> {
             short,
             error_copied,
             rested,
-            handler: info.handlers.contains(&index),
             seen: RefCell::new(BTreeMap::new()),
             found: BTreeMap::new(),
             mutations: Vec::new(),
@@ -576,18 +749,58 @@ impl<'p> ValueDomain<'p> {
     /// The value of `local`, computing the result of a call the interpreter could not resolve from
     /// the platform's semantics, through the domain's own tags.
     fn value(&self, cx: &Cx, state: &State<Self>, local: Local) -> AbsVal {
-        self.value_at(cx, state, local, 0)
-    }
-
-    fn value_at(&self, cx: &Cx, state: &State<Self>, local: Local, depth: u32) -> AbsVal {
-        let v = state.locals[local as usize];
-        if v.bits & RESOLVED != 0 || depth > 12 {
+        if let Some(v) = self.known(state, local) {
             return v;
         }
-        match cx.defs[local as usize] {
-            Some(at) if matches!(cx.body.ops[at as usize], Op::Call { .. }) => self.call_value(cx, state, at, depth + 1),
-            _ => v,
+        let call = |l: Local| cx.defs[l as usize].filter(|&i| matches!(cx.body.ops[i as usize], Op::Call { .. }));
+        let Some(at) = call(local) else { return AbsVal::UNKNOWN };
+        // An unresolved call has no transfer hook. Evaluate its dependencies in postorder.
+        let mut pending = vec![];
+        let mut seen = HashSet::new();
+        let mut scratch = None;
+        let mut current = at;
+        loop {
+            let ready = scratch.as_ref().unwrap_or(state);
+            let dependency = cx.body.ops[current as usize]
+                .uses()
+                .into_iter()
+                .find_map(|l| self.known(ready, l).is_none().then(|| call(l)).flatten().filter(|i| seen.insert(*i)));
+            if let Some(dependency) = dependency {
+                pending.push(current);
+                current = dependency;
+                continue;
+            }
+            let v = self.call_value(cx, ready, current);
+            let Some(parent) = pending.pop() else { return v };
+            if let Some(to) = cx.body.ops[current as usize].defines() {
+                scratch.get_or_insert_with(|| state.clone()).extra.values.insert(to, v);
+            }
+            current = parent;
         }
+    }
+
+    fn known(&self, state: &State<Self>, local: Local) -> Option<AbsVal> {
+        state.extra.values.get(&local).copied().or_else(|| self.initial.get(local as usize).copied())
+    }
+
+    fn prepare(&self, cx: &Cx, at: u32, state: &mut State<Self>) {
+        let block = self.op_block[at as usize] as usize;
+        if cx.body.blocks[block].ops.start != at {
+            return;
+        }
+        let live = &self.live[block];
+        let x = &mut state.extra;
+        x.values.retain(|l, _| live.contains(l));
+        x.impossible.retain(|(l, _)| live.contains(l));
+        x.guards.retain(|l, _| live.contains(l));
+        let tested: BTreeSet<_> = x.guards.values().flatten().map(|g| g.subject).collect();
+        x.eq.retain(|(l, _)| live.contains(l) || tested.contains(l));
+        x.fields.retain(|(l, _, _)| live.contains(l));
+        x.min_len.retain(|(l, _)| live.contains(l));
+        x.below.retain(|(i, l)| live.contains(i) && live.contains(l));
+        x.has.retain(|(l, _)| live.contains(l));
+        x.checked.retain(|(l, _)| live.contains(l));
+        x.validation.retain(|l, _| live.contains(l));
     }
 
     fn snippet(&self, span: Span) -> String {
@@ -597,7 +810,13 @@ impl<'p> ValueDomain<'p> {
     }
 
     fn witness_span(cx: &Cx, witness: u32) -> Span {
-        if witness & ON_BLOCK != 0 { cx.body.blocks[(witness & !ON_BLOCK) as usize].span } else { cx.body.spans[witness as usize] }
+        if witness & ON_BLOCK != 0 {
+            cx.body.blocks[(witness & !ON_BLOCK) as usize].span
+        } else if witness & ON_PARAM != 0 {
+            cx.body.locals[(witness & !ON_PARAM) as usize].span
+        } else {
+            cx.body.spans[witness as usize]
+        }
     }
 
     fn add(&mut self, cx: &Cx, kind: FlowKind, span: Span, mut message: String, steps: &[(u32, &str)], input: Option<String>) {
@@ -605,12 +824,11 @@ impl<'p> ValueDomain<'p> {
             message.push_str(&format!(" (breaks on `{input}`)"));
         }
         let path = &cx.facts.path;
-        let mut trace: Vec<TraceStep> = steps
+        let trace: Vec<TraceStep> = steps
             .iter()
             .filter(|(w, _)| *w != NONE)
             .map(|(w, note)| TraceStep { path: path.clone(), span: Self::witness_span(cx, *w), note: (*note).to_string() })
             .collect();
-        trace.truncate(Trace::MAX_STEPS);
         self.found.entry((kind, span.start)).or_insert(FlowFinding {
             kind,
             function: cx.id,
@@ -652,18 +870,100 @@ impl<'p> ValueDomain<'p> {
 
     // Calls.
 
-    /// What the call at `at` returns, from its callee's summary or the platform's semantics; for a
-    /// call the interpreter does not resolve, of the type the checker infers where the syntax names none.
-    fn call_value(&self, cx: &Cx, state: &State<Self>, at: u32, depth: u32) -> AbsVal {
-        let v = self.syntax_call_value(cx, state, at, depth);
-        // A callee's summary says what its result is; the checker's type of a `Record` it builds is no more.
-        if matches!(interp::resolve(cx, at), Target::Function { .. }) { v } else { v.typed(cx, at) }
+    fn call_value(&self, cx: &Cx, state: &State<Self>, at: u32) -> AbsVal {
+        let mut v = self.syntax_call_value(cx, state, at);
+        let before = v.presence;
+        v = v.typed(cx, at, Producer::Return);
+        if let Named::Method(name, receiver) = named(cx, at) {
+            let r = self.known(state, receiver).unwrap_or(AbsVal::UNKNOWN);
+            if r.tag == TyTag::Map && name == "get" {
+                let Op::Call { args, .. } = &cx.body.ops[at as usize] else { unreachable!() };
+                let entry =
+                    args.first().and_then(|k| state.extra.has.iter().find(|(m, key)| *m == receiver && same_key(cx, *key, k.value)));
+                if let Some(&(_, key)) = entry {
+                    if let Some(item) = state.extra.field(receiver, &Key::Dynamic(key)) {
+                        v = item;
+                    } else if r.bits & STORED_UNDEFINED == 0 {
+                        v.presence.exclude(false, true);
+                    }
+                }
+                if v.presence.may_be_undefined() {
+                    v.absent = at;
+                }
+            }
+            if matches!(name, "find" | "findLast" | "at" | "pop" | "shift") && r.is_list() {
+                if v.absent == NONE && state.extra.min_len(receiver) > 0 && !matches!(name, "find" | "findLast") {
+                    v.presence = before;
+                } else if v.presence.may_be_undefined() {
+                    v.absent = at;
+                }
+            }
+        }
+        if let Target::Function { id, summary } = target(cx, at) {
+            if matches!(summary.ret.origin, Origin::Param(_))
+                || summary.ret.origin == Origin::Fresh && summary.ret.nullish == Default::default()
+            {
+                v.presence = before;
+            }
+            if id < cx.program.calls.functions.len() && summary.ret.origin == Origin::Fresh && summary.ret.tag == TyTag::PlainObject {
+                v.bits |= NORMAL_PROTOTYPE;
+            }
+        }
+        v
     }
 
-    fn syntax_call_value(&self, cx: &Cx, state: &State<Self>, at: u32, depth: u32) -> AbsVal {
+    fn coercion_hook(&self, cx: &Cx, state: &State<Self>, object: Local, parser: Parser) -> Option<usize> {
+        let object = match cx.defs[object as usize].map(|i| &cx.body.ops[i as usize]) {
+            Some(Op::Assert { from, .. }) => *from,
+            _ => object,
+        };
+        let hook = |name| {
+            state.extra.fields.iter().find_map(|(base, key, value)| {
+                if *base != object {
+                    return None;
+                }
+                let matches = match key {
+                    Key::Static(atom) => cx.atom(*atom) == name,
+                    Key::Dynamic(local) if name == "Symbol.toPrimitive" => cx.defs[*local as usize].is_some_and(|at| {
+                        let Op::Load { base, key: Key::Static(k), .. } = cx.body.ops[at as usize] else { return false };
+                        cx.atom(k) == "toPrimitive"
+                            && cx.defs[base as usize].is_some_and(
+                                |i| matches!(cx.body.ops[i as usize],Op::LoadOuter {slot:Slot::Global(s),..} if cx.atom(s)=="Symbol"),
+                            )
+                    }),
+                    _ => false,
+                };
+                matches.then_some(value.closure).flatten()
+            })
+        };
+        hook("Symbol.toPrimitive")
+            .or_else(|| if parser == Parser::Number { hook("valueOf").or_else(|| hook("toString")) } else { hook("toString") })
+    }
+
+    fn coerce(&self, cx: &Cx, state: &State<Self>, object: Local, parser: Parser, at: u32) -> Option<Num> {
+        let input = original(cx, object);
+        let atom = |id| cx.atom(id).to_string();
+        if let Some(i) = cx.defs[input as usize]
+            && let Op::Const { ref value, .. } = cx.body.ops[i as usize]
+        {
+            return Some(Num::constant(parser.primitive(value, atom), at));
+        }
+        let hook = self.coercion_hook(cx, state, object, parser)?;
+        let body = cx.facts.flows[hook].as_ref()?;
+        parser.hook_result(body, atom).map(|n| Num::constant(n, at))
+    }
+
+    fn coercion_effects(&self, cx: &Cx, state: &mut State<Self>, object: Local, parser: Parser) {
+        let Some(hook) = self.coercion_hook(cx, state, object, parser) else { return };
+        let summary = &cx.summaries[cx.program.functions_of(cx.file).start + hook];
+        let effects = if summary.effects.has(Effects::UNKNOWN) { Effects::CLOBBERS } else { summary.effects };
+        self.clobber(cx, state, effects);
+    }
+
+    fn syntax_call_value(&self, cx: &Cx, state: &State<Self>, at: u32) -> AbsVal {
         let Op::Call { args, new, .. } = &cx.body.ops[at as usize] else { return AbsVal::UNKNOWN };
-        let arg = |i: usize| args.get(i).filter(|a| !a.spread).map(|a| self.value_at(cx, state, a.value, depth));
-        if let Target::Function { id, summary } = interp::resolve(cx, at) {
+        let arg = |i: usize| args.get(i).filter(|a| !a.spread).map(|a| self.known(state, a.value).unwrap_or(AbsVal::UNKNOWN));
+        if let Target::Function { id, summary } = target(cx, at) {
             // A library function is numbered after the program's, and its text is not in the snapshot.
             let path = (id < cx.program.calls.functions.len()).then(|| cx.program.function_path(id));
             let text = path.and_then(|p| cx.program.snapshot.text(p)).map_or("", |t| &**t);
@@ -676,16 +976,29 @@ impl<'p> ValueDomain<'p> {
             return from_summary(summary, at, arg, literal);
         }
         let exact = |i: usize| arg(i).and_then(|v| (v.text.exact != NONE).then(|| cx.atom(v.text.exact)));
-        let parse = |int: bool| match arg(0) {
-            Some(v) if v.num.known || v.tag == TyTag::Number => {
-                AbsVal { num: if int { v.num.integer(false) } else { v.num }, ..AbsVal::new(TyTag::Number, OTHER) }
-            }
-            Some(v) => match exact(0).and_then(|s| s.trim().parse::<f64>().ok()) {
-                Some(n) => AbsVal { num: Num::constant(if int { n.trunc() } else { n }, at), ..AbsVal::new(TyTag::Number, OTHER) },
-                None if v.is_text() => AbsVal { num: Num::parsed(at, int), ..AbsVal::new(TyTag::Number, OTHER) },
-                None => AbsVal::new(TyTag::Number, OTHER),
-            },
-            None => AbsVal::new(TyTag::Number, OTHER),
+        let radix = || arg(1).and_then(|v| v.num.exact()).unwrap_or_default() as u32;
+        let parse = |parser: Parser| {
+            let int = matches!(parser, Parser::Integer(_));
+            let num = if let Some(num) = args.first().and_then(|a| self.coerce(cx, state, a.value, parser, at)) {
+                num
+            } else {
+                match (exact(0), arg(0)) {
+                    (Some(text), _) => Num::constant(parser.parse(text).value, at),
+                    (_, Some(v)) if v.num.known || v.tag == TyTag::Number => {
+                        if int {
+                            v.num.integer(false)
+                        } else {
+                            v.num
+                        }
+                    }
+                    (_, Some(v)) if v.is_text() => Num::parsed(at, int),
+                    (_, Some(v)) if parser == Parser::Number && v.tag == TyTag::Null => Num::constant(0.0, at),
+                    (_, Some(v)) if v.tag == TyTag::Undefined => Num::constant(f64::NAN, at),
+                    (None, None) if parser == Parser::Number => Num::constant(0.0, at),
+                    _ => Num::UNKNOWN,
+                }
+            };
+            AbsVal { num, ..AbsVal::new(TyTag::Number, OTHER) }
         };
         let fresh = |tag: TyTag| AbsVal::new(tag, FRESH);
         let maybe_empty = |tag: TyTag| AbsVal { bits: FRESH | MAYBE_EMPTY | RESOLVED, ..AbsVal::new(tag, FRESH) };
@@ -703,10 +1016,12 @@ impl<'p> ValueDomain<'p> {
             }
             Named::Namespace("Object", "fromEntries") => fresh(TyTag::PlainObject),
             Named::Namespace("Object", "assign") => arg(0).unwrap_or(AbsVal::UNKNOWN),
-            Named::Namespace("Array", "from") => AbsVal { params: arg(0).map_or(0, |v| v.params), ..maybe_empty(TyTag::Array) },
+            Named::Namespace("Array", "from") => {
+                AbsVal { params: arg(0).map_or(Parameter::None, |v| v.params), ..maybe_empty(TyTag::Array) }
+            }
             Named::Namespace("Array", "of") => fresh(TyTag::Array),
-            Named::Namespace("Number", "parseInt") => parse(true),
-            Named::Namespace("Number", "parseFloat") => parse(false),
+            Named::Namespace("Number", "parseInt") => parse(Parser::Integer(radix())),
+            Named::Namespace("Number", "parseFloat") => parse(Parser::Float),
             Named::Namespace("Math", "floor" | "ceil" | "round" | "trunc") => {
                 AbsVal { num: arg(0).map_or(Num::UNKNOWN, |v| v.num).integer(false), ..AbsVal::new(TyTag::Number, OTHER) }
             }
@@ -728,9 +1043,9 @@ impl<'p> ValueDomain<'p> {
                 },
                 _ => AbsVal::new(TyTag::Unknown, OTHER),
             },
-            Named::Global("Number") => parse(false),
-            Named::Global("parseInt") => parse(true),
-            Named::Global("parseFloat") => parse(false),
+            Named::Global("Number") => parse(Parser::Number),
+            Named::Global("parseInt") => parse(Parser::Integer(radix())),
+            Named::Global("parseFloat") => parse(Parser::Float),
             Named::Global("String") => {
                 AbsVal { text: arg(0).map_or(Text::NOTHING, |v| v.text.derived()), ..AbsVal::new(TyTag::String, OTHER) }
             }
@@ -754,16 +1069,16 @@ impl<'p> ValueDomain<'p> {
                 Host::None => AbsVal::UNKNOWN,
                 host => AbsVal { host, ..fresh(if *new { TyTag::OtherObject } else { TyTag::Promise }) },
             },
-            Named::Method(name, receiver) => self.method_value(cx, state, at, name, receiver, depth),
+            Named::Method(name, receiver) => self.method_value(cx, state, at, name, receiver),
             Named::None if *new => fresh(TyTag::OtherObject),
             Named::None => AbsVal::UNKNOWN,
         }
     }
 
-    fn method_value(&self, cx: &Cx, state: &State<Self>, at: u32, name: &str, receiver: Local, depth: u32) -> AbsVal {
+    fn method_value(&self, cx: &Cx, state: &State<Self>, at: u32, name: &str, receiver: Local) -> AbsVal {
         let Op::Call { args, .. } = &cx.body.ops[at as usize] else { return AbsVal::UNKNOWN };
-        let r = self.value_at(cx, state, receiver, depth);
-        let arg = |i: usize| args.get(i).filter(|a| !a.spread).map(|a| self.value_at(cx, state, a.value, depth));
+        let r = self.known(state, receiver).unwrap_or(AbsVal::UNKNOWN);
+        let arg = |i: usize| args.get(i).filter(|a| !a.spread).map(|a| self.known(state, a.value).unwrap_or(AbsVal::UNKNOWN));
         let tag = if r.tag == TyTag::Unknown { cx.body.locals[receiver as usize].tag } else { r.tag };
         let fresh = |tag: TyTag| AbsVal::new(tag, FRESH);
         let other = |tag: TyTag| AbsVal::new(tag, OTHER);
@@ -777,7 +1092,7 @@ impl<'p> ValueDomain<'p> {
             }
         }
         // Only strings have a `split`: a receiver of unknown type calling it is one.
-        if r.is_text() || tag == TyTag::String || (name == "split" && tag == TyTag::Unknown) {
+        if r.is_text() || tag == TyTag::String || (tag == TyTag::Unknown && (name == "split" || r.bits & EXTERNAL_KEY != 0)) {
             match name {
                 "split" => {
                     let sep = arg(0).map_or(NONE, |v| v.text.exact);
@@ -786,7 +1101,9 @@ impl<'p> ValueDomain<'p> {
                     return AbsVal { elems: 1, text, ..fresh(TyTag::Array) };
                 }
                 "match" => return AbsVal { absent: at, text: Text { split: NONE, ..r.text.derived() }, ..fresh(TyTag::Array) },
-                n if text::keeps_grammar(n) => return AbsVal { text: r.text.derived(), ..other(TyTag::String) },
+                n if text::keeps_grammar(n) => {
+                    return AbsVal { text: r.text.derived(), ..AbsVal::new(TyTag::String, OTHER | (r.bits & EXTERNAL_KEY)) };
+                }
                 "indexOf" | "lastIndexOf" | "charCodeAt" | "codePointAt" | "localeCompare" | "search" => return other(TyTag::Number),
                 "startsWith" | "endsWith" | "includes" => return other(TyTag::Bool),
                 _ => {}
@@ -861,7 +1178,7 @@ impl<'p> ValueDomain<'p> {
                     t.bits |= s.bits & (HOLDS_LOSSY | TO_JSON);
                     t.lossy_at = t.lossy_at.min(s.lossy_at);
                 }
-                state.locals[target.value as usize] = t;
+                state.extra.values.insert(target.value, t);
                 state.extra.forget_fields();
                 return;
             }
@@ -871,13 +1188,24 @@ impl<'p> ValueDomain<'p> {
         let tag = if r.tag == TyTag::Unknown { cx.body.locals[receiver as usize].tag } else { r.tag };
         match (tag, name) {
             (TyTag::Map, "set") => {
-                if let Some(key) = args.first()
-                    && state.extra.has.len() < MAX_FACTS
-                {
-                    state.extra.has.push((receiver, key.value));
+                if let Some(key) = args.first() {
+                    for map in state.extra.aliases(receiver) {
+                        state.extra.has.retain(|(m, k)| *m != map || !same_key(cx, *k, key.value));
+                        state.extra.has.push((map, key.value));
+                        if let Some(value) = args.get(1) {
+                            let item = self.value(cx, state, value.value);
+                            state.extra.set_field(map, Key::Dynamic(key.value), item);
+                        }
+                    }
                 }
             }
-            (TyTag::Map, "delete" | "clear") => state.extra.has.retain(|(m, _)| *m != receiver),
+            (TyTag::Map, "delete" | "clear") => {
+                let key = args.first().filter(|_| name == "delete");
+                let aliases = state.extra.aliases(receiver);
+                let affected = |m: Local, k: Local| aliases.contains(&m) && key.is_none_or(|arg| same_key(cx, k, arg.value));
+                state.extra.has.retain(|(m, k)| !affected(*m, *k));
+                state.extra.fields.retain(|(m, k, _)| !matches!(k,Key::Dynamic(k) if affected(*m,*k)));
+            }
             (_, "push" | "unshift") if r.is_list() || tag == TyTag::Array => {
                 if r.elems != NONE {
                     r.elems += args.len() as u32;
@@ -887,14 +1215,13 @@ impl<'p> ValueDomain<'p> {
                     let n = state.extra.min_len(receiver) + args.len() as u32;
                     state.extra.set_min_len(receiver, n);
                 }
-                state.locals[receiver as usize] = r;
+                state.extra.values.insert(receiver, r);
             }
             (_, "pop" | "shift" | "splice") if r.is_list() || tag == TyTag::Array => {
-                if r.elems != NONE {
-                    r.elems = r.elems.saturating_sub(1);
-                }
-                state.extra.set_min_len(receiver, 0);
-                state.locals[receiver as usize] = r;
+                let before = state.extra.min_len(receiver).max(if r.elems == NONE { 0 } else { r.elems });
+                r.elems = if name == "splice" { 0 } else { before.saturating_sub(1) };
+                r.bits |= MAYBE_EMPTY;
+                state.extra.resize(receiver, r);
             }
             _ => {}
         }
@@ -914,18 +1241,22 @@ impl<'p> ValueDomain<'p> {
                 if v.tested == NONE {
                     v.tested = witness;
                 }
-                v.absent = NONE;
+                if witness != NONE {
+                    v.absent = NONE;
+                }
             }
             Test::Nullish => v.clear_absent(),
             Test::Null => {
+                v.presence.exclude(true, false);
                 v.null = NONE;
-                if v.undef == NONE {
-                    v.absent = NONE;
+                if !v.presence.may_be_undefined() && v.undef == NONE && v.absent == NONE {
+                    v.tested = NONE;
                 }
                 v.object_test = NONE;
                 v.json = NONE;
             }
             Test::Undefined => {
+                v.presence.exclude(false, true);
                 v.undef = NONE;
                 v.absent = NONE;
                 v.unassigned = NONE;
@@ -934,6 +1265,7 @@ impl<'p> ValueDomain<'p> {
             }
             Test::TypeOf(atom) if holds => match cx.atom(*atom) {
                 "object" => {
+                    v.presence.exclude(false, true);
                     let json = v.json;
                     v.undef = NONE;
                     v.absent = NONE;
@@ -945,6 +1277,7 @@ impl<'p> ValueDomain<'p> {
                         v.object_test = witness;
                     }
                 }
+                "undefined" => v.presence = Presence::from_tag(TyTag::Undefined).witness(Producer::Value, witness),
                 other => {
                     v.clear_falsy();
                     v.tag = match other {
@@ -957,6 +1290,7 @@ impl<'p> ValueDomain<'p> {
                     };
                 }
             },
+            Test::TypeOf(atom) if cx.atom(*atom) == "undefined" => v.presence.exclude(false, true),
             Test::TypeOf(_) => {}
             Test::Eq { other, .. } => {
                 let o = self.value(cx, state, *other);
@@ -1018,12 +1352,17 @@ impl<'p> ValueDomain<'p> {
                 v.num.int = true;
             }
             Named::Namespace("Number", "isFinite") | Named::Global("isFinite") if holds => v.clear_falsy(),
-            Named::Method("has" | "includes", _) | Named::Method("hasOwnProperty", _) if holds => {
-                v.text.checked = true;
-                v.clear_absent();
+            Named::Method("startsWith", _) if holds => {
+                if let Op::Call { args, .. } = op
+                    && let Some(prefix) = args.first()
+                    && let Some(i) = cx.defs[prefix.value as usize]
+                    && let Op::Const { value: Const::String(s), .. } = cx.body.ops[i as usize]
+                    && cx.atom(s).contains(['/', ':', '.', '-'])
+                {
+                    v.text.checked = true;
+                }
             }
-            // A predicate that holds of its argument: a type guard, `Object.hasOwn`.
-            _ if holds => v.clear_absent(),
+            _ if holds && predicate(cx, at) => v.clear_absent(),
             _ => {}
         }
         v
@@ -1036,7 +1375,7 @@ impl<'p> ValueDomain<'p> {
             Test::Compare(cmp, other) => {
                 let o = self.value(cx, state, *other);
                 // `i < xs.length`.
-                if holds && *cmp == Cmp::Lt && o.len_of != NONE && o.len_off == 0 && state.extra.below.len() < MAX_FACTS {
+                if holds && *cmp == Cmp::Lt && o.len_of != NONE && o.len_off == 0 {
                     state.extra.below.push((on, o.len_of));
                 }
                 // `xs.length > 0` and `0 < xs.length`.
@@ -1044,7 +1383,7 @@ impl<'p> ValueDomain<'p> {
                     if len.len_of == NONE || len.len_off != 0 || n < 0.0 {
                         return None;
                     }
-                    let cmp = if holds { cmp } else { negate(cmp) };
+                    let cmp = if holds { cmp } else { numeric::negate(cmp) };
                     let at_least = match cmp {
                         Cmp::Gt => n + 1.0,
                         Cmp::Ge => n,
@@ -1082,22 +1421,26 @@ impl<'p> ValueDomain<'p> {
                 let at_least = state.extra.min_len(len).max(at_least);
                 state.extra.set_min_len(len, at_least);
             }
+            Test::In { key } if holds => {
+                state.extra.checked.insert((on, *key));
+            }
             Test::Call(at) if holds => {
                 let Some(Op::Call { this, args, .. }) = cx.body.ops.get(*at as usize) else { return };
                 match named(cx, *at) {
                     Named::Method("has", map) if this == &Some(map) && self.value(cx, state, map).tag != TyTag::Set => {
-                        if let Some(key) = args.first()
-                            && state.extra.has.len() < MAX_FACTS
-                        {
+                        if let Some(key) = args.first() {
                             state.extra.has.push((map, key.value));
                         }
                     }
                     // `Object.hasOwn(o, k)` and `Object.prototype.hasOwnProperty.call(o, k)`: the key is checked.
-                    Named::Namespace("Object", "hasOwn") | Named::Method("call", _) => {
-                        if let Some(key) = args.get(1) {
-                            let mut k = self.value(cx, state, key.value);
-                            k.text.checked = true;
-                            state.locals[key.value as usize] = k;
+                    Named::Namespace("Object", "hasOwn") | Named::Method("call", _) if own_check(cx, *at) => {
+                        if let [base, key, ..] = args.as_slice() {
+                            state.extra.checked.insert((base.value, key.value));
+                        }
+                    }
+                    Named::Method("hasOwnProperty", base) => {
+                        if let Some(key) = args.first() {
+                            state.extra.checked.insert((base, key.value));
                         }
                     }
                     _ => {}
@@ -1107,6 +1450,61 @@ impl<'p> ValueDomain<'p> {
         }
     }
 
+    fn validation(&self, cx: &Cx, at: u32, holds: bool, state: &mut State<Self>) {
+        let Op::Call { args, .. } = &cx.body.ops[at as usize] else { return };
+        let Some(arg) = args.first() else { return };
+        let arg = original(cx, arg.value);
+        let name = named(cx, at);
+        let finite = matches!(name, Named::Global("isFinite") | Named::Namespace("Number", "isFinite"));
+        let nan = matches!(name, Named::Global("isNaN") | Named::Namespace("Number", "isNaN"));
+        if finite && holds || nan && !holds {
+            if let Some(i) = cx.defs[arg as usize]
+                && let Op::Call { args, .. } = &cx.body.ops[i as usize]
+                && matches!(named(cx, i), Named::Global("parseFloat") | Named::Namespace("Number", "parseFloat"))
+                && let Some(raw) = args.first()
+            {
+                let validation = state.extra.validation.entry(original(cx, raw.value)).or_default();
+                validation.float = Some(i);
+                validation.finite |= finite;
+            } else if finite {
+                state.extra.validation.entry(arg).or_default().finite = true;
+            }
+        }
+        if holds
+            && let Named::Method("test", regex) = name
+            && let Some(i) = cx.defs[original(cx, regex) as usize]
+            && let Op::Alloc { kind: AllocKind::Regex(id), .. } = cx.body.ops[i as usize]
+            && matches!(cx.facts.regexes[id as usize].pattern.as_str(), r"^\d+$" | r"^[0-9]+$" | r"^-?\d+$" | r"^[+-]?\d+$")
+        {
+            state.extra.validation.entry(arg).or_default().digits = true;
+        }
+    }
+
+    fn parser_agreement(&mut self, cx: &Cx, at: u32, state: &State<Self>) {
+        let Op::Call { args, to, .. } = &cx.body.ops[at as usize] else { return };
+        let Some(raw) = args.first() else { return };
+        if args.get(1).is_some_and(|arg| self.value(cx, state, arg.value).num.exact() != Some(10.0)) {
+            return;
+        }
+        let local = original(cx, raw.value);
+        let Some(validation) = state.extra.validation.get(&local) else { return };
+        let Some(checked) = validation.float.filter(|_| validation.finite && !validation.digits) else { return };
+        if !cx.body.blocks.iter().any(|b| matches!(b.term,Term::Return(Some(l)) if original(cx,l) == *to)) {
+            return;
+        }
+        let value = self.value(cx, state, local);
+        let raw = if value.text.exact != NONE { cx.atom(value.text.exact) } else { "1e2" };
+        let Some((accepted, returned)) = representation::disagreement(raw) else { return };
+        self.add(
+            cx,
+            FlowKind::NumericContractViolation,
+            cx.body.spans[at as usize],
+            format!("The numeric check accepts `{raw}` as {accepted}, but the base-ten integer parser returns {returned}"),
+            &[(checked, "the validator reads the exponent"), (at, "the returned integer stops at the prefix")],
+            Some(raw.into()),
+        );
+    }
+
     // Checks at ops.
 
     /// `base` is read through: a property, a method call, iteration.
@@ -1114,8 +1512,9 @@ impl<'p> ValueDomain<'p> {
         let v = self.value(cx, state, base);
         let span = cx.body.spans[at as usize];
         let what = self.snippet(span);
-        let suspect = [v.tested, v.unassigned, v.absent, v.object_test].iter().any(|w| *w != NONE);
-        if suspect && self.asserted(cx, base, at) {
+        // A type can discharge a type alternative at this use. A concrete miss or literal
+        // still needs a guard, even when the declared type excludes it.
+        if (v.presence.at != NONE || v.absent != NONE || v.tested != NONE) && self.asserted(cx, at, base) {
             return;
         }
         if v.tested != NONE {
@@ -1148,11 +1547,46 @@ impl<'p> ValueDomain<'p> {
                 None,
             );
         } else if v.absent != NONE {
+            if v.presence.may_be_undefined()
+                && oracle(cx, cx.body.spans[v.absent as usize]).is_some_and(OracleType::nullable)
+                && self.narrowed_receiver(cx, span, base)
+            {
+                return;
+            }
             let source = self.snippet(Self::witness_span(cx, v.absent));
             let message = format!(
                 "`{what}` reads through `{source}`, which is `undefined` when the element or entry is missing, and nothing checks it"
             );
             self.add(cx, FlowKind::UncheckedIndexDeref, span, message, &[(v.absent, "may be missing"), (at, "read through here")], None);
+        } else if v.presence.at != NONE {
+            if (v.presence.source != Producer::Value && v.null == NONE && v.undef == NONE || v.tag == TyTag::Unknown)
+                && self.narrowed_receiver(cx, span, base)
+            {
+                return;
+            }
+            let source = match v.presence.source {
+                Producer::Getter => "the getter can return without a value",
+                Producer::Field => "this field can be absent",
+                Producer::Parameter => "the argument can be nullish",
+                Producer::Fulfillment => "this promise can fulfill with a nullish value",
+                Producer::Return => "this call can return a nullish value",
+                Producer::Value => "a nullish value originates here",
+            };
+            let input = if v.presence.may_be_null() { "null" } else { "undefined" };
+            self.add(
+                cx,
+                FlowKind::NullDerefOnFeasiblePath,
+                span,
+                format!("`{what}` reads through a value that can be `{input}`: {source}"),
+                &[(v.presence.at, source), (at, "read through here")],
+                Some(input.to_string()),
+            );
+            if v.presence.source == Producer::Return
+                && let Some(step) = missing_argument(&self.info.callers, cx, v.presence.at)
+                && let Some(found) = self.found.get_mut(&(FlowKind::NullDerefOnFeasiblePath, span.start))
+            {
+                found.trace.steps.insert(0, step);
+            }
         } else if v.json != NONE && v.object_test != NONE {
             let message = format!("`{what}` reads through a JSON value whose only guard is `typeof … === 'object'`, which `null` passes");
             let steps = [(v.json, "parsed from external JSON"), (v.object_test, "`typeof null` is `'object'`"), (at, "read through here")];
@@ -1160,27 +1594,64 @@ impl<'p> ValueDomain<'p> {
         }
     }
 
+    fn narrowed_receiver(&self, cx: &Cx, span: Span, base: Local) -> bool {
+        let Some(name) = cx.body.locals[base as usize].name else { return false };
+        oracle(cx, Span { end: span.start + cx.atom(name).len() as u32, ..span }).is_some_and(|t| !t.nullable())
+    }
+
+    /// The built-in assertion has no body in a source-only snapshot. An intervening
+    /// assignment, escaping call or suspension must not let it bless a later version.
+    fn asserted(&self, cx: &Cx, at: u32, base: Local) -> bool {
+        let read = cx.defs[base as usize].and_then(|i| match &cx.body.ops[i as usize] {
+            Op::Load { base, key, .. } => Some((*base, key)),
+            _ => None,
+        });
+        let mut block = self.op_block[at as usize];
+        let mut end = at;
+        let mut seen = BTreeSet::new();
+        while seen.insert(block) {
+            let start = cx.body.blocks[block as usize].ops.start;
+            for i in (start..end).rev() {
+                let op = &cx.body.ops[i as usize];
+                if let Op::Call { callee: CalleeRef::Site(site), args, .. } = op
+                    && let Callee::Import { import, name } = &cx.function.calls[*site as usize].callee
+                    && matches!(
+                        cx.facts.imports[*import].specifier.as_str(),
+                        "node:assert" | "node:assert/strict" | "assert" | "assert/strict"
+                    )
+                    && matches!(name.as_str(), "default" | "ok" | "strict")
+                    && let Some(arg) = args.first().filter(|a| !a.spread)
+                    && (arg.value == base || read.is_some() && same_key(cx, arg.value, base))
+                {
+                    return true;
+                }
+                if read.is_none() && op.defines() == Some(base)
+                    || read.is_some_and(|(b, k)| {
+                        op.defines() == Some(b)
+                            || op.defines().is_some_and(|l| k == &Key::Dynamic(l))
+                            || matches!(op, Op::Store { .. } | Op::Delete { .. })
+                    })
+                {
+                    return false;
+                }
+                if (read.is_some() || cx.body.locals[base as usize].captured)
+                    && matches!(op, Op::Call { .. } | Op::Await { .. } | Op::Yield { .. })
+                {
+                    return false;
+                }
+            }
+            let [pred] = self.preds[block as usize].as_slice() else { break };
+            block = *pred;
+            end = cx.body.blocks[block as usize].ops.end;
+        }
+        false
+    }
+
     fn name(&self, cx: &Cx, local: Local) -> String {
         match cx.body.locals[local as usize].name {
             Some(atom) => cx.atom(atom).to_string(),
             None => cx.defs[local as usize].map_or_else(|| "it".to_string(), |d| self.snippet(cx.body.spans[d as usize])),
         }
-    }
-
-    /// Whether an `assert(…)` or `invariant(…)` before `at` names `base`: it throws when `base` is
-    /// absent, which this domain does not follow into the callee.
-    fn asserted(&self, cx: &Cx, base: Local, at: u32) -> bool {
-        let name = self.name(cx, base);
-        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
-            return false;
-        }
-        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-        cx.body.ops[..at as usize].iter().zip(&cx.body.spans).any(|(op, span)| {
-            let text = self.text.get(span.start as usize..span.end as usize).unwrap_or("");
-            matches!(op, Op::Call { .. })
-                && (text.starts_with("assert") || text.starts_with("invariant"))
-                && text.match_indices(name.as_str()).any(|(i, _)| !text[..i].ends_with(word) && !text[i + name.len()..].starts_with(word))
-        })
     }
 
     /// Whether the edge where the test at block `tested` found the value absent reaches the block
@@ -1234,10 +1705,14 @@ impl<'p> ValueDomain<'p> {
         }
         // The freshness test: a copy (`[...xs]`, `xs.slice()`) is the function's own.
         let fresh = r.bits & FRESH != 0;
-        if self.public && !appends && !fresh && r.params.count_ones() == 1 {
+        if self.public
+            && !appends
+            && !fresh
+            && let Parameter::One(index) = r.params
+        {
             self.mutations.push(ParamMutation {
                 function: cx.id,
-                param: r.params.trailing_zeros() as usize,
+                param: index as usize,
                 span,
                 what: format!("`{}` {what} the argument", self.snippet(span)),
                 key: match key {
@@ -1261,6 +1736,9 @@ impl<'p> ValueDomain<'p> {
         let span = cx.body.spans[at as usize];
         let arg = |i: usize| args.get(i).filter(|a| !a.spread).map(|a| a.value);
         let named = named(cx, at);
+        if matches!(named, Named::Global("parseInt") | Named::Namespace("Number", "parseInt")) {
+            self.parser_agreement(cx, at, state);
+        }
         // Numeric contracts.
         let contract = match named {
             Named::Method(name, receiver) => {
@@ -1403,7 +1881,7 @@ impl<'p> ValueDomain<'p> {
         let t = self.value(cx, state, target);
         let kept = if t.kept != NONE {
             t.kept
-        } else if t.params != 0 || t.bits & OUTER != 0 {
+        } else if t.params != Parameter::None || t.bits & OUTER != 0 {
             cx.defs[target as usize].unwrap_or(at)
         } else {
             return;
@@ -1456,8 +1934,11 @@ impl<'p> ValueDomain<'p> {
         let plain = b.tag == TyTag::PlainObject || (b.bits & DICT != 0 && b.tag != TyTag::OtherObject && b.tag != TyTag::Map);
         // Only an object proved to be a literal here or in this module: a parameter typed
         // `Record<…>` may be prototype-free or already checked by whoever built it.
-        let literal = b.bits & FRESH != 0 || b.module != NONE;
-        let text_key = k.tag == TyTag::String || k.text.kinds != 0 || cx.body.locals[key as usize].tag == TyTag::String;
+        let literal = b.bits & NORMAL_PROTOTYPE != 0 || b.module != NONE;
+        let text_key = k.bits & EXTERNAL_KEY != 0 || k.text.kinds != 0;
+        if state.extra.checked.iter().any(|(m, i)| same_key(cx, *m, base) && same_key(cx, *i, key)) {
+            return;
+        }
         if !plain || !literal || !text_key || k.text.exact != NONE || k.text.checked || k.key_of == base {
             return;
         }
@@ -1634,19 +2115,21 @@ impl<'p> ValueDomain<'p> {
     }
 }
 
-fn negate(cmp: Cmp) -> Cmp {
-    match cmp {
-        Cmp::Lt => Cmp::Ge,
-        Cmp::Le => Cmp::Gt,
-        Cmp::Gt => Cmp::Le,
-        Cmp::Ge => Cmp::Lt,
-    }
-}
-
 /// Two keys name the same entry: the same local, or reads of the same field of the same local.
 fn same_key(cx: &Cx, a: Local, b: Local) -> bool {
     if a == b {
         return true;
+    }
+    if let (Some(i), Some(j)) = (cx.defs[a as usize], cx.defs[b as usize])
+        && let (Op::LoadOuter { slot: x, .. }, Op::LoadOuter { slot: y, .. }) = (&cx.body.ops[i as usize], &cx.body.ops[j as usize])
+    {
+        return x == y;
+    }
+    if let (Some(i), Some(j)) = (cx.defs[a as usize], cx.defs[b as usize])
+        && let (Op::Const { value: Const::Number(x), .. }, Op::Const { value: Const::Number(y), .. }) =
+            (&cx.body.ops[i as usize], &cx.body.ops[j as usize])
+    {
+        return representation::same_value_zero(*x, *y);
     }
     let field = |l: Local| match cx.defs[l as usize].map(|d| &cx.body.ops[d as usize]) {
         Some(Op::Load { base, key, .. }) => Some((*base, key.clone())),
@@ -1672,6 +2155,12 @@ fn from_summary(summary: &Summary, at: u32, arg: impl Fn(usize) -> Option<AbsVal
     v.zero = mark(ret.falsy.zero);
     v.r#false = mark(ret.falsy.r#false);
     v.bits |= RESOLVED;
+    if v.null != NONE {
+        v.presence = v.presence.join(Presence::from_tag(TyTag::Null).witness(Producer::Return, at));
+    }
+    if v.undef != NONE {
+        v.presence = v.presence.join(Presence::from_tag(TyTag::Undefined).witness(Producer::Return, at));
+    }
     v
 }
 
@@ -1704,53 +2193,134 @@ fn completes(body: &crate::model::FlowBody, block: BlockId) -> bool {
     reach(body, block).iter().enumerate().any(|(b, seen)| *seen && matches!(body.blocks[b].term, Term::Return(_)))
 }
 
-impl Domain for ValueDomain<'_> {
-    type Value = AbsVal;
-    type Extra = Extra;
-
-    fn entry(&self, cx: &Cx, local: Local) -> AbsVal {
-        let params = Local::from(cx.body.params);
-        let tag = cx.body.locals[local as usize].tag;
-        if local < params {
-            let caught = if self.handler && local == 0 { ON_BLOCK } else { NONE };
-            let bit = if local < 8 { 1u8 << local } else { 0 };
-            let typed = oracle(cx, cx.body.locals[local as usize].span);
-            let tag = match typed {
-                Some(t) if tag == TyTag::Unknown => oracle_tag(t),
-                _ => tag,
-            };
-            // A fixed-length tuple holds each of its elements.
-            let elems = typed.and_then(|t| t.tuple).unwrap_or(NONE);
-            return AbsVal { caught, params: bit, elems, ..AbsVal::new(tag, PARAM) };
+/// Propagate uses back to their definitions, including exceptional successors.
+fn live_in(cx: &Cx, preds: &[Vec<BlockId>]) -> Vec<BTreeSet<Local>> {
+    let body = cx.body;
+    let mut live = vec![BTreeSet::new(); body.blocks.len()];
+    let mut predecessors = preds.to_vec();
+    for (i, b) in body.blocks.iter().enumerate() {
+        if let Some(handler) = b.unwind {
+            predecessors[handler as usize].push(i as BlockId);
         }
-        AbsVal::new(tag, if local == params { OUTER } else { OTHER })
     }
-
-    fn silent(&self) -> AbsVal {
-        AbsVal::UNKNOWN
-    }
-
-    fn join(&self, a: &AbsVal, b: &AbsVal) -> AbsVal {
-        a.join(b)
-    }
-
-    fn widen(&self, old: &AbsVal, new: &AbsVal) -> AbsVal {
-        AbsVal { num: old.num.widen(new.num), ..old.join(new) }
-    }
-
-    fn join_extra(&self, into: &mut Extra, other: &Extra) {
-        into.eq.retain(|e| other.eq.contains(e));
-        let mut fields = Vec::new();
-        for (base, key, value) in &into.fields {
-            let joined = other.field(*base, key).map_or(*value, |o| value.join(&o));
-            fields.push((*base, key.clone(), joined));
+    let mut queue: VecDeque<_> = body.order.iter().rev().map(|(b, _)| *b).collect();
+    let mut queued = vec![true; body.blocks.len()];
+    while let Some(block) = queue.pop_front() {
+        let index = block as usize;
+        queued[index] = false;
+        let b = &body.blocks[index];
+        let mut needed: BTreeSet<_> = body.successors(block).flat_map(|next| live[next as usize].iter().copied()).collect();
+        match &b.term {
+            Term::Branch { on, test, .. } => {
+                needed.insert(*on);
+                match test {
+                    Test::Eq { other, .. } | Test::Compare(_, other) | Test::InstanceOf(other) | Test::In { key: other } => {
+                        needed.insert(*other);
+                    }
+                    Test::Call(at) => needed.extend(body.ops[*at as usize].uses()),
+                    _ => {}
+                }
+            }
+            Term::Return(Some(l)) | Term::Throw(l) => {
+                needed.insert(*l);
+            }
+            _ => {}
         }
-        for (base, key, value) in &other.fields {
-            if into.field(*base, key).is_none() && fields.len() < MAX_FACTS {
-                fields.push((*base, key.clone(), *value));
+        for at in b.ops.clone().rev() {
+            let op = &body.ops[at as usize];
+            if let Some(to) = op.defines()
+                && !(matches!(op, Op::Copy { .. }) && cx.defs[to as usize].is_none() && body.locals[to as usize].name.is_none())
+            {
+                needed.remove(&to);
+            }
+            needed.extend(op.uses());
+            if let Some(handler) = b.unwind {
+                needed.extend(&live[handler as usize]);
             }
         }
-        into.fields = fields;
+        if needed != live[index] {
+            live[index] = needed;
+            for &pred in &predecessors[index] {
+                if !std::mem::replace(&mut queued[pred as usize], true) {
+                    queue.push_back(pred);
+                }
+            }
+        }
+    }
+    live
+}
+
+fn initial(cx: &Cx, local: Local, handler: bool) -> AbsVal {
+    let info = &cx.body.locals[local as usize];
+    if local == cx.body.this() {
+        return AbsVal::new(info.tag, OUTER);
+    }
+    let t = oracle(cx, info.span);
+    let tag = if info.tag == TyTag::Unknown { t.map_or(info.tag, |t| t.tag) } else { info.tag };
+    let mut v = AbsVal::new(tag, PARAM);
+    v.params = Parameter::One(local);
+    if handler && local == 0 {
+        v.caught = ON_BLOCK;
+    }
+    if (!cx.function.exported_as.is_empty() || cx.function.used_as_value || cx.function.inline)
+        && tag == TyTag::String
+        && t.is_none_or(|t| t.literals.is_empty())
+    {
+        v.bits |= EXTERNAL_KEY;
+    }
+    if let Some(t) = t {
+        v.presence = Presence::typed(t, Producer::Parameter, ON_PARAM | local);
+        if let Some(required) = t.tuple {
+            v.elems = required;
+            v.bits |= TUPLE;
+        }
+        if tag == TyTag::Map && t.index_element_nullable {
+            v.bits |= STORED_UNDEFINED;
+        }
+    }
+    v
+}
+
+impl Domain for ValueDomain<'_> {
+    // The interpreter owns the CFG worklist. All of this domain's live values travel in Extra.
+    type Value = ();
+    type Extra = Extra;
+
+    fn entry(&self, _: &Cx, _: Local) {}
+    fn silent(&self) {}
+    fn join(&self, _: &(), _: &()) {}
+
+    fn join_extra(&self, into: &mut Extra, other: &Extra) {
+        let initial = |l: &Local| self.initial.get(*l as usize).copied().unwrap_or(AbsVal::UNKNOWN);
+        let widen = self.op_block.get(other.last as usize).is_some_and(|b| self.back_edges.contains(b));
+        for (l, value) in &mut into.values {
+            let old = *value;
+            *value = old.join(other.values.get(l).unwrap_or(&initial(l)));
+            if widen {
+                value.num = old.num.widen(value.num);
+            }
+        }
+        for (l, value) in &other.values {
+            into.values.entry(*l).or_insert_with(|| initial(l).join(value));
+        }
+        into.guards.retain(|l, guards| {
+            guards.retain(|g| other.impossible.contains(&(*l, g.when)) || other.guards.get(l).is_some_and(|s| s.contains(g)));
+            !guards.is_empty()
+        });
+        for &(l, outcome) in &into.impossible {
+            if let Some(guards) = other.guards.get(&l) {
+                into.guards.entry(l).or_default().extend(guards.iter().filter(|g| g.when == outcome));
+            }
+        }
+        into.impossible.retain(|e| other.impossible.contains(e));
+        into.checked.retain(|key| other.checked.contains(key));
+        into.validation.retain(|l, v| other.validation.get(l) == Some(v));
+        into.eq.retain(|e| other.eq.contains(e));
+        into.fields.retain_mut(|(base, key, value)| {
+            let Some(other) = other.field(*base, key) else { return false };
+            *value = value.join(&other);
+            true
+        });
         into.has.retain(|e| other.has.contains(e));
         into.min_len =
             into.min_len.iter().filter_map(|(l, n)| other.min_len.iter().find(|(o, _)| o == l).map(|(_, m)| (*l, (*n).min(*m)))).collect();
@@ -1761,6 +2331,7 @@ impl Domain for ValueDomain<'_> {
     }
 
     fn transfer(&mut self, cx: &Cx, at: u32, op: &Op, state: &mut State<Self>) {
+        self.prepare(cx, at, state);
         let value = |l: Local, state: &State<Self>| self.value(cx, state, l);
         let span_is_declaration = |to: Local| {
             matches!(cx.body.ops.get(at as usize + 1), Some(Op::Copy { to: var, from }) if *from == to
@@ -1769,6 +2340,7 @@ impl Domain for ValueDomain<'_> {
         let result = match op {
             Op::Const { to, value: constant } => {
                 let mut v = AbsVal::new(cx.body.locals[*to as usize].tag, OTHER);
+                v.presence = v.presence.witness(Producer::Value, at);
                 match constant {
                     Const::Null => v.null = at,
                     Const::Undefined if span_is_declaration(*to) => v.unassigned = at,
@@ -1792,7 +2364,7 @@ impl Domain for ValueDomain<'_> {
                 v
             }
             Op::Alloc { kind, .. } => match kind {
-                AllocKind::Object => AbsVal::new(TyTag::PlainObject, FRESH),
+                AllocKind::Object => AbsVal::new(TyTag::PlainObject, FRESH | NORMAL_PROTOTYPE),
                 AllocKind::Array => AbsVal { elems: 0, ..AbsVal::new(TyTag::Array, FRESH) },
                 AllocKind::Class => AbsVal::new(TyTag::Function, FRESH),
                 AllocKind::Regex(_) => AbsVal::new(TyTag::Regex, FRESH),
@@ -1800,10 +2372,33 @@ impl Domain for ValueDomain<'_> {
             },
             Op::Copy { to, from } => {
                 let v = value(*from, state);
+                let mut guards = implications(cx, &state.extra, *from);
+                if cx.body.locals[*to as usize].name.is_none() && cx.defs[*to as usize].is_none() {
+                    guards.insert(Guard { op: at, when: true, holds: true, subject: *from });
+                }
+                if cx.body.locals[*to as usize].name.is_none()
+                    && cx.defs[*to as usize].is_none()
+                    && let Some(previous) = state.extra.guards.get(to)
+                {
+                    guards.extend(previous.iter().filter(|g| !state.extra.impossible.contains(&(*to, g.when))));
+                }
+                let alias = state.extra.eq.iter().find(|(l, _)| l == from).map(|(_, p)| p.clone());
+                let fields: Vec<_> = state.extra.fields.iter().filter(|(l, _, _)| l == from).cloned().collect();
                 state.extra.forget(*to);
-                state.locals[*to as usize] = v;
-                if to != from && state.extra.eq.len() < MAX_FACTS {
+                if !guards.is_empty() {
+                    state.extra.guards.insert(*to, guards);
+                }
+                for (_, key, f) in fields {
+                    state.extra.set_field(*to, key, f);
+                }
+                state.extra.values.insert(*to, v);
+                if to != from {
                     state.extra.eq.push((*to, Place::Local(*from)));
+                    if let Some(place) = alias
+                        && place != Place::Local(*to)
+                    {
+                        state.extra.eq.push((*to, place));
+                    }
                 }
                 state.extra.last = at;
                 return;
@@ -1814,10 +2409,8 @@ impl Domain for ValueDomain<'_> {
                     None => self.load(cx, at, *base, key, state),
                 };
                 state.extra.forget(*to);
-                state.locals[*to as usize] = loaded;
-                if state.extra.eq.len() < MAX_FACTS {
-                    state.extra.eq.push((*to, Place::Field(*base, key.clone())));
-                }
+                state.extra.values.insert(*to, loaded);
+                state.extra.eq.push((*to, Place::Field(*base, key.clone())));
                 state.extra.last = at;
                 return;
             }
@@ -1837,19 +2430,55 @@ impl Domain for ValueDomain<'_> {
                         b.undef_field = b.undef_field.min(at);
                     }
                     if let (Key::Index(i), true) = (key, b.elems != NONE) {
-                        b.elems = b.elems.max(i + 1);
+                        if *i == b.elems {
+                            b.elems = b.elems.saturating_add(1);
+                        }
+                        if *i > b.elems {
+                            b.bits |= SPARSE;
+                        }
                         b.bits &= !MAYBE_EMPTY;
                     }
                 }
                 if matches!(key, Key::Dynamic(_)) {
                     b.bits |= DICT;
                 }
-                state.locals[*base as usize] = b;
+                if matches!(key,Key::Static(k) if cx.atom(*k) == "length") && b.is_list() {
+                    let n = f.num.exact().unwrap_or_default() as u32;
+                    let before = if b.elems == NONE { state.extra.min_len(*base) } else { b.elems };
+                    b.elems = before.min(n);
+                    b.bits |= MAYBE_EMPTY;
+                    if n > before {
+                        b.bits |= SPARSE;
+                    }
+                    state.extra.resize(*base, b);
+                } else {
+                    state.extra.set_field(*base, key.clone(), f);
+                }
+                state.extra.values.insert(*base, b);
                 state.extra.last = at;
                 return;
             }
-            Op::Delete { key, .. } => {
+            Op::Delete { base, key, .. } => {
                 state.extra.forget_key(key);
+                let mut b = value(*base, state);
+                if b.is_list() {
+                    let previous = if b.elems == NONE { state.extra.min_len(*base) } else { b.elems };
+                    b.bits |= SPARSE;
+                    b.elems = match key {
+                        Key::Index(i) => previous.min(*i),
+                        _ => 0,
+                    };
+                    state.extra.resize(*base, b);
+                }
+                state.extra.set_field(
+                    *base,
+                    key.clone(),
+                    AbsVal {
+                        absent: if b.is_list() { at } else { NONE },
+                        presence: Presence::missing(Producer::Field, at),
+                        ..AbsVal::new(TyTag::Undefined, OTHER)
+                    },
+                );
                 AbsVal::new(TyTag::Bool, OTHER)
             }
             Op::LoadOuter { slot, .. } => match slot {
@@ -1870,10 +2499,14 @@ impl Domain for ValueDomain<'_> {
                     UnOp::Not => AbsVal::new(TyTag::Bool, OTHER),
                     UnOp::Neg => AbsVal { num: v.num.negate(), ..AbsVal::new(TyTag::Number, OTHER) },
                     UnOp::Plus => {
-                        let num = if v.num.known || v.tag == TyTag::Number {
+                        let converted = self.coerce(cx, state, *a, Parser::Number, at);
+                        self.coercion_effects(cx, state, *a, Parser::Number);
+                        let num = if let Some(n) = converted {
+                            n
+                        } else if v.num.known || v.tag == TyTag::Number {
                             v.num
                         } else if v.text.exact != NONE {
-                            cx.atom(v.text.exact).trim().parse::<f64>().map_or(Num::parsed(at, false), |n| Num::constant(n, at))
+                            Num::constant(Parser::Number.parse(cx.atom(v.text.exact)).value, at)
                         } else if v.is_text() {
                             Num::parsed(at, false)
                         } else {
@@ -1914,7 +2547,7 @@ impl Domain for ValueDomain<'_> {
                 if *shallow {
                     t.bits |= f.bits & (HOLDS_LOSSY | TO_JSON);
                     t.lossy_at = t.lossy_at.min(f.lossy_at);
-                    if f.params != 0 || f.bits & OUTER != 0 {
+                    if f.params != Parameter::None || f.bits & OUTER != 0 {
                         t.kept = t.kept.min(at);
                     }
                     if f.undef_field != NONE {
@@ -1922,18 +2555,18 @@ impl Domain for ValueDomain<'_> {
                     }
                 } else {
                     t.elems = if t.elems != NONE && f.elems != NONE { t.elems + f.elems } else { NONE };
-                    t.params |= f.params;
+                    t.params = t.params.join(f.params);
                     t.bits = if t.maybe_empty() && f.maybe_empty() { t.bits | MAYBE_EMPTY } else { t.bits & !MAYBE_EMPTY };
                     t.key_of = if t.elems == NONE { f.key_of } else { NONE };
                 }
-                state.locals[*to as usize] = t;
+                state.extra.values.insert(*to, t);
                 state.extra.last = at;
                 return;
             }
             Op::Await { of, .. } => {
                 let v = value(*of, state);
                 let tag = if v.tag == TyTag::Promise { TyTag::Unknown } else { v.tag };
-                AbsVal { host: v.host, json: v.json, text: v.text, ..AbsVal::new(tag, OTHER) }.typed(cx, at)
+                AbsVal { tag, ..v }.typed(cx, at, Producer::Fulfillment)
             }
             Op::Yield { .. } => AbsVal::new(TyTag::Unknown, OTHER),
             Op::Iterate { of, keys, .. } => {
@@ -1945,13 +2578,19 @@ impl Domain for ValueDomain<'_> {
                 } else if v.text.split != NONE {
                     AbsVal { text: Text { split: NONE, ..v.text.derived() }, ..AbsVal::new(TyTag::String, OTHER) }
                 } else {
-                    AbsVal { json: v.json, ..AbsVal::new(TyTag::Unknown, OTHER) }
+                    AbsVal { json: v.json, ..AbsVal::new(TyTag::Unknown, OTHER | if v.bits & PARAM != 0 { EXTERNAL_KEY } else { 0 }) }
                 }
             }
-            Op::Closure { .. } => AbsVal::new(TyTag::Function, FRESH),
+            Op::Closure { function, .. } => AbsVal { closure: Some(*function), ..AbsVal::new(TyTag::Function, FRESH) },
             Op::Assert { from, claim, .. } => {
                 let mut v = value(*from, state);
-                v.clear_absent();
+                let concrete = v.presence.at != NONE
+                    && (v.null != NONE
+                        || v.undef != NONE
+                        || v.presence.source == Producer::Return && missing_argument(&self.info.callers, cx, v.presence.at).is_some());
+                if !concrete && !matches!(claim, Claim::Satisfies | Claim::Const) {
+                    v.clear_absent();
+                }
                 // `key as keyof typeof table`: the author claims which keys it can be.
                 v.text.checked |= matches!(claim, Claim::As(_));
                 // `xs as [Item]`: the author claims the elements are there.
@@ -1972,21 +2611,48 @@ impl Domain for ValueDomain<'_> {
                 v
             }
             Op::Catch { .. } => AbsVal { caught: at, ..AbsVal::new(TyTag::Unknown, OTHER) },
-            Op::Call { .. } => self.call_value(cx, state, at, 0),
+            Op::Call { .. } => self.call_value(cx, state, at),
         };
         if let Some(to) = op.defines() {
             state.extra.forget(to);
-            state.locals[to as usize] = result;
+            if let Op::Unary { op: UnOp::Not, a, .. } = op {
+                let inverted: BTreeSet<_> = implications(cx, &state.extra, *a).into_iter().map(|g| Guard { when: !g.when, ..g }).collect();
+                if !inverted.is_empty() {
+                    state.extra.guards.insert(to, inverted);
+                }
+            }
+            state.extra.values.insert(to, result);
         }
         state.extra.last = at;
     }
 
     fn call(&mut self, cx: &Cx, at: u32, op: &Op, target: &Target, state: &mut State<Self>) {
         let Op::Call { to, .. } = op else { return };
-        let result = self.call_value(cx, state, at, 0);
+        self.prepare(cx, at, state);
+        let result = self.call_value(cx, state, at);
+        if let Op::Call { args, .. } = op
+            && let Some(arg) = args.first()
+        {
+            match named(cx, at) {
+                Named::Global("Number" | "isFinite" | "isNaN") => self.coercion_effects(cx, state, arg.value, Parser::Number),
+                Named::Global("parseFloat" | "parseInt") | Named::Namespace("Number", "parseFloat" | "parseInt") => {
+                    self.coercion_effects(cx, state, arg.value, Parser::Float)
+                }
+                _ => {}
+            }
+        }
         self.call_effects(cx, at, target, state);
+        if let Op::Call { args, .. } = op
+            && let Some(arg) = args.first()
+            && let Target::Function { id, .. } = target
+            && *id < cx.program.calls.functions.len()
+            && let Some(ret) = cx.program.function(*id).returns.as_deref()
+            && ret.starts_with("asserts")
+        {
+            self.narrow(cx, arg.value, &Test::Truthy, true, state);
+        }
         state.extra.forget(*to);
-        state.locals[*to as usize] = result;
+        state.extra.values.insert(*to, result);
         state.extra.last = at;
     }
 
@@ -1994,12 +2660,16 @@ impl Domain for ValueDomain<'_> {
         let mut v = self.value(cx, state, value);
         if v.elems != NONE || v.bits & MAYBE_EMPTY != 0 {
             v.elems = NONE;
-            v.bits &= !MAYBE_EMPTY;
-            state.locals[value as usize] = v;
+            v.bits |= MAYBE_EMPTY;
+            state.extra.resize(value, v);
+        } else {
+            state.extra.invalidate_length(value);
         }
         state.extra.fields.retain(|(b, _, _)| *b != value);
-        state.extra.has.retain(|(m, _)| *m != value);
-        state.extra.min_len.retain(|(l, _)| *l != value);
+        if v.tag == TyTag::Map {
+            let aliases = state.extra.aliases(value);
+            state.extra.has.retain(|(m, _)| !aliases.contains(m));
+        }
     }
 
     fn clobber(&self, cx: &Cx, state: &mut State<Self>, effects: Effects) {
@@ -2007,27 +2677,67 @@ impl Domain for ValueDomain<'_> {
             return;
         }
         state.extra.forget_fields();
+        if effects.has(Effects::EPOCH_AWAIT) {
+            let escaped =
+                |l: Local| cx.body.locals[l as usize].captured || self.known(state, l).is_some_and(|v| v.bits & (PARAM | OUTER) != 0);
+            let lists: Vec<_> = state
+                .extra
+                .min_len
+                .iter()
+                .map(|(l, _)| *l)
+                .chain(state.extra.has.iter().map(|(l, _)| *l))
+                .filter(|&l| escaped(l))
+                .collect();
+            for list in lists {
+                self.escape(cx, state, list);
+            }
+        }
         if effects.has(Effects::WRITES_SLOT) || effects.has(Effects::EPOCH_AWAIT) {
             for (local, info) in cx.body.locals.iter().enumerate() {
                 if info.captured && local >= usize::from(cx.body.params) {
-                    state.locals[local] = AbsVal::new(info.tag, OTHER);
+                    state.extra.forget(local as Local);
+                    state.extra.values.insert(local as Local, AbsVal::new(info.tag, OTHER));
                 }
             }
         }
     }
 
     fn narrow(&self, cx: &Cx, on: Local, test: &Test, holds: bool, state: &mut State<Self>) {
-        // `card !== undefined && card.status`: a branch on a comparison's result narrows the operand.
-        if let (Test::Truthy, Some((operand, compared, equal))) = (test, absence_comparison(cx, on)) {
-            self.narrow(cx, operand, &compared, holds == equal, state);
+        if *test == Test::Truthy {
+            for g in implications(cx, &state.extra, on).into_iter().filter(|g| g.when == holds) {
+                match cx.body.ops[g.op as usize] {
+                    Op::Load { base, ref key, .. } if g.holds && state.extra.eq.contains(&(g.subject, Place::Field(base, key.clone()))) => {
+                        let mut v = self.value(cx, state, g.subject);
+                        v.clear_falsy();
+                        state.extra.set_field(base, key.clone(), v);
+                    }
+                    Op::Copy { .. } if g.holds => {
+                        let mut v = self.value(cx, state, g.subject);
+                        v.clear_falsy();
+                        state.extra.values.insert(g.subject, v);
+                    }
+                    Op::Call { .. } => self.narrow(cx, g.subject, &Test::Call(g.op), g.holds, state),
+                    Op::Binary { to, .. } => {
+                        if let Some((subject, comparison, eq)) = absence_comparison(cx, to) {
+                            self.narrow(cx, subject, &comparison, g.holds == eq, state);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(operand) = truthiness_of(cx, on)
+                && operand != on
+            {
+                self.narrow(cx, operand, test, holds, state);
+            }
+            for (to, place) in &state.extra.eq {
+                if *place == Place::Local(on) && cx.body.locals[*to as usize].name.is_none() && cx.defs[*to as usize].is_none() {
+                    state.extra.impossible.insert((*to, !holds));
+                }
+            }
         }
-        // `Boolean(last) && last.row`, `!!last && last.row`.
-        if let (Test::Truthy, Some(operand)) = (test, truthiness_of(cx, on)) {
-            self.narrow(cx, operand, test, holds, state);
-        }
-        // `isPrompt(next) && next.event`: as a branch on the call narrows its first argument.
-        if let (Test::Truthy, Some((operand, at))) = (test, predicate_of(cx, on)) {
-            self.narrow(cx, operand, &Test::Call(at), holds, state);
+        if let Test::Call(at) = test {
+            self.validation(cx, *at, holds, state);
         }
         let v = self.value(cx, state, on);
         let block = self.branch(cx, on, test, state);
@@ -2039,7 +2749,7 @@ impl Domain for ValueDomain<'_> {
         let witness = block.map_or(NONE, |b| b | ON_BLOCK);
         let narrowed = self.narrowed(cx, v, test, holds, witness, state);
         self.narrow_facts(cx, on, test, holds, &v, state);
-        state.locals[on as usize] = narrowed;
+        state.extra.values.insert(on, narrowed);
         // The places `on` was read from, and the locals copied from it, hold the same value.
         let places: Vec<Place> = state.extra.eq.iter().filter(|(l, _)| *l == on).map(|(_, p)| p.clone()).collect();
         let copies: Vec<Local> = state.extra.eq.iter().filter(|(_, p)| *p == Place::Local(on)).map(|(l, _)| *l).collect();
@@ -2047,20 +2757,20 @@ impl Domain for ValueDomain<'_> {
             match place {
                 Place::Local(l) => {
                     let n = self.narrowed(cx, self.value(cx, state, l), test, holds, witness, state);
-                    state.locals[l as usize] = n;
+                    state.extra.values.insert(l, n);
                 }
                 Place::Field(base, key) => state.extra.set_field(base, key, narrowed),
             }
         }
         for l in copies {
             let n = self.narrowed(cx, self.value(cx, state, l), test, holds, witness, state);
-            state.locals[l as usize] = n;
+            state.extra.values.insert(l, n);
         }
         // `a < b` narrows `b` too.
         if let Test::Compare(cmp, other) = test {
             let o = self.value(cx, state, *other);
             if let Some(bound) = v.num.exact() {
-                state.locals[*other as usize] = AbsVal { num: o.num.narrow(numeric::mirror(*cmp), bound, holds), ..o };
+                state.extra.values.insert(*other, AbsVal { num: o.num.narrow(numeric::mirror(*cmp), bound, holds), ..o });
             }
         }
     }
@@ -2150,8 +2860,33 @@ impl ValueDomain<'_> {
         if b.tag == TyTag::Error && matches!(name, Some("message" | "stack")) {
             v.tag = TyTag::String;
         }
-        if index && self.may_be_missing(cx, base, &b, key, state) {
-            v.absent = at;
+        let span = cx.body.spans[at as usize];
+        // A computed call has one span for both the synthetic method load and the call.
+        if self.computed.contains(&at) {
+            if let Some((_, method)) = cx.facts.oracle_types.range((span.start, span.start)..(span.start, span.end)).next_back() {
+                v.tag = method.tag;
+                v.presence = Presence::typed(method, Producer::Field, at);
+            }
+            return v;
+        }
+        let getter = cx.facts.oracle_types.get(&(span.start, span.end)).and_then(|t| t.callee);
+        v = v.typed(cx, at, if getter.is_some() { Producer::Getter } else { Producer::Field });
+        if let Some(id) = getter.and_then(|d| crate::front::oracle::implementation(cx.program, d)) {
+            let (file, index) = cx.program.calls.functions[id];
+            let facts = &cx.program.files[file];
+            if let Some(body) = &facts.flows[index]
+                && body.order.iter().any(|(b, _)| matches!(body.blocks[*b as usize].term, Term::Return(None)))
+            {
+                v.presence = v.presence.join(Presence::from_tag(TyTag::Undefined).witness(Producer::Getter, at));
+            }
+        }
+        if index {
+            let may_miss = self.may_be_missing(cx, base, &b, key, state);
+            if may_miss || v.presence.may_be_undefined() && !self.bounded(cx, base, &b, key, state) {
+                v.absent = at;
+            } else if self.bounded(cx, base, &b, key, state) {
+                v.presence.exclude(false, true);
+            }
         }
         v
     }
@@ -2162,21 +2897,28 @@ impl ValueDomain<'_> {
         if b.is_text() && b.text.split == NONE {
             return b.empty != NONE && !(matches!(key, Key::Index(0)) && state.extra.min_len(base) > 0);
         }
-        if !b.maybe_empty() {
-            return false;
+        (b.maybe_empty() || b.bits & (TUPLE | SPARSE) != 0) && !self.bounded(cx, base, b, key, state)
+    }
+
+    fn bounded(&self, cx: &Cx, base: Local, b: &AbsVal, key: &Key, state: &State<Self>) -> bool {
+        if let Key::Dynamic(i) = key
+            && state.extra.checked.contains(&(base, *i))
+        {
+            return true;
         }
         let at_least = state.extra.min_len(base).max(if b.elems == NONE { 0 } else { b.elems });
+        let at_least = if b.bits & SPARSE != 0 { if b.elems == NONE { 0 } else { b.elems } } else { at_least };
         match key {
-            Key::Index(k) => *k >= at_least,
+            Key::Index(k) => *k < at_least,
             Key::Dynamic(i) => {
-                if state.extra.below.contains(&(*i, base)) {
-                    return false;
+                if b.bits & SPARSE == 0 && state.extra.below.contains(&(*i, base)) {
+                    return true;
                 }
                 let iv = self.value(cx, state, *i);
                 if iv.len_of == base && iv.len_off >= 1 && iv.len_off as u32 <= at_least {
-                    return false;
+                    return true;
                 }
-                iv.num.exact().is_none_or(|n| n < 0.0 || n >= f64::from(at_least))
+                iv.num.exact().is_some_and(|n| n.fract() == 0.0 && n >= 0.0 && n < f64::from(at_least))
             }
             Key::Static(_) => false,
         }
@@ -2225,13 +2967,17 @@ fn is_arith(op: BinOp) -> bool {
     matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Exp)
 }
 
-/// Functions whose state grid is larger than this many local-block cells get no finding: the
-/// interpreter keeps one state per block.
-const MAX_CELLS: usize = 400_000;
-
 /// Every finding of Engine 1 in the program, in function order.
 pub fn findings(program: &Program) -> Vec<FlowFinding> {
-    let infos: Vec<FileInfo> = program.files.iter().map(|f| FileInfo::new(program, f)).collect();
+    let mut infos: Vec<FileInfo> = program.files.iter().map(|f| FileInfo::new(program, f)).collect();
+    for (caller, targets) in program.calls.targets.iter().enumerate() {
+        for (site, target) in targets.iter().enumerate() {
+            if let Some(target) = *target {
+                let (file, _) = program.calls.functions[target];
+                infos[file].callers.record(program, caller, site, target);
+            }
+        }
+    }
     let per: Vec<(Vec<FlowFinding>, Vec<ParamMutation>)> =
         (0..program.calls.functions.len()).into_par_iter().map(|id| function(program, &infos, id)).collect();
     let mut out = Vec::new();
@@ -2250,7 +2996,7 @@ fn function(program: &Program, infos: &[FileInfo], id: FunctionId) -> (Vec<FlowF
         return (Vec::new(), Vec::new());
     }
     let Some(cx) = Cx::new(program, &program.summaries, id) else { return (Vec::new(), Vec::new()) };
-    if cx.body.opaque || cx.body.locals.len() * cx.body.blocks.len() > MAX_CELLS {
+    if cx.body.opaque {
         return (Vec::new(), Vec::new());
     }
     let mut domain = ValueDomain::new(program, &infos[file], &cx);
