@@ -215,3 +215,25 @@ fn closure_singleton_ranking_matches_search_and_optimizer() {
     let lower = CauseSet { value: 10000000, band: 1, ..Default::default() };
     assert!(score(&lower, &Effects::default(), &Cost::default()) < rank(&m[0]));
 }
+
+#[test]
+fn closure_a_zero_credit_provider_only_appears_with_its_consumer() {
+    let (mut d, mut moves) = proposals(3);
+    moves[0].clears.clear();
+    moves[0].payoff = Default::default();
+    d.record(BTreeMap::from([(1, vec![vec![0]])]));
+    d.nodes[1].conflicts.push(2);
+    d.nodes[2].conflicts.push(1);
+    assert_eq!(endstate::select(&d, &moves), [2]);
+    moves[1].payoff.causes.value = 7;
+    moves[1].payoff.causes.weights.insert(1, 7);
+    assert_eq!(endstate::select(&d, &moves), [0, 1]);
+
+    // An expensive provider still belongs in a complete plan when there
+    // is no conflict. Stopping at the cheap gain would have a higher ROI.
+    d.nodes[1].conflicts.clear();
+    d.nodes[2].conflicts.clear();
+    d.record(BTreeMap::from([(0, vec![vec![2]])]));
+    moves[0].payoff.cost.files_edited = 100;
+    assert_eq!(endstate::select(&d, &moves), [0, 1, 2]);
+}

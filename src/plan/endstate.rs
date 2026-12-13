@@ -44,6 +44,13 @@ pub fn compose(start: &Position, dag: &mut RefactorDag, moves: &[Scored], cx: &P
                     position = next;
                     made.push(rebased);
                 }
+                Err(super::Blunder::OnlyMoves) if dag.nodes[node].unlocks.iter().any(|id| chosen.contains(id)) => {
+                    // A zero-credit provider is legal only as part of the line
+                    // whose concrete postcondition it enables. All other
+                    // blunder checks precede OnlyMoves.
+                    position = position.after(&rebased);
+                    made.push(rebased);
+                }
                 Err(e) => {
                     failed = Some((node, e.reason()));
                     break;
@@ -159,16 +166,51 @@ impl Solver<'_> {
         impact::score(&causes, &effects, &cost)
     }
 
+    fn provider_only(&self, id: usize) -> bool {
+        let n = &self.dag.nodes[id];
+        let m = &self.moves[n.move_index];
+        !n.unlocks.is_empty() && m.clears.is_empty() && m.payoff.cyclic_files >= 0 && m.payoff.states_cut == 0
+    }
+
+    /// A gain may still be possible through a provider that would earn
+    /// nothing on its own. Try each unmet term, including nested providers.
+    fn can_complete_term(&self, set: &BTreeSet<usize>) -> bool {
+        let Some(node) = set.iter().map(|&id| &self.dag.nodes[id]).find(|n| !n.ready(set)) else {
+            return self.admissible(set);
+        };
+        node.requirements.iter().any(|term| {
+            let mut next = set.clone();
+            for &id in term.iter().filter(|n| !set.contains(n)) {
+                if !self.provider_only(id) || self.dag.nodes[id].conflicts.iter().any(|n| next.contains(n)) {
+                    return false;
+                }
+                next.insert(id);
+            }
+            self.can_complete_term(&next)
+        })
+    }
+
     /// Independent gains must all be made. Compare the score of complete plans:
     /// quitting early after a single cheap cure is never a solution.
     fn complete(&self, set: &mut BTreeSet<usize>) -> bool {
         for &id in self.order {
             let node = &self.dag.nodes[id];
-            if set.contains(&id) || !node.ready(set) || node.conflicts.iter().any(|n| set.contains(n)) {
+            if self.provider_only(id) {
+                if set.remove(&id) {
+                    let redundant = self.admissible(set);
+                    set.insert(id);
+                    if redundant {
+                        return false;
+                    }
+                }
                 continue;
             }
+            if set.contains(&id) || node.conflicts.iter().any(|n| set.contains(n)) {
+                continue;
+            }
+            let ready = node.ready(set);
             set.insert(id);
-            let feasible = !self.dag.forbidden.iter().any(|f| f.excludes(set));
+            let feasible = if ready { !self.dag.forbidden.iter().any(|f| f.excludes(set)) } else { self.can_complete_term(set) };
             set.remove(&id);
             if feasible {
                 return false;
@@ -208,6 +250,7 @@ impl Solver<'_> {
         let justified = |&omitted: &usize| {
             let n = &self.dag.nodes[omitted];
             set.contains(&omitted)
+                || self.provider_only(omitted)
                 || !n.ready(set)
                 || n.conflicts.iter().any(possible)
                 || self.dag.forbidden.iter().any(|f| {
