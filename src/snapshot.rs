@@ -3,7 +3,7 @@
 use crate::history::History;
 use crate::markdown;
 use crate::model::RepoPath;
-use crate::workspace;
+use crate::workspace::{self, tsconfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,6 +30,7 @@ pub struct Snapshot {
     pub skipped: Vec<RepoPath>,
     /// Why a `.slopzero.toml` or `.slopzero.allow` that exists could not be read.
     control_errors: BTreeMap<RepoPath, &'static str>,
+    pub configs: Arc<tsconfig::Configs>,
     /// The latest commits up to this snapshot.
     pub history: History,
 }
@@ -56,8 +57,7 @@ impl Snapshot {
                 }
             }
         }
-        snapshot.skipped.sort();
-        Ok(snapshot)
+        snapshot.finish()
     }
 
     pub fn from_tree(root: &Path, rev: &str) -> Result<Self, String> {
@@ -98,8 +98,7 @@ impl Snapshot {
                 false => snapshot.link(path.clone(), &String::from_utf8_lossy(&bytes)),
             }
         }
-        snapshot.skipped.sort();
-        Ok(snapshot)
+        snapshot.finish()
     }
 
     fn empty(rev: Option<String>, root: Option<PathBuf>) -> Self {
@@ -111,6 +110,7 @@ impl Snapshot {
             links: BTreeMap::new(),
             skipped: Vec::new(),
             control_errors: BTreeMap::new(),
+            configs: Arc::default(),
             history: History::default(),
         }
     }
@@ -122,7 +122,47 @@ impl Snapshot {
             snapshot.paths.insert(RepoPath::new(*path));
             snapshot.insert(RepoPath::new(*path), text.as_bytes().to_vec());
         }
-        snapshot
+        snapshot.finish().expect("all fixture contents are in memory")
+    }
+
+    fn finish(mut self) -> Result<Self, String> {
+        self.configs = Arc::new(tsconfig::resolve(&mut self)?);
+        self.skipped.sort();
+        Ok(self)
+    }
+
+    /// Resolve file and directory aliases within this revision, without following a host symlink.
+    pub(crate) fn real_path(&self, path: &RepoPath) -> Option<RepoPath> {
+        if self.links.is_empty() {
+            return Some(path.clone());
+        }
+        let mut path = path.as_str().to_owned();
+        let mut followed = BTreeSet::new();
+        loop {
+            let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
+            let link = ends.filter_map(|end| self.links.get_key_value(&RepoPath::new(&path[..end]))).next();
+            let Some((link, target)) = link else { return Some(RepoPath::new(path)) };
+            if !followed.insert(link) {
+                return None;
+            }
+            path = workspace::join(target.as_str(), &path[link.as_str().len()..])?;
+        }
+    }
+
+    /// A relative base such as `configs/strict.json` need not be named `tsconfig*.json`.
+    pub(crate) fn config_text(&mut self, path: &RepoPath) -> Result<Option<&str>, String> {
+        if !wanted(path)
+            && !self.texts.contains_key(path)
+            && self.paths.contains(path)
+            && let Some(root) = &self.root
+        {
+            let bytes = match &self.rev {
+                Some(rev) => git_bytes(root, &["cat-file", "blob", &format!("{rev}:{path}")])?,
+                None => std::fs::read(root.join(path.as_str())).map_err(|e| format!("failed to read {path}: {e}"))?,
+            };
+            self.insert(path.clone(), bytes);
+        }
+        Ok(self.text(path).map(AsRef::as_ref))
     }
 
     /// Reads a regular file and records a symlink; submodule checkouts and deleted tracked files are skipped.

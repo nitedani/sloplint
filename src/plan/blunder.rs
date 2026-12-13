@@ -4,7 +4,7 @@ use super::search::{Outcome, Position};
 use super::{Edit, ModuleId, Move, MoveKind, PlanCx, legality, recheck};
 use crate::finding::Span;
 use crate::model::{Callee, DeclId, FileFacts, Program, RepoPath};
-use crate::workspace::{join, parent, parse_jsonc};
+use crate::workspace::join;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,23 +185,10 @@ fn environment(candidate: &Move, program: &Program) -> Option<Blunder> {
 /// The newest ECMAScript edition the package's tsconfig `lib` holds, else its `target`; `None`
 /// when neither is set, following relative `extends`.
 fn edition(program: &Program, dir: &str) -> Option<u16> {
-    let mut next = join(dir, "tsconfig.json");
-    for _ in 0..8 {
-        let path = next.take()?;
-        let config = parse_jsonc(program.snapshot.text(&RepoPath::new(path.as_str()))?).ok()?;
-        let options = &config["compilerOptions"];
-        let libs: Vec<u16> = options["lib"].as_array().into_iter().flatten().filter_map(|l| l.as_str().and_then(year)).collect();
-        if let Some(newest) = libs.into_iter().max() {
-            return Some(newest);
-        }
-        if let Some(target) = options["target"].as_str().and_then(year) {
-            return Some(target);
-        }
-        let extends = config["extends"].as_str().filter(|e| e.starts_with('.'))?;
-        let file = if extends.ends_with(".json") { extends.to_string() } else { format!("{extends}.json") };
-        next = join(parent(&path), &file);
-    }
-    None
+    let path = RepoPath::new(join(dir, "tsconfig.json")?);
+    let options = program.snapshot.configs.options.get(&path)?;
+    let libs = options.get("lib").as_array().into_iter().flatten().filter_map(|l| l.as_str().and_then(year));
+    libs.max().or_else(|| options.get("target").as_str().and_then(year))
 }
 
 /// `es2022` and `ES2022.Array` are 2022, `es6` 2015, `esnext` the newest; `dom` and the like none.

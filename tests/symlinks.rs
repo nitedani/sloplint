@@ -11,6 +11,31 @@ const VERSION: &str = "export const PROJECT_VERSION = '0.4.0'\n";
 const DOCPRESS: &str = "import { PROJECT_VERSION } from './utils/PROJECT_VERSION'\n\nexport default { version: PROJECT_VERSION }\n";
 
 #[test]
+fn each_revision_follows_its_own_config_links() {
+    let td = repo(&[
+        ("src/version.ts", VERSION),
+        ("settings/on.json", r#"{"compilerOptions":{"strict":true}}"#),
+        ("settings/off.json", r#"{"compilerOptions":{"strict":true,"strictFunctionTypes":false}}"#),
+        ("app.json", r#"{"extends":"./options/base"}"#),
+    ]);
+    let dir = td.path();
+    symlink("app.json", dir.join("tsconfig.json")).unwrap();
+    symlink("settings", dir.join("options")).unwrap();
+    let base = dir.join("settings/base.json");
+    symlink("on.json", &base).unwrap();
+    commit(dir, "enable strict functions");
+    let check = |range| rules(&json(dir, &["--diff", range, "--only", "strictness-regression"]).1);
+    std::fs::remove_file(&base).unwrap();
+    symlink("off.json", &base).unwrap();
+    assert_eq!(check("HEAD"), ["strictness-regression"]);
+    commit(dir, "override the inherited setting");
+    std::fs::remove_file(&base).unwrap();
+    symlink("on.json", &base).unwrap();
+    assert_eq!(check("HEAD~1..HEAD"), ["strictness-regression"]);
+    assert!(check("HEAD~1").is_empty());
+}
+
+#[test]
 fn an_import_through_an_in_repo_symlink_resolves() {
     let td = repo(&[("packages/vike/src/utils/PROJECT_VERSION.ts", VERSION)]);
     let dir = td.path();

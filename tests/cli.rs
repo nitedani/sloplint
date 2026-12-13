@@ -761,6 +761,32 @@ fn weakening_a_tsconfig_fails_the_change() {
     assert_eq!(code(&slopzero(td.path(), &["--diff", "main", "--only", "strictness-regression"])), 1, "a P1 by default");
 }
 
+#[test]
+fn strictness_follows_the_winning_base_through_every_config() {
+    let td = repo(&[("src/add.ts", CLEAN)]);
+    let dir = td.path();
+    write(dir, "tsconfig.json", r#"{"extends":["./tsconfig.defaults","./tsconfig.0"]}"#);
+    write(dir, "tsconfig.defaults.json", r#"{"compilerOptions":{"strict":false}}"#);
+    for level in 0..32 {
+        write(dir, &format!("tsconfig.{level}.json"), &format!(r#"{{"extends":"./tsconfig.{}"}}"#, level + 1));
+    }
+    write(dir, "tsconfig.32.json", r#"{"extends":"./configs/base"}"#);
+    write(dir, "configs/base.json", r#"{"extends":"./strict.json"}"#);
+    write(dir, "configs/strict.json", r#"{"compilerOptions":{"strict":true}}"#);
+    commit(dir, "inherit strict");
+    let args = ["--diff", "HEAD", "--only", "strictness-regression", "--fail-on", "none"];
+    write(dir, "configs/strict.json", r#"{"compilerOptions":{"strict":false}}"#);
+    let (_, report) = json(dir, &args);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 34);
+    assert!(findings.iter().any(|f| f["path"] == "tsconfig.json"));
+    write(dir, "configs/strict.json", r#"{"compilerOptions":{"strict":true}}"#);
+    write(dir, "tsconfig.defaults.json", r#"{"compilerOptions":{"strict":true}}"#);
+    assert!(rules(&json(dir, &args).1).is_empty());
+    write(dir, "tsconfig.json", r#"{"extends":"./tsconfig.0","compilerOptions":{"noImplicitAny":false}}"#);
+    assert_eq!(rules(&json(dir, &args).1), ["strictness-regression"]);
+}
+
 const PAY: &str = "import { assert } from './assert'\n\nexport function pay(amount: number) {\n  assert(amount > 0, 'amount must be positive')\n  return amount * 100\n}\n";
 const ASSERT: &str = "export function assert(ok: boolean, message: string): asserts ok {\n  if (!ok) throw new Error(message)\n}\n";
 
