@@ -14,7 +14,7 @@ fn reject(plan: &mut Plan, mv: &Move, why: Blocker) {
     let mut advice = search::advice(mv, Unproven::NoGain);
     advice.classification = match &why {
         Blocker::Open(_) => "open_api",
-        Blocker::Regression(_) => "real_regression",
+        Blocker::Regression(_) | Blocker::Oversized(_) => "real_regression",
         Blocker::NoBenefit => "no_benefit",
         _ => "unresolved_impl",
     };
@@ -43,7 +43,7 @@ fn local_check(base: &Program, cx: &PlanCx, patch: &Patch) -> Result<(), Blocker
     Ok(())
 }
 
-fn together(base: &Program, patches: &[Patch], ids: &[usize]) -> Result<Patch, Blocker> {
+pub(super) fn together(base: &Program, patches: &[Patch], ids: &[usize]) -> Result<Patch, Blocker> {
     // A newly unlocked proposal may have been compiled on a previous wave.
     // Compose every matching preimage together before advancing the snapshot.
     let mut snapshot = base.snapshot.clone();
@@ -102,6 +102,7 @@ type Revision = Vec<(RepoPath, Option<std::sync::Arc<str>>)>;
 /// Share only the immutable file bytes and the verdict, never a Program.
 struct Trials<'a> {
     judge: Judge<'a>,
+    review: bool,
     cycles: i32,
     seen: BTreeMap<Revision, Result<Observation, Blocker>>,
 }
@@ -209,7 +210,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let mut failed = BTreeMap::new();
     let mut cleared = BTreeMap::new();
     let before = Board::new(cx.program).components().iter().map(Vec::len).sum::<usize>() as i32;
-    let mut trials = Trials { judge, cycles: before, seen: BTreeMap::from([(Vec::new(), Ok(Observation::default()))]) };
+    let mut trials = Trials { judge, review: false, cycles: before, seen: BTreeMap::from([(Vec::new(), Ok(Observation::default()))]) };
     let mut cache = BTreeMap::from([(Vec::new(), Ok(Observation::default()))]);
     let mut assess = |mut ids: Vec<usize>| {
         ids.sort_unstable();
@@ -416,8 +417,11 @@ fn local_conflict(plan: &Plan, cx: &PlanCx, ids: &[usize], failure: &Blocker) ->
 fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, after_first: bool) -> Option<Checked> {
     let mut exclusions = std::mem::take(&mut plan.endstate.excluded_for_regression);
     let checked = loop {
+        let select = |dag: &dag::RefactorDag| {
+            if trials.review { endstate::review::select(dag, &plan.moves, &plan.patches, cx) } else { endstate::select(dag, &plan.moves) }
+        };
         let mut end = if after_first {
-            let selected = endstate::select(&plan.dag, &plan.moves);
+            let selected = select(&plan.dag);
             plan.dag.waves = plan.dag.layers(&selected);
             endstate::EndState {
                 included: plan.dag.waves.concat(),
@@ -426,13 +430,14 @@ fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, a
                 ..Default::default()
             }
         } else {
-            endstate::compose(start, &mut plan.dag, &plan.moves, cx, &plan.links)
+            endstate::compose_with(start, &mut plan.dag, &plan.moves, cx, &plan.links, select)
         };
         let ids = &end.included;
         if ids.is_empty() {
             plan.endstate = end;
             break None;
         }
+        let reviewing = trials.review;
         let mut check = |ids: &[usize], need_program| -> Result<_, Blocker> {
             let patch = together(cx.program, &plan.patches, ids)?;
             let (evidence, checked) = trials.check(&patch, need_program)?;
@@ -458,6 +463,13 @@ fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, a
             }
             Err(failure) => {
                 let why = failure.reason();
+                if !reviewing && matches!(failure, Blocker::Oversized(_)) {
+                    // Only the active gate can turn on the review constraint.
+                    // Keep all individual proofs available to the next solve.
+                    trials.review = true;
+                    exclusions.extend(ids.iter().map(|&id| (id, why.clone())));
+                    continue;
+                }
                 if let Some((exact, relevant)) =
                     writer_conflict(plan, cx.program, ids, &failure).or_else(|| local_conflict(plan, cx, ids, &failure))
                 {

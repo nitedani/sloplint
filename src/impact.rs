@@ -297,9 +297,11 @@ pub fn rank(plan: &Plan, impacts: &[u64]) -> Rank {
     rank
 }
 
+pub(crate) const LINES_PER_UNIT: u32 = 50;
+
 /// Files edited + callers + lines moved / 50 + 3 per inversion + 2 per new export.
 pub fn cost(c: &Cost) -> u64 {
-    let moved = u64::from(c.lines_moved) / 50;
+    let moved = u64::from(c.lines_moved / LINES_PER_UNIT);
     u64::from(c.files_edited) + u64::from(c.callers) + moved + 3 * u64::from(c.inverted) + 2 * u64::from(c.newly_exported)
 }
 

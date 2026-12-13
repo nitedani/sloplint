@@ -46,6 +46,7 @@ pub enum Blocker {
     Open(String),
     Unsupported(String),
     Regression(String),
+    Oversized(String),
     NoBenefit,
 }
 
@@ -55,7 +56,7 @@ impl Blocker {
             Self::Source(p) => format!("missing or changed source in {p}"),
             Self::Collision(p) => format!("path or binding collision in {p}"),
             Self::Overlap(p) => format!("overlapping or invalid edit in {p}"),
-            Self::Open(s) | Self::Unsupported(s) | Self::Regression(s) => s.clone(),
+            Self::Open(s) | Self::Unsupported(s) | Self::Regression(s) | Self::Oversized(s) => s.clone(),
             Self::NoBenefit => "the patched program retains the finding".into(),
         }
     }

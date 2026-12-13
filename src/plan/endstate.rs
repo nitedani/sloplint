@@ -1,5 +1,7 @@
 //! Exact selection within each connected constraint component.
 
+pub(crate) mod review;
+
 use super::dag::{Conflict, RefactorDag};
 use super::search::{self, Position, outcome};
 use super::{Cost, Link, Move, PlanCx, Scored};
@@ -26,9 +28,20 @@ pub struct EndState {
 }
 
 pub fn compose(start: &Position, dag: &mut RefactorDag, moves: &[Scored], cx: &PlanCx, links: &[Link]) -> EndState {
+    compose_with(start, dag, moves, cx, links, |d| select(d, moves))
+}
+
+pub(super) fn compose_with(
+    start: &Position,
+    dag: &mut RefactorDag,
+    moves: &[Scored],
+    cx: &PlanCx,
+    links: &[Link],
+    select: impl Fn(&RefactorDag) -> Vec<usize>,
+) -> EndState {
     let mut end = EndState { cyclic_files_before: start.cyclic_files() as usize, ..EndState::default() };
     loop {
-        let chosen = select(dag, moves);
+        let chosen = select(dag);
         let waves = dag.layers(&chosen);
         let mut position = start.clone();
         let mut made = Vec::<Move>::new();
@@ -83,7 +96,7 @@ impl RefactorDag {
 
 pub fn select(dag: &RefactorDag, moves: &[Scored]) -> Vec<usize> {
     let mut chosen = Vec::new();
-    for component in components(dag, moves) {
+    for component in components(dag, moves, &[]) {
         let mut solver = Solver { dag, moves, order: &component, best: None };
         solver.branch(0, &mut BTreeSet::new());
         if let Some((_, set)) = solver.best {
@@ -128,6 +141,11 @@ impl Solver<'_> {
     /// Optimistic bound when rest is nonempty. Every remaining cause is credited,
     /// but no remaining edit costs anything.
     fn rank(&self, set: &BTreeSet<usize>, rest: &[usize]) -> Score {
+        let (causes, effects, work) = self.totals(set, rest);
+        impact::score(&causes, &effects, &work)
+    }
+
+    fn totals(&self, set: &BTreeSet<usize>, rest: &[usize]) -> (CauseSet, Effects, Cost) {
         let mut causes = CauseSet::default();
         let mut effects = Effects::default();
         let mut cost = Cost::default();
@@ -163,7 +181,7 @@ impl Solver<'_> {
             cost.inverted += p.cost.inverted;
             cost.newly_exported += p.cost.newly_exported;
         }
-        impact::score(&causes, &effects, &cost)
+        (causes, effects, cost)
     }
 
     fn provider_only(&self, id: usize) -> bool {
@@ -265,7 +283,7 @@ impl Solver<'_> {
     }
 }
 
-fn components(dag: &RefactorDag, moves: &[Scored]) -> Vec<Vec<usize>> {
+fn components(dag: &RefactorDag, moves: &[Scored], patches: &[super::patch::Patch]) -> Vec<Vec<usize>> {
     let mut root: Vec<usize> = (0..dag.nodes.len()).collect();
     fn find(root: &mut [usize], mut n: usize) -> usize {
         while root[n] != n {
@@ -278,12 +296,21 @@ fn components(dag: &RefactorDag, moves: &[Scored]) -> Vec<Vec<usize>> {
         let (a, b) = (find(&mut root, a), find(&mut root, b));
         root[a.max(b)] = a.min(b);
     };
+    let mut writers = BTreeMap::new();
     let mut providers = BTreeMap::new();
     for n in &dag.nodes {
         for &other in n.conflicts.iter().chain(n.requirements.iter().flatten()) {
             join(n.id, other);
         }
-        for &cause in &moves[n.move_index].clears {
+        if let Some(patch) = patches.get(n.move_index) {
+            for file in &patch.files {
+                if let Some(other) = writers.insert(&file.path, n.id) {
+                    join(n.id, other);
+                }
+            }
+        }
+        let mv = &moves[n.move_index];
+        for &cause in mv.clears.iter().chain(mv.payoff.causes.weights.keys()) {
             if let Some(other) = providers.insert(cause, n.id) {
                 join(n.id, other);
             }

@@ -267,3 +267,104 @@ fn closure_interaction_filter_matches_full_generator_expansion() {
     };
     assert_eq!(search(plan::GENERATORS), search(&[&Full]));
 }
+
+use model::RepoPath;
+use plan::patch::{FileOp, Patch};
+use snapshot::Snapshot;
+
+fn review(s: &Snapshot, dag: &RefactorDag, m: &[Scored], patches: &[Patch]) -> Vec<usize> {
+    let policy = config::Policy::load(s, &config::Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+    let a = program::analyze(s, &policy).unwrap();
+    let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
+    let cx = PlanCx { program: &a.program, policy: &policy, reported: &[], targets: &targets };
+    endstate::review::select(dag, m, patches, &cx)
+}
+
+fn filler(s: &Snapshot, n: usize) -> Patch {
+    let ops = (0..n).map(|i| FileOp::Create(RepoPath::new(format!("fill{i}.test.ts")), "export {}\n".into())).collect();
+    Patch::from_ops(s, ops).unwrap()
+}
+
+#[test]
+fn closure_review_counts_a_shared_writer_once_and_charges_the_required_provider() {
+    let s = Snapshot::from_texts(&[("main.ts", "export {}\n"), ("values.ts", "x(1,2)\n")]);
+    let change = |at, text: &str| Patch::from_ops(&s, vec![FileOp::Replace(RepoPath::new("values.ts"), at..at + 1, text.into())]).unwrap();
+    let create = |path| Patch::from_ops(&s, vec![FileOp::Create(RepoPath::new(path), "export {}\n".into())]).unwrap();
+    let patches = [filler(&s, 98), change(2, "3"), create("provider.ts"), change(4, "4"), create("other.ts"), change(4, "5")];
+    let (mut d, mut m) = proposals(patches.len());
+    d.record(BTreeMap::from([(3, vec![vec![2]])]));
+    m[2].clears.clear();
+    m[2].payoff = Payoff::default();
+    m[0].payoff.causes.band = 1000;
+    m[3].payoff.causes.weights.insert(3, 100);
+    // Writer 5 overlaps 3. Writer 1 commutes with either. There are only
+    // two paths available alongside the 98-path mandatory high-band repair.
+    assert_eq!(review(&s, &d, &m, &patches), [0, 1, 2, 3]);
+    m[4].payoff.causes.weights.insert(4, 200);
+    assert_eq!(review(&s, &d, &m, &patches), [0, 1, 4, 5]);
+}
+
+#[test]
+fn closure_review_charges_both_rename_paths_and_the_exact_line_multiset() {
+    let original = "console.log(1)\n".repeat(1250);
+    let order = "a()\nb()\n";
+    let s = Snapshot::from_texts(&[("main.ts", "export {}\n"), ("move.ts", &original), ("order.ts", order)]);
+    let patch = |op| Patch::from_ops(&s, vec![op]).unwrap();
+    let rename = || patch(FileOp::Rename(RepoPath::new("move.ts"), RepoPath::new("moved.ts")));
+    let (d, mut m) = proposals(2);
+    m[0].payoff.causes.band = 1000;
+    assert_eq!(review(&s, &d, &m, &[filler(&s, 98), rename()]), [0, 1]);
+    assert_eq!(review(&s, &d, &m, &[filler(&s, 99), rename()]), [0]);
+    let (d, mut m) = proposals(4);
+    m[0].payoff.causes.band = 1000;
+    let patches = [
+        rename(),
+        patch(FileOp::Replace(RepoPath::new("order.ts"), 0..order.len(), "b()\na()\n".into())),
+        patch(FileOp::Create(RepoPath::new("spec.ts"), "test('ok', () => {})\n".into())),
+        patch(FileOp::Create(RepoPath::new("one.ts"), "foo()\n".into())),
+    ];
+    // 1,250 removed plus 1,250 created. Rearrangement and test code add
+    // zero production lines, but one more source line breaks the limit.
+    assert_eq!(review(&s, &d, &m, &patches), [0, 1, 2]);
+    let policy = config::Policy::load(&s, &config::Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+    let base = program::analyze(&s, &policy).unwrap().program;
+    for n in [3, 4] {
+        let ops = patches[..n].iter().flat_map(|p| p.ops.clone()).collect();
+        let after = Patch::from_ops(&s, ops).unwrap().apply(&s).unwrap();
+        let head = program::analyze(&after, &policy).unwrap().program;
+        let delta = diff::delta(&head, &base);
+        let oversized = delta.iter().find(|f| f.rule.name() == "pr-oversized");
+        assert_eq!(oversized.map(|f| f.measure), (n == 4).then_some(2501));
+    }
+}
+
+#[test]
+fn closure_over_a_hundred_real_patches_respects_the_configured_gate() {
+    let mut files = vec![("package.json".to_string(), r#"{"private":true,"main":"main.ts"}"#.to_string())];
+    let mut root = String::new();
+    for i in 0..101 {
+        root.push_str(&format!("import {{ read{i} }} from './values{i}'\nconsole.log(read{i}())\n"));
+        files.push((format!("values{i}.ts"), format!("export const value{i} = {i}\nexport function read{i}() {{ return value{i} }}\n")));
+    }
+    files.push(("main.ts".to_string(), root));
+    let s = Snapshot::from_texts(&files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect::<Vec<_>>());
+    let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
+    for (enabled, expected) in [(true, 100), (false, 101)] {
+        let mut only = vec!["unused-export".to_string()];
+        if enabled {
+            only.push("pr-oversized".to_string());
+        }
+        let policy = config::Policy::load(&s, &config::Filters { strict: false, only: &only, ignore: &[], allow: None }).unwrap();
+        let a = program::analyze(&s, &policy).unwrap();
+        let reported = diff::full_scan(&a.program, a.findings, &policy);
+        assert_eq!(reported.len(), 101);
+        let plan = plan::run(&a.program, &policy, &reported, &targets);
+        assert_eq!(plan.patches.len(), 101);
+        assert_eq!(plan.endstate.included.len(), expected);
+        assert_eq!(plan.endstate.patch.files.len(), expected);
+        assert!(plan.endstate.verified_zero_regressions);
+        let after = plan.endstate.patch.apply(&s).unwrap();
+        let head = program::analyze(&after, &policy).unwrap().program;
+        assert_eq!(diff::delta(&head, &a.program).iter().any(|f| f.rule.name() == "pr-oversized"), !enabled);
+    }
+}

@@ -470,7 +470,11 @@ impl<'a> Judge<'a> {
             diff::against(&head, gate::gate(&head, raw, self.policy), self.base, &self.visible, self.policy, changed);
         for r in reported.into_iter().filter(|r| r.status != Status::Inherited) {
             let f = r.finding;
-            regressions.push((f.path.clone(), format!("{:?} {} at {}:{}", r.status, f.rule.name(), f.path, f.span.line)));
+            let reason = format!("{:?} {} at {}:{}", r.status, f.rule.name(), f.path, f.span.line);
+            if f.rule.name() == crate::rules::pr_oversized::RULE.id {
+                return Err(Blocker::Oversized(reason));
+            }
+            regressions.push((f.path, reason));
         }
         let mut closed = BTreeMap::new();
         for c in closures {
