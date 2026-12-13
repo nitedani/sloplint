@@ -432,3 +432,18 @@ fn nested_common_payloads_and_generic_bounds_keep_their_own_braces() {
     assert_eq!(patch.matches("meta: {token:string}").count(), 1);
     assert_eq!(patch.matches("?: never").count(), 6);
 }
+
+#[test]
+fn a_missing_import_in_a_payload_withholds_the_rewrite_until_it_resolves() {
+    let dir = app();
+    let root = dir.path();
+    let main = readers(root, 1);
+    write(root, "main.ts", &main);
+    write(root, "state.ts", "import type {Text} from './payload'; export interface Task { done?: Text; failed?: Text; queued?: Text }");
+    write(root, "payload.ts", "export type {Text} from './types'");
+    let unresolved = report(root);
+    assert!(finding(&unresolved, "Task")["message"].as_str().unwrap().contains("3 of their 8"));
+    assert!(unresolved["moves"].as_array().unwrap().is_empty(), "{unresolved}");
+    write(root, "types.ts", "export type Text = string");
+    assert_eq!(rewrite(&report(root)).matches("?: never").count(), 6);
+}

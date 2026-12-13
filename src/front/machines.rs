@@ -1831,11 +1831,41 @@ mod participants {
 
     type Expr = P<Node>;
 
-    fn compiler(files: &BTreeMap<String, String>, exact: bool) -> &'static tsrs_compiler::Program {
+    type Aliases = Arc<tsrs_core::collections::OrderedMap<String, Option<Vec<String>>>>;
+
+    // Honor the linker's workspace and tsconfig resolutions. A bare name resolving
+    // differently in two projects cannot safely stand for one declaration.
+    fn aliases(program: &Program, files: impl Iterator<Item = FileId>) -> Aliases {
+        let mut targets = BTreeMap::new();
+        for file in files {
+            for (import, resolution) in program.files[file].imports.iter().zip(&program.resolutions[file]) {
+                let key = import.specifier.as_str();
+                if key.starts_with(['.', '/']) {
+                    continue;
+                }
+                let target = match resolution {
+                    crate::model::Resolution::File(path) => Some(path.as_str()),
+                    _ => None,
+                };
+                let previous = targets.entry(key).or_insert(target);
+                if *previous != target {
+                    *previous = None;
+                }
+            }
+        }
+        Arc::new(targets.into_iter().filter_map(|(key, target)| Some((key.to_owned(), Some(vec![format!("/{}", target?)])))).collect())
+    }
+
+    fn compiler(
+        files: &BTreeMap<String, String>,
+        aliases: &Aliases,
+        exact: bool,
+    ) -> (&'static tsrs_compiler::Program, Arc<tsrs_compiler::ProgramRegions>) {
         let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::new(vfstest::from_map(files, true))));
         let options = CompilerOptions {
             allow_js: Tristate::True,
             strict: Tristate::True,
+            paths: Some(Arc::clone(aliases)),
             exact_optional_property_types: if exact { Tristate::True } else { Tristate::False },
             module: ModuleKind::ES_NEXT,
             module_resolution: ModuleResolutionKind::BUNDLER,
@@ -1853,22 +1883,70 @@ mod participants {
             tspath::ComparePathsOptions { current_directory: "/".into(), use_case_sensitive_file_names: true },
         );
         let host = tsrs_compiler::new_compiler_host("/", fs, &bundled::default_lib_path(), None, None, None);
-        tsrs_compiler::new_program(&Context::default(), ProgramOptions::new(P::new(config), host)).expect("uncancelled checker")
+        let mut options = ProgramOptions::new(P::new(config), host);
+        // Parallel loader allocations must survive the program and all checker handles.
+        let loaders = Arc::new(tsrs_compiler::ProgramRegions::default());
+        options.regions = Some(Arc::clone(&loaders));
+        options.checker_regions = true;
+        let program = tsrs_compiler::new_program(&Context::default(), options).expect("uncancelled checker");
+        (program, loaders)
     }
 
-    pub(super) fn diagnostics(files: &BTreeMap<String, String>, exact: bool) -> Vec<(String, i32, String)> {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) struct Diagnostic {
+        file: String,
+        range: Option<(u32, u32)>,
+        pub(super) code: i32,
+        message: String,
+        arguments: Vec<String>,
+        chain: Vec<Diagnostic>,
+        related: Vec<Diagnostic>,
+    }
+
+    impl Diagnostic {
+        fn from(d: &P<tsrs_ast::Diagnostic>) -> Self {
+            Self {
+                file: d.file().map_or_else(String::new, |f| f.file_name().to_owned()),
+                range: d.pos().zip(d.end()),
+                code: d.code(),
+                message: d.message_text().to_owned(),
+                arguments: d.message_args().to_vec(),
+                chain: d.message_chain().iter().map(Self::from).collect(),
+                related: d.related_information().iter().map(Self::from).collect(),
+            }
+        }
+
+        // A pre-existing diagnostic is unchanged only at the corresponding source
+        // location. The same code on a different expression is a new error.
+        fn relocate(&mut self, file: &str, span: Span, length: usize) -> bool {
+            if self.file == file
+                && let Some((start, end)) = self.range
+            {
+                if start >= span.end {
+                    let delta = length as i64 - i64::from(span.end - span.start);
+                    self.range = Some(((i64::from(start) + delta) as u32, (i64::from(end) + delta) as u32));
+                } else if end > span.start {
+                    return false;
+                }
+            }
+            self.chain.iter_mut().chain(&mut self.related).all(|d| d.relocate(file, span, length))
+        }
+    }
+
+    pub(super) fn diagnostics(files: &BTreeMap<String, String>, aliases: &Aliases, exact: bool) -> Vec<Diagnostic> {
         let region = tsrs_core::arena::Region::new_scratch(1 << 20);
         let _entered = region.enter();
-        let program = compiler(files, exact);
+        let (program, loaders) = compiler(files, aliases, exact);
         let ctx = Context::default();
         let mut errors: Vec<_> = program
             .get_syntactic_diagnostics(&ctx, None)
             .into_iter()
             .chain(program.get_semantic_diagnostics(&ctx, None))
-            .map(|d| (d.file().map_or_else(String::new, |f| f.file_name().to_owned()), d.code(), d.message_text().to_owned()))
+            .map(|d| Diagnostic::from(&d))
             .collect();
         // SAFETY: this program is private to the thread and none of its nodes escape.
         unsafe { tsrs_compiler::free_unshared_program(program) };
+        drop(loaders);
         errors.sort();
         errors
     }
@@ -1896,7 +1974,7 @@ mod participants {
                     .iter()
                     .map(|(path, &file)| (path.clone(), program.snapshot.text(&program.files[file].path).unwrap().to_string()))
                     .collect();
-                let ts = compiler(&texts, false);
+                let (ts, loaders) = compiler(&texts, &aliases(program, paths.values().copied()), false);
                 let index = {
                     let mut checker = ts.get_type_checker(&Context::default());
                     let mut graph = Graph::new(program, &mut checker);
@@ -1915,6 +1993,7 @@ mod participants {
                 };
                 // SAFETY: the checker was dropped and the index contains only owned facts and source spans.
                 unsafe { tsrs_compiler::free_unshared_program(ts) };
+                drop(loaders);
                 index
             })
             .expect("resolve state participants")
@@ -1941,25 +2020,27 @@ mod participants {
             let mut patched = original.clone();
             let mut order: Vec<_> = edits.iter().collect();
             order.sort_by_key(|(file, span, _)| (*file, std::cmp::Reverse(span.start)));
-            for (file, span, text) in order {
+            for &(file, span, text) in &order {
                 let Some(source) = patched.get_mut(&format!("/{}", program.files[*file].path)) else { return false };
                 source.replace_range(span.start as usize..span.end as usize, text);
             }
+            let paths = aliases(program, seen.into_iter());
             typecheck::on_checker_thread(|| {
                 [false, true].into_iter().all(|exact| {
-                    let errors = diagnostics(&patched, exact);
-                    if errors.is_empty() {
-                        return true;
+                    let mut before = diagnostics(&original, &paths, exact);
+                    // An unresolved import can erase a payload type or a consumer's
+                    // contract. An unchanged resolution error is not proof of safety.
+                    if before.iter().any(|d| matches!(d.code, 2305 | 2307 | 2459 | 2614 | 2688 | 2792 | 7016)) {
+                        return false;
                     }
-                    let mut before = diagnostics(&original, exact);
-                    errors.iter().all(|error| {
-                        if let Ok(i) = before.binary_search(error) {
-                            before.remove(i);
-                            true
-                        } else {
-                            false
+                    for &(file, span, text) in &order {
+                        let path = format!("/{}", program.files[*file].path);
+                        if !before.iter_mut().all(|d| d.relocate(&path, *span, text.len())) {
+                            return false;
                         }
-                    })
+                    }
+                    before.sort();
+                    before == diagnostics(&patched, &paths, exact)
                 })
             })
             .unwrap_or(false)
@@ -3339,6 +3420,24 @@ mod exclusive_types {
     use std::collections::BTreeMap;
 
     #[test]
+    fn a_changed_or_relocated_error_cannot_hide_behind_the_same_error_code() {
+        let source = "const good: string = 'ok'; const bad: string = 7;";
+        let snapshot = Snapshot::from_texts(&[("state.ts", source)]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let program = crate::program::analyze(&snapshot, &policy).unwrap().program;
+        let change = |from: &str, to: &str| {
+            let start = source.find(from).unwrap() as u32;
+            (0, crate::finding::Span { start, end: start + from.len() as u32, ..Default::default() }, to.to_string())
+        };
+        let files = std::collections::BTreeSet::from([0]);
+        let check = |edits: &[_]| MachineIndex::check_edits(&program, &files, edits);
+        assert!(check(&[change("'ok'", "'longer'")]));
+        assert!(!check(&[change("'ok'", "0")]));
+        assert!(!check(&[change("7", "'ok'")]));
+        assert!(!check(&[change("'ok'", "7"), change("7", "'ok'")]));
+    }
+
+    #[test]
     fn strict_assignment_checks_the_generated_type_with_both_optional_property_settings() {
         let snapshot = Snapshot::from_texts(&[(
             "state.ts",
@@ -3356,7 +3455,7 @@ mod exclusive_types {
                 let check = |value: &str| {
                     let source = format!("type Task = {variants}; const value={value}; const task:Task = value;");
                     let files = BTreeMap::from([("/state.ts".to_string(), source)]);
-                    diagnostics(&files, exact).into_iter().map(|(_, code, _)| code).collect::<Vec<_>>()
+                    diagnostics(&files, &Default::default(), exact).into_iter().map(|d| d.code).collect::<Vec<_>>()
                 };
                 assert_eq!(check("{done:'ok',failed:'bad'}"), [2322]);
                 assert!(check("{queued:'later'}").is_empty());
