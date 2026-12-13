@@ -828,23 +828,20 @@ fn options(tsrs: &str) -> Value {
     }
 }
 
-/// The snapshot, including in-tree symlinks, as both checker entry points see it.
-pub(super) fn sources(program: &Program, root: &str) -> BTreeMap<String, String> {
+/// The snapshot, including in-tree symlinks, sharing `Arc<str>` buffers directly.
+pub(super) fn sources(program: &Program) -> std::sync::Arc<BTreeMap<String, std::sync::Arc<str>>> {
     let snapshot = &program.snapshot;
-    let mut files: BTreeMap<_, _> = snapshot
+    let mut files: BTreeMap<String, std::sync::Arc<str>> = snapshot
         .texts()
         .filter(|(path, _)| !markdown::is_doc(path))
-        .map(|(path, text)| (format!("{root}/{path}"), text.to_string()))
+        .map(|(path, text)| (path.as_str().to_owned(), std::sync::Arc::clone(text)))
         .collect();
     for (link, target) in snapshot.links() {
         if let Some(text) = snapshot.text(target) {
-            files.insert(format!("{root}/{link}"), text.to_string());
+            files.insert(link.as_str().to_owned(), std::sync::Arc::clone(text));
         }
     }
-    if let Some(tsconfig) = default_tsconfig(program) {
-        files.insert(format!("{root}/tsconfig.json"), tsconfig);
-    }
-    files
+    std::sync::Arc::new(files)
 }
 
 /// A strict root config that lists the TypeScript files no `tsconfig.json` above them governs, so

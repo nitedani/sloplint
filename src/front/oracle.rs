@@ -252,14 +252,44 @@ fn aliases(program: &Program, root: &str, group: &[FileId]) -> OrderedMap<String
     found.into_iter().filter_map(|(specifier, target)| Some((specifier.to_string(), Some(vec![format!("{root}/{}", target?)])))).collect()
 }
 
+/// Compact fingerprint for a recorded file read, avoiding full-text retention in cached inputs.
+#[derive(Clone, Eq)]
+pub(super) enum SourceStamp {
+    Missing,
+    Snapshot(u128),
+    Disk { len: u64, mtime: Option<std::time::SystemTime>, hash: u128 },
+}
+
+impl PartialEq for SourceStamp {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Missing, Self::Missing) => true,
+            (Self::Snapshot(a), Self::Snapshot(b)) => a == b,
+            (Self::Disk { len: l1, hash: h1, .. }, Self::Disk { len: l2, hash: h2, .. }) => l1 == l2 && h1 == h2,
+            _ => false,
+        }
+    }
+}
+
 /// Only installed package trees can extend a worktree snapshot. A workspace link
 /// resolves back into the snapshot, including when a patch has deleted its target.
-struct SnapshotFs {
-    files: BTreeMap<String, String>,
+pub(super) struct SnapshotFs {
+    root: String,
+    files: Arc<BTreeMap<String, Arc<str>>>,
+    synthetic_tsconfig: Option<Arc<str>>,
     installed: Option<String>,
 }
 
 impl SnapshotFs {
+    pub(super) fn new(
+        root: String,
+        files: Arc<BTreeMap<String, Arc<str>>>,
+        synthetic_tsconfig: Option<Arc<str>>,
+        installed: Option<String>,
+    ) -> Self {
+        Self { root, files, synthetic_tsconfig, installed }
+    }
+
     fn resolve<'a>(&self, path: &'a str) -> (std::borrow::Cow<'a, str>, bool) {
         let dependency = |path: &str| {
             self.installed
@@ -275,14 +305,119 @@ impl SnapshotFs {
         (real.into(), installed)
     }
 
-    fn children(&self, path: &str) -> impl Iterator<Item = &str> {
-        let prefix = format!("{}/", tspath::normalize_path(path).trim_end_matches('/'));
-        let len = prefix.len();
-        self.files
-            .range(prefix.clone()..)
-            .map(|(file, _)| file)
-            .take_while(move |file| file.starts_with(&prefix))
-            .map(move |file| &file[len..])
+    fn relative<'a>(&self, path: &'a str) -> Option<&'a str> {
+        if self.root.is_empty() { path.strip_prefix('/') } else { path.strip_prefix(&self.root)?.strip_prefix('/') }
+    }
+
+    fn snapshot_text(&self, path: &str) -> Option<&Arc<str>> {
+        let rel = self.relative(path)?;
+        if rel == "tsconfig.json"
+            && let Some(tsconfig) = &self.synthetic_tsconfig
+        {
+            return Some(tsconfig);
+        }
+        self.files.get(rel)
+    }
+
+    fn has_snapshot_files(&self) -> bool {
+        !self.files.is_empty() || self.synthetic_tsconfig.is_some()
+    }
+
+    fn has_snapshot_children(&self, path: &str) -> bool {
+        let norm = tspath::normalize_path(path);
+        let norm = norm.trim_end_matches('/');
+        if norm == self.root {
+            return self.has_snapshot_files();
+        }
+        if let Some(sub) = self.relative(norm) {
+            let prefix = format!("{sub}/");
+            return self.files.range(prefix.clone()..).next().is_some_and(|(file, _)| file.starts_with(&prefix));
+        }
+        self.has_snapshot_files() && self.root.strip_prefix(norm).and_then(|r| r.strip_prefix('/')).is_some()
+    }
+
+    fn push_snapshot_entries(&self, path: &str, entries: &mut tsrs_vfs::Entries) {
+        let norm = tspath::normalize_path(path);
+        let norm = norm.trim_end_matches('/');
+        let mut push = |child: &str| match child.split_once('/') {
+            Some((dir, _)) => entries.directories.push(dir.into()),
+            None => entries.files.push(child.into()),
+        };
+        if norm == self.root {
+            for file in self.files.keys() {
+                push(file);
+            }
+            if self.synthetic_tsconfig.is_some() {
+                entries.files.push("tsconfig.json".into());
+            }
+            return;
+        }
+        if let Some(sub) = self.relative(norm) {
+            let prefix = format!("{sub}/");
+            let len = prefix.len();
+            for file in self.files.range(prefix.clone()..).map(|(file, _)| file.as_str()).take_while(|file| file.starts_with(&prefix)) {
+                push(&file[len..]);
+            }
+            return;
+        }
+        if self.has_snapshot_files()
+            && let Some(rest) = self.root.strip_prefix(norm).and_then(|r| r.strip_prefix('/'))
+            && let Some(dir) = rest.split('/').next()
+        {
+            entries.directories.push(dir.into());
+        }
+    }
+
+    /// Read a file for `tsrs` while also returning its compact content stamp.
+    pub(super) fn read_file_stamped(&self, path: &str) -> (Option<String>, SourceStamp) {
+        let (path, disk) = self.resolve(path);
+        if let Some(text) = self.snapshot_text(path.as_ref()) {
+            let hash = xxhash_rust::xxh3::xxh3_128(text.as_bytes());
+            return (Some(text.to_string()), SourceStamp::Snapshot(hash));
+        }
+        if !disk {
+            return (None, SourceStamp::Missing);
+        }
+        match osvfs::fs().read_file(&path) {
+            Some(text) => {
+                let meta = std::fs::metadata(path.as_ref()).ok();
+                let len = meta.as_ref().map_or(text.len() as u64, |m| m.len());
+                let mtime = meta.and_then(|m| m.modified().ok());
+                let hash = xxhash_rust::xxh3::xxh3_128(text.as_bytes());
+                (Some(text), SourceStamp::Disk { len, mtime, hash })
+            }
+            None => (None, SourceStamp::Missing),
+        }
+    }
+
+    /// Validate a recorded source read without copying snapshot bytes or re-reading settled disk files.
+    pub(super) fn source_stamp(&self, path: &str, expected: &SourceStamp) -> SourceStamp {
+        let (path, disk) = self.resolve(path);
+        if let Some(text) = self.snapshot_text(path.as_ref()) {
+            return SourceStamp::Snapshot(xxhash_rust::xxh3::xxh3_128(text.as_bytes()));
+        }
+        if !disk {
+            return SourceStamp::Missing;
+        }
+        if let SourceStamp::Disk { len, mtime: Some(old_mtime), hash } = expected
+            && old_mtime.elapsed().is_ok_and(|age| age >= std::time::Duration::from_secs(2))
+            && let Ok(meta) = std::fs::metadata(path.as_ref())
+            && meta.is_file()
+            && meta.len() == *len
+            && meta.modified().ok() == Some(*old_mtime)
+        {
+            return SourceStamp::Disk { len: *len, mtime: Some(*old_mtime), hash: *hash };
+        }
+        match osvfs::fs().read_file(&path) {
+            Some(text) => {
+                let meta = std::fs::metadata(path.as_ref()).ok();
+                let len = meta.as_ref().map_or(text.len() as u64, |m| m.len());
+                let mtime = meta.and_then(|m| m.modified().ok());
+                let hash = xxhash_rust::xxh3::xxh3_128(text.as_bytes());
+                SourceStamp::Disk { len, mtime, hash }
+            }
+            None => SourceStamp::Missing,
+        }
     }
 }
 
@@ -292,25 +427,20 @@ impl FS for SnapshotFs {
     }
     fn file_exists(&self, path: &str) -> bool {
         let (path, disk) = self.resolve(path);
-        self.files.contains_key(path.as_ref()) || disk && osvfs::fs().file_exists(&path)
+        self.snapshot_text(path.as_ref()).is_some() || disk && osvfs::fs().file_exists(&path)
     }
     fn read_file(&self, path: &str) -> Option<String> {
         let (path, disk) = self.resolve(path);
-        self.files.get(path.as_ref()).cloned().or_else(|| if disk { osvfs::fs().read_file(&path) } else { None })
+        self.snapshot_text(path.as_ref()).map(|text| text.to_string()).or_else(|| if disk { osvfs::fs().read_file(&path) } else { None })
     }
     fn directory_exists(&self, path: &str) -> bool {
         let (path, disk) = self.resolve(path);
-        self.children(&path).next().is_some() || disk && osvfs::fs().directory_exists(&path)
+        self.has_snapshot_children(&path) || disk && osvfs::fs().directory_exists(&path)
     }
     fn get_accessible_entries(&self, path: &str) -> tsrs_vfs::Entries {
         let (path, disk) = self.resolve(path);
         let mut entries = if disk { osvfs::fs().get_accessible_entries(&path) } else { tsrs_vfs::Entries::default() };
-        for file in self.children(&path) {
-            match file.split_once('/') {
-                Some((dir, _)) => entries.directories.push(dir.into()),
-                None => entries.files.push(file.into()),
-            }
-        }
+        self.push_snapshot_entries(&path, &mut entries);
         entries.files.sort_unstable();
         entries.files.dedup();
         entries.directories.sort_unstable();
@@ -322,7 +452,7 @@ impl FS for SnapshotFs {
         if disk {
             return osvfs::fs().stat(&path);
         }
-        let text = self.files.get(path.as_ref())?;
+        let text = self.snapshot_text(path.as_ref())?;
         Some(tsrs_vfs::FileInfo {
             name: path.into_owned(),
             size: i64::try_from(text.len()).unwrap_or(i64::MAX),

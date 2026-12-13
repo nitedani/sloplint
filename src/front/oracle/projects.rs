@@ -106,16 +106,14 @@ pub(in crate::front) fn with_projects(
     let Request { program, files: project_files, lint_only: lint, checks, queries } = request;
     let root = typecheck::root(program);
     let absolute = |file: FileId| format!("{root}/{}", program.files[file].path);
-    let mut overrides = typecheck::sources(program, &root);
+    let files = typecheck::sources(program);
     // Inferred index reads keep the element type. A possible miss travels separately.
-    if !lint && !program.snapshot.paths().iter().any(|p| p.as_str() == "tsconfig.json") {
-        overrides.remove(&format!("{root}/tsconfig.json"));
-    }
+    let synthetic_tsconfig = lint.then(|| typecheck::default_tsconfig(program)).flatten().map(Arc::<str>::from);
     typecheck::on_checker_thread(|| {
         let region = tsrs_core::arena::Region::new_scratch(1 << 20);
         let _entered = region.enter();
         let installed = program.snapshot.root.as_ref().filter(|_| program.snapshot.rev.is_none()).map(|_| root.clone());
-        let recorder = Arc::new(reads::Recorder::new(SnapshotFs { files: overrides, installed }));
+        let recorder = Arc::new(reads::Recorder::new(SnapshotFs::new(root.clone(), files, synthetic_tsconfig, installed)));
         let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::clone(&recorder)));
         let host = ConfigHost::new(Arc::clone(&fs), root.clone());
         let mut configs = Default::default();
