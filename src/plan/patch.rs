@@ -93,12 +93,17 @@ impl Patch {
             }
             if let FileOp::Create(to, _) | FileOp::Rename(_, to) = op {
                 let name = to.as_str();
+                let folded = name.to_lowercase();
+                let overlaps = |other: &str| {
+                    let other = other.to_lowercase();
+                    let below = |p: &str, q: &str| p.strip_prefix(q).is_some_and(|tail| tail.starts_with('/'));
+                    other == folded || below(&other, &folded) || below(&folded, &other)
+                };
                 if name.split('/').any(|s| matches!(s, "" | "." | ".."))
-                    || name.contains(['\\', '\0', '\n', '\r'])
-                    || base.paths().iter().any(|p| p.as_str().eq_ignore_ascii_case(name) || p.is_under(name) || to.is_under(p.as_str()))
-                    || base.skipped.contains(to)
-                    || base.links().keys().any(|p| p == to || to.is_under(p.as_str()))
-                    || !added.insert(name.to_lowercase())
+                    || name.contains(['\\', '\0', '\n', '\r', '\t'])
+                    || base.paths().iter().chain(base.links().keys()).chain(base.skipped.iter()).any(|p| overlaps(p.as_str()))
+                    || added.iter().any(|p: &String| overlaps(p))
+                    || !added.insert(folded)
                 {
                     return Err(Blocker::Collision(to.clone()));
                 }
@@ -183,6 +188,11 @@ impl Patch {
 }
 
 fn unified(path: &RepoPath, before: Option<&str>, after: Option<&str>) -> String {
+    if before.unwrap_or_default().is_empty() && after.unwrap_or_default().is_empty() {
+        // Empty files have no lines from which to form a unified hunk.
+        let change = if after.is_some() { "new" } else { "deleted" };
+        return format!("diff --git a/{path} b/{path}\n{change} file mode 100644\n\n");
+    }
     let a: Vec<_> = before.unwrap_or_default().split_inclusive('\n').collect();
     let b: Vec<_> = after.unwrap_or_default().split_inclusive('\n').collect();
     let mut out = format!(

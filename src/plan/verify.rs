@@ -328,6 +328,30 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     }
 }
 
+/// A diagnostic reproduced by re-parsing just one file can only be
+/// repaired by changing that file. Keep every alternate writer eligible.
+/// For a whole-program failure there is no such frame: use the exact set.
+fn local_conflict(plan: &Plan, cx: &PlanCx, ids: &[usize], failure: &Blocker) -> Option<(dag::Conflict, Vec<usize>)> {
+    let Blocker::Regression(why) = failure else {
+        return None;
+    };
+    let patch = together(cx.program, &plan.patches, ids).ok()?;
+    let reproduces = |f: &super::patch::FileChange| {
+        let file = Patch { files: vec![f.clone()], ..Default::default() };
+        matches!(local_check(cx.program,cx,&file), Err(Blocker::Regression(m)) if m.eq_ignore_ascii_case(why))
+    };
+    let path = &patch.files.iter().find(|f| reproduces(f))?.path;
+    let (all, absent): (Vec<_>, Vec<_>) =
+        (0..plan.patches.len()).filter(|&i| plan.patches[i].files.iter().any(|f| &f.path == path)).partition(|i| ids.contains(i));
+    if all.is_empty() {
+        return None;
+    }
+    let minimal = dag::isolate(all.clone(), |trial| {
+        together(cx.program, &plan.patches, trial).is_ok_and(|delta| delta.files.iter().any(|f| &f.path == path && reproduces(f)))
+    });
+    Some((dag::Conflict { all, absent }, minimal))
+}
+
 fn choose(plan: &mut Plan, cx: &PlanCx, judge: &Judge, start: &Position, after_first: bool) -> Option<Checked> {
     let mut exclusions = std::mem::take(&mut plan.endstate.excluded_for_regression);
     let checked = loop {
@@ -375,6 +399,11 @@ fn choose(plan: &mut Plan, cx: &PlanCx, judge: &Judge, start: &Position, after_f
             }
             Err(failure) => {
                 let why = failure.reason();
+                if let Some((exact, relevant)) = local_conflict(plan, cx, ids, &failure) {
+                    exclusions.extend(relevant.into_iter().map(|id| (id, why.clone())));
+                    plan.dag.forbidden.push(exact);
+                    continue;
+                }
                 let failing = dag::isolate(ids.clone(), |trial| check(trial).is_err_and(|e| e == failure));
                 for &id in &failing {
                     exclusions.push((id, why.clone()));
@@ -388,6 +417,9 @@ fn choose(plan: &mut Plan, cx: &PlanCx, judge: &Judge, start: &Position, after_f
             }
         }
     };
+    exclusions.retain(|(id, _)| !plan.endstate.included.contains(id));
+    exclusions.sort();
+    exclusions.dedup();
     plan.endstate.excluded_for_regression.extend(exclusions);
     checked
 }
@@ -570,6 +602,11 @@ fn discover(plan: &mut Plan, cx: &PlanCx, judge: &Judge, checked: &Checked, trie
             }
             for &i in &requires {
                 plan.dag.nodes[i].unlocks.push(id);
+            }
+            // The new proposal was absent when each old failure was learned.
+            // Test any composition containing this possible repair afresh.
+            for f in &mut plan.dag.forbidden {
+                f.absent.push(id);
             }
             plan.dag.nodes.push(dag::DagNode { id, move_index: id, requirements, conflicts, footprint, requires, ..Default::default() });
             for t in search::targets_of(&scored.mv, cx) {

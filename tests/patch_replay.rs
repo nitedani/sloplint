@@ -53,6 +53,8 @@ use plan::patch::{FileOp, Patch, materialize};
 use plan::{Board, Edit, PlanCx};
 use snapshot::Snapshot;
 use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 const APP: (&str, &str) = ("package.json", r#"{"private":true,"name":"app","main":"src/main.ts","type":"module"}"#);
 
@@ -88,16 +90,18 @@ fn replay(base: &Snapshot, patch: &Patch) -> Snapshot {
     }
     let overlay = patch.apply(base).unwrap();
     assert!(!patch.files.is_empty());
+    let mut git =
+        Command::new("git").args(["apply", "--whitespace=nowarn", "-"]).current_dir(dir.path()).stdin(Stdio::piped()).spawn().unwrap();
+    let mut input = git.stdin.take().unwrap();
+    for c in &patch.files {
+        assert_eq!(base.text(&c.path), c.before.as_ref());
+        input.write_all(c.unified.as_bytes()).unwrap();
+    }
+    drop(input);
+    assert!(git.wait().unwrap().success(), "{patch:#?}");
     for c in &patch.files {
         let path = dir.path().join(c.path.as_str());
-        assert_eq!(fs::read_to_string(&path).ok().as_deref(), c.before.as_deref());
-        assert!(c.unified.contains("@@ "), "{}", c.unified);
-        if let Some(after) = &c.after {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, after.as_bytes()).unwrap();
-        } else {
-            fs::remove_file(path).unwrap();
-        }
+        assert_eq!(fs::read_to_string(path).ok().as_deref(), c.after.as_deref());
     }
     let disk = Snapshot::from_worktree(&snapshot::locate(dir.path()).unwrap()).unwrap();
     assert_eq!(disk.paths(), overlay.paths());
@@ -105,6 +109,14 @@ fn replay(base: &Snapshot, patch: &Patch) -> Snapshot {
         assert_eq!(disk.text(path), overlay.text(path));
     }
     let actual = keys(&disk);
+    let before = program::analyze(base, &policy(base)).unwrap();
+    let policy = policy(&overlay);
+    let paths = patch.files.iter().map(|f| f.path.clone()).collect();
+    let (rebuilt, raw) = program::rebuild(&before.program, &overlay, &policy, &paths).unwrap();
+    let mut findings: Vec<_> =
+        gate::gate(&rebuilt, raw, &policy).into_iter().map(|f| (f.key().as_str().to_string(), f.measure, f.span)).collect();
+    findings.sort();
+    assert_eq!(actual, findings);
     assert_eq!(actual, keys(&overlay));
     assert!(!actual.iter().any(|(key, ..)| key.starts_with("parse-error:")), "{patch:#?}");
     assert!(patch.apply(&overlay).is_err());
@@ -298,7 +310,7 @@ fn replay_preimage_digest_rename_and_collision() {
     let a = RepoPath::new("a.ts");
     let mut patch =
         Patch::from_ops(&s, vec![FileOp::Rename(a.clone(), RepoPath::new("c.ts")), FileOp::Remove(RepoPath::new("b.ts"))]).unwrap();
-    let head = patch.apply(&s).unwrap();
+    let head = replay(&s, &patch);
     assert!(head.text(&a).is_none());
     *patch.preimage.get_mut(&a).unwrap() ^= 1;
     assert!(patch.apply(&s).is_err());
@@ -353,4 +365,48 @@ fn replay_keyword_removal_credits_the_export_outside_the_edit() {
     assert!(plan.endstate.included.contains(&id));
     let after = replay(&p.snapshot, &plan.endstate.patch);
     assert!(!keys(&after).iter().any(|(key, ..)| key.starts_with("unused-export:")));
+}
+
+#[test]
+fn replay_empty_files_spaces_crlf_and_nested_collisions() {
+    let a = RepoPath::new("a file.ts");
+    let b = RepoPath::new("b file.ts");
+    let s = Snapshot::from_texts(&[("a file.ts", ""), ("c.ts", "const name='λ'\r\nconsole.log(name)")]);
+    let patch = Patch::from_ops(&s, vec![FileOp::Rename(a, b), FileOp::Replace(RepoPath::new("c.ts"), 12..14, "雪".into())]).unwrap();
+    replay(&s, &patch);
+    let at = |s: &str| FileOp::Create(RepoPath::new(s), "".into());
+    assert!(Patch::from_ops(&s, vec![at("A FILE.TS/child.ts")]).is_err());
+    assert!(Patch::from_ops(&s, vec![at("dir"), at("dir/child.ts")]).is_err());
+}
+
+#[test]
+fn replay_three_deletions_need_a_remaining_reader() {
+    let (p, policy, r) = analyze(&[
+        APP,
+        ("src/main.ts", "import { get } from './values'\nimport { read } from './other'\nconsole.log(get(), read())\n"),
+        (
+            "src/values.ts",
+            "const shared = 1\nexport function a() { return shared }\nexport function b() { return shared + 1 }\nexport function c() { return shared + 2 }\nexport function get() { return 7 }\n",
+        ),
+        ("src/other.ts", "export const spare = 2\nexport function read() { return 9 }\n"),
+    ]);
+    let plan = plan::run(&p, &policy, &r, &targets());
+    let readers: Vec<_> = plan
+        .patches
+        .iter()
+        .enumerate()
+        .filter(|(_, patch)| patch.files.iter().any(|f| f.path.as_str() == "src/values.ts"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(readers.len(), 3, "{:?}", plan.advice);
+    for &omit in &readers {
+        let ops = readers.iter().copied().filter(|i| *i != omit).flat_map(|i| plan.patches[i].ops.clone()).collect();
+        let patch = Patch::from_ops(&p.snapshot, ops).unwrap();
+        assert!(!keys(&patch.apply(&p.snapshot).unwrap()).iter().any(|(k, ..)| k.starts_with("unused-binding:")));
+    }
+    assert!(plan.dag.forbidden.iter().any(|f| f.all == readers && f.absent.is_empty()), "{:?}", plan.dag.forbidden);
+    assert_eq!(plan.endstate.included.len(), 3);
+    assert_eq!(plan.endstate.included.iter().filter(|id| readers.contains(id)).count(), 2);
+    assert!(plan.endstate.verified_zero_regressions);
+    replay(&p.snapshot, &plan.endstate.patch);
 }
