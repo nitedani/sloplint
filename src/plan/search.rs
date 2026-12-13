@@ -440,9 +440,12 @@ pub fn search<'p>(
     }
     plan.stats.blunders = rejected.into_iter().map(|(i, blunder, _)| (i, blunder)).collect();
 
-    // Reserve at least half of any remaining budget for verification.
+    // Cap multi-ply lookahead so ply-1 verification gets the bulk of any limited budget.
     let limited = cx.budget.is_limited();
-    let multi_ply_deadline = cx.budget.left().and_then(|left| Instant::now().checked_add(left / 2));
+    let multi_ply_deadline = cx
+        .budget
+        .left()
+        .and_then(|left| Instant::now().checked_add(left.min(std::time::Duration::from_secs(2)) / 2));
     let mut multi_ply_positions: u32 = 0;
     let stop_multi_ply = |positions: u32| {
         cx.budget.expired()

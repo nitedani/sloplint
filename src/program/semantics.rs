@@ -12,6 +12,7 @@ use crate::model::{
     Accessor, AllocKind, BinOp, BlockId, CalleeRef, Const, Effects, FunctionId, Invoked, Key, Local, MutationKind, Op, Program, Summary,
     Term, Test, TyTag, UnOp,
 };
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -177,11 +178,12 @@ pub fn check(model: &Semantics, query: Observation) -> Answer {
 struct Solver<'p> {
     program: &'p Program,
     summaries: &'p [Summary],
-    model: Semantics,
+    needs: &'p Needs,
+    cases: BTreeMap<Arc<Context>, Arc<Case>>,
     work: VecDeque<Arc<Context>>,
     queued: BTreeSet<Arc<Context>>,
     readers: Readers,
-    functions: BTreeMap<Place, FunctionId>,
+    functions: &'p BTreeMap<Place, FunctionId>,
     /// Many contexts make precisely the same read at a site. Keep one representative
     /// per operation and share it only on a full value and version match.
     accesses: BTreeMap<Body, Vec<Option<Arc<Access>>>>,
@@ -309,48 +311,98 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
             }
         }
     }
-    let mut interpreters = BTreeMap::new();
     let queued: BTreeSet<_> = roots.iter().filter(|c| !model.cases.contains_key(*c)).cloned().collect();
-    let mut solver = Solver {
-        program,
-        summaries: &summaries,
-        work: queued.iter().cloned().collect(),
-        queued,
-        model,
-        readers: Readers::default(),
-        functions,
-        accesses: BTreeMap::new(),
-    };
-    while let Some(context) = solver.work.pop_front() {
-        solver.queued.remove(&context);
-        let cx = match context.body {
-            Body::Function(id) => interpreters.entry(id).or_insert_with(|| interp::Cx::new(program, &summaries, id)).as_ref(),
-            Body::Module(_) => None,
-        };
-        let mut next = solver.evaluate(&context, cx);
-        let previous = solver.model.cases.get(&context);
-        if let Some(old) = previous
-            && (old.result.is_some() || old.thrown.is_some())
-            && !next.same_output(old)
-            && solver.readers.recursive(&context)
-        {
-            next.widen(old);
+    // Partition files into weakly-connected components of imports, globs, and call targets.
+    // Disjoint components share no module state or calls, so their solvers run in parallel.
+    let nfiles = program.files.len();
+    let mut parent: Vec<usize> = (0..nfiles).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
         }
-        // A first visit stalled at a callee still has no exit to publish. Waking all
-        // its callers here would replay their prefixes without any new evidence.
-        if previous.map_or(next.result.is_some() || next.thrown.is_some(), |old| !next.same_output(old)) {
-            for reader in solver.readers.of(&context) {
-                if solver.queued.insert(reader.clone()) {
-                    solver.work.push_back(reader.clone());
-                }
-            }
-        }
-        solver.model.cases.insert(context, Arc::new(next));
+        x
     }
-    // The dependency worklist and its indices need not coexist with the frozen reverse index.
-    drop(interpreters);
-    let mut model = std::mem::take(&mut solver.model);
-    drop(solver);
+    let mut union = |a: usize, b: usize| {
+        let ra = find(&mut parent, a);
+        let rb = find(&mut parent, b);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    };
+    for file in 0..nfiles {
+        for (_, target, _) in program.imports.of(file) {
+            union(file, target);
+        }
+        for &(target, _) in &program.imports.globs[file] {
+            union(file, target);
+        }
+        for target in program.calls.targets[program.functions_of(file)].iter().flatten().flatten() {
+            union(file, program.calls.functions[*target].0);
+        }
+    }
+    let mut comp_queued: BTreeMap<usize, Vec<Arc<Context>>> = BTreeMap::new();
+    for ctx in queued {
+        let comp = find(&mut parent, ctx.body.file(program));
+        comp_queued.entry(comp).or_default().push(ctx);
+    }
+    if comp_queued.len() <= 1 {
+        let queued: BTreeSet<_> = comp_queued.into_values().flatten().collect();
+        let mut solver = Solver {
+            program,
+            summaries: &summaries,
+            needs: &model.needs,
+            cases: std::mem::take(&mut model.cases),
+            work: queued.iter().cloned().collect(),
+            queued,
+            readers: Readers::default(),
+            functions: &functions,
+            accesses: BTreeMap::new(),
+        };
+        solver.run_worklist();
+        model.cases = solver.cases;
+    } else {
+        let mut comp_cases: BTreeMap<usize, BTreeMap<Arc<Context>, Arc<Case>>> = BTreeMap::new();
+        for (ctx, case) in std::mem::take(&mut model.cases) {
+            let comp = find(&mut parent, ctx.body.file(program));
+            comp_cases.entry(comp).or_default().insert(ctx, case);
+        }
+        let mut untouched = BTreeMap::new();
+        let mut active = Vec::with_capacity(comp_queued.len());
+        for (comp, items) in comp_queued {
+            let existing = comp_cases.remove(&comp).unwrap_or_default();
+            active.push((items, existing));
+        }
+        for (_, kept) in comp_cases {
+            untouched.extend(kept);
+        }
+        let needs_ref = &model.needs;
+        let summaries_ref = &summaries;
+        let functions_ref = &functions;
+        let solved: Vec<BTreeMap<Arc<Context>, Arc<Case>>> = active
+            .into_par_iter()
+            .map(|(items, existing)| {
+                let queued: BTreeSet<_> = items.iter().cloned().collect();
+                let mut solver = Solver {
+                    program,
+                    summaries: summaries_ref,
+                    needs: needs_ref,
+                    cases: existing,
+                    work: items.into_iter().collect(),
+                    queued,
+                    readers: Readers::default(),
+                    functions: functions_ref,
+                    accesses: BTreeMap::new(),
+                };
+                solver.run_worklist();
+                solver.cases
+            })
+            .collect();
+        model.cases = untouched;
+        for part in solved {
+            model.cases.extend(part);
+        }
+    }
     // A refinement can remove the only call to a context. It can no longer witness a fault.
     let mut reachable = BTreeSet::new();
     while let Some(context) = roots.pop_first() {
@@ -553,6 +605,38 @@ fn enqueue(inputs: &mut [Option<State>], work: &mut BTreeSet<usize>, order: &[us
 }
 
 impl Solver<'_> {
+    fn run_worklist(&mut self) {
+        let mut interpreters = BTreeMap::new();
+        while let Some(context) = self.work.pop_front() {
+            self.queued.remove(&context);
+            let cx = match context.body {
+                Body::Function(id) => {
+                    interpreters.entry(id).or_insert_with(|| interp::Cx::new(self.program, self.summaries, id)).as_ref()
+                }
+                Body::Module(_) => None,
+            };
+            let mut next = self.evaluate(&context, cx);
+            let previous = self.cases.get(&context);
+            if let Some(old) = previous
+                && (old.result.is_some() || old.thrown.is_some())
+                && !next.same_output(old)
+                && self.readers.recursive(&context)
+            {
+                next.widen(old);
+            }
+            // A first visit stalled at a callee still has no exit to publish. Waking all
+            // its callers here would replay their prefixes without any new evidence.
+            if previous.map_or(next.result.is_some() || next.thrown.is_some(), |old| !next.same_output(old)) {
+                for reader in self.readers.of(&context) {
+                    if self.queued.insert(reader.clone()) {
+                        self.work.push_back(reader.clone());
+                    }
+                }
+            }
+            self.cases.insert(context, Arc::new(next));
+        }
+    }
+
     fn record(&mut self, case: &mut Case, site: Site, access: Access) {
         let rows = self.accesses.entry(site.body).or_insert_with(|| vec![None; site.body.flow(self.program).unwrap().ops.len()]);
         let row = &mut rows[site.op as usize];
@@ -651,7 +735,7 @@ impl Solver<'_> {
                     if matches!(result, Value::Function(..) | Value::Object(_))
                         && let Body::Function(owner) = context.body
                     {
-                        for &local in self.model.needs.captured.get(&context.body).into_iter().flatten() {
+                        for &local in self.needs.captured.get(&context.body).into_iter().flatten() {
                             let place = Place(Root::Closure(owner, context.entry), Selector::Captured(local));
                             let definition = context.entry.unwrap_or_else(|| Site::new(context.body, b.ops.start));
                             let value = state.get(local);
@@ -744,11 +828,11 @@ impl Solver<'_> {
                         value = Value::Function(function, None);
                     } else if let Root::Module(source) = place.0
                         && context.body != Body::Module(source)
-                        && !(self.model.needs.reassigned.contains(&place) && (context.entry.is_none() || context.phase == Phase::Later))
+                        && !(self.needs.reassigned.contains(&place) && (context.entry.is_none() || context.phase == Phase::Later))
                     {
                         let module = Arc::new(Context::root(Body::Module(source)));
                         self.readers.subscribe(&module, context);
-                        if let Some(answer) = self.model.cases.get(&module) {
+                        if let Some(answer) = self.cases.get(&module) {
                             value = answer.heap.read(&place);
                             if let Some(version) = answer.heap.0.get(&place) {
                                 Rc::make_mut(&mut state.heap).0.insert(place.clone(), version.clone());
@@ -872,7 +956,7 @@ impl Solver<'_> {
             }
             Op::Call { callee, this, args, new, to } => {
                 let receiver = this.map_or(Value::Unknown, |v| state.get(v));
-                let mut target = self.model.needs.targets.get(&site).copied();
+                let mut target = self.needs.targets.get(&site).copied();
                 let mut enclosing = target.and_then(|id| {
                     let owner = self.program.function(id).parent?;
                     if site.body == Body::Function(self.program.functions_of(file).start + owner) {
@@ -1008,7 +1092,7 @@ impl Solver<'_> {
                             self.escape(state, case, site, id, enclosing);
                             let callback = Arc::new(Context { entry: Some(site), phase: Phase::Later, ..Context::root(body) });
                             case.calls.insert((site, callback.clone()));
-                            if !self.model.cases.contains_key(&callback) && self.queued.insert(callback.clone()) {
+                            if !self.cases.contains_key(&callback) && self.queued.insert(callback.clone()) {
                                 self.work.push_front(callback);
                             }
                         }
@@ -1047,7 +1131,7 @@ impl Solver<'_> {
                 step.throws = true;
                 if let Op::Await { of, .. } = op
                     && let Some(input) = state.promises.get(of).cloned()
-                    && let Some(answer) = self.model.cases.get(&input)
+                    && let Some(answer) = self.cases.get(&input)
                 {
                     why = state.reasons(*of);
                     step.throws = answer.thrown.is_some();
@@ -1141,7 +1225,7 @@ impl Solver<'_> {
         let mut roots = BTreeSet::new();
         let mut projected = BTreeMap::<Root, BTreeSet<Selector>>::new();
         let mut heap = Heap::default();
-        for &local in self.model.needs.arguments.get(&body).into_iter().flatten() {
+        for &local in self.needs.arguments.get(&body).into_iter().flatten() {
             let value = if local == flow.this() {
                 call.receiver.clone()
             } else if flow.rest && local + 1 == flow.this() {
@@ -1163,7 +1247,7 @@ impl Solver<'_> {
                 call.args.get(local as usize).cloned().unwrap_or(if call.open_tail { Value::Unknown } else { Value::Undefined })
             };
             if let Some(root) = object(&value) {
-                if let Some(keys) = self.model.needs.fields.get(&(body, local)) {
+                if let Some(keys) = self.needs.fields.get(&(body, local)) {
                     projected.entry(root.clone()).or_default().extend(keys.iter().cloned());
                 } else {
                     roots.insert(root);
@@ -1174,7 +1258,7 @@ impl Solver<'_> {
             }
         }
         let source = site.body.flow(self.program).expect("caller");
-        for place in self.model.needs.bindings.get(&body).into_iter().flatten() {
+        for place in self.needs.bindings.get(&body).into_iter().flatten() {
             if let Some(version) = state.heap.0.get(place) {
                 roots.extend(object(&version.value));
                 heap.0.insert(place.clone(), version.clone());
@@ -1217,7 +1301,7 @@ impl Solver<'_> {
         let mut seen = BTreeSet::new();
         let enqueue = |pending: &mut Vec<_>, value: &Value| {
             if let Value::Function(id, _) = value
-                && self.model.needs.environments.contains_key(id)
+                && self.needs.environments.contains_key(id)
             {
                 pending.push(*id);
             }
@@ -1227,7 +1311,7 @@ impl Solver<'_> {
         }
         callbacks.push(call.id);
         while let Some(id) = callbacks.pop() {
-            let Some(cells) = self.model.needs.environments.get(&id) else { continue };
+            let Some(cells) = self.needs.environments.get(&id) else { continue };
             if !seen.insert(id) {
                 continue;
             }
@@ -1255,7 +1339,6 @@ impl Solver<'_> {
         }
         let input = Context { body, entry: Some(site), enclosing: call.enclosing, args, heap, phase };
         let context = self
-            .model
             .cases
             .get_key_value(&input)
             .map(|(key, _)| key)
@@ -1267,7 +1350,7 @@ impl Solver<'_> {
         if call.later {
             case.events.insert(Site { continuation: Edge::Suspend, ..site });
         }
-        let Some(answer) = self.model.cases.get(&context) else {
+        let Some(answer) = self.cases.get(&context) else {
             if self.queued.insert(context.clone()) {
                 self.work.push_front(context);
             }

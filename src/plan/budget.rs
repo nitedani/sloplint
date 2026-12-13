@@ -103,12 +103,18 @@ impl Escrow {
 
     /// Record one completed `Judge::judge` run's observed wall time.
     pub fn record_judge(&mut self, elapsed: Duration) {
-        self.judge_runs = self.judge_runs.saturating_add(1);
-        if self.judge_runs == 1 {
-            self.ema_judge = elapsed;
+        self.record_wave(elapsed, 1);
+    }
+
+    /// Record a wave of `runs` parallel `Judge::judge` calls that completed in `wall` time.
+    pub fn record_wave(&mut self, wall: Duration, runs: u32) {
+        let prev = self.judge_runs;
+        self.judge_runs = self.judge_runs.saturating_add(runs);
+        if prev == 0 {
+            self.ema_judge = wall;
         } else {
             let prev_ns = self.ema_judge.as_nanos();
-            let cur_ns = elapsed.as_nanos();
+            let cur_ns = wall.as_nanos();
             let next_ns = (prev_ns * 3 + cur_ns) / 4;
             self.ema_judge = Duration::from_nanos(next_ns.min(u64::MAX as u128) as u64);
         }

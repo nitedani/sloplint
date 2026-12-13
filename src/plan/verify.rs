@@ -10,7 +10,8 @@ use crate::impact::{CauseSet, Model};
 use crate::model::{DeclId, Program, RepoPath};
 use crate::rules::pr_oversized::{MAX_FILES, MAX_LINES, changed_lines};
 use crate::{diff, targets};
-use std::collections::{BTreeMap, BTreeSet};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 fn reject(plan: &mut Plan, mv: &Move, why: Blocker) {
@@ -297,80 +298,147 @@ struct BatchState<'a, 'b> {
     verified_batches: Vec<Vec<usize>>,
 }
 
+fn package_key(path: &RepoPath) -> &str {
+    let s = path.as_str();
+    match s.find('/') {
+        Some(i) => match s[i + 1..].find('/') {
+            Some(j) => &s[..i + 1 + j],
+            None => &s[..i],
+        },
+        None => "",
+    }
+}
+
 impl BatchState<'_, '_> {
-    /// Judge a batch of mutually independent moves in 1 `Judge::judge` call; on any regression
-    /// or lost credit, binary-split (`O(log k)`) to commit passing halves and reject culprits.
-    fn verify_batch(&mut self, ids: &[usize], allow_if_empty: bool) -> bool {
-        if ids.is_empty() {
-            return true;
+    /// Judge a wave of candidate batches in parallel across Rayon workers, committing
+    /// passing batches in deterministic order and returning failing multi-move batches
+    /// split in half for the next parallel wave.
+    fn judge_wave(&mut self, wave: Vec<Vec<usize>>) -> (u32, u32, Vec<Vec<usize>>) {
+        enum Job {
+            Cached(Vec<usize>, Result<Observation, Blocker>),
+            Err(Vec<usize>, Blocker),
+            Run(Vec<usize>, Revision),
         }
-        let admitted = self.trials.escrow.admits_trial(self.verified.len(), !self.verified.is_empty())
-            || (allow_if_empty && self.trials.escrow.judge_runs() == 0);
-        if !admitted {
-            self.not_reached.extend(ids.iter().copied());
-            return false;
-        }
-        let observed = if let [id] = ids {
-            self.trials.observe(&self.patches[*id])
-        } else {
-            together(self.cx.program, self.patches, ids).and_then(|p| self.trials.observe(&p))
-        };
-        match observed {
-            Ok(obs) => {
-                if let [id] = ids {
-                    let (gain, cycles) = obs.marginal(&Observation::default(), self.cx, &self.proposals[*id]);
-                    if !gain.is_empty() || cycles < 0 {
-                        self.verified.insert(*id, (gain, cycles));
-                        self.verified_batches.push(vec![*id]);
-                        return true;
-                    }
-                    self.failed.insert(*id, Blocker::NoBenefit);
-                    return false;
-                }
-                let cycle_owner = ids.iter().copied().find(|&id| self.metas[id].changes_cycles);
-                if obs.cycles == 0 || cycle_owner.is_some() {
-                    let mut per_move = Vec::with_capacity(ids.len());
-                    let mut all_credited = true;
-                    for &id in ids {
-                        let (gain, _) = obs.marginal(&Observation::default(), self.cx, &self.proposals[id]);
-                        let cyc = if cycle_owner == Some(id) { obs.cycles } else { 0 };
-                        if gain.is_empty() && cyc >= 0 {
-                            all_credited = false;
-                            break;
-                        }
-                        per_move.push((id, gain, cyc));
-                    }
-                    if all_credited {
-                        for (id, gain, cyc) in per_move {
-                            self.verified.insert(id, (gain, cyc));
-                        }
-                        self.verified_batches.push(ids.to_vec());
-                        return true;
-                    }
-                }
+        let mut jobs = Vec::with_capacity(wave.len());
+        let mut to_run = Vec::new();
+        for ids in wave {
+            if ids.is_empty() {
+                continue;
             }
-            Err(why) => {
-                if let [id] = ids {
-                    self.failed.insert(*id, why);
-                    return false;
-                }
-            }
-        }
-        let mid = ids.len() / 2;
-        if !self.trials.escrow.admits_trial(self.verified.len(), !self.verified.is_empty()) {
-            // Budget expired after the batch failed: try at most the single top-ranked move once
-            // if nothing is verified yet, instead of running an unbounded bisection cascade.
-            if allow_if_empty && self.verified.is_empty() && self.trials.escrow.judge_runs() <= 1 {
-                self.verify_batch(&ids[..1], false);
-                self.not_reached.extend(ids[1..].iter().copied());
+            let built = if let [id] = ids[..] {
+                Ok(self.patches[id].clone())
             } else {
-                self.not_reached.extend(ids.iter().copied());
+                together(self.cx.program, self.patches, &ids)
+            };
+            let patch = match built {
+                Ok(p) => p,
+                Err(why) => {
+                    jobs.push(Job::Err(ids, why));
+                    continue;
+                }
+            };
+            let revision: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+            if let Some(cached) = self.trials.seen.get(&revision) {
+                jobs.push(Job::Cached(ids, cached.clone()));
+            } else {
+                to_run.push((revision.clone(), patch));
+                jobs.push(Job::Run(ids, revision));
             }
-            return false;
         }
-        self.verify_batch(&ids[..mid], false);
-        self.verify_batch(&ids[mid..], false);
-        false
+        let ran = to_run.len() as u32;
+        let mut outcomes: BTreeMap<Revision, Result<Observation, Blocker>> = BTreeMap::new();
+        if ran > 0 {
+            let started = Instant::now();
+            let judge = &self.trials.judge;
+            let base_cycles = self.trials.cycles;
+            let evaluated: Vec<(Revision, Result<Observation, Blocker>)> = to_run
+                .into_par_iter()
+                .map(|(rev, patch)| {
+                    let res = judge.judge(&patch).and_then(|checked| {
+                        if let Some((_, why)) = checked.regressions.first() {
+                            return Err(Blocker::Regression(why.clone()));
+                        }
+                        let cycles = cyclic_files(&checked.program);
+                        Ok(Observation { closed: checked.closed, cycles: cycles - base_cycles })
+                    });
+                    (rev, res)
+                })
+                .collect();
+            self.trials.escrow.record_wave(started.elapsed(), ran);
+            for (rev, res) in evaluated {
+                self.trials.seen.insert(rev.clone(), res.clone());
+                outcomes.insert(rev, res);
+            }
+        }
+        let mut passes = 0u32;
+        let mut fails = 0u32;
+        let mut bisects = Vec::new();
+        for job in jobs {
+            let (ids, observed) = match job {
+                Job::Cached(ids, res) => (ids, res),
+                Job::Err(ids, why) => (ids, Err(why)),
+                Job::Run(ids, rev) => {
+                    let res = outcomes.get(&rev).cloned().unwrap_or_else(|| self.trials.seen[&rev].clone());
+                    (ids, res)
+                }
+            };
+            let ok = match observed {
+                Ok(obs) => {
+                    if let [id] = ids[..] {
+                        let (gain, cycles) = obs.marginal(&Observation::default(), self.cx, &self.proposals[id]);
+                        if !gain.is_empty() || cycles < 0 {
+                            self.verified.insert(id, (gain, cycles));
+                            self.verified_batches.push(vec![id]);
+                            true
+                        } else {
+                            self.failed.insert(id, Blocker::NoBenefit);
+                            false
+                        }
+                    } else {
+                        let cycle_owner = ids.iter().copied().find(|&id| self.metas[id].changes_cycles);
+                        let mut credited = false;
+                        if obs.cycles == 0 || cycle_owner.is_some() {
+                            let mut per_move = Vec::with_capacity(ids.len());
+                            let mut all_credited = true;
+                            for &id in &ids {
+                                let (gain, _) = obs.marginal(&Observation::default(), self.cx, &self.proposals[id]);
+                                let cyc = if cycle_owner == Some(id) { obs.cycles } else { 0 };
+                                if gain.is_empty() && cyc >= 0 {
+                                    all_credited = false;
+                                    break;
+                                }
+                                per_move.push((id, gain, cyc));
+                            }
+                            if all_credited {
+                                for (id, gain, cyc) in per_move {
+                                    self.verified.insert(id, (gain, cyc));
+                                }
+                                self.verified_batches.push(ids.clone());
+                                credited = true;
+                            }
+                        }
+                        credited
+                    }
+                }
+                Err(why) => {
+                    if let [id] = ids[..] {
+                        self.failed.insert(id, why);
+                    }
+                    false
+                }
+            };
+            if ok {
+                passes += 1;
+            } else {
+                fails += 1;
+                if ids.len() > 1 {
+                    let mid = ids.len() / 2;
+                    bisects.push(ids[..mid].to_vec());
+                    bisects.push(ids[mid..].to_vec());
+                }
+            }
+        }
+        (passes, fails, bisects)
     }
 }
 
@@ -423,7 +491,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         (0..proposals.len()).partition(|&i| plan.dag.nodes[origin[i]].requirements.is_empty());
     let metas = build_metas(cx, &plan.dag, &origin, &proposals, &patches);
 
-    // Phase 1: Anytime adaptive-batched verification of mutually independent standalone moves.
+    // Phase 1: Parallel waves of adaptive-batched verification across Rayon workers.
     let mut batch_state = BatchState {
         cx,
         proposals: &proposals,
@@ -435,51 +503,99 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         not_reached: BTreeSet::new(),
         verified_batches: Vec::new(),
     };
+    let workers = rayon::current_num_threads().clamp(1, 6);
     let mut remaining = standalone_queue;
+    let mut bisect_queue: VecDeque<Vec<usize>> = VecDeque::new();
     let mut target_batch: usize = if cx.budget.expired() || cx.budget.left().is_some_and(|l| l < std::time::Duration::from_secs(3)) {
         1
     } else {
-        8
+        4
     };
-    let mut consecutive_passes: u32 = 0;
-    let mut first_batch = true;
-    while !remaining.is_empty() {
-        let mut batch = Vec::new();
-        let mut next_remaining = Vec::new();
-        let mut batch_files = 0usize;
-        let mut batch_lines = 0usize;
-        for id in remaining {
-            let fits_size =
-                batch.is_empty() || (batch_files + metas[id].file_count <= MAX_FILES && batch_lines + metas[id].line_est <= MAX_LINES);
-            if batch.len() < target_batch
-                && fits_size
-                && batch.iter().all(|&other| independent_pair(&metas[id], &metas[other], &plan.dag, &patches[id], &patches[other]))
-            {
-                batch_files += metas[id].file_count;
-                batch_lines += metas[id].line_est;
-                batch.push(id);
+    let mut first_wave = true;
+    while !bisect_queue.is_empty() || !remaining.is_empty() {
+        let admitted = first_wave || batch_state.trials.escrow.admits_trial(batch_state.verified.len(), !batch_state.verified.is_empty());
+        if !admitted {
+            // Rescue guarantee: if Wave 1's batches all failed leaving zero verified fixes,
+            // run one single parallel wave of individual top-ROI moves so clean fixes commit.
+            if batch_state.verified.is_empty() && batch_state.trials.escrow.judge_runs() <= workers as u32 {
+                let mut rescue = Vec::new();
+                let mut pool: Vec<usize> = bisect_queue.drain(..).flatten().chain(remaining.drain(..)).collect();
+                for id in pool.drain(..pool.len().min(workers)) {
+                    rescue.push(vec![id]);
+                }
+                batch_state.not_reached.extend(pool);
+                if !rescue.is_empty() {
+                    let (_, _, _) = batch_state.judge_wave(rescue);
+                }
             } else {
-                next_remaining.push(id);
+                batch_state.not_reached.extend(bisect_queue.drain(..).flatten());
+                batch_state.not_reached.extend(remaining.drain(..));
             }
-        }
-        remaining = next_remaining;
-        if !first_batch && !batch_state.trials.escrow.admits_trial(batch_state.verified.len(), !batch_state.verified.is_empty()) {
-            batch_state.not_reached.extend(batch);
-            batch_state.not_reached.extend(remaining);
             break;
         }
-        let full_batch = batch.len() >= target_batch;
-        if batch_state.verify_batch(&batch, first_batch) {
-            consecutive_passes += 1;
-            if consecutive_passes >= 2 && full_batch {
-                target_batch = (target_batch * 2).min(16);
-                consecutive_passes = 0;
+        let mut wave: Vec<Vec<usize>> = Vec::with_capacity(workers);
+        while wave.len() < workers
+            && let Some(half) = bisect_queue.pop_front()
+        {
+            wave.push(half);
+        }
+        // Pack remaining standalone moves into disjoint batches, preferring same package prefix
+        // so each batch dirties fewer tsconfig projects and solves faster.
+        while wave.len() < workers && !remaining.is_empty() {
+            let mut batch = Vec::new();
+            let mut next_remaining = Vec::new();
+            let mut batch_files = 0usize;
+            let mut batch_lines = 0usize;
+            let mut batch_pkg: Option<&str> = None;
+            // First pass: prefer same package prefix as batch lead; second pass fills if singletons.
+            let mut deferred = Vec::new();
+            for id in remaining {
+                let pkg = metas[id].writes.iter().next().map(package_key);
+                let fits_size = batch.is_empty()
+                    || (batch_files + metas[id].file_count <= MAX_FILES && batch_lines + metas[id].line_est <= MAX_LINES);
+                let independent = batch.len() < target_batch
+                    && fits_size
+                    && batch.iter().all(|&other| independent_pair(&metas[id], &metas[other], &plan.dag, &patches[id], &patches[other]));
+                if independent && (batch_pkg.is_none() || batch_pkg == pkg) {
+                    if batch_pkg.is_none() {
+                        batch_pkg = pkg;
+                    }
+                    batch_files += metas[id].file_count;
+                    batch_lines += metas[id].line_est;
+                    batch.push(id);
+                } else if independent {
+                    deferred.push(id);
+                } else {
+                    next_remaining.push(id);
+                }
             }
-        } else {
-            consecutive_passes = 0;
+            for id in deferred {
+                let fits_size = batch.is_empty()
+                    || (batch_files + metas[id].file_count <= MAX_FILES && batch_lines + metas[id].line_est <= MAX_LINES);
+                if batch.len() < target_batch
+                    && fits_size
+                    && batch.iter().all(|&other| independent_pair(&metas[id], &metas[other], &plan.dag, &patches[id], &patches[other]))
+                {
+                    batch_files += metas[id].file_count;
+                    batch_lines += metas[id].line_est;
+                    batch.push(id);
+                } else {
+                    next_remaining.push(id);
+                }
+            }
+            remaining = next_remaining;
+            if !batch.is_empty() {
+                wave.push(batch);
+            }
+        }
+        let (passes, fails, bisects) = batch_state.judge_wave(wave);
+        bisect_queue.extend(bisects);
+        if fails == 0 && passes > 0 {
+            target_batch = (target_batch * 2).min(12);
+        } else if fails > passes {
             target_batch = (target_batch / 2).max(1);
         }
-        first_batch = false;
+        first_wave = false;
     }
 
     let BatchState { mut verified, mut failed, mut not_reached, verified_batches, .. } = batch_state;
