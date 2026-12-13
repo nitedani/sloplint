@@ -559,9 +559,8 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 // Interleave fast low-blast-radius leaf batches with high-impact core refactors
                                 // under limited budgets so quick wins commit continuously across workers.
                                 let fast_lane = cx.budget.is_limited() && (tight_budget || (st.dispatched % 2 == 1));
-                                let lane_cap = if tight_budget {
-                                    1
-                                } else if cx.budget.is_limited() && st.dispatched == 1 && st.remaining.len() >= 12 {
+                                let lane_cap = if tight_budget || (cx.budget.is_limited() && st.dispatched == 1 && st.remaining.len() >= 12)
+                                {
                                     1
                                 } else if fast_lane {
                                     st.target_batch.min(4)
