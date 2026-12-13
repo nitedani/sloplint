@@ -60,14 +60,16 @@ slopzero --explain param-mutation
 
 Every format carries every finding and move. `--top N` is the only limit and applies to text and HTML. Exit code 1 means a finding reached `--fail-on` (default `p1`), 0 means none did, and 2 is a usage, configuration or Git error.
 
-To check a pull request in CI, fetch the base branch.
+## GitHub Actions
 
-```yaml
-- uses: actions/checkout@v4
-  with:
-    fetch-depth: 0
-- run: pnpm dlx slopzero --diff origin/${{ github.base_ref }}
+```sh
+slopzero --init-github                     # write .github/workflows/slopzero.yml
+slopzero --init-github=link                # or open the printed link to add it on GitHub
 ```
+
+Commit the [workflow](.github/workflows/slopzero.yml) to the default branch. Each time a pull request opens ready for review, leaves draft, reopens or receives a new commit, `github-actions[bot]` updates one comment. It links each finding to the scanned commit. The workflow run includes the full JSON report. Reviews are informational.
+
+The scan runs on your repository’s GitHub Actions runner with the latest published Linux release. It reads both Git revisions without checking out or running the proposed code. Only the comment job has pull request write access. No app, extra secret or external service is required.
 
 `--diff` takes the base's `.slopzero.toml` and `.slopzero.allow`, so a pull request cannot lower its own bar. Its `closed:` line says whether each finding that disappeared was cured, hidden by a suppression or moved somewhere else.
 

@@ -1,6 +1,9 @@
 //! The command line and its exit codes: 0 nothing at or above `--fail-on`, 1 something is, 2 the
 //! input was wrong (flags, config, allowlist, git).
 
+#[path = "cli/github.rs"]
+mod github;
+
 use crate::closure;
 use crate::config::{self, FailOn, Filters, Policy};
 use crate::diff::{self, Reported};
@@ -113,6 +116,10 @@ struct Cli {
     #[arg(help_heading = "Reference and setup", long)]
     init: bool,
 
+    /// Add a GitHub Actions PR review workflow, or print a prefilled GitHub editor link
+    #[arg(help_heading = "Reference and setup", long, num_args=0..=1, default_missing_value="file", require_equals=true, value_enum, conflicts_with = "init")]
+    init_github: Option<github::Setup>,
+
     /// Update slopzero to the latest GitHub release and exit
     #[arg(help_heading = "Reference and setup", long)]
     update: bool,
@@ -153,6 +160,12 @@ pub fn run() -> ExitCode {
         };
         print!("{}", explain(rule.rule()));
         return ExitCode::SUCCESS;
+    }
+    if let Some(setup) = cli.init_github {
+        return github::init(&cli.path, setup).unwrap_or_else(|e| {
+            eprintln!("slopzero: {e}");
+            ExitCode::from(2)
+        });
     }
     if cli.init {
         return init(&cli).unwrap_or_else(|e| {
@@ -408,10 +421,7 @@ fn init(cli: &Cli) -> Result<ExitCode, String> {
     println!("slopzero: wrote {}\n\nRecipes:\n{RECIPES}\n", path.display());
     println!("To adopt slopzero in a large codebase, mute what exists today and work through it later:");
     println!("  slopzero --update-allow {}\n", config::ALLOW_FILE);
-    println!("In CI (GitHub Actions):");
-    println!(
-        "  - uses: actions/checkout@v4\n    with:\n      fetch-depth: 0\n  - run: npx slopzero --diff origin/${{{{ github.base_ref }}}}"
-    );
+    println!("To review ready pull requests in GitHub Actions, run slopzero --init-github");
     Ok(ExitCode::SUCCESS)
 }
 

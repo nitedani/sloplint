@@ -204,7 +204,7 @@ fn init_writes_a_config_that_loads_and_never_overwrites_it() {
     let out = slopzero(td.path(), &["--init"]);
     assert_eq!(code(&out), 0);
     let printed = String::from_utf8_lossy(&out.stdout);
-    for recipe in ["  slopzero    ", "  slopzero --lane shape --summary ", "  slopzero --diff origin/main ", "run: npx slopzero --diff"] {
+    for recipe in ["  slopzero    ", "  slopzero --lane shape --summary ", "  slopzero --diff origin/main ", "slopzero --init-github"] {
         assert!(printed.contains(recipe), "{recipe} missing from {printed}");
     }
     let config = std::fs::read_to_string(td.path().join(".slopzero.toml")).unwrap();
