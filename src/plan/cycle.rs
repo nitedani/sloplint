@@ -1,12 +1,15 @@
 //! `break-cycle`: each runtime cycle classified accidental or essential, and cut by a search of residual cycles over symbol moves, retargets and inversions; package cycles by an exact minimum feedback arc set.
 
 use super::board::ModuleId;
-use super::{Board, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step, legality};
+use super::{Board, Budget, Edit, Generator, Move, MoveKind, PlanCx, Proof, Step, legality};
 use crate::finding::{Finding, Span};
 use crate::model::{DeclId, DeclKind, FileId, FileKind, Program, TopDecl, Use, Uses};
 use crate::rules::module_cycle;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Per-SCC node expansion guard applied when a time budget is active.
+const MAX_NODES: u32 = 4_000;
 
 pub struct BreakCycle;
 
@@ -48,10 +51,11 @@ impl BreakCycle {
                 };
                 cycles.extend(first.filter(related).map(|component| (aim, component)));
             } else if finding.rule.name() == "package-cycle" {
-                packages.extend(package_cut(board, finding, aim));
+                packages.extend(package_cut(board, finding, aim, cx.budget));
             }
         }
-        let searched: Vec<Vec<Move>> = cycles.par_iter().map(|(aim, component)| Search::new(board, component).run(*aim)).collect();
+        let searched: Vec<Vec<Move>> =
+            cycles.par_iter().map(|(aim, component)| Search::new(board, component, cx.budget).run(*aim)).collect();
         searched.into_iter().flatten().chain(packages).collect()
     }
 }
@@ -101,6 +105,13 @@ struct Key {
     new_modules: u32,
     files_edited: u32,
     edits: u32,
+}
+
+impl Key {
+    /// Sound lower bound for any complete cut descending from a node with this key.
+    fn lower_bound(self) -> Self {
+        Self { cyclic: 0, newly_exported: 0, files_edited: 0, ..self }
+    }
 }
 
 /// What inverting a knot edge costs, by its user.
@@ -184,10 +195,11 @@ struct Search<'b, 'p> {
     searched: u32,
     kept: Vec<(Key, Sig)>,
     partial: Option<(Key, Sig)>,
+    budget: Budget,
 }
 
 impl<'b, 'p> Search<'b, 'p> {
-    fn new(start: &'b Board<'p>, component: &[ModuleId]) -> Self {
+    fn new(start: &'b Board<'p>, component: &[ModuleId], budget: Budget) -> Self {
         let program = start.program();
         let mut search = Search {
             start,
@@ -202,6 +214,7 @@ impl<'b, 'p> Search<'b, 'p> {
             searched: 0,
             kept: Vec::new(),
             partial: None,
+            budget,
         };
         let symbols = &program.symbols;
         for decl in component.iter().flat_map(|m| start.members(*m)) {
@@ -541,15 +554,29 @@ impl<'b, 'p> Search<'b, 'p> {
         })
     }
 
+    fn stopped(&self) -> bool {
+        self.budget.expired() || (self.budget.is_limited() && self.searched >= MAX_NODES)
+    }
+
+    fn pruned(&self, key: &Key) -> bool {
+        (self.budget.is_limited() || self.seen.len() >= MAX_NODES as usize)
+            && self.kept.first().is_some_and(|(best, _)| key.lower_bound() > *best)
+    }
+
     /// The legal children of an evaluated position, best first, each evaluated once.
-    fn expand(&mut self, sig: &Sig) -> Vec<Sig> {
+    fn expand(&mut self, sig: &Sig) -> (Vec<Sig>, bool) {
         let node = &self.seen[sig];
         if let Some(children) = &node.children {
-            return children.clone();
+            return (children.clone(), false);
         }
         let (pos, cyclic) = (node.pos.clone(), node.cyclic.clone());
         let mut out: Vec<Sig> = Vec::new();
+        let mut interrupted = false;
         for cand in self.candidates(&pos, &cyclic) {
+            if self.stopped() {
+                interrupted = true;
+                break;
+            }
             let child = pos.then(&cand);
             let child_sig = self.sig(&child);
             if !self.seen.contains_key(&child_sig) {
@@ -561,8 +588,10 @@ impl<'b, 'p> Search<'b, 'p> {
             }
         }
         out.sort_by(|a, b| (self.seen[a].key, a).cmp(&(self.seen[b].key, b)));
-        self.seen.get_mut(sig).expect("an expanded position is evaluated").children = Some(out.clone());
-        out
+        if !interrupted {
+            self.seen.get_mut(sig).expect("an expanded position is evaluated").children = Some(out.clone());
+        }
+        (out, interrupted)
     }
 
     /// Every candidate on `part`'s line is on `whole`'s.
@@ -622,19 +651,31 @@ impl<'b, 'p> Search<'b, 'p> {
         let root = self.evaluate(Pos::start(self.start));
         let (before, root_sig) = (root.key.cyclic, self.sig(&root.pos));
         self.seen.insert(root_sig.clone(), root);
+        if self.stopped() {
+            return (before, false);
+        }
         let mut pending = vec![root_sig];
         let mut expanded = BTreeSet::new();
         while let Some(at) = pending.pop() {
-            if !expanded.insert(at.clone()) || self.kept.iter().any(|(_, s)| self.within(s, &at)) {
+            if self.stopped() {
+                return (before, false);
+            }
+            if !expanded.insert(at.clone()) || self.kept.iter().any(|(_, s)| self.within(s, &at)) || self.pruned(&self.seen[&at].key) {
                 continue;
             }
-            for child in self.expand(&at).into_iter().rev() {
+            let (children, interrupted) = self.expand(&at);
+            for child in children.into_iter().rev() {
                 if self.seen[&child].key.cyclic == 0 {
                     self.keep(&child);
                 } else {
                     self.note(&child);
-                    pending.push(child);
+                    if !interrupted && !self.pruned(&self.seen[&child].key) {
+                        pending.push(child);
+                    }
                 }
+            }
+            if interrupted {
+                return (before, false);
             }
         }
         (before, true)
@@ -775,7 +816,7 @@ fn plural(count: usize, noun: &str) -> String {
 
 /// The fewest import statements whose removal leaves the finding's packages acyclic: an exact
 /// minimum feedback arc set, weighted by the statements that make each package edge.
-fn package_cut(board: &Board, finding: &Finding, aim: usize) -> Option<Move> {
+fn package_cut(board: &Board, finding: &Finding, aim: usize, budget: Budget) -> Option<Move> {
     let program = board.program();
     let sites = board.package_sites();
     let start = board.package(program.file(&finding.path)?)?;
@@ -790,7 +831,7 @@ fn package_cut(board: &Board, finding: &Finding, aim: usize) -> Option<Move> {
     }
     let edges: BTreeMap<(usize, usize), u32> =
         sites.iter().filter(|((f, t), _)| group.contains(f) && group.contains(t)).map(|(e, s)| (*e, s.len() as u32)).collect();
-    let mut fas = Fas { edges: &edges, best: None, nodes: 0 };
+    let mut fas = Fas { edges: &edges, best: None, nodes: 0, budget, interrupted: false };
     fas.branch(&mut Vec::new(), 0);
     let (_, removed) = fas.best?;
     let left: BTreeMap<(usize, usize), u32> = edges.iter().filter(|(e, _)| !removed.contains(e)).map(|(e, w)| (*e, *w)).collect();
@@ -820,7 +861,7 @@ fn package_cut(board: &Board, finding: &Finding, aim: usize) -> Option<Move> {
             edits.push(Edit::CutImport { file, import });
         }
     }
-    let proof = Proof::Acyclic { before: group.len() as u32, after: 0, searched: fas.nodes, exhaustive: true };
+    let proof = Proof::Acyclic { before: group.len() as u32, after: 0, searched: fas.nodes, exhaustive: !fas.interrupted };
     Some(Move { kind: MoveKind::BreakCycle, edits, aims: vec![aim], proof, steps, text: None })
 }
 
@@ -829,12 +870,18 @@ struct Fas<'a> {
     edges: &'a BTreeMap<(usize, usize), u32>,
     best: Option<(u32, Vec<(usize, usize)>)>,
     nodes: u32,
+    budget: Budget,
+    interrupted: bool,
 }
 
 impl Fas<'_> {
     /// Every acyclic remainder removes an edge of each cycle left, so branching on one shortest
     /// cycle's edges is exhaustive; the weight so far bounds it.
     fn branch(&mut self, removed: &mut Vec<(usize, usize)>, weight: u32) {
+        if self.interrupted || self.budget.expired() || (self.budget.is_limited() && self.nodes >= MAX_NODES) {
+            self.interrupted = true;
+            return;
+        }
         self.nodes += 1;
         let left: BTreeMap<(usize, usize), u32> = self.edges.iter().filter(|(e, _)| !removed.contains(e)).map(|(e, w)| (*e, *w)).collect();
         let Some(cycle) = shortest_cycle(&left) else {
@@ -846,6 +893,9 @@ impl Fas<'_> {
             return;
         };
         for edge in cycle {
+            if self.interrupted {
+                return;
+            }
             let weight = weight + self.edges[&edge];
             if self.best.as_ref().is_some_and(|(best, _)| weight >= *best) {
                 continue;
@@ -927,7 +977,7 @@ mod tests {
 
     /// Every cut of at most `depth` moves, without bound or order: the cheapest by the search's order.
     fn brute_force(board: &Board, component: &[ModuleId], depth: usize) -> Option<(Key, Sig)> {
-        let mut search = Search::new(board, component);
+        let mut search = Search::new(board, component, Budget::unlimited());
         let root = search.evaluate(Pos::start(board));
         let mut seen = BTreeSet::from([search.sig(&root.pos)]);
         let (mut level, mut best) = (vec![root], None::<(Key, Sig)>);
@@ -1174,7 +1224,7 @@ mod tests {
             let (program, _, _) = analyzed(files);
             let board = Board::new(&program);
             for component in board.components() {
-                let mut search = Search::new(&board, &component);
+                let mut search = Search::new(&board, &component, Budget::unlimited());
                 let (_, exhaustive) = search.search();
                 assert!(exhaustive, "{files:?}");
                 let found = search.kept.first().map(|(k, s)| (*k, s.clone()));
@@ -1201,5 +1251,40 @@ mod tests {
                 assert_eq!(board.components().iter().map(|c| c.len() as u32).sum::<u32>(), after, "{files:?}: {m:#?}");
             }
         }
+    }
+
+    #[test]
+    fn expired_budget_interrupts_search_and_unlimited_finishes_exhaustively() {
+        use std::time::{Duration, Instant};
+
+        let spokes = spokes();
+        let files: Vec<(&str, &str)> = spokes.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        let (program, _, _) = analyzed(&files);
+        let board = Board::new(&program);
+        let component = &board.components()[0];
+
+        let expired = Budget::of(Duration::ZERO, Instant::now());
+        let mut bounded = Search::new(&board, component, expired);
+        let (before, exhaustive) = bounded.search();
+        assert_eq!(before, 5);
+        assert!(!exhaustive, "expired budget must mark search non-exhaustive");
+        assert_eq!(bounded.searched, 1, "expired budget must interrupt search promptly");
+
+        let mut unlimited = Search::new(&board, component, Budget::unlimited());
+        let (before_unlim, exhaustive_unlim) = unlimited.search();
+        assert_eq!(before_unlim, 5);
+        assert!(exhaustive_unlim, "unlimited budget must finish exhaustively");
+        assert!(!unlimited.kept.is_empty());
+
+        let edges = BTreeMap::from([((0, 1), 2), ((1, 0), 1)]);
+        let mut fas_expired = Fas { edges: &edges, best: None, nodes: 0, budget: expired, interrupted: false };
+        fas_expired.branch(&mut Vec::new(), 0);
+        assert!(fas_expired.interrupted);
+        assert_eq!(fas_expired.nodes, 0);
+
+        let mut fas_unlim = Fas { edges: &edges, best: None, nodes: 0, budget: Budget::unlimited(), interrupted: false };
+        fas_unlim.branch(&mut Vec::new(), 0);
+        assert!(!fas_unlim.interrupted);
+        assert_eq!(fas_unlim.best, Some((1, vec![(1, 0)])));
     }
 }
