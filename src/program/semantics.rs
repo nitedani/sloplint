@@ -118,6 +118,14 @@ pub struct Semantics {
     pub unresolved_exits: BTreeSet<Site>,
 }
 
+impl Semantics {
+    /// A root is the least context for its body. The solver has already removed
+    /// contexts that stopped being reachable after a call target changed.
+    pub fn reached(&self, body: Body) -> bool {
+        self.cases.range(Context::root(body)..).next().is_some_and(|(key, _)| key.body == body)
+    }
+}
+
 pub struct Solution {
     pub semantics: Arc<Semantics>,
     pub summaries: Vec<Summary>,

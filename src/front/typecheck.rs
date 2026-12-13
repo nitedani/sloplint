@@ -8,7 +8,8 @@ use super::local::LineIndex;
 use super::oracle::projects::{Answers, Batch, Request, with_projects};
 use super::{fingerprint, narrowing};
 use crate::config::Policy;
-use crate::finding::{Finding, MODULE_ANCHOR, RuleId, Witness};
+use crate::finding::{Finding, MODULE_ANCHOR, RuleId, TraceStep, Witness};
+use crate::flow::promises::{self, Consumption, Rejection};
 use crate::markdown;
 use crate::model::{Effects, ExportSource, FileId, FileKind, Program, RepoPath, Resolution, Trust};
 use crate::rules::{Category, Lane, Priority, RULES, Rule, Run};
@@ -954,7 +955,12 @@ fn findings(program: &Program, root: &str, out: Vec<Frame>) -> Result<Vec<Findin
             {
                 continue;
             }
-            if std::ptr::eq(rule, &MISUSED_PROMISE) && node.is_some_and(|n| rejection_handled(&semantic, n)) {
+            let callback = if std::ptr::eq(rule, &MISUSED_PROMISE) && frame.message.id == "voidReturnArgument" {
+                node.and_then(|n| callback_result(program, &path, &lines, &semantic, n, range))
+            } else {
+                None
+            };
+            if matches!(callback, Some(CallbackResult::Safe)) {
                 continue;
             }
             if std::ptr::eq(rule, &REJECT_NON_ERROR) && outermost_call(&semantic, range).is_some_and(|c| rejects_caught(&semantic, c)) {
@@ -963,10 +969,12 @@ fn findings(program: &Program, root: &str, out: Vec<Frame>) -> Result<Vec<Findin
             if std::ptr::eq(rule, &MISUSED_SPREAD) && node.is_some_and(|n| excluded_by_includes(&semantic, n)) {
                 continue;
             }
-            let message = if std::ptr::eq(rule, &FLOATING_PROMISE) {
-                floating_message(&semantic, range, &frame.message.id)
+            let (message, trace) = if let Some(CallbackResult::Discarded(proof)) = callback {
+                proof
+            } else if std::ptr::eq(rule, &FLOATING_PROMISE) {
+                (floating_message(&semantic, range, &frame.message.id), Vec::new())
             } else {
-                frame.message.description
+                (frame.message.description, Vec::new())
             };
             let (anchor, content) = match node {
                 Some(node) => (fingerprint::anchor(&semantic, node), fingerprint::content(&semantic, node)),
@@ -986,7 +994,7 @@ fn findings(program: &Program, root: &str, out: Vec<Frame>) -> Result<Vec<Findin
                     .map(|l| Witness { path: path.clone(), span: lines.span(l.range.pos, l.range.end), note: l.label })
                     .collect(),
                 evidence: Default::default(),
-                trace: Vec::new(),
+                trace,
             });
         }
     }
@@ -1180,24 +1188,86 @@ fn returns_observed(program: &Program, callee: usize, actuals: &[crate::model::A
     true
 }
 
-/// A callback whose returned promise already handles its rejection: `(task) => remove(task).catch(report)`.
-/// The checker marks the callback's `=>`, or its `function` keyword, so the callback is the
-/// innermost function around the finding.
-fn rejection_handled(semantic: &Semantic, node: NodeId) -> bool {
+enum CallbackResult {
+    Safe,
+    Discarded((String, Vec<TraceStep>)),
+}
+
+fn callback_result(
+    program: &Program,
+    path: &RepoPath,
+    lines: &LineIndex,
+    semantic: &Semantic,
+    node: NodeId,
+    range: Range,
+) -> Option<CallbackResult> {
     let nodes = semantic.nodes();
-    let returned = std::iter::once(node).chain(nodes.ancestor_ids(node)).find_map(|id| match nodes.kind(id) {
-        AstKind::ArrowFunctionExpression(f) => Some(match &f.body {
+    // The diagnostic may cover just an arrow token, or an identifier passed by reference.
+    let (call, position, arg) = std::iter::once(node).chain(nodes.ancestor_ids(node)).find_map(|id| {
+        let AstKind::CallExpression(call) = nodes.kind(id) else { return None };
+        call.arguments.iter().enumerate().find_map(|(i, a)| {
+            let arg = a.as_expression()?;
+            (arg.span().start <= range.pos && range.end <= arg.span().end).then_some((call, i, arg))
+        })
+    })?;
+    if call.arguments[..position].iter().any(|a| a.as_expression().is_none()) {
+        return None;
+    }
+    let arg = arg.get_inner_expression();
+    let span = lines.span(arg.span().start, arg.span().end);
+    let registration = promises::registration(program, path, lines.span(call.span.start, call.span.end));
+    let callback = registration
+        .as_ref()
+        .and_then(|(cx, at)| {
+            let crate::model::Op::Call { args, .. } = &cx.body.ops[*at as usize] else { return None };
+            promises::callback(cx, args.get(position)?.value)
+        })
+        .or_else(|| program.function_at(path, span).filter(|&id| program.function(id).span == span));
+    let rejection = callback.map_or(Rejection::Open, |id| promises::rejection(program, id));
+    if matches!(rejection, Rejection::Contained) {
+        return Some(CallbackResult::Safe);
+    }
+    if matches!(rejection, Rejection::Open)
+        && let Some(file) = program.file(path)
+        && ambient_handler(&program.files[file], semantic, arg)
+    {
+        return Some(CallbackResult::Safe);
+    }
+    let (cx, at) = registration?;
+    match (promises::consumption(&cx, at, position), rejection) {
+        (Consumption::Observed | Consumption::Unused, _) => Some(CallbackResult::Safe),
+        (Consumption::Dropped(drop), Rejection::Escapes(reject)) => {
+            Some(CallbackResult::Discarded(promises::discarded(&cx, at, drop, reject)))
+        }
+        _ => None,
+    }
+}
+
+/// A declaration without a body can still provide the contract of a synchronous
+/// rejection handler. A local implementation or a parameter must be checked instead.
+fn ambient_handler(facts: &crate::model::FileFacts, semantic: &Semantic, arg: &Expression) -> bool {
+    let returned = match arg {
+        Expression::ArrowFunctionExpression(f) => match &f.body {
             ArrowFunctionBody::FunctionBody(b) => returned(&b.statements),
             body => body.as_expression(),
-        }),
-        AstKind::Function(f) => Some(f.body.as_ref().and_then(|b| returned(&b.statements))),
+        },
+        Expression::FunctionExpression(f) => f.body.as_ref().and_then(|b| returned(&b.statements)),
         _ => None,
-    });
-    returned.flatten().is_some_and(|e| {
-        matches!(e.get_inner_expression(), Expression::CallExpression(c)
-        if matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
-            if m.property.name == "catch" && !c.arguments.is_empty() || m.property.name == "then" && c.arguments.len() >= 2))
-    })
+    };
+    let Some(Expression::CallExpression(c)) = returned.map(Expression::get_inner_expression) else { return false };
+    if !matches!(c.callee.get_inner_expression(),Expression::StaticMemberExpression(m) if m.property.name=="catch" && !m.optional)
+        || c.optional
+        || !facts.oracle_types.get(&(c.span.start, c.span.end)).is_some_and(|ty| ty.bundled && ty.tag == crate::model::TyTag::Promise)
+    {
+        return false;
+    }
+    let Some(Expression::Identifier(id)) = c.arguments.first().and_then(Argument::as_expression) else { return false };
+    let scoping = semantic.scoping();
+    let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+    let AstKind::Function(f) = semantic.nodes().kind(scoping.symbol_declaration(symbol)) else { return false };
+    f.declare
+        && f.body.is_none()
+        && f.return_type.as_ref().is_some_and(|ty| matches!(ty.type_annotation, oxc_ast::ast::TSType::TSVoidKeyword(_)))
 }
 
 /// `[...s]` where `s` is an element of `xs`, after `if (xs.includes('all')) return`: the element

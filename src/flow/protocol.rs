@@ -353,7 +353,10 @@ pub(super) fn def_op<'p>(cx: &Cx<'p>, local: Local) -> Option<&'p Op> {
 
 /// The local a value was first computed in: `Copy` and `Assert` followed back.
 pub(super) fn root(cx: &Cx, mut local: Local) -> Local {
-    for _ in 0..16 {
+    let mut remaining = cx.body.locals.len();
+    // A longer chain revisits a local, so it cannot lead to a unique definition.
+    while remaining > 0 {
+        remaining -= 1;
         match def(cx, local).map(|d| &cx.body.ops[d as usize]) {
             Some(Op::Copy { from, .. } | Op::Assert { from, .. }) => local = *from,
             _ => break,

@@ -3,11 +3,12 @@
 //! drops. A resolver passed to a callee, stored or captured is delegated: whoever holds it settles.
 
 use super::interp::{Cx, Target, resolve};
+use super::promises::{self, Consumption, Rejection};
 use super::protocol::{
     Edge, Leave, Walk, aliases, bypassed, callee_name, callee_slot, captured, closure_id, def, def_op, edge_block, finding, functions,
-    global, index, method, name, quoted, reaching, returned, root, skips, step, target, throws, walk,
+    global, index, method, name, quoted, reaching, returned, root, skips, step, target, walk,
 };
-use crate::model::{BlockId, CalleeRef, FlowFinding, FlowKind, FunctionId, Key, Local, Op, Program, PromiseFact, Slot, Term};
+use crate::model::{BlockId, CalleeRef, FlowFinding, FlowKind, FunctionId, Key, Local, Op, Program, PromiseFact, Slot};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Methods whose callback runs after the current tick.
@@ -635,10 +636,11 @@ impl Walk for Rejections {
 
 /// Whether the call at `at` makes a promise that may reject: an `async` function proved to, or `fetch`.
 fn may_reject(cx: &Cx, at: u32) -> bool {
-    match resolve(cx, at) {
+    let candidate = match resolve(cx, at) {
         Target::Function { summary, .. } => summary.ret.promise == PromiseFact::MayReject,
         _ => global(cx, at) == Some("fetch"),
-    }
+    };
+    candidate && !matches!(promises::returned_promise(cx, at), Rejection::Contained)
 }
 
 pub fn delayed_rejections(program: &Program) -> Vec<FlowFinding> {
@@ -707,63 +709,26 @@ pub fn delayed_rejections(program: &Program) -> Vec<FlowFinding> {
 
 // ---- `dropped-callback-promise`.
 
-/// The first awaited operation or `throw` an `async` function does not catch: its promise may
-/// reject from there.
-fn uncaught(cx: &Cx) -> Option<Edge> {
-    cx.body.order.iter().find_map(|(block, _)| {
-        let b = &cx.body.blocks[*block as usize];
-        if b.unwind.is_some() {
-            return None;
-        }
-        let awaited = cx
-            .body
-            .block_ops(*block)
-            .find(|(at, op)| matches!(op, Op::Await { .. }) && throws(cx, *at, op))
-            .map(|(at, _)| Edge::Suspend(at));
-        awaited.or_else(|| matches!(b.term, Term::Throw(_)).then_some(Edge::Throw(*block)))
-    })
-}
-
-/// The argument positions whose callback the call runs and drops the result of.
-fn dropped_callbacks(cx: &Cx, at: u32) -> Vec<usize> {
-    if let Some(callee) = target(cx, at) {
-        return cx.program.summaries[callee]
-            .params
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| (p.invoked.now || p.invoked.later) && p.invoked.result_dropped)
-            .map(|(i, _)| i)
-            .collect();
-    }
-    match (method(cx, at), global(cx, at)) {
-        (Some((_, "forEach")), _) => vec![0],
-        (Some((_, "addEventListener")), _) => vec![1],
-        (_, Some(g)) if LATER_GLOBALS.contains(&g) => vec![0],
-        _ => Vec::new(),
-    }
-}
-
 pub fn dropped_callback_promises(program: &Program) -> Vec<FlowFinding> {
     let mut out = Vec::new();
+    let mut known = BTreeMap::new();
     for cx in functions(program) {
-        for at in 0..cx.body.ops.len() as u32 {
-            let Op::Call { args, .. } = &cx.body.ops[at as usize] else { continue };
-            for position in dropped_callbacks(&cx, at) {
-                let Some(arg) = args.get(position).filter(|a| !a.spread) else { continue };
-                let Some(callback) = closure_id(&cx, arg.value) else { continue };
-                let Some(inner) = Cx::new(program, &program.summaries, callback) else { continue };
-                if !inner.function.is_async || inner.body.opaque {
-                    continue;
+        for &(block, _) in &cx.body.order {
+            for (at, op) in cx.body.block_ops(block) {
+                let Op::Call { args, .. } = op else { continue };
+                for (position, arg) in args.iter().enumerate() {
+                    if arg.spread {
+                        break;
+                    }
+                    let Some(callback) = promises::callback(&cx, arg.value) else { continue };
+                    let Rejection::Escapes(reject) = known.entry(callback).or_insert_with(|| promises::rejection(program, callback)) else {
+                        continue;
+                    };
+                    let Consumption::Dropped(drop) = promises::consumption(&cx, at, position) else { continue };
+                    let (message, steps) = promises::discarded(&cx, at, drop, reject.clone());
+                    let span = cx.body.spans[at as usize];
+                    out.push(finding(&cx, FlowKind::DroppedCallbackPromise, span, message, steps));
                 }
-                let Some(edge) = uncaught(&inner) else { continue };
-                let called = callee_name(&cx, at).unwrap_or("the callee");
-                let message =
-                    format!("this `async` callback can reject, and `{called}()` drops the promise it returns: the rejection is unhandled");
-                let steps = vec![
-                    step(&cx, cx.body.spans[at as usize], format!("`{called}()` calls the callback and ignores what it returns")),
-                    step(&inner, edge.span(&inner), format!("{}, and nothing in the callback catches it", edge.note(&inner))),
-                ];
-                out.push(finding(&cx, FlowKind::DroppedCallbackPromise, cx.body.spans[at as usize], message, steps));
             }
         }
     }
