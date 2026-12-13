@@ -114,6 +114,11 @@ pub fn backward(program: &Program) -> Needs {
                 Term::Branch { on, test, .. } => {
                     observe(*on, None);
                     match test {
+                        crate::model::Test::Call(at) => {
+                            if let Some(result) = flow.ops[*at as usize].defines() {
+                                observe(result, None);
+                            }
+                        }
                         crate::model::Test::Eq { other, .. }
                         | crate::model::Test::Compare(_, other)
                         | crate::model::Test::In { key: other }

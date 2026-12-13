@@ -210,3 +210,34 @@ fn short_circuiting_and_a_platform_write_change_the_answer() {
     let source = "export function read(x: any) { Object.assign(x, {user:{name:'ok'}}); return x.user.name }\nread({})";
     assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
 }
+
+#[test]
+fn a_linked_predicate_controls_whether_the_sink_is_reached() {
+    let source = "function present(x: any) { return x?.y !== undefined }\nfunction use(x: any) { return x.y }\nexport function run(x: any) { if (present(x)) return use(x) }\nrun(undefined)";
+    assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
+    let bad = source.replace("if (present(x))", "if (!present(x))");
+    assert_eq!(rules(&scan(&[("main.ts", &bad)], NULL)), [NULL]);
+}
+
+#[test]
+fn only_a_reached_registration_can_run_a_nested_callback() {
+    let source = "function read(x: any) { return x.user.name }\nhost(() => { if (true as boolean) return; host(() => read({})) })";
+    assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
+    let bad = source.replace("true as boolean", "false as boolean");
+    assert_eq!(rules(&scan(&[("main.ts", &bad)], NULL)), [NULL]);
+}
+
+#[test]
+fn a_recursive_placeholder_never_proves_a_pure_return() {
+    let source = "function loop(): number { return loop() }\nexport function run() { try { loop() } catch { return 0 } }";
+    assert!(rules(&scan(&[("main.ts", source)], "unthrowing-try,ignored-pure-return")).is_empty());
+}
+
+#[test]
+fn one_descriptor_can_both_read_and_write_the_receiver() {
+    let source = "export const account = { value: {name:'ok'}, get user() { return this.value }, set user(v: any) { this.value = v } }";
+    let main = "import { account } from './state'; export function read() { account.user = undefined; return account.user!.name }\nread()";
+    assert_eq!(rules(&scan(&[("main.ts", main), ("state.ts", source)], NULL)), [NULL]);
+    let safe = main.replace("undefined", "{name:'safe'}");
+    assert!(rules(&scan(&[("main.ts", &safe), ("state.ts", source)], NULL)).is_empty());
+}

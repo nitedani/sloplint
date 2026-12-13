@@ -60,6 +60,7 @@ pub enum Root {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Selector {
     Field(Arc<str>),
+    Setter(Arc<str>),
     Captured(Local),
     ArrayLength,
     Unknown,
@@ -156,6 +157,11 @@ impl Heap {
             return version.value.clone();
         }
         let Place(root, key) = place;
+        if let Selector::Field(name) = key
+            && self.0.contains_key(&Place(root.clone(), Selector::Setter(name.clone())))
+        {
+            return Value::Undefined;
+        }
         if let Selector::Field(name) = key
             && name.parse::<u32>().is_err()
             && let Some(len) = self.0.get(&Place(root.clone(), Selector::ArrayLength))

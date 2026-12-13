@@ -17,12 +17,12 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Context {
-    body: Body,
-    entry: Option<Site>,
-    enclosing: Option<Site>,
-    phase: Phase,
-    args: BTreeMap<Local, Value>,
-    heap: Heap,
+    pub body: Body,
+    pub entry: Option<Site>,
+    pub enclosing: Option<Site>,
+    pub phase: Phase,
+    pub args: BTreeMap<Local, Value>,
+    pub heap: Heap,
 }
 
 impl Context {
@@ -41,14 +41,14 @@ pub struct Access {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Case {
-    result: Option<Value>,
-    heap: Heap,
-    thrown: Option<Heap>,
-    events: BTreeSet<Site>,
-    accesses: BTreeMap<Site, Access>,
-    calls: BTreeSet<(Site, Arc<Context>)>,
-    reasons: BTreeMap<Site, Vec<Site>>,
-    returned_by: Vec<Site>,
+    pub result: Option<Value>,
+    pub heap: Heap,
+    pub thrown: Option<Heap>,
+    pub events: BTreeSet<Site>,
+    pub accesses: BTreeMap<Site, Access>,
+    pub calls: BTreeSet<(Site, Arc<Context>)>,
+    pub reasons: BTreeMap<Site, Vec<Site>>,
+    pub returned_by: Vec<Site>,
 }
 
 impl Case {
@@ -104,6 +104,7 @@ pub struct Semantics {
     pub by_place: BTreeMap<Place, BTreeSet<Site>>,
     /// Includes implicit throws discovered when the receiver is supplied by the caller.
     pub may_throw: BTreeSet<Site>,
+    pub unresolved_exits: BTreeSet<Site>,
 }
 
 pub struct Solution {
@@ -169,7 +170,9 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
                     functions.insert(Place(Root::Module(file), Selector::Field(name.as_str().into())), id);
                 }
             }
-            if (!program.frontier.closed[id] || program.demand.callers[id].is_empty())
+            if f.parent.is_none()
+                && !f.inline
+                && (!program.frontier.closed[id] || program.demand.callers[id].is_empty())
                 && Body::Function(id).flow(program).is_some_and(|b| !b.opaque)
             {
                 roots.insert(Arc::new(Context::root(Body::Function(id))));
@@ -223,6 +226,11 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
     let mut model = solver.model;
     model.cases.retain(|c, _| reachable.contains(c));
     for case in model.cases.values() {
+        for (site, child) in &case.calls {
+            if model.cases.get(child).is_none_or(|case| case.result.is_none() && case.thrown.is_none()) {
+                model.unresolved_exits.insert(*site);
+            }
+        }
         for &event in &case.events {
             if event.continuation == Edge::Throw {
                 model.may_throw.insert(Site::new(event.body, event.op));
@@ -408,7 +416,10 @@ impl Solver<'_> {
             match &b.term {
                 Term::Goto(to) => enqueue(&mut inputs, &mut work, *to, state),
                 Term::Branch { on, test, then, otherwise } => {
-                    let answer = state.test(*on, test);
+                    let answer = match test {
+                        Test::Call(at) => body.ops[*at as usize].defines().and_then(|v| state.get(v).truthy()),
+                        _ => state.test(*on, test),
+                    };
                     if answer != Some(false) {
                         enqueue(&mut inputs, &mut work, *then, state.clone());
                     }
@@ -575,21 +586,32 @@ impl Solver<'_> {
                 }
                 step.throws = receiver == Value::Unknown;
                 if let Value::Object(root) = &receiver {
-                    let place = Place(root.clone(), selector(key));
+                    let mut place = Place(root.clone(), selector(key));
                     let value = match op {
                         Op::Store { from, .. } => state.get(*from),
                         _ => Value::Absent,
                     };
-                    if let Value::Function(id, enclosing) = state.heap.read(&place)
-                        && Body::Function(id).flow(self.program).is_some_and(|b| b.accessor == Some(Accessor::Set))
-                    {
-                        return self.call(
-                            context,
-                            state,
-                            case,
-                            site,
-                            Call { id, enclosing, receiver, args: vec![value], open_tail: false, later: false },
-                        );
+                    if let Selector::Field(name) = &place.1 {
+                        let setter = Place(root.clone(), Selector::Setter(name.clone()));
+                        let accessor = match value {
+                            Value::Function(id, _) => Body::Function(id).flow(self.program).and_then(|b| b.accessor),
+                            _ => None,
+                        };
+                        if accessor == Some(Accessor::Set) {
+                            place = setter;
+                        } else if matches!(op, Op::Delete { .. }) {
+                            state.heap.0.remove(&setter);
+                        } else if accessor.is_none()
+                            && let Value::Function(id, enclosing) = state.heap.read(&setter)
+                        {
+                            return self.call(
+                                context,
+                                state,
+                                case,
+                                site,
+                                Call { id, enclosing, receiver, args: vec![value], open_tail: false, later: false },
+                            );
+                        }
                     }
                     let stored = version(value);
                     state.heap.write(place.clone(), stored.clone());
@@ -604,7 +626,7 @@ impl Solver<'_> {
                             .heap
                             .0
                             .iter()
-                            .filter(|(p, _)| p.0 == source && p.1 != Selector::ArrayLength)
+                            .filter(|(p, _)| p.0 == source && !matches!(p.1, Selector::ArrayLength | Selector::Setter(_)))
                             .map(|(p, v)| (Place(target.clone(), p.1.clone()), v.clone()))
                             .collect();
                         if copied.iter().any(|(p, _)| p.1 == Selector::Unknown) {
@@ -707,28 +729,37 @@ impl Solver<'_> {
                         state.heap.write(Place(root, Selector::Unknown), version(Value::Unknown));
                     }
                 }
-                if let Some(cx) = cx {
-                    for (i, arg) in args.iter().enumerate() {
-                        let Value::Function(id, enclosing) = state.get(arg.value) else { continue };
-                        let Some(timing) = timing(cx, site.op, i) else { continue };
-                        if !timing.later && !timing.now {
-                            continue;
+                for (i, arg) in args.iter().enumerate() {
+                    let Value::Function(id, enclosing) = state.get(arg.value) else { continue };
+                    let Some((cx, timing)) = cx.and_then(|cx| Some((cx, timing(cx, site.op, i)?))) else {
+                        // An external observer may invoke this callback with its own inputs.
+                        let body = Body::Function(id);
+                        if body.flow(self.program).is_some_and(|b| !b.opaque) {
+                            let callback = Arc::new(Context { entry: Some(site), phase: Phase::Later, ..Context::root(body) });
+                            case.calls.insert((site, callback.clone()));
+                            if !self.model.cases.contains_key(&callback) && self.queued.insert(callback.clone()) {
+                                self.work.push_front(callback);
+                            }
                         }
-                        let later = cx.definition(arg.value, site.op).map_or(timing.later, |def| {
-                            query::runs_later(cx.body, cx.body.spans[def as usize], |at, arg| self::timing(cx, at, arg))
-                        });
-                        let callback = Call {
-                            id,
-                            enclosing,
-                            receiver: Value::Unknown,
-                            args: vec![Value::Unknown; self.program.function(id).params.len()],
-                            open_tail: false,
-                            later,
-                        };
-                        let outcome = self.call(context, state, case, site, callback);
-                        if !outcome.normal && !later {
-                            return outcome;
-                        }
+                        continue;
+                    };
+                    if !timing.later && !timing.now {
+                        continue;
+                    }
+                    let later = cx.definition(arg.value, site.op).map_or(timing.later, |def| {
+                        query::runs_later(cx.body, cx.body.spans[def as usize], |at, arg| self::timing(cx, at, arg))
+                    });
+                    let callback = Call {
+                        id,
+                        enclosing,
+                        receiver: Value::Unknown,
+                        args: vec![Value::Unknown; self.program.function(id).params.len()],
+                        open_tail: false,
+                        later,
+                    };
+                    let outcome = self.call(context, state, case, site, callback);
+                    if !outcome.normal && !later {
+                        return outcome;
                     }
                 }
                 step.throws = throws;
@@ -1023,7 +1054,7 @@ mod tests {
     use crate::config::{Filters, Policy};
     use crate::snapshot::Snapshot;
 
-    fn build(caller: &str, exports: &str, previous: Option<&Program>) -> Program {
+    fn build(caller: &str, exports: &str, previous: Option<&Program>) -> (Program, Vec<Finding>) {
         let snapshot = Snapshot::from_texts(&[
             ("entry.ts", caller),
             ("barrel.ts", exports),
@@ -1033,7 +1064,7 @@ mod tests {
         ]);
         let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
         let changed = std::collections::BTreeSet::new();
-        super::super::build_from(&snapshot, &policy, previous.map(|base| (base, &changed))).unwrap().0
+        super::super::build_from(&snapshot, &policy, previous.map(|base| (base, &changed))).unwrap()
     }
 
     #[test]
@@ -1041,14 +1072,14 @@ mod tests {
         let bad = "import { read } from './barrel'\nread({})";
         let good = "import { read } from './barrel'\nread({user:{name:'ok'}})";
         let star = "export * from './read'";
-        let mut previous = build(bad, "export {}", None);
+        let (mut previous, _) = build(bad, "export {}", None);
         for (caller, barrel, faults) in [(bad, star, 1), (good, star, 0), (bad, star, 1), (bad, "export {}", 0)] {
-            let next = build(caller, barrel, Some(&previous));
-            let cold = build(caller, barrel, None);
+            let (next, incremental) = build(caller, barrel, Some(&previous));
+            let (cold, raw) = build(caller, barrel, None);
             assert_eq!(findings(&next, &mut Vec::new()).len(), faults);
             assert_eq!(next.summaries, cold.summaries);
             assert_eq!(next.calls.semantics.cases, cold.calls.semantics.cases);
-            assert_eq!(format!("{:?}", findings(&next, &mut Vec::new())), format!("{:?}", findings(&cold, &mut Vec::new())));
+            assert_eq!(format!("{incremental:?}").as_bytes(), format!("{raw:?}").as_bytes());
             let other = next.file(&crate::model::RepoPath::new("other.ts")).unwrap();
             let key = Context::root(Body::Module(other));
             assert!(Arc::ptr_eq(&previous.calls.semantics.cases[&key], &next.calls.semantics.cases[&key]));

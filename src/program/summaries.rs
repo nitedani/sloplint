@@ -131,6 +131,10 @@ fn stands(cx: &interp::Cx, pending: &Pending) -> Verdict {
             Unless::Impure { site } | Unless::Throws { site } => site,
         };
         debug_assert_eq!(site.body, Body::Function(cx.id));
+        if cx.program.calls.semantics.unresolved_exits.contains(&site) {
+            result = Verdict::Open;
+            continue;
+        }
         let answer = match interp::resolve(cx, site.op) {
             interp::Target::Function { summary, .. } if summary.effects.has(Effects::UNKNOWN) => Verdict::Open,
             interp::Target::Function { summary, .. } => {
