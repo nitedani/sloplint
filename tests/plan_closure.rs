@@ -1,0 +1,208 @@
+#![allow(dead_code, reason = "the binary's entry points are not called from here")]
+
+#[path = "../src/cli.rs"]
+mod cli;
+#[path = "../src/closure.rs"]
+mod closure;
+#[path = "../src/config.rs"]
+mod config;
+#[path = "../src/correspondence.rs"]
+mod correspondence;
+#[path = "../src/diff.rs"]
+mod diff;
+#[path = "../src/finding.rs"]
+mod finding;
+#[path = "../src/flow/mod.rs"]
+mod flow;
+#[path = "../src/front/mod.rs"]
+mod front;
+#[path = "../src/gate.rs"]
+mod gate;
+#[path = "../src/graph.rs"]
+mod graph;
+#[path = "../src/history.rs"]
+mod history;
+#[path = "../src/impact.rs"]
+mod impact;
+#[path = "../src/markdown.rs"]
+mod markdown;
+#[path = "../src/model.rs"]
+mod model;
+#[path = "../src/output.rs"]
+mod output;
+#[path = "../src/plan/mod.rs"]
+mod plan;
+#[path = "../src/program/mod.rs"]
+mod program;
+#[path = "../src/rules/mod.rs"]
+mod rules;
+#[path = "../src/snapshot.rs"]
+mod snapshot;
+#[path = "../src/targets.rs"]
+mod targets;
+#[path = "../src/update.rs"]
+mod update;
+#[path = "../src/view.rs"]
+mod view;
+#[path = "../src/workspace.rs"]
+mod workspace;
+
+use impact::{CauseSet, Effects, score};
+use plan::dag::{Conflict, DagNode, RefactorDag};
+use plan::{Board, Cost, Edit, Move, MoveKind, Payoff, PlanCx, Proof, Scored, dag, endstate, search};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn proposals(n: usize) -> (RefactorDag, Vec<Scored>) {
+    let nodes = (0..n).map(|id| DagNode { id, move_index: id, ..Default::default() }).collect();
+    let moves = (0..n)
+        .map(|i| {
+            let mv = Move { kind: MoveKind::Delete, edits: vec![], aims: vec![i], proof: Proof::OrderKept, steps: vec![], text: None };
+            let causes = CauseSet {
+                band: 10,
+                value: (i + 1) as u64,
+                count: 1,
+                source: format!("{i:04}"),
+                weights: BTreeMap::from([(i, (i + 1) as u64)]),
+            };
+            let payoff = Payoff { causes, ..Default::default() };
+            Scored { mv, payoff, clears: vec![i], carries: vec![], touches: vec![], explanation: String::new() }
+        })
+        .collect();
+    (RefactorDag { nodes, ..Default::default() }, moves)
+}
+
+#[test]
+fn closure_five_prerequisites_and_disjunctive_minimal_terms() {
+    let (mut d, m) = proposals(9);
+    d.record(BTreeMap::from([
+        (3, vec![vec![0, 1], vec![2], vec![2, 1], vec![1, 0]]),
+        (4, vec![vec![3]]),
+        (5, vec![vec![4]]),
+        (6, vec![vec![5]]),
+        (7, vec![vec![6]]),
+        (8, vec![vec![7]]),
+    ]));
+    let witnessed = dag::prove_terms(&[vec![0, 1, 2]], |term| (term.contains(&0) && term.contains(&1)) || term.contains(&2));
+    assert_eq!(witnessed, [vec![2], vec![0, 1]]);
+    assert_eq!(d.nodes[3].requirements, witnessed);
+    for bits in 0..8 {
+        let set = (0..3).filter(|i| bits & (1 << i) != 0).collect();
+        assert_eq!(d.nodes[3].ready(&set), bits & 3 == 3 || bits & 4 != 0);
+    }
+    d.nodes[0].benefits_after.push(8);
+    let all = endstate::select(&d, &m);
+    assert_eq!(all.len(), 9);
+    assert_eq!(d.layers(&all), [vec![0, 1, 2], vec![3], vec![4], vec![5], vec![6], vec![7], vec![8]]);
+    d.nodes[3].requirements = vec![vec![8]];
+    assert_eq!(endstate::select(&d, &m), [0, 1, 2]);
+}
+
+#[test]
+fn closure_three_way_conflict_and_repair() {
+    let (mut d, m) = proposals(4);
+    let f = Conflict { all: vec![0, 1, 2], absent: vec![] };
+    for omitted in 0..3 {
+        assert!(!f.excludes(&(0..3).filter(|i| *i != omitted).collect()));
+    }
+    assert!(f.excludes(&BTreeSet::from([0, 1, 2])));
+    let small = dag::isolate((0..100).collect(), |ids| [3, 20, 99].iter().all(|i| ids.contains(i)));
+    assert_eq!(small, [3, 20, 99]);
+    d.forbidden.push(f);
+    assert_eq!(endstate::select(&d, &m), [1, 2, 3]);
+    d.forbidden[0].absent.push(3);
+    assert_eq!(endstate::select(&d, &m), [0, 1, 2, 3]);
+    d.nodes[3].conflicts.push(2);
+    d.nodes[2].conflicts.push(3);
+    assert_eq!(endstate::select(&d, &m), [0, 1, 3]);
+}
+
+#[test]
+fn closure_exhaustive_small_graph_oracle() {
+    // All undirected pair conflicts on five distinct causes, plus a shared
+    // dependency and a genuinely ternary exclusion. Enumerate schedules by
+    // admitting a member only after its full provider set.
+    let pairs: Vec<_> = (0..5).flat_map(|i| (i + 1..5).map(move |j| (i, j))).collect();
+    for graph in 0..1 << pairs.len() {
+        let (mut d, mut m) = proposals(5);
+        for (i, s) in m.iter_mut().enumerate() {
+            s.payoff.causes.value = 1 << i;
+            s.payoff.causes.weights.insert(i, 1 << i);
+        }
+        for (k, &(a, b)) in pairs.iter().enumerate() {
+            if graph & (1 << k) != 0 {
+                d.nodes[a].conflicts.push(b);
+                d.nodes[b].conflicts.push(a);
+            }
+        }
+        d.record(BTreeMap::from([(4, vec![vec![0, 1], vec![2]])]));
+        d.forbidden.push(Conflict { all: vec![1, 2, 3], absent: vec![] });
+        let oracle = (0u32..32)
+            .filter(|mask| {
+                let has = |i: usize| mask & (1u32 << i) != 0;
+                (!has(4) || (has(0) && has(1)) || has(2))
+                    && !(has(1) && has(2) && has(3))
+                    && pairs.iter().enumerate().all(|(k, &(a, b))| graph & (1 << k) == 0 || !(has(a) && has(b)))
+            })
+            .max()
+            .unwrap();
+        let actual = endstate::select(&d, &m).iter().fold(0u32, |mask, i| mask | (1 << i));
+        assert_eq!(actual, oracle, "conflicts {graph:b}");
+    }
+}
+
+#[test]
+fn closure_one_hundred_independent_and_every_overlapping_pair() {
+    let (d, mut m) = proposals(100);
+    assert_eq!(endstate::select(&d, &m).len(), 100);
+    let s = snapshot::Snapshot::from_texts(&[("a.ts", "const a = 1\n")]);
+    let policy = config::Policy::load(&s, &config::Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+    let a = program::analyze(&s, &policy).unwrap();
+    let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
+    let cx = PlanCx { program: &a.program, policy: &policy, reported: &[], targets: &targets };
+    for (i, s) in m.iter_mut().enumerate() {
+        s.clears.clear();
+        s.mv.aims.clear();
+        s.mv.edits = vec![Edit::Rewrite { file: 0, span: finding::Span { start: 10, end: 11, line: 1, column: 11 }, text: i.to_string() }];
+    }
+    let dag = dag::build(&search::Position::new(Board::new(&a.program)), &m, &cx, &[], &BTreeMap::new());
+    assert_eq!(dag.unplayed, 0);
+    assert_eq!(dag.nodes.iter().map(|n| n.conflicts.len()).sum::<usize>() / 2, 4950);
+    assert_eq!(endstate::select(&dag, &m), [99]);
+}
+
+#[test]
+fn closure_six_distinct_cycle_solutions() {
+    let files:Vec<_>=(0..6).map(|i|{let next=(i+1)%6;(format!("src/m{i}.ts"),format!("import {{ value{next} }} from './m{next}'\nexport const value{i} = {i}\nexport function read{i}() {{ return value{next} }}\n"))}).collect();
+    let texts: Vec<_> = files.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
+    let snap = snapshot::Snapshot::from_texts(&texts);
+    let policy = config::Policy::load(&snap, &config::Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+    let a = program::analyze(&snap, &policy).unwrap();
+    let reported = diff::full_scan(&a.program, a.findings, &policy);
+    let targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
+    let cx = PlanCx { program: &a.program, policy: &policy, reported: &reported, targets: &targets };
+    let board = Board::new(&a.program);
+    let mut cuts = BTreeSet::new();
+    for mv in plan::GENERATORS.iter().flat_map(|g| g.on(&board, &cx)).filter(|m| m.kind == MoveKind::BreakCycle) {
+        let patch = plan::patch::materialize(&a.program, &mv.edits).unwrap();
+        let head = patch.apply(&snap).unwrap();
+        let checked = program::analyze(&head, &policy).unwrap();
+        assert!(Board::new(&checked.program).components().is_empty(), "{mv:?}");
+        cuts.insert(mv.edits);
+    }
+    assert!(cuts.len() >= 6, "{cuts:?}");
+}
+
+#[test]
+fn closure_singleton_ranking_matches_search_and_optimizer() {
+    let (mut d, mut m) = proposals(3);
+    for (i, n) in d.nodes.iter_mut().enumerate() {
+        n.conflicts = (0..3).filter(|j| *j != i).collect();
+    }
+    m[2].payoff.cost.files_edited = 1;
+    let rank = |s: &Scored| score(&s.payoff.causes, &Effects::default(), &s.payoff.cost);
+    assert_eq!(m.iter().enumerate().max_by_key(|(_, s)| rank(s)).unwrap().0, 1);
+    assert_eq!(m.iter().enumerate().min_by(|(_, a), (_, b)| search::compare(&a.payoff, &b.payoff)).unwrap().0, 1);
+    assert_eq!(endstate::select(&d, &m), [1]);
+    let lower = CauseSet { value: 10000000, band: 1, ..Default::default() };
+    assert!(score(&lower, &Effects::default(), &Cost::default()) < rank(&m[0]));
+}
