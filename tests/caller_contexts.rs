@@ -260,3 +260,31 @@ fn a_scheduled_write_can_change_the_heap_only_after_suspension() {
     let bad = source.replace("await tick();", "");
     assert_eq!(rules(&scan(&[("main.ts", &bad)], NULL)), [NULL]);
 }
+
+#[test]
+fn the_scheduled_reader_observes_the_last_write_before_the_turn_ends() {
+    let source = "function run(x: any) { setTimeout(() => x.user.name, 1); x.user = {name:'ok'} } run({})";
+    assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
+    let bad = source.replace("x.user = {name:'ok'}", "delete x.user").replace("run({})", "run({user:{name:'ok'}})");
+    assert_eq!(rules(&scan(&[("main.ts", &bad)], NULL)), [NULL]);
+}
+
+#[test]
+fn an_await_consumes_the_selected_call_and_does_not_fall_through_a_rejection() {
+    let main = "import { get } from './get'; async function read(x: any) { const result = get(x); return (await result)!.name } read({})";
+    let run = |body: &str| {
+        let getter = format!("export async function get(x: any) {{ {body} }}");
+        scan(&[("main.ts", main), ("get.ts", &getter)], NULL)
+    };
+    assert_eq!(rules(&run("return x.user")), [NULL]);
+    assert!(rules(&run("return {name:'ok'}")).is_empty());
+    assert!(rules(&run("throw new Error('x')")).is_empty());
+}
+
+#[test]
+fn only_waiting_for_a_writer_can_observe_its_effects_after_suspension() {
+    let source = "async function fill(x: any) { await tick(); x.user = {name:'ok'} } async function run(x: any) { await fill(x); return x.user.name } run({})";
+    assert!(rules(&scan(&[("main.ts", source)], NULL)).is_empty());
+    let bad = source.replace("await fill(x)", "fill(x)");
+    assert_eq!(rules(&scan(&[("main.ts", &bad)], NULL)), [NULL]);
+}

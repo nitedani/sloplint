@@ -253,6 +253,9 @@ struct State {
     heap: Heap,
     /// Cells a registered callback can change once this turn yields.
     deferred: BTreeSet<Place>,
+    scheduled: BTreeSet<(Site, FunctionId, Option<Site>)>,
+    /// Direct linked async calls, through copies up to the await that consumes each one.
+    promises: BTreeMap<Local, Arc<Context>>,
     phase: Phase,
 }
 
@@ -262,6 +265,7 @@ impl State {
     }
 
     fn set(&mut self, local: Local, value: Value, reasons: Vec<Site>) {
+        self.promises.remove(&local);
         if value == Value::Unknown {
             self.locals.remove(&local);
         } else {
@@ -278,9 +282,10 @@ impl State {
         self.reasons.get(&local).cloned().unwrap_or_default()
     }
 
-    fn apply(&mut self, input: &Context, site: Site, result: &Heap) {
+    fn apply(&mut self, input: &Context, site: Site, result: &Heap, after_suspend: bool) {
         for (place, version) in &result.0 {
-            if input.heap.0.get(place) == Some(version) || (version.phase == Phase::Later && input.phase == Phase::Now) {
+            let delayed = version.phase == Phase::Later && input.phase == Phase::Now;
+            if input.heap.0.get(place) == Some(version) || delayed != after_suspend {
                 continue;
             }
             if let Place(Root::Closure(caller, _), Selector::Captured(local)) = place
@@ -297,6 +302,8 @@ impl State {
         self.reasons.retain(|local, why| self.locals.contains_key(local) && other.reasons.get(local) == Some(why));
         join_heap(&mut self.heap, &other.heap);
         self.deferred.extend(other.deferred.iter().cloned());
+        self.scheduled.extend(other.scheduled.iter().copied());
+        self.promises.retain(|local, call| other.promises.get(local) == Some(call));
         self.phase = self.phase.max(other.phase);
     }
 
@@ -447,6 +454,7 @@ impl Solver<'_> {
                     }
                 }
                 Term::Return(value) => {
+                    self.dispatch(context, &mut state, &mut case);
                     let result = match value {
                         Some(v) => state.get(*v),
                         None if exits.falls_off || b.span.start != b.span.end => Value::Undefined,
@@ -475,7 +483,10 @@ impl Solver<'_> {
                 }
                 Term::Throw(_) => match b.unwind {
                     Some(to) => enqueue(&mut inputs, &mut work, to, state),
-                    None => case.throwing(&state.heap),
+                    None => {
+                        self.dispatch(context, &mut state, &mut case);
+                        case.throwing(&state.heap);
+                    }
                 },
                 Term::Unreachable => {}
             }
@@ -776,16 +787,20 @@ impl Solver<'_> {
                     let later = cx.definition(arg.value, site.op).map_or(timing.later, |def| {
                         query::runs_later(cx.body, cx.body.spans[def as usize], |at, arg| self::timing(cx, at, arg))
                     });
+                    if later {
+                        state.scheduled.insert((site, id, enclosing));
+                        continue;
+                    }
                     let callback = Call {
                         id,
                         enclosing,
                         receiver: Value::Unknown,
                         args: vec![Value::Unknown; self.program.function(id).params.len()],
                         open_tail: false,
-                        later,
+                        later: false,
                     };
                     let outcome = self.call(context, state, case, site, callback);
-                    if !outcome.normal && !later {
+                    if !outcome.normal {
                         return outcome;
                     }
                 }
@@ -794,9 +809,26 @@ impl Solver<'_> {
             }
             Op::Await { .. } | Op::Yield { .. } => {
                 case.events.insert(Site { continuation: Edge::Suspend, ..site });
+                self.dispatch(context, state, case);
                 state.suspend(site);
                 step.throws = true;
-                Value::Unknown
+                if let Op::Await { of, .. } = op
+                    && let Some(input) = state.promises.get(of).cloned()
+                    && let Some(answer) = self.model.cases.get(&input)
+                {
+                    why = state.reasons(*of);
+                    step.throws = answer.thrown.is_some();
+                    if let Some(thrown) = &answer.thrown {
+                        let mut exceptional = Box::new(state.clone());
+                        exceptional.apply(&input, site, thrown, true);
+                        step.exception = Some(exceptional);
+                    }
+                    let Some(result) = &answer.result else { return Step { normal: false, ..step } };
+                    state.apply(&input, site, &answer.heap, true);
+                    result.clone()
+                } else {
+                    Value::Unknown
+                }
             }
             _ => Value::Unknown,
         };
@@ -804,9 +836,24 @@ impl Solver<'_> {
             if result.nullish() && why.is_empty() {
                 why.push(site);
             }
+            let promise = match op {
+                Op::Copy { from, .. } | Op::Assert { from, .. } => state.promises.get(from).cloned(),
+                _ => None,
+            };
             state.set(to, result, why);
+            if let Some(input) = promise {
+                state.promises.insert(to, input);
+            }
         }
         step
+    }
+
+    /// A callback scheduled for later observes the state at the end of this turn.
+    fn dispatch(&mut self, parent: &Arc<Context>, state: &mut State, case: &mut Case) {
+        for (site, id, enclosing) in std::mem::take(&mut state.scheduled) {
+            let call = Call { id, enclosing, receiver: Value::Unknown, args: Vec::new(), open_tail: true, later: true };
+            self.call(parent, state, case, site, call);
+        }
     }
 
     fn call(&mut self, parent: &Arc<Context>, state: &mut State, case: &mut Case, site: Site, call: Call) -> Step {
@@ -928,14 +975,15 @@ impl Solver<'_> {
             step.throws = true;
             if thrown != &context.heap {
                 let mut exceptional = Box::new(state.clone());
-                exceptional.apply(&context, site, thrown);
+                exceptional.apply(&context, site, thrown, false);
                 step.exception = Some(exceptional);
             }
         }
-        let Some(result) = &answer.result else {
+        if let Some(heap) = answer.result.as_ref().map(|_| &answer.heap).or_else(|| answer.thrown.as_ref().filter(|_| asynchronous)) {
+            state.apply(&context, site, heap, false);
+        } else {
             return Step { normal: asynchronous, ..step };
-        };
-        state.apply(&context, site, &answer.heap);
+        }
         if let Some(to) = source.ops[site.op as usize].defines() {
             let mut why = vec![site];
             for &reason in &answer.returned_by {
@@ -943,7 +991,12 @@ impl Solver<'_> {
                     why.push(reason);
                 }
             }
-            state.set(to, if asynchronous { Value::Unknown } else { result.clone() }, why);
+            if asynchronous {
+                state.set(to, Value::Unknown, why);
+                state.promises.insert(to, context);
+            } else {
+                state.set(to, answer.result.clone().unwrap_or_default(), why);
+            }
         }
         step
     }
