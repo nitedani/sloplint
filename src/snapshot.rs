@@ -265,7 +265,8 @@ fn repo_path(root: &Path, path: &Path) -> Option<RepoPath> {
 
 /// History is optional. A missing object or non-UTF-8 revision has no source facts.
 pub fn read_blobs(root: &Path, objects: &[String]) -> BTreeMap<String, String> {
-    let objects: Vec<_> = objects.iter().map(String::as_str).collect();
+    let mut seen = BTreeSet::new();
+    let objects: Vec<_> = objects.iter().map(String::as_str).filter(|object| seen.insert(*object)).collect();
     let mut texts = BTreeMap::new();
     let _ = cat_file(root, &objects, |object, bytes| {
         if let Some(text) = bytes.and_then(|b| String::from_utf8(b).ok()) {
@@ -383,4 +384,24 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 /// The entries of a `-z` listing; one whose path is not UTF-8 cannot be a `RepoPath` and is left out.
 fn utf8_entries(listing: &[u8]) -> impl Iterator<Item = &str> {
     listing.split(|b| *b == 0).filter(|e| !e.is_empty()).filter_map(|e| std::str::from_utf8(e).ok())
+}
+
+#[test]
+fn history_reads_the_last_object_after_a_large_batch() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]).unwrap();
+    let store = |text: &str| {
+        std::fs::write(root.join("version.ts"), text).unwrap();
+        git(root, &["hash-object", "-w", "version.ts"]).unwrap().trim().to_owned()
+    };
+    let small = store(&"a".repeat(17_000));
+    let large = store(&"b".repeat(2 << 20));
+    let last = store("export const last = 1");
+    let mut batch = vec![small; 4000];
+    batch.extend([large.clone(), "0".repeat(40), last.clone()]);
+    let texts = read_blobs(root, &batch);
+    assert_eq!(texts[&large].len(), 2 << 20);
+    assert_eq!(texts[&last], "export const last = 1");
+    assert_eq!(texts.len(), 3);
 }
