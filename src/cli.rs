@@ -29,86 +29,101 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 const RECIPES: &str = concat!(
-    "  slopzero                          Review moves and findings\n",
-    "  slopzero --lane shape --summary   See refactor targets\n",
-    "  slopzero --diff origin/main       Check a pull request\n",
-    "  slopzero --format html > report.html   Review in T3 Code or a browser\n",
-    "  slopzero --explain module-cycle",
+    "  Scan a repository                     slopzero\n",
+    "  Check a branch or pull request        slopzero --diff origin/main\n",
+    "  One report for a person and a program slopzero --format html > report.html\n",
+    "  CI and scripts                        slopzero --format json --budget 60s > report.json\n",
+    "  Code scanning                         slopzero --format sarif > report.sarif",
 );
+
+const AFTER_HELP: &str = concat!(
+    "Which command to run\n",
+    "  Scan a repository                     slopzero\n",
+    "  Check a branch or pull request        slopzero --diff origin/main\n",
+    "  One report for a person and a program slopzero --format html > report.html\n",
+    "  CI and scripts                        slopzero --format json --budget 60s > report.json\n",
+    "  Code scanning                         slopzero --format sarif > report.sarif\n\n",
+    "Reading the report from a program\n",
+    "  --format json prints one JSON document. --format html embeds the same document in the page:\n",
+    "      <script type=\"application/json\" id=\"slopzero-data\"> ... </script>\n",
+    "  Parse the text inside that tag as JSON. One html run serves both readers.\n",
+    "  findings lists every finding. moves lists every checked fix with its patch.\n",
+    "  plan.budget says how many possible fixes were checked and how many were not reached.\n\n",
+    "Exit codes\n",
+    "  0  No finding at or above --fail-on\n",
+    "  1  A finding at or above --fail-on\n",
+    "  2  Invalid arguments, configuration or git revision",
+);
+
+#[derive(Clone, Copy)]
+struct BudgetArg(Option<Duration>);
+
+fn parse_budget_arg(raw: &str) -> Result<BudgetArg, String> {
+    plan::budget::parse_budget(raw).map(BudgetArg)
+}
 
 #[derive(Parser)]
 #[command(
     name = "slopzero",
     version = env!("SLOPZERO_VERSION"),
-    about = "Find bugs and plan refactors across TypeScript and JavaScript files.",
+    about = "Find bugs and plan verified fixes across TypeScript and JavaScript files.",
     max_term_width = 100,
     styles = Styles::styled()
         .header(AnsiColor::Cyan.on_default().bold())
         .usage(AnsiColor::Cyan.on_default().bold())
         .literal(AnsiColor::Yellow.on_default().bold())
         .placeholder(clap::builder::styling::Style::new()),
-    after_help = format!("Examples\n{RECIPES}\n\nExit codes\n  0  Below threshold\n  1  At or above threshold\n  2  Invalid input")
+    after_help = AFTER_HELP
 )]
 struct Cli {
-    /// Analyze the repository and show findings under PATH
+    /// Analyze the whole repository and report the findings under PATH
     #[arg(default_value = ".")]
     path: PathBuf,
 
-    /// Show changes since the merge base with REV, or compare A..B or A...B
+    /// Report only what changed since the merge base with REV, or between A..B or A...B
     #[arg(help_heading = "Report", value_name = "REV", long, alias = "base")]
     diff: Option<String>,
 
-    /// Use HTML for interactive agent interfaces like T3 Code, JSON for automation
+    /// text for a terminal, html for one page a person opens and a program can parse, json for scripts, sarif for code scanning
     #[arg(help_heading = "Report", value_name = "FORMAT", long, value_enum, default_value_t = Format::Text)]
     format: Format,
 
-    /// Exit 1 at this priority or higher (default from .slopzero.toml, otherwise p1)
+    /// Stop looking for more fixes after this long: 20s, 1m, or none. Every rule always runs and every finding is always reported; a longer budget checks more fixes [default: 20s]
+    #[arg(help_heading = "Report", value_name = "DURATION", long, value_parser = parse_budget_arg)]
+    budget: Option<BudgetArg>,
+
+    /// Exit 1 when a finding has this priority or higher: p1 (highest) to p4, or none [default: fail_on in .slopzero.toml, otherwise p1]
     #[arg(help_heading = "Rules and thresholds", value_name = "LEVEL", long, value_enum)]
     fail_on: Option<FailOn>,
 
-    /// Fail at p4 and allow only single-line comments
+    /// Apply the strict limits and exit 1 on any finding
     #[arg(help_heading = "Rules and thresholds", long)]
     strict: bool,
 
-    /// Comma-separated rule ids to skip
-    #[arg(help_heading = "Rules and thresholds", value_name = "RULES", long, value_delimiter = ',')]
-    ignore: Vec<String>,
-
-    /// Comma-separated rule ids to run alone
+    /// Report only these comma-separated rules
     #[arg(help_heading = "Rules and thresholds", value_name = "RULES", long, value_delimiter = ',')]
     only: Vec<String>,
 
-    /// Allowlist of finding keys to mute [default: .slopzero.allow at the root]
-    #[arg(help_heading = "Rules and thresholds", value_name = "PATH", long)]
+    /// Skip these comma-separated rules
+    #[arg(help_heading = "Rules and thresholds", value_name = "RULES", long, value_delimiter = ',')]
+    ignore: Vec<String>,
+
+    /// Mute the finding keys listed in this file [default: .slopzero.allow]
+    #[arg(help_heading = "Rules and thresholds", value_name = "PATH", long, conflicts_with = "diff")]
     allow: Option<PathBuf>,
 
-    /// Write the key of every current finding to this allowlist and exit
+    /// Write the key of every current finding to this file and exit
     #[arg(help_heading = "Rules and thresholds", value_name = "PATH", long, conflicts_with = "diff")]
     update_allow: Option<PathBuf>,
-
-    /// Order findings by priority and impact or by file
-    #[arg(help_heading = "Report", value_name = "ORDER", long, value_enum, default_value_t = Sort::Priority)]
-    sort: Sort,
-
-    /// Show only the N highest-impact items of each list in text and HTML. Counts and exit status stay unchanged
-    #[arg(help_heading = "Report", value_name = "N", long)]
-    top: Option<usize>,
-
-    /// Filter findings by lane. Both lanes count toward the exit status
-    #[arg(help_heading = "Report", value_name = "LANE", long, value_enum, default_value_t = LaneFilter::All)]
-    lane: LaneFilter,
-
-    /// Summarize the plan, targets, rule counts, history and health in text output
-    #[arg(help_heading = "Report", long)]
-    summary: bool,
 
     /// Print every rule and exit
     #[arg(help_heading = "Reference and setup", long)]
     list_rules: bool,
 
-    /// Show a rule, its fix, settings and suppression syntax
+    /// Show a rule, its fix, its settings and how to suppress it
     #[arg(help_heading = "Reference and setup", long, value_name = "RULE")]
     explain: Option<String>,
 
@@ -116,11 +131,11 @@ struct Cli {
     #[arg(help_heading = "Reference and setup", long)]
     init: bool,
 
-    /// Add a GitHub Actions PR review workflow, or print a prefilled GitHub editor link
-    #[arg(help_heading = "Reference and setup", long, num_args=0..=1, default_missing_value="file", require_equals=true, value_enum, conflicts_with = "init")]
+    /// Add a GitHub Actions review workflow (file), or print an editor link (link)
+    #[arg(help_heading = "Reference and setup", long, value_name = "MODE", num_args=0..=1, default_missing_value="file", require_equals=true, value_enum, conflicts_with = "init")]
     init_github: Option<github::Setup>,
 
-    /// Update slopzero to the latest GitHub release and exit
+    /// Update slopzero to the latest release and exit
     #[arg(help_heading = "Reference and setup", long)]
     update: bool,
 
@@ -134,6 +149,7 @@ struct Cli {
 }
 
 pub fn run() -> ExitCode {
+    let started = Instant::now();
     let cli = Cli::parse();
     if cli.list_rules {
         let terminal = Terminal::stdout();
@@ -182,14 +198,16 @@ pub fn run() -> ExitCode {
             _ => ExitCode::SUCCESS,
         };
     }
-    update::maybe_spawn_background();
-    lint(&cli).unwrap_or_else(|e| {
+    if cli.dump_flow.is_none() && cli.update_allow.is_none() {
+        update::maybe_spawn_background();
+    }
+    lint(&cli, started).unwrap_or_else(|e| {
         eprintln!("slopzero: {e}");
         ExitCode::from(2)
     })
 }
 
-fn lint(cli: &Cli) -> Result<ExitCode, String> {
+fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     let mut profile = program::profile::Clock::default();
     let location = snapshot::locate(&cli.path)?;
     let root = &location.root;
@@ -235,11 +253,13 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
     };
     // The verifier compares the unfiltered program with an overlay of that same program.
     // Review-only deltas belong to the requested base and must stay out of this comparison.
-    let baseline = raw.clone();
+    let will_plan = cli.dump_flow.is_none() && cli.update_allow.is_none();
+    let baseline = will_plan.then(|| raw.clone());
     if let Some(base) = &base {
         raw.extend(diff::delta(&program, &base.program));
     }
     let head = program::Analysis { findings: gate::gate(&program, raw, &policy), program };
+    let analysis_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     if let Some(path) = &cli.dump_flow {
         print!("{}", crate::flow::dump::dump(&head.program, path));
         return Ok(ExitCode::SUCCESS);
@@ -247,6 +267,19 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
 
     profile.mark("analysis");
     let shown = |path: &RepoPath| path.is_under(&location.prefix);
+    if let Some(target) = &cli.update_allow {
+        let keys: BTreeSet<String> = head
+            .findings
+            .iter()
+            .filter(|f| shown(&f.path) && !std::ptr::eq(f.rule.rule(), &PARSE_ERROR))
+            .filter(|f| !policy.allow.contains(f.key().as_str()))
+            .map(|f| f.key().as_str().to_string())
+            .collect();
+        config::write_allowlist(target, &keys)?;
+        eprintln!("slopzero: wrote {} keys to {}", keys.len(), target.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let files = file_counts(&head.program, &head_snapshot, &shown);
     let extents = Extents::of(&head.program, shown);
     let evolution = &head.program.evolution;
@@ -279,22 +312,22 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         .filter(|r| !mutable(r) || !policy.allow.contains(r.finding.key().as_str()))
         .collect();
     let model = impact::Model::new(&program);
-    view::arrange(&mut reported, cli.sort, &model);
+    view::arrange(&mut reported, Sort::Priority, &model);
     let impacts: Vec<u64> = reported.iter().map(|r| model.impact(r)).collect();
-
-    if let Some(target) = &cli.update_allow {
-        let keys: BTreeSet<String> = reported.iter().filter(|r| mutable(r)).map(|r| r.finding.key().as_str().to_string()).collect();
-        config::write_allowlist(target, &keys)?;
-        eprintln!("slopzero: wrote {} keys to {}", keys.len(), target.display());
-        return Ok(ExitCode::SUCCESS);
-    }
 
     let mut targets = targets::synthesize(&reported, &impacts, &extents, &head_snapshot);
     if files.unparsed != 0 || !files.skipped.is_empty() {
         targets.health = None;
     }
     profile.mark("compare-rank");
-    let mut plan = plan::run(&program, &policy, &reported, &targets, baseline);
+    let budget_limit = match (cli.budget, policy.budget) {
+        (Some(arg), _) => arg.0,
+        (None, Some(cfg)) => cfg,
+        (None, None) => Some(plan::budget::DEFAULT_BUDGET),
+    };
+    let _plan_run: fn(&Program, &Policy, &[Reported], &targets::Targets, Vec<crate::finding::Finding>) -> plan::Plan = plan::run;
+    let budget = plan::Budget::from_option(budget_limit, started);
+    let mut plan = plan::run_with_budget(&program, &policy, &reported, &targets, baseline.unwrap_or_default(), budget, analysis_ms);
     plan.clusters.sort_by_cached_key(|c| (Reverse(c.findings.iter().map(|&i| impacts[i]).sum::<u64>()), c.root));
     profile.mark("plan");
     let report = Report {
@@ -306,9 +339,9 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         program: &program,
         inherited,
         head: &head_snapshot,
-        commit: head_commit(&location, &head_snapshot),
+        commit: (!matches!(cli.format, Format::Sarif)).then(|| head_commit(&location, &head_snapshot)).flatten(),
         repo: location.root.file_name().map_or_else(|| ".".to_string(), |name| name.to_string_lossy().into_owned()),
-        branch: head_branch(&location, &head_snapshot),
+        branch: matches!(cli.format, Format::Text | Format::Html).then(|| head_branch(&location, &head_snapshot)).flatten(),
         base: base_snapshot.as_ref(),
         policy: &policy,
         files,
@@ -318,10 +351,10 @@ fn lint(cli: &Cli) -> Result<ExitCode, String> {
         coverage,
         closures: closures.as_deref(),
         mass,
-        sort: cli.sort,
-        top: cli.top,
-        lane: cli.lane,
-        summary: cli.summary,
+        sort: Sort::Priority,
+        top: None,
+        lane: LaneFilter::All,
+        summary: false,
         blobs_read,
         blobs_skipped,
     };
@@ -405,6 +438,7 @@ const INIT_CONFIG: &str = r#"# slopzero settings: every rule is on by default, s
 # `slopzero --explain <rule>` prints a rule's settings; `slopzero --list-rules` lists every rule.
 
 # fail_on = "p2"                 # p1 (default), p2, p3, p4 or none; --fail-on overrides it
+# budget = "20s"                 # max time spent checking fixes: 20s, 60s, 1m or none; --budget overrides it
 # exclude = ["scripts/**"]       # added to node_modules, dist, build and the other built-in excludes
 
 [rules]

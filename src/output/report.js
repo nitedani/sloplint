@@ -7,7 +7,9 @@ function byId(id) {
 }
 const feedback = byId('feedback');
 const data = JSON.parse(byId('slopzero-data').textContent);
-const { findings, moves, plan, paths } = data;
+const view = JSON.parse(byId('slopzero-view').textContent);
+const { findings, moves, plan } = data;
+const { paths } = view;
 function planIndex(plan) {
   const patches = new Map(plan.patches.map(p => [p.id,p.files]));
   const nodes = new Map(plan.dag.nodes.map(n => [n.move,n.id]));
@@ -206,15 +208,15 @@ function unpack() {
     strings.push(value);
     return value;
   }
-  for (const [i, row] of data.rows.entries()) {
+  for (const [i, [line, mark, traceLines, traceMarks]] of view.rows.entries()) {
     const item = findings[i];
     const steps = (item.trace ?? []).concat(item.evidence?.safe?.trace ?? []);
     for (const [j, step] of steps.entries()) {
-      step.source = source(row[3][j][3]);
-      step.mark = row[5][j];
+      step.source = source(traceLines[j]);
+      step.mark = traceMarks[j];
     }
-    item.source = source(row[4]);
-    item.mark = row[6];
+    item.source = source(line);
+    item.mark = mark;
   }
 }
 unpack();
@@ -673,7 +675,7 @@ function filePatch(file) {
 }
 
 const combined = patches.get(plan.endstate.patchId) ?? [];
-const groups = plan.groups.slice(0,data.scope.top ?? plan.groups.length);
+const groups = plan.groups;
 function indexMoves() {
   const forFinding = new Map();
   for (const group of groups) for (const {move} of group) {
@@ -887,8 +889,7 @@ function moveBody(entry, group, finding, inline = false) {
   view.append(expand(parent ? 'Different steps' : 'Details', () => {
     const steps = entry.steps ?? m.steps.map(s => s.text);
     const more = stepsFor(files ? {} : m,files && m.kind === 'replace-chunk' ? [] : steps);
-    if (parent) more.prepend(el('p','',entry.delta.replace(/(\d+) (more|fewer) (\w+)\(s\)/g,
-      (_,n,how,noun) => n+' '+how+' '+noun+(n==='1'?'':'s'))));
+    if (parent) more.prepend(el('p','',entry.delta));
     if (!parent) {
       more.prepend(el('p','',prose(m.outcome)));
       if (m.explanation) more.append(el('p','',prose(m.explanation)));
@@ -942,15 +943,8 @@ function advice(items) {
   },false));
 }
 
-const scope = data.scope;
-const targets = data.targets.slice(0,scope.targets);
-function visibleFindings() {
-  if (scope.top == null) return findings;
-  const local = new Set(scope.local);
-  const targetIds = new Set(targets.map(t => t.id));
-  return findings.filter(f => local.has(f.index) || targetIds.has(f.target));
-}
-const visible = visibleFindings();
+const targets = data.targets;
+const visible = findings;
 // A type diagnostic can point to the argument while the flow proof points to
 // the call. Share a reading only for the same complete path and outcome.
 function readings() {
@@ -983,14 +977,14 @@ function cluster(c) {
     () => el('div','',pathLabel(c.root.path),relatedFindings(members)),false));
 }
 
-const suggestions = plan.advice.slice(0,scope.top ?? plan.advice.length);
+const suggestions = plan.advice;
 const goals = Map.groupBy(suggestions, a => a.aims[0] ?? a.path ?? a.kind);
 const sections = [
   [mainSection,'Findings',problems,finding],
   ['plan','Refactors',groups,groupView],
   ['diffs','All diffs',combined],
   ['targets','Affected code',targets,target],
-  ['clusters','Related findings',scope.shape ? data.clusters : [],cluster],
+  ['clusters','Related findings',data.clusters,cluster],
   ['advice','Suggestions',[...goals.values()],advice],
   ['audit','Closure audit',data.closures,c => el('article','',c.verdict,' ',pathLabel(c.path),el('code','',c.key))]
 ];
@@ -1467,11 +1461,9 @@ function render(view,id,range) {
   }
 }
 
-// Old local and combined-patch links resolve to the original finding when there is
-// only one representation. No second list or hidden review is kept in the DOM.
+// Combined-patch links resolve to the single move when there is only one representation.
 function destination() {
-  const raw = embedded ? reader.current : location.hash.slice(1);
-  const id = raw.startsWith('l-') ? 'f-'+raw.slice(2) : raw;
+  const id = embedded ? reader.current : location.hash.slice(1);
   if (solo && (id === 'plan' || id === 'diffs')) return 'm-'+onlyMove;
   return aliases.get(id) ?? id;
 }
@@ -1577,7 +1569,6 @@ function restore() {
   const saved = embedded ? null : history.state;
   const id = destination();
   fields.forEach((field,i) => { field.value = saved?.values?.[i] ?? ''; });
-  if (location.hash === '#local') lane.value = 'local';
   draw(id,saved);
   const row = reveal(id);
   if (saved) {

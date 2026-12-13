@@ -39,12 +39,6 @@ pub struct Entry {
 
 /// Group related edits once for reading. Only the combined patch has been checked as a whole.
 pub fn groups(report: &Report) -> Vec<Vec<Entry>> {
-    let mut groups = all_groups(report);
-    groups.truncate(report.top.unwrap_or(usize::MAX));
-    groups
-}
-
-pub(super) fn all_groups(report: &Report) -> Vec<Vec<Entry>> {
     let plan = report.plan;
     let dag = &plan.dag;
     let mut ordered: Vec<usize> = (0..dag.nodes.len()).collect();

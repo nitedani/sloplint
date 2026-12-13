@@ -37,10 +37,10 @@ pub enum Format {
     Html,
 }
 
-#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Sort {
     Priority,
-    Path,
 }
 
 pub struct FileCounts {
@@ -82,12 +82,13 @@ pub struct Report<'a> {
     pub closures: Option<&'a [Closure]>,
     /// Diff mode only: the base's and the head's totals.
     pub mass: Option<(Mass, Mass)>,
+    #[allow(dead_code)]
     pub sort: Sort,
-    /// The highest-impact items of each list the text and HTML show; every item when `None`.
+    #[allow(dead_code)]
     pub top: Option<usize>,
-    /// The lanes whose findings are printed; counts and the exit code keep both.
+    #[allow(dead_code)]
     pub lane: LaneFilter,
-    /// The text prints only the overview.
+    #[allow(dead_code)]
     pub summary: bool,
     /// Old file versions the history pass read and skipped.
     pub blobs_read: usize,
@@ -103,9 +104,9 @@ impl Report<'_> {
         [Lane::Shape, Lane::Local].map(|lane| self.reported.iter().filter(|r| view::lane(r) == lane).count())
     }
 
-    /// The findings JSON and SARIF list, by index: every one in the shown lanes.
+    /// Every reported finding, by index.
     fn listed(&self) -> impl Iterator<Item = (usize, &Reported)> {
-        self.reported.iter().enumerate().filter(|(_, r)| self.lane.admits(view::lane(r)))
+        self.reported.iter().enumerate()
     }
 
     fn target_id(&self, i: usize) -> Option<&str> {
@@ -151,20 +152,15 @@ fn rev_name(snapshot: &Snapshot) -> &str {
 fn text(report: &Report) -> String {
     let mut out = String::new();
     blockers(&mut out, report);
-    plan_section(&mut out, report);
-    if report.summary {
-        summary(&mut out, report);
-    } else if report.sort == Sort::Path {
-        by_path(&mut out, report);
-    } else {
-        by_lane(&mut out, report);
-    }
+    let groups = refactors::groups(report);
+    plan_section(&mut out, report, &groups);
+    by_lane(&mut out, report, &groups);
     let _ = writeln!(out, "{}", identity(report));
     footer(&mut out, report);
     out
 }
 
-/// P1 findings in one line, whichever lane, target or `--top` hides them.
+/// P1 findings in one line, ahead of the detailed sections.
 fn blockers(out: &mut String, report: &Report) {
     let mut by_rule: BTreeMap<&str, usize> = BTreeMap::new();
     for r in report.reported.iter().filter(|r| r.priority == Priority::P1) {
@@ -179,38 +175,20 @@ fn blockers(out: &mut String, report: &Report) {
     let _ = writeln!(out, "P1 blockers: {total} ({}); slopzero --only {}\n", counts.join(", "), ids.join(","));
 }
 
-/// The same page of results in a terminal and a redirected text report.
-struct Listing {
-    listed: Vec<usize>,
-    targets: usize,
-    shape_shown: usize,
-    local_shown: usize,
-}
-
-fn listing(report: &Report) -> Listing {
+/// Shape first, as refactor targets, then clusters, then the local findings outside targets.
+fn by_lane(out: &mut String, report: &Report, groups: &[Vec<refactors::Entry>]) {
     let listed = local_listed(report);
-    let targets = if report.lane.admits(Lane::Shape) { report.targets.list.len() } else { 0 };
-    let (shape_shown, local_shown) = match report.top {
-        Some(n) => view::split_top(n, targets, listed.len()),
-        None => (targets, listed.len()),
-    };
-    Listing { listed, targets, shape_shown, local_shown }
-}
-
-/// Shape first, as refactor targets, then the local findings outside them.
-fn by_lane(out: &mut String, report: &Report) {
-    let Listing { listed, targets, shape_shown, local_shown } = listing(report);
-    if shape_shown > 0 {
+    if !report.targets.list.is_empty() {
         shape_header(out, report);
-        for (t, target) in report.targets.list[..shape_shown].iter().enumerate() {
-            target_block(out, report, t, target);
+        for (t, target) in report.targets.list.iter().enumerate() {
+            target_block(out, report, groups, t, target);
         }
     }
     clusters_section(out, report);
-    if local_shown > 0 {
+    if !listed.is_empty() {
         local_header(out, report, &listed);
         let mut group = None;
-        for &i in &listed[..local_shown] {
+        for &i in &listed {
             let r = &report.reported[i];
             if group != Some(r.priority) {
                 group = Some(r.priority);
@@ -220,29 +198,11 @@ fn by_lane(out: &mut String, report: &Report) {
             finding(out, report, r);
         }
     }
-    if shape_shown < targets || local_shown < listed.len() {
-        let rest = "rerun without --top or with --format json for all";
-        match targets {
-            0 => _ = writeln!(out, "showing {local_shown} of {} finding(s); {rest}", listed.len()),
-            _ => {
-                _ = writeln!(
-                    out,
-                    "showing {shape_shown} of {targets} refactor target(s) and {local_shown} of {} local finding(s); {rest}",
-                    listed.len()
-                )
-            }
-        }
-    }
 }
 
-/// The local findings the local section lists, in order: those inside a target are listed under it,
-/// unless `--lane local` asks for every one.
+/// Local findings outside any refactor target, in canonical order.
 fn local_listed(report: &Report) -> Vec<usize> {
-    if !report.lane.admits(Lane::Local) {
-        return Vec::new();
-    }
-    let folded = |i: usize| report.lane == LaneFilter::All && report.targets.of[i].is_some();
-    (0..report.reported.len()).filter(|&i| view::lane(&report.reported[i]) == Lane::Local && !folded(i)).collect()
+    (0..report.reported.len()).filter(|&i| view::lane(&report.reported[i]) == Lane::Local && report.targets.of[i].is_none()).collect()
 }
 
 fn shape_header(out: &mut String, report: &Report) {
@@ -268,7 +228,7 @@ fn nonzero(counts: [usize; 4]) -> String {
     parts.join(", ")
 }
 
-fn target_block(out: &mut String, report: &Report, t: usize, target: &RefactorTarget) {
+fn target_block(out: &mut String, report: &Report, groups: &[Vec<refactors::Entry>], t: usize, target: &RefactorTarget) {
     let (path, subject, lines, score) = (&target.path, &target.subject, target.lines, target.score);
     let _ = writeln!(out, "{} target  {path}  `{subject}`  {lines} line(s), impact {score}", target.priority.as_str());
     let width = target.causes.iter().map(|&i| report.reported[i].finding.rule.name().len()).max().unwrap_or(0);
@@ -283,10 +243,9 @@ fn target_block(out: &mut String, report: &Report, t: usize, target: &RefactorTa
     }
     let inside = target.inside_total();
     if inside > 0 {
-        let dir = target.path.as_str().rsplit_once('/').map_or(".", |(dir, _)| dir);
-        let _ = writeln!(out, "   also inside: {inside} local finding(s) (fix the shape above first; slopzero --lane local {dir})");
+        let _ = writeln!(out, "   also inside: {inside} local finding(s) (fix the shape above first)");
     }
-    target_move(out, report, t);
+    target_move(out, report, groups, t);
     for help in &target.help {
         let _ = writeln!(out, "   = help: {help}");
     }
@@ -302,12 +261,11 @@ fn worsened(r: &Reported) -> String {
 
 /// The Plan: each independent refactor once, with what it unlocks and its alternatives under it,
 /// then the composed end state and the advice the Board could not prove.
-fn plan_section(out: &mut String, report: &Report) {
+fn plan_section(out: &mut String, report: &Report, groups: &[Vec<refactors::Entry>]) {
     let plan = report.plan;
-    if plan.moves.is_empty() && plan.advice.is_empty() && plan.stats.blunders.is_empty() || report.top == Some(0) {
+    if plan.moves.is_empty() && plan.advice.is_empty() && plan.stats.blunders.is_empty() {
         return;
     }
-    let groups = refactors::groups(report);
     if !groups.is_empty() {
         let _ = writeln!(out, "== Refactors · {} ==\n", count(groups.len(), "group"));
         if let Some(line) = refactors::endstate_line(report) {
@@ -327,10 +285,8 @@ fn plan_section(out: &mut String, report: &Report) {
                         let delta = refactors::delta(&scored.payoff, &parent.payoff);
                         let _ =
                             writeln!(out, "{indent}Or instead: {} at {}: {delta}", scored.mv.kind.as_str(), move_path(report, &scored.mv));
-                        if !report.summary {
-                            for step in refactors::own_steps(&scored.mv, &parent.mv) {
-                                let _ = writeln!(out, "{indent}  {step}");
-                            }
+                        for step in refactors::own_steps(&scored.mv, &parent.mv) {
+                            let _ = writeln!(out, "{indent}  {step}");
                         }
                     }
                     relation => {
@@ -341,9 +297,7 @@ fn plan_section(out: &mut String, report: &Report) {
                             move_path(report, &scored.mv),
                             payoff_summary(&scored.payoff)
                         );
-                        if !report.summary {
-                            move_steps(out, &scored.mv, &format!("{indent}  "), &format!("{indent}  "));
-                        }
+                        move_steps(out, &scored.mv, &format!("{indent}  "), &format!("{indent}  "));
                     }
                 }
                 let node = &plan.dag.nodes[entry.mv];
@@ -363,9 +317,7 @@ fn plan_section(out: &mut String, report: &Report) {
                         node.benefits_after.iter().map(label).collect::<Vec<_>>().join(", ")
                     );
                 }
-                if !report.summary
-                    && let Some(patch) = plan.patches.get(entry.mv)
-                {
+                if let Some(patch) = plan.patches.get(entry.mv) {
                     for file in &patch.files {
                         out.push_str(&file.unified);
                     }
@@ -382,14 +334,14 @@ fn plan_section(out: &mut String, report: &Report) {
     advice_section(out, report);
 }
 
-/// Recommendations without an edit the Board could prove, apart from the proven refactors.
+/// Recommendations without an edit the Board could not prove, apart from the proven refactors.
 fn advice_section(out: &mut String, report: &Report) {
     let advice = &report.plan.advice;
     if advice.is_empty() {
         return;
     }
     let _ = writeln!(out, "== Advice · {} without a checked patch ==\n", count(advice.len(), "suggestion"));
-    for (n, a) in advice.iter().enumerate().take(report.top.unwrap_or(usize::MAX)) {
+    for (n, a) in advice.iter().enumerate() {
         let path = a.aims.first().map_or(".", |&i| report.reported[i].finding.path.as_str());
         let _ = writeln!(out, "{}. {}: {path} ({} · {})", n + 1, a.kind.as_str(), a.classification.replace('_', " "), a.reason);
         for step in &a.steps {
@@ -484,12 +436,13 @@ fn move_steps(out: &mut String, mv: &Move, first: &str, rest: &str) {
 /// The refactor targets a move's aims cause or sit inside.
 fn targets_of(report: &Report, mv: &Move) -> Vec<usize> {
     let mut targets: Vec<usize> = mv.aims.iter().filter_map(|&i| report.targets.of[i]).collect();
+    targets.sort_unstable();
     targets.dedup();
     targets
 }
 
 /// The target's best move, or why it has none yet.
-fn target_move(out: &mut String, report: &Report, t: usize) {
+fn target_move(out: &mut String, report: &Report, groups: &[Vec<refactors::Entry>], t: usize) {
     let plan = report.plan;
     if let Some(m) = plan.best.get(t).copied().flatten() {
         let scored = &plan.moves[m];
@@ -502,13 +455,13 @@ fn target_move(out: &mut String, report: &Report, t: usize) {
             let _ = writeln!(out, "      carries {} with the code", count(scored.carries.len(), "finding"));
         }
     } else if let Some(Some(blunder)) = plan.blocked.get(t) {
-        let _ = writeln!(out, "   move: none yet: {}", blocked_reason(report, t, blunder));
+        let _ = writeln!(out, "   move: none yet: {}", blocked_reason(report, groups, t, blunder));
     }
 }
 
-fn blocked_reason(report: &Report, target: usize, blunder: &Blunder) -> String {
+fn blocked_reason(report: &Report, groups: &[Vec<refactors::Entry>], target: usize, blunder: &Blunder) -> String {
     let plan = report.plan;
-    let group = refactors::groups(report).iter().position(|g| g.iter().any(|e| targets_of(report, &plan.moves[e.mv].mv).contains(&target)));
+    let group = groups.iter().position(|g| g.iter().any(|e| targets_of(report, &plan.moves[e.mv].mv).contains(&target)));
     let see = group.map_or(String::new(), |n| format!("; see refactor {}", n + 1));
     format!("{}{see}", blunder.reason())
 }
@@ -528,20 +481,18 @@ fn rules_of(report: &Report, findings: &[usize]) -> Vec<&'static str> {
 /// Findings joined across files through one root declaration, in the shape lane.
 fn clusters_section(out: &mut String, report: &Report) {
     let clusters = &report.plan.clusters;
-    if clusters.is_empty() || !report.lane.admits(Lane::Shape) || report.top == Some(0) {
+    if clusters.is_empty() {
         return;
     }
     let _ = writeln!(out, "== Clusters: {} root declaration(s) joining findings across files ==\n", clusters.len());
-    for cluster in clusters.iter().take(report.top.unwrap_or(usize::MAX)) {
+    for cluster in clusters {
         let _ = writeln!(out, "{}", cluster_headline(report, cluster));
-        if !report.summary {
-            let rules = rule_counts(cluster.findings.iter().map(|&i| &report.reported[i]));
-            let counts: Vec<String> = rules.iter().map(|(rule, n)| format!("{rule} {n}")).collect();
-            let _ = writeln!(out, "   {}: {}", cluster.relation.as_str(), counts.join(", "));
-            for &i in &cluster.findings {
-                let f = &report.reported[i].finding;
-                let _ = writeln!(out, "   = note: {}:{}: {}: {}", f.path, f.span.line, f.rule.name(), f.message);
-            }
+        let rules = rule_counts(cluster.findings.iter().map(|&i| &report.reported[i]));
+        let counts: Vec<String> = rules.iter().map(|(rule, n)| format!("{rule} {n}")).collect();
+        let _ = writeln!(out, "   {}: {}", cluster.relation.as_str(), counts.join(", "));
+        for &i in &cluster.findings {
+            let f = &report.reported[i].finding;
+            let _ = writeln!(out, "   = note: {}:{}: {}: {}", f.path, f.span.line, f.rule.name(), f.message);
         }
         out.push('\n');
     }
@@ -580,61 +531,7 @@ fn finding(out: &mut String, report: &Report, r: &Reported) {
     let _ = writeln!(out, "   = help: {}\n", f.rule.rule().help);
 }
 
-/// Every finding of the shown lanes by file, none folded or capped.
-fn by_path(out: &mut String, report: &Report) {
-    let listed: Vec<&Reported> = report.reported.iter().filter(|r| report.lane.admits(view::lane(r))).collect();
-    let shown = &listed[..report.top.unwrap_or(usize::MAX).min(listed.len())];
-    for r in shown {
-        finding(out, report, r);
-    }
-    if shown.len() < listed.len() {
-        let _ = writeln!(out, "showing {} of {} finding(s); rerun without --top or with --format json for all", shown.len(), listed.len());
-    }
-}
-
-/// One screen: a line per target, the local findings' counts and their most frequent rules.
-fn summary(out: &mut String, report: &Report) {
-    let lines = report.top.unwrap_or(usize::MAX);
-    let list = &report.targets.list;
-    if report.lane.admits(Lane::Shape) && !list.is_empty() {
-        shape_header(out, report);
-        for target in list.iter().take(lines) {
-            let mut rules: Vec<&str> = Vec::new();
-            for &i in &target.causes {
-                let rule = report.reported[i].finding.rule.name();
-                if !rules.contains(&rule) {
-                    rules.push(rule);
-                }
-            }
-            let _ = writeln!(
-                out,
-                "{}  {}  `{}`  {} line(s)  {}; {} local inside",
-                target.priority.as_str(),
-                target.path,
-                target.subject,
-                target.lines,
-                rules.join(", "),
-                target.inside_total()
-            );
-        }
-        if list.len() > lines {
-            let _ = writeln!(out, "… {} more refactor target(s) (rerun without --top)", list.len() - lines);
-        }
-        out.push('\n');
-    }
-    clusters_section(out, report);
-    let listed = local_listed(report);
-    if !listed.is_empty() {
-        local_header(out, report, &listed);
-    }
-    let ranked = rule_counts(report.reported);
-    if !ranked.is_empty() {
-        let all: Vec<String> = ranked.iter().map(|(rule, n)| format!("{rule} {n}")).collect();
-        let _ = writeln!(out, "top rules: {}\n", all.join(", "));
-    }
-}
-
-/// Every reported finding's rule with its count, the most frequent first: the JSON's `by_rule`.
+/// Every reported finding's rule with its count, the most frequent first.
 fn rule_counts<'a>(reported: impl IntoIterator<Item = &'a Reported>) -> Vec<(&'static str, usize)> {
     let mut by_rule: BTreeMap<&'static str, usize> = BTreeMap::new();
     for r in reported {
@@ -672,6 +569,41 @@ fn footer(out: &mut String, report: &Report) {
     measures(report, |label, detail| {
         let _ = writeln!(out, "{label}: {detail}");
     });
+    if let Some(line) = budget_line(&report.plan.budget) {
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+fn format_duration_limit(ms: u64) -> String {
+    if ms >= 1000 && ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+fn budget_line(b: &crate::plan::Spent) -> Option<String> {
+    if b.limit_ms.is_none() && b.complete {
+        return None;
+    }
+    let limit = b.limit_ms.map_or_else(|| "none".to_string(), format_duration_limit);
+    let analysis = format!("{:.1}s", b.analysis_ms as f64 / 1000.0);
+    let planning = format!("{:.1}s", b.planning_ms as f64 / 1000.0);
+    let evaluated = b.checked + b.rejected;
+    let fixes = if b.found == 0 {
+        String::from("No fixes to check.")
+    } else if !b.complete || b.not_reached > 0 {
+        let next = if b.limit_ms.is_some_and(|ms| ms < 60_000) { "60s" } else { "none" };
+        format!(
+            "Checked {evaluated} of {} fixes; {} not reached (run with --budget {next} to check more).",
+            b.found, b.not_reached
+        )
+    } else {
+        format!("Checked {evaluated} of {} fixes.", b.found)
+    };
+    Some(format!("Budget {limit}: analysis {analysis}, fixes {planning}. {fixes}"))
 }
 
 fn measures(report: &Report, mut line: impl FnMut(&str, String)) {
@@ -752,14 +684,7 @@ fn identity(report: &Report) -> String {
     let revision = match (&report.head.rev, &report.commit) {
         (Some(rev), _) => short(rev),
         (None, Some(sha)) => {
-            let dirty = report
-                .head
-                .root
-                .as_ref()
-                .and_then(|root| {
-                    crate::snapshot::git(root, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]).ok()
-                })
-                .is_some_and(|s| !s.is_empty());
+            let dirty = report.head.dirty_worktree;
             format!("{} {}{}", report.branch.as_deref().unwrap_or("detached"), short(sha), if dirty { " (modified)" } else { "" })
         }
         _ => return report.repo.clone(),
@@ -853,56 +778,7 @@ fn json_report(report: &Report) -> Value {
             })
         })
         .collect();
-    let keys = |findings: &[usize]| -> Vec<String> { findings.iter().map(|&i| key(i)).collect() };
-    let mut patches = Vec::new();
-    let mut certificates = BTreeMap::new();
-    let moves: Vec<Value> = plan
-        .moves
-        .iter()
-        .enumerate()
-        .map(|(index, scored)| {
-            let m = &scored.mv;
-            let score = report.rank.score(plan, index);
-            let patch_id = plan.patches.get(index).and_then(|p| patch::register(&mut patches, p));
-            let proof = proof_json(&m.proof);
-            let certificate_id = format!("certificate-{:016x}", xxhash_rust::xxh3::xxh3_64(format!("{proof}{patch_id:?}").as_bytes()));
-            certificates.entry(certificate_id.clone()).or_insert_with(|| json!({"id":certificate_id,"patchId":patch_id,"proof":proof}));
-            let steps: Vec<Value> = m
-                .steps
-                .iter()
-                .map(|s| {
-                    let at = s.at.map(|(file, span)| json!({ "path": report.program.files[file].path.as_str(), "span": position(span) }));
-                    json!({ "text": s.text, "at": at })
-                })
-                .collect();
-            json!({
-                "kind": m.kind.as_str(),
-                "path":move_path(report,m), "outcome":payoff_summary(&scored.payoff),
-                "patchId":patch_id,"certificateId":certificate_id,
-                "aims": keys(&m.aims),
-                "steps": steps,
-                "edits": m.edits.iter().map(|e| edit_json(report.program, e)).collect::<Vec<_>>(),
-                "text": m.text,
-                "value": report.rank.value[index],
-                "leverage": report.rank.leverage[index],
-                "roi": report.rank.roi[index],
-                "score": {"band":score.band,"value":score.value,"expense":score.expense,"source":score.source},
-                "proof": proof, "explanation":scored.explanation, "postcondition":proof_text(&m.proof),
-                "payoff": payoff_json(&scored.payoff),
-                "clears": keys(&scored.clears),
-                "carries": keys(&scored.carries),
-                "touches": keys(&scored.touches),
-            })
-        })
-        .collect();
-    let endstate_patch = patch::register(&mut patches, &plan.endstate.patch);
-    let lines: Vec<Value> = plan
-        .lines
-        .iter()
-        .map(|l| json!({ "moves": l.moves, "payoff": payoff_json(&l.payoff), "beats_next_on": l.beats_next_on }))
-        .collect();
-    let rejected_by_kind: serde_json::Map<String, Value> =
-        rejected(plan, Blunder::as_str).into_iter().map(|(kind, n)| (kind.to_string(), json!(n))).collect();
+    let (moves, plan_json, _, _) = plan_and_moves_json(report);
     let clusters: Vec<Value> = plan
         .clusters
         .iter()
@@ -979,34 +855,7 @@ fn json_report(report: &Report) -> Value {
         "findings": findings,
         "closures": closures,
         "moves": moves,
-        "plan": {
-            "patches":patches, "certificates":certificates.values().collect::<Vec<_>>(),
-            "coverage":{"moves":moves.len(),"withPatch":plan.patches.len(),"advice":plan.advice.len(),"unplayed":plan.dag.unplayed},
-            "constraintVersion":2,
-            "constraints":plan.dag.nodes.iter().map(|n|json!({"node":n.id,"requiresAny":n.requirements,"benefitsAfter":n.benefits_after,"conflicts":n.conflicts})).collect::<Vec<_>>(),
-            "forbidden":plan.dag.forbidden.iter().map(|c|json!({"all":c.all,"absent":c.absent})).collect::<Vec<_>>(),
-            "endstateSummary":refactors::endstate_line(report),
-            "lines": lines,
-            "dag": dag_json(plan),
-            "groups": refactors::all_groups(report).iter().map(|g| {
-                g.iter().map(|e| json!({ "move": e.mv, "parent": e.parent, "relation": format!("{:?}", e.relation).to_lowercase() })).collect::<Vec<_>>()
-            }).collect::<Vec<_>>(),
-            "endstate": endstate_json(plan, endstate_patch),
-            "advice": plan.advice.iter().map(|a| json!({
-                "kind": a.kind.as_str(), "path":a.aims.first().map(|&i|report.reported[i].finding.path.as_str()),
-                "aims": keys(&a.aims),
-                "steps": a.steps.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
-                "edits": a.edits.iter().map(|e| edit_json(report.program, e)).collect::<Vec<_>>(),
-                "text": a.text, "classification":a.classification, "reason":a.reason,
-                "unproven": match a.unproven { Unproven::NoEdits => "no_edits", Unproven::NoGain => "no_gain" },
-            })).collect::<Vec<_>>(),
-            "stats": {
-                "positions": plan.stats.positions,
-                "blunders": plan.stats.blunders.len(),
-                "rejected": rejected_by_kind,
-                "capped": plan.stats.capped,
-            },
-        },
+        "plan": plan_json,
         "clusters": clusters,
         "libraries": {
             "demands": report.program.installed.stats,
@@ -1016,6 +865,137 @@ fn json_report(report: &Report) -> Value {
             "exports_summarized": report.program.installed.library.summarized,
         },
     })
+}
+
+fn budget_json(b: &crate::plan::Spent) -> Value {
+    json!({
+        "limit_ms": b.limit_ms,
+        "analysis_ms": b.analysis_ms,
+        "planning_ms": b.planning_ms,
+        "complete": b.complete,
+        "rounds": b.rounds,
+        "judge_runs": b.judge_runs,
+        "fixes": {
+            "found": b.found,
+            "checked": b.checked,
+            "rejected": b.rejected,
+            "not_reached": b.not_reached,
+        },
+    })
+}
+
+fn groups_json(report: &Report) -> Vec<Value> {
+    let plan = report.plan;
+    refactors::groups(report)
+        .iter()
+        .map(|g| {
+            g.iter()
+                .map(|e| {
+                    let mut entry = json!({
+                        "move": e.mv,
+                        "parent": e.parent,
+                        "relation": format!("{:?}", e.relation).to_lowercase(),
+                    });
+                    if e.relation == refactors::Relation::OrInstead {
+                        let parent = g[e.parent.expect("an alternative has a parent")].mv;
+                        let (ours, theirs) = (&plan.moves[e.mv], &plan.moves[parent]);
+                        entry["delta"] = json!(refactors::delta(&ours.payoff, &theirs.payoff));
+                        entry["steps"] = json!(refactors::own_steps(&ours.mv, &theirs.mv));
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>()
+                .into()
+        })
+        .collect()
+}
+
+/// Shared by JSON and SARIF so SARIF builds moves, plan, endstate and DAG once.
+fn plan_and_moves_json(report: &Report) -> (Value, Value, Value, Value) {
+    let plan = report.plan;
+    let keys = |findings: &[usize]| -> Vec<String> {
+        findings.iter().map(|&i| report.reported[i].finding.key().as_str().to_string()).collect()
+    };
+    let mut patches = Vec::new();
+    let mut certificates = BTreeMap::new();
+    let moves: Vec<Value> = plan
+        .moves
+        .iter()
+        .enumerate()
+        .map(|(index, scored)| {
+            let m = &scored.mv;
+            let score = report.rank.score(plan, index);
+            let patch_id = plan.patches.get(index).and_then(|p| patch::register(&mut patches, p));
+            let proof = proof_json(&m.proof);
+            let certificate_id = format!("certificate-{:016x}", xxhash_rust::xxh3::xxh3_64(format!("{proof}{patch_id:?}").as_bytes()));
+            certificates.entry(certificate_id.clone()).or_insert_with(|| json!({"id":certificate_id,"patchId":patch_id,"proof":proof}));
+            let steps: Vec<Value> = m
+                .steps
+                .iter()
+                .map(|s| {
+                    let at = s.at.map(|(file, span)| json!({ "path": report.program.files[file].path.as_str(), "span": position(span) }));
+                    json!({ "text": s.text, "at": at })
+                })
+                .collect();
+            json!({
+                "kind": m.kind.as_str(),
+                "path":move_path(report,m), "outcome":payoff_summary(&scored.payoff),
+                "patchId":patch_id,"certificateId":certificate_id,
+                "aims": keys(&m.aims),
+                "steps": steps,
+                "edits": m.edits.iter().map(|e| edit_json(report.program, e)).collect::<Vec<_>>(),
+                "text": m.text,
+                "value": report.rank.value[index],
+                "leverage": report.rank.leverage[index],
+                "roi": report.rank.roi[index],
+                "score": {"band":score.band,"value":score.value,"expense":score.expense,"source":score.source},
+                "proof": proof, "explanation":scored.explanation, "postcondition":proof_text(&m.proof),
+                "payoff": payoff_json(&scored.payoff),
+                "clears": keys(&scored.clears),
+                "carries": keys(&scored.carries),
+                "touches": keys(&scored.touches),
+            })
+        })
+        .collect();
+    let endstate_patch = patch::register(&mut patches, &plan.endstate.patch);
+    let lines: Vec<Value> = plan
+        .lines
+        .iter()
+        .map(|l| json!({ "moves": l.moves, "payoff": payoff_json(&l.payoff), "beats_next_on": l.beats_next_on }))
+        .collect();
+    let rejected_by_kind: serde_json::Map<String, Value> =
+        rejected(plan, Blunder::as_str).into_iter().map(|(kind, n)| (kind.to_string(), json!(n))).collect();
+    let dag = dag_json(plan);
+    let endstate = endstate_json(plan, endstate_patch);
+    let plan_json = json!({
+        "patches": patches,
+        "certificates": certificates.values().collect::<Vec<_>>(),
+        "coverage": {"moves": moves.len(), "withPatch": plan.patches.len(), "advice": plan.advice.len(), "unplayed": plan.dag.unplayed},
+        "constraintVersion": 2,
+        "constraints": plan.dag.nodes.iter().map(|n| json!({"node": n.id, "requiresAny": n.requirements, "benefitsAfter": n.benefits_after, "conflicts": n.conflicts})).collect::<Vec<_>>(),
+        "forbidden": plan.dag.forbidden.iter().map(|c| json!({"all": c.all, "absent": c.absent})).collect::<Vec<_>>(),
+        "endstateSummary": refactors::endstate_line(report),
+        "lines": lines,
+        "dag": dag.clone(),
+        "groups": groups_json(report),
+        "endstate": endstate.clone(),
+        "advice": plan.advice.iter().map(|a| json!({
+            "kind": a.kind.as_str(), "path": a.aims.first().map(|&i| report.reported[i].finding.path.as_str()),
+            "aims": keys(&a.aims),
+            "steps": a.steps.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            "edits": a.edits.iter().map(|e| edit_json(report.program, e)).collect::<Vec<_>>(),
+            "text": a.text, "classification": a.classification, "reason": a.reason,
+            "unproven": match a.unproven { Unproven::NoEdits => "no_edits", Unproven::NoGain => "no_gain" },
+        })).collect::<Vec<_>>(),
+        "stats": {
+            "positions": plan.stats.positions,
+            "blunders": plan.stats.blunders.len(),
+            "rejected": rejected_by_kind,
+            "capped": plan.stats.capped,
+        },
+        "budget": budget_json(&plan.budget),
+    });
+    (Value::Array(moves), plan_json, endstate, dag)
 }
 
 fn dag_json(plan: &Plan) -> Value {
@@ -1138,6 +1118,7 @@ fn sarif(report: &Report) -> Value {
             })
         })
         .collect();
+    let rule_index: BTreeMap<&str, usize> = RULES.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
     let location = |path: &RepoPath, span: Span| evidence::location(report, path, span);
     let mut fixes: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
     for (index, scored) in report.plan.moves.iter().enumerate() {
@@ -1180,7 +1161,7 @@ fn sarif(report: &Report) -> Value {
             }
             let mut result = json!({
                 "ruleId": f.rule.name(),
-                "ruleIndex": RULES.iter().position(|rule| rule.id == f.rule.name()),
+                "ruleIndex": rule_index.get(f.rule.name()).copied(),
                 "level": sarif_level(r.priority),
                 "rank": r.priority.sarif_rank(),
                 "properties": properties,
@@ -1210,8 +1191,7 @@ fn sarif(report: &Report) -> Value {
             result
         })
         .collect();
-    let mut data = json_report(report);
-    let endstate = data["plan"]["endstate"].clone();
+    let (moves, plan_json, endstate, dag) = plan_and_moves_json(report);
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -1224,7 +1204,7 @@ fn sarif(report: &Report) -> Value {
             } },
             "columnKind":"utf16CodeUnits",
             "results": results,
-            "properties": { "plan":data["plan"].take(),"moves":data["moves"].take(),"endstate": endstate, "dag": dag_json(report.plan) },
+            "properties": { "plan": plan_json, "moves": moves, "endstate": endstate, "dag": dag },
         }],
     })
 }

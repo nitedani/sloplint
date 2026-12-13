@@ -1,11 +1,10 @@
 //! An offline index with a readable first result even when scripting is disabled.
-use super::{Report, count, esc, identity, json_report, listing, refactors};
+use super::{Report, count, esc, identity, json_report, refactors};
 use crate::finding::Span;
 use crate::history::HistoryState;
 use crate::model::RepoPath;
-use crate::rules::Lane;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -26,9 +25,17 @@ fn suffixes(paths: BTreeSet<&str>) -> BTreeMap<&str, &str> {
         .collect()
 }
 
-fn data(report: &Report) -> String {
-    let mut data = json_report(report);
-    let list = listing(report);
+fn encode_script_json(value: &Value) -> String {
+    serde_json::to_string(value)
+        .expect("JSON values serialize")
+        .replace('<', "\\u003c")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Viewer-only helpers (shortest path labels and interned source excerpts), kept separate from
+/// `#slopzero-data` so `#slopzero-data` stays 1:1 identical to `--format json`.
+fn view_data(report: &Report, data: &Value) -> Value {
     let mut paths = BTreeSet::new();
     let mut lines = BTreeMap::new();
     let mut sources = BTreeMap::new();
@@ -59,18 +66,18 @@ fn data(report: &Report) -> String {
             };
             (value, [column(span.start), column(span.end)])
         };
-        let mut marks = Vec::new();
-        let mut trace = Vec::new();
+        let mut trace_lines = Vec::new();
+        let mut trace_marks = Vec::new();
         for t in f.trace.iter().chain(f.evidence.safe.iter().flat_map(|s| &s.steps)) {
             paths.insert(t.path.as_str());
             let (line, mark) = source(&t.path, t.span);
-            marks.push(mark);
-            trace.push(json!([t.path.as_str(), t.span.line, t.note, line]));
+            trace_lines.push(line);
+            trace_marks.push(mark);
         }
         let (line, mark) = source(&f.path, f.span);
-        rows.push(json!([r.priority.as_str(), f.rule.name(), f.path.as_str(), trace, line, marks, mark]));
+        rows.push(json!([line, mark, trace_lines, trace_marks]));
     }
-    paths.extend(report.targets.list.iter().take(list.shape_shown).map(|t| t.path.as_str()));
+    paths.extend(report.targets.list.iter().map(|t| t.path.as_str()));
     for step in report.plan.moves.iter().flat_map(|m| &m.mv.steps).chain(report.plan.advice.iter().flat_map(|a| &a.steps)) {
         if let Some((file, _)) = step.at {
             paths.insert(report.program.files[file].path.as_str());
@@ -87,27 +94,10 @@ fn data(report: &Report) -> String {
     for file in data["plan"]["patches"].as_array().into_iter().flatten().flat_map(|p| p["files"].as_array().into_iter().flatten()) {
         all.extend([file["path"].as_str(), file["oldPath"].as_str()].into_iter().flatten());
     }
-    data["paths"] = json!(suffixes(all));
-    data["rows"] = rows.into();
-    data["scope"] = json!({"targets":list.shape_shown,"local":&list.listed[..list.local_shown],"shape":report.lane.admits(Lane::Shape),"top":report.top});
-    for group in data["plan"]["groups"].as_array_mut().unwrap() {
-        let mut indices = Vec::new();
-        for e in group.as_array_mut().unwrap() {
-            let index = e["move"].as_u64().unwrap() as usize;
-            if e["relation"] == "orinstead" {
-                let parent: usize = indices[e["parent"].as_u64().unwrap() as usize];
-                let (ours, theirs) = (&report.plan.moves[index], &report.plan.moves[parent]);
-                e["delta"] = json!(refactors::delta(&ours.payoff, &theirs.payoff));
-                e["steps"] = json!(refactors::own_steps(&ours.mv, &theirs.mv));
-            }
-            indices.push(index);
-        }
-    }
-    serde_json::to_string(&data)
-        .expect("JSON values serialize")
-        .replace('<', "\\u003c")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    json!({
+        "paths": suffixes(all),
+        "rows": rows,
+    })
 }
 
 /// Keep the scope of the run separate from the findings. Detailed coverage
@@ -152,6 +142,10 @@ fn run_details(report: &Report) -> String {
             },
         );
     }
+    let budget = &report.plan.budget;
+    if !budget.complete {
+        row("Fixes checked", format!("{} of {} ({} not reached)", budget.checked + budget.rejected, budget.found, budget.not_reached));
+    }
     out.push_str("</dl>");
     if report.policy_changed {
         out.push_str("<p>Using the base revision’s rules.</p>");
@@ -171,15 +165,7 @@ pub(super) fn render(report: &Report) -> String {
     let mut out = run_details(report);
     out.push_str(r#"</aside><main id="results" tabindex="-1">"#);
     out.push_str("<section id=\"problems\"><noscript>");
-    let list = listing(report);
-    let locals = report.top.map(|_| list.listed[..list.local_shown].iter().copied().collect::<BTreeSet<_>>());
-    if let Some((_, r)) = report
-        .listed()
-        .filter(|(i, _)| {
-            locals.as_ref().is_none_or(|shown| shown.contains(i) || report.targets.of[*i].is_some_and(|t| t < list.shape_shown))
-        })
-        .min_by_key(|(i, _)| std::cmp::Reverse(report.impacts[*i]))
-    {
+    if let Some((_, r)) = report.listed().min_by_key(|(i, _)| std::cmp::Reverse(report.impacts[*i])) {
         let f = &r.finding;
         let _ = write!(out, "<h2>{}</h2><code>{}:{}:{}</code>", esc(&f.message), esc(f.path.as_str()), f.span.line, f.span.column);
         if let Some(input) = &f.evidence.input {
@@ -188,9 +174,9 @@ pub(super) fn render(report: &Report) -> String {
     }
     let _ = write!(
         out,
-        "<p>{} in {} files. Enable scripting to explore the report.</p></noscript></section>",
+        "<p>{} in {}. Enable scripting to explore the report.</p></noscript></section>",
         count(report.reported.len() as u32, "finding"),
-        report.files.analyzed
+        count(report.files.analyzed, "file"),
     );
     out.push_str(r#"<section id="plan"><noscript>"#);
     if let Some(group) = refactors::groups(report).first() {
@@ -208,7 +194,7 @@ pub(super) fn render(report: &Report) -> String {
         out.push_str("</details>");
     }
     out.push_str(r#"</noscript></section><section id="diffs"></section><section id="targets"><noscript>"#);
-    if let Some(t) = report.targets.list[..list.shape_shown].first() {
+    if let Some(t) = report.targets.list.first() {
         let p = t.priority.as_str();
         let _ = write!(
             out,
@@ -217,12 +203,14 @@ pub(super) fn render(report: &Report) -> String {
             esc(t.path.as_str()),
             esc(&t.subject)
         );
-        if t.inside_total() > 0 && report.lane.admits(Lane::Local) {
+        if t.inside_total() > 0 {
             let _ = write!(out, "<details><summary>{} inside</summary></details>", count(t.inside_total() as u32, "local finding"));
         }
         out.push_str("</details>");
     }
-    out.push_str("</noscript></section><section id=\"local\"></section><section id=\"clusters\"></section><section id=\"audit\"></section><section id=\"advice\"></section></main></div>");
+    out.push_str("</noscript></section><section id=\"clusters\"></section><section id=\"audit\"></section><section id=\"advice\"></section></main></div>");
+    let data = json_report(report);
+    let view = view_data(report, &data);
     let mut page = format!(
         include_str!("index.html"),
         repo = esc(&report.repo),
@@ -233,9 +221,143 @@ pub(super) fn render(report: &Report) -> String {
         sans = STANDARD.encode(include_bytes!("../../assets/fonts/geist.woff2")),
         mono = STANDARD.encode(include_bytes!("../../assets/fonts/geist-mono.woff2")),
         body = out,
-        data = data(report)
+        data = encode_script_json(&data),
+        view = encode_script_json(&view),
     );
     let at = page.rfind(" src=\"report.js\">").expect("module entry");
     page.replace_range(at..at + " src=\"report.js\">".len(), concat!(">", include_str!("report.js")));
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Filters, Policy};
+    use crate::output::{self, FileCounts, Format, Sort, budget_line};
+    use crate::plan::{Move, MoveKind, Payoff, Plan, Proof, Scored, Spent, Step, dag::DagNode};
+    use crate::snapshot::Snapshot;
+    use crate::{diff, impact, program, targets, view};
+
+    #[test]
+    fn html_embedded_data_equals_json_report_including_orinstead_alternatives() {
+        let snapshot = Snapshot::from_texts(&[("src/a.ts", "export function f(a: unknown, b: unknown) { return a == b }\n")]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = program::analyze(&snapshot, &policy).unwrap();
+        let reported = diff::full_scan(&analysis.program, analysis.findings, &policy);
+        let impacts = vec![10; reported.len()];
+        let targets = targets::synthesize(&reported, &impacts, &targets::Extents::default(), &snapshot);
+        let mut plan = Plan::default();
+        let mv = |step: &str, files_edited: u32| Scored {
+            mv: Move {
+                kind: MoveKind::ReplaceChunk,
+                aims: vec![0],
+                steps: vec![Step { text: step.into(), at: None }],
+                edits: vec![],
+                text: None,
+                proof: Proof::OrderKept,
+            },
+            payoff: Payoff {
+                cleared: [0, 1, 0, 0],
+                cost: crate::plan::Cost { files_edited, ..Default::default() },
+                ..Default::default()
+            },
+            clears: vec![0],
+            carries: vec![],
+            touches: vec![],
+            explanation: "1 file changed".into(),
+        };
+        plan.moves = vec![mv("Use strict equality", 1), mv("Normalize inputs and use strict equality", 2)];
+        plan.dag.nodes = vec![
+            DagNode { id: 0, move_index: 0, conflicts: vec![1], ..Default::default() },
+            DagNode { id: 1, move_index: 1, conflicts: vec![0], ..Default::default() },
+        ];
+        plan.dag.roots = vec![0, 1];
+        plan.endstate.included = vec![0];
+        plan.budget = Spent {
+            limit_ms: Some(20_000),
+            analysis_ms: 8200,
+            planning_ms: 11100,
+            complete: false,
+            rounds: 2,
+            judge_runs: 14,
+            found: 412,
+            checked: 371,
+            rejected: 18,
+            not_reached: 23,
+        };
+        let report = Report {
+            reported: &reported,
+            impacts: &impacts,
+            rank: impact::rank(&plan, &impacts),
+            targets: &targets,
+            plan: &plan,
+            program: &analysis.program,
+            inherited: 0,
+            head: &snapshot,
+            commit: None,
+            repo: "app".into(),
+            branch: None,
+            base: None,
+            policy: &policy,
+            files: FileCounts { analyzed: 1, generated: 0, unparsed: 0, skipped: vec![] },
+            suppressions: 0,
+            suppressions_added: None,
+            policy_changed: false,
+            coverage: Default::default(),
+            closures: None,
+            mass: None,
+            sort: Sort::Priority,
+            top: None,
+            lane: view::LaneFilter::All,
+            summary: false,
+            blobs_read: 0,
+            blobs_skipped: 0,
+        };
+        let json = json_report(&report);
+        let group = &json["plan"]["groups"][0];
+        assert_eq!(group[1]["relation"], "orinstead");
+        assert!(group[1]["delta"].as_str().unwrap().contains("1 more file edited"), "{group}");
+        assert_eq!(group[1]["steps"], json!(["Normalize inputs and use strict equality"]));
+        assert_eq!(
+            json["plan"]["budget"],
+            json!({
+                "limit_ms": 20000,
+                "analysis_ms": 8200,
+                "planning_ms": 11100,
+                "complete": false,
+                "rounds": 2,
+                "judge_runs": 14,
+                "fixes": { "found": 412, "checked": 371, "rejected": 18, "not_reached": 23 }
+            })
+        );
+
+        let html = output::render(Format::Html, &report);
+        let embedded_data = html
+            .split_once("<script type=\"application/json\" id=\"slopzero-data\">")
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0;
+        let parsed_data: Value = serde_json::from_str(embedded_data).unwrap();
+        assert_eq!(parsed_data, json, "HTML #slopzero-data must be 1:1 identical to --format json");
+        assert!(parsed_data.get("paths").is_none() && parsed_data.get("rows").is_none() && parsed_data.get("scope").is_none());
+
+        let embedded_view = html
+            .split_once("<script type=\"application/json\" id=\"slopzero-view\">")
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0;
+        let parsed_view: Value = serde_json::from_str(embedded_view).unwrap();
+        assert!(parsed_view["paths"].is_object() && parsed_view["rows"].is_array());
+        assert!(!html.contains("<section id=\"local\">"));
+
+        assert_eq!(
+            budget_line(&plan.budget).as_deref(),
+            Some("Budget 20s: analysis 8.2s, fixes 11.1s. Checked 389 of 412 fixes; 23 not reached (run with --budget 60s to check more).")
+        );
+        assert_eq!(budget_line(&Spent { complete: true, ..Default::default() }), None);
+    }
 }

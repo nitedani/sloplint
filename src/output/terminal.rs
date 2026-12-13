@@ -1,9 +1,9 @@
 //! Interactive text. Pipes and files keep the stable line-oriented report.
-use super::{Listing, Report, Sort, count, listing, nonzero, proof_text, rules_of, worsened};
+use super::{Report, count, nonzero, proof_text, refactors, rules_of, worsened};
 use crate::diff::Reported;
 use crate::finding::Finding;
 use crate::plan::Scored;
-use crate::rules::{Lane, Priority};
+use crate::rules::Priority;
 use std::io::{self, IsTerminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -128,13 +128,13 @@ impl Terminal {
         }
     }
 
-    fn plan(&mut self, report: &Report) {
+    fn plan(&mut self, report: &Report, groups: &[Vec<refactors::Entry>]) {
         let mut text = String::new();
-        super::plan_section(&mut text, report);
+        super::plan_section(&mut text, report, groups);
         for line in text.lines() {
             match line.strip_prefix("== ").and_then(|l| l.strip_suffix(" ==")) {
                 Some(title) => {
-                    let (name, detail) = title.split_once(": ").unwrap_or((title, ""));
+                    let (name, detail) = title.split_once(" · ").or_else(|| title.split_once(": ")).unwrap_or((title, ""));
                     self.heading(name, detail);
                 }
                 None if line.is_empty() => {}
@@ -145,7 +145,7 @@ impl Terminal {
 
     fn clusters(&mut self, report: &Report) {
         let clusters = &report.plan.clusters;
-        if clusters.is_empty() || !report.lane.admits(Lane::Shape) || report.top == Some(0) {
+        if clusters.is_empty() {
             return;
         }
         self.heading("Clusters", &count(clusters.len() as u32, "root declaration"));
@@ -157,28 +157,26 @@ impl Terminal {
                 &format!("  {}  ", priority.as_str()),
                 &format!("{path}  {name}  {} in {}", count(cluster.findings.len() as u32, "finding"), count(cluster.files, "file")),
             );
-            if !report.summary {
-                let rules = super::rule_counts(cluster.findings.iter().map(|&i| &report.reported[i]));
-                self.row(
-                    PROOF,
-                    &format!("      {}  ", cluster.relation.as_str()),
-                    &rules.iter().map(|(rule, n)| format!("{rule} ×{n}")).collect::<Vec<_>>().join(", "),
-                );
-                for &i in &cluster.findings {
-                    let f = &report.reported[i].finding;
-                    self.row(INK, &format!("      │ {}:{}  ", f.path, f.span.line), &format!("{}  {}", f.rule, f.message));
-                }
+            let rules = super::rule_counts(cluster.findings.iter().map(|&i| &report.reported[i]));
+            self.row(
+                PROOF,
+                &format!("      {}  ", cluster.relation.as_str()),
+                &rules.iter().map(|(rule, n)| format!("{rule} ×{n}")).collect::<Vec<_>>().join(", "),
+            );
+            for &i in &cluster.findings {
+                let f = &report.reported[i].finding;
+                self.row(INK, &format!("      │ {}:{}  ", f.path, f.span.line), &format!("{}  {}", f.rule, f.message));
             }
         }
     }
 
-    fn targets(&mut self, report: &Report, shown: usize) {
-        if shown == 0 {
+    fn targets(&mut self, report: &Report, groups: &[Vec<refactors::Entry>]) {
+        let targets = &report.targets.list;
+        if targets.is_empty() {
             return;
         }
-        let targets = &report.targets.list;
         self.heading("Shape", &count(targets.len() as u32, "refactor target"));
-        for (index, target) in targets.iter().take(shown).enumerate() {
+        for (index, target) in targets.iter().enumerate() {
             let p = target.priority;
             let inside = target.inside_total();
             self.row(
@@ -186,10 +184,6 @@ impl Terminal {
                 &format!("  {}  ", p.as_str()),
                 &format!("{}  {}  {}", target.path, target.subject, count(target.lines, "line")),
             );
-            if report.summary {
-                self.row(MUTED, "      ", &format!("{}, {inside} local inside", rules_of(report, &target.causes).join(", ")));
-                continue;
-            }
             for &i in &target.causes {
                 let r = &report.reported[i];
                 let f = &r.finding;
@@ -197,8 +191,7 @@ impl Terminal {
                 self.evidence(f);
             }
             if inside > 0 {
-                let dir = target.path.as_str().rsplit_once('/').map_or(".", |(dir, _)| dir);
-                self.row(MUTED, "    inside  ", &format!("{inside} local (slopzero --lane local {dir})"));
+                self.row(MUTED, "    inside  ", &format!("{inside} local (fix the shape above first)"));
             }
             let plan = report.plan;
             if let Some(m) = plan.best.get(index).copied().flatten() {
@@ -211,36 +204,26 @@ impl Terminal {
                     self.row(MUTED, "       carries  ", &count(scored.carries.len() as u32, "finding"));
                 }
             } else if let Some(Some(reason)) = plan.blocked.get(index) {
-                self.row(ACCENT, "    move: ", &format!("none yet, {}", super::blocked_reason(report, index, reason)));
+                self.row(ACCENT, "    move: ", &format!("none yet, {}", super::blocked_reason(report, groups, index, reason)));
             }
             for help in &target.help {
                 self.row(PROOF, "    help  ", help);
             }
-            if index + 1 < shown {
+            if index + 1 < targets.len() {
                 self.out.push('\n');
             }
         }
     }
 
-    fn lanes(&mut self, report: &Report) {
+    fn lanes(&mut self, report: &Report, groups: &[Vec<refactors::Entry>]) {
+        self.targets(report, groups);
         self.clusters(report);
-        let Listing { listed, targets, shape_shown, local_shown } = listing(report);
-        self.targets(report, shape_shown);
-        if local_shown > 0 {
+        let listed = super::local_listed(report);
+        if !listed.is_empty() {
             self.heading("Local", &count(listed.len() as u32, "finding"));
-            for &i in &listed[..local_shown] {
+            for &i in &listed {
                 self.finding(report, &report.reported[i]);
             }
-        }
-        if shape_shown < targets || local_shown < listed.len() {
-            self.row(
-                MUTED,
-                "  ",
-                &format!(
-                    "Showing {shape_shown} of {targets} targets and {local_shown} of {} local findings. Omit --top for more.",
-                    listed.len()
-                ),
-            );
         }
     }
 
@@ -255,36 +238,9 @@ impl Terminal {
         if !blockers.is_empty() {
             self.row(tone(Priority::P1), "  └ ", blockers.trim_end());
         }
-        self.plan(report);
-        if report.summary {
-            self.clusters(report);
-            if report.lane.admits(Lane::Shape) {
-                let n = report.targets.list.len();
-                let shown = n.min(report.top.unwrap_or(usize::MAX));
-                self.targets(report, shown);
-                if n > shown {
-                    self.row(MUTED, "  … ", &format!("{} more targets (rerun without --top)", n - shown));
-                }
-            }
-            let local = super::local_listed(report);
-            if !local.is_empty() {
-                self.heading("Local", &count(local.len() as u32, "finding"));
-            }
-            let rules = super::rule_counts(report.reported);
-            if !rules.is_empty() {
-                self.heading("Rules", &rules.iter().map(|(rule, n)| format!("{rule} {n}")).collect::<Vec<_>>().join(", "));
-            }
-        } else if report.sort == Sort::Path {
-            let limit = report.top.unwrap_or(usize::MAX);
-            for (_, r) in report.listed().take(limit) {
-                self.finding(report, r);
-            }
-            if limit < report.listed().count() {
-                self.row(MUTED, "  ", &format!("Showing {limit} of {} findings. Omit --top for all.", report.listed().count()));
-            }
-        } else {
-            self.lanes(report);
-        }
+        let groups = refactors::groups(report);
+        self.plan(report, &groups);
+        self.lanes(report, &groups);
         let files = &report.files;
         self.out.push('\n');
         for path in &files.skipped {
@@ -316,6 +272,9 @@ impl Terminal {
             let title = format!("{label}:");
             self.row(if label == "closed" { ACCENT } else { INK }, &format!("{title:<11}"), &detail);
         });
+        if let Some(line) = super::budget_line(&report.plan.budget) {
+            self.row(MUTED, "", &line);
+        }
         self.out
     }
 

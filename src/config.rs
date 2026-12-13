@@ -10,6 +10,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 pub const CONFIG_FILE: &str = ".slopzero.toml";
 pub const ALLOW_FILE: &str = ".slopzero.allow";
@@ -38,6 +39,7 @@ struct ConfigFile {
     #[serde(default)]
     strict: bool,
     fail_on: Option<FailOn>,
+    budget: Option<String>,
     #[serde(default)]
     exclude: Vec<String>,
     #[serde(default)]
@@ -82,13 +84,15 @@ struct PackageConfig {
 }
 
 /// The lowest priority that makes the exit code 1, or `none`.
-#[derive(Clone, Copy, PartialEq, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum FailOn {
+    #[serde(alias = "error")]
     #[value(alias = "error")]
     P1,
     P2,
     P3,
+    #[serde(alias = "warn")]
     #[value(alias = "warn")]
     P4,
     None,
@@ -171,6 +175,8 @@ pub struct Policy {
     /// `--strict` or `strict = true`: fail on every priority and tighten the limits that have a strict value.
     pub strict: bool,
     pub fail_on: Option<FailOn>,
+    /// Optional `budget` from `.slopzero.toml`; `Some(None)` means `budget = "none"`.
+    pub budget: Option<Option<Duration>>,
     pub entries: GlobSet,
     pub layers: Vec<Layer>,
     pub allow: BTreeSet<String>,
@@ -188,6 +194,11 @@ impl Policy {
         }
         let config_text = snapshot.text(&RepoPath::new(CONFIG_FILE)).map_or("", |t| t);
         let config: ConfigFile = toml::from_str(config_text).map_err(|e| format!("invalid {CONFIG_FILE}: {e}"))?;
+        let budget = config
+            .budget
+            .as_deref()
+            .map(|raw| crate::plan::budget::parse_budget(raw).map_err(|e| format!("invalid {CONFIG_FILE}: budget: {e}")))
+            .transpose()?;
         let rules = rule_settings(&config.rules, "[rules]")?;
         let mut packages = Vec::new();
         for (i, package) in config.packages.into_iter().enumerate() {
@@ -218,14 +229,20 @@ impl Policy {
             None => snapshot.text(&RepoPath::new(ALLOW_FILE)).map_or_else(String::new, |t| t.to_string()),
         };
         let allow = allow_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
+        let mut only_names: Vec<&str> = only.iter().map(|r| r.name()).collect();
+        only_names.sort_unstable();
+        let mut ignore_names: Vec<&str> = ignore.iter().map(|r| r.name()).collect();
+        ignore_names.sort_unstable();
+        let only_key = only_names.join(",");
+        let ignore_key = ignore_names.join(",");
         let mut digest = xxhash_rust::xxh3::Xxh3::new();
         let strict = filters.strict || config.strict;
-        for part in [config_text, &allow_text, &filters.only.join(","), &filters.ignore.join(","), &strict.to_string()] {
+        for part in [config_text, &allow_text, &only_key, &ignore_key, &strict.to_string()] {
             digest.update(part.as_bytes());
             digest.update(&[0]);
         }
         let fail_on = config.fail_on;
-        Ok(Policy { exclude, rules, packages, only, ignore, strict, fail_on, entries, layers, allow, digest: digest.digest() })
+        Ok(Policy { exclude, rules, packages, only, ignore, strict, fail_on, budget, entries, layers, allow, digest: digest.digest() })
     }
 
     /// The priority of `rule` at `path`, in a package of `profile` unless a `[[package]]` says
@@ -391,7 +408,7 @@ rules = { "monkey-patch" = "on" }
             "[rules]\n\"silent-guard\" = \"error\"\n",
             "[rules]\n\"silent-guard\" = { level = \"p2\" }\n",
             "[rules]\n\"silent-guard\" = \"P5\"\n",
-            "fail_on = \"warn\"\n",
+            "budget = \"abc\"\n",
             "[[package]]\npath = \"a\"\npolicy = { no_console_log = true }\n",
             "[[package]]\npath = \"[\"\n",
             "[[layer]]\nname = \"ui\"\npaths = []\n",
@@ -401,5 +418,29 @@ rules = { "monkey-patch" = "on" }
         ] {
             assert!(policy(config).is_err(), "{config}");
         }
+    }
+
+    #[test]
+    fn config_accepts_fail_on_aliases_budget_and_canonical_digest() {
+        let p_err = policy("fail_on = \"error\"\nbudget = \"60s\"\n").unwrap();
+        assert_eq!(p_err.fail_on, Some(super::FailOn::P1));
+        assert_eq!(p_err.budget, Some(Some(std::time::Duration::from_secs(60))));
+
+        let p_warn = policy("fail_on = \"warn\"\nbudget = \"none\"\n").unwrap();
+        assert_eq!(p_warn.fail_on, Some(super::FailOn::P4));
+        assert_eq!(p_warn.budget, Some(None));
+
+        let snap = Snapshot::from_texts(&[]);
+        let a = Policy::load(
+            &snap,
+            &Filters { strict: false, only: &["loose-equality".into(), "floating-promise".into()], ignore: &[], allow: None },
+        )
+        .unwrap();
+        let b = Policy::load(
+            &snap,
+            &Filters { strict: false, only: &["floating-promise".into(), "loose-equality".into()], ignore: &[], allow: None },
+        )
+        .unwrap();
+        assert_eq!(a.digest, b.digest);
     }
 }

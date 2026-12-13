@@ -7,6 +7,19 @@ fn embedded(html: &str) -> Value {
     serde_json::from_str(data).unwrap()
 }
 
+fn embedded_view(html: &str) -> Value {
+    let view = html.split_once("<script type=\"application/json\" id=\"slopzero-view\">").unwrap().1.split_once("</script>").unwrap().0;
+    serde_json::from_str(view).unwrap()
+}
+
+fn strip_timings(mut value: Value) -> Value {
+    if let Some(budget) = value.pointer_mut("/plan/budget") {
+        budget["analysis_ms"] = serde_json::json!(0);
+        budget["planning_ms"] = serde_json::json!(0);
+    }
+    value
+}
+
 #[test]
 fn source_cannot_close_the_data_element() {
     let dir = tempfile::tempdir().unwrap();
@@ -15,7 +28,7 @@ fn source_cannot_close_the_data_element() {
     let html = String::from_utf8(support::slopzero(dir.path(), &["--only", "loose-equality", "--format", "html"]).stdout).unwrap();
     assert!(!html.contains("</script><img"));
     assert!(html.contains("\\u003c/script>"));
-    assert_eq!(embedded(&html)["rows"][0][4], source.trim_end());
+    assert_eq!(embedded_view(&html)["rows"][0][0], source.trim_end());
 }
 
 #[test]
@@ -26,14 +39,14 @@ fn suffixes_disambiguate_case_and_repeated_basenames() {
         support::write(dir.path(), path, source);
     }
     let html = String::from_utf8(support::slopzero(dir.path(), &["--only", "loose-equality", "--format", "html"]).stdout).unwrap();
-    let data = embedded(&html);
-    assert_eq!(data["paths"]["a/shared/path.ts"], "a/shared/path.ts");
-    assert_eq!(data["paths"]["b/shared/path.ts"], "b/shared/path.ts");
-    assert_eq!(data["paths"]["b/other/path.ts"], "other/path.ts");
-    assert_eq!(data["paths"]["δ/Case.ts"], "δ/Case.ts");
-    assert_eq!(data["paths"]["δ/case.ts"], "δ/case.ts");
-    assert_eq!(data["paths"]["rtl/مرحبا.ts"], "مرحبا.ts");
-    assert_eq!(data["rows"].as_array().unwrap().len(), 6);
+    let view = embedded_view(&html);
+    assert_eq!(view["paths"]["a/shared/path.ts"], "a/shared/path.ts");
+    assert_eq!(view["paths"]["b/shared/path.ts"], "b/shared/path.ts");
+    assert_eq!(view["paths"]["b/other/path.ts"], "other/path.ts");
+    assert_eq!(view["paths"]["δ/Case.ts"], "δ/Case.ts");
+    assert_eq!(view["paths"]["δ/case.ts"], "δ/case.ts");
+    assert_eq!(view["paths"]["rtl/مرحبا.ts"], "مرحبا.ts");
+    assert_eq!(view["rows"].as_array().unwrap().len(), 6);
 }
 
 #[test]
@@ -50,12 +63,11 @@ fn all_formats_include_the_actual_caught_value() {
     let result = &json["findings"][0];
     assert_eq!(result["traceInput"], "throw null");
     assert!(result["trace"].is_array() && result["causeId"].is_string());
-    for name in ["patches", "certificates", "constraints", "coverage"] {
+    for name in ["patches", "certificates", "constraints", "coverage", "budget"] {
         assert!(json["plan"].get(name).is_some());
     }
     let html = embedded(&render("html"));
-    assert_eq!(html["findings"][0], *result);
-    assert_eq!(html["plan"], json["plan"]);
+    assert_eq!(strip_timings(html), strip_timings(json.clone()));
     let text = render("text");
     assert!(text.contains("Input   throw null") && text.contains("feature ") && !text.contains("worktree at"), "{text}");
     let sarif: Value = serde_json::from_str(&render("sarif")).unwrap();
@@ -77,8 +89,10 @@ fn patch_bytes_apply_and_match_sarif_and_html() {
     let render = |format: &str| String::from_utf8(support::slopzero(dir.path(), &["--format", format]).stdout).unwrap();
     let json: Value = serde_json::from_str(&render("json")).unwrap();
     let sarif: Value = serde_json::from_str(&render("sarif")).unwrap();
+    let html = embedded(&render("html"));
+    assert_eq!(strip_timings(html.clone()), strip_timings(json.clone()));
     let table = &json["plan"]["patches"];
-    assert_eq!(embedded(&render("html"))["plan"]["patches"], *table);
+    assert_eq!(html["plan"]["patches"], *table);
     assert_eq!(sarif["runs"][0]["properties"]["plan"]["patches"], *table);
     let end = &json["plan"]["endstate"];
     assert_eq!(end["zero_regressions"], true);
@@ -165,4 +179,21 @@ fn the_actual_safe_caller_and_each_failing_caller_survive_every_format() {
     let single: Value = serde_json::from_str(&run("json")).unwrap();
     assert_eq!(single["findings"][0]["key"], rows[0]["key"]);
     assert_eq!(single["findings"][0]["evidence"]["safe"], Value::Null);
+}
+
+#[test]
+fn html_data_matches_json_whole_document_including_cycle_plan() {
+    let dir = support::repo(&[
+        ("package.json", r#"{"name":"app","private":true,"main":"src/main.ts","type":"module"}"#),
+        ("src/main.ts", "import { a } from './a'\nimport { b } from './b'\nexport function main() { return [a(), b()] }\n"),
+        ("src/a.ts", "import { helperB } from './b'\nexport function helperA() { return 1 }\nexport function a() { return helperB() }\n"),
+        ("src/b.ts", "import { helperA } from './a'\nexport function helperB() { return 2 }\nexport function b() { return helperA() }\n"),
+    ]);
+    let render = |format: &str| {
+        String::from_utf8(support::slopzero(dir.path(), &["--format", format, "--fail-on", "none"]).stdout).unwrap()
+    };
+    let json: Value = serde_json::from_str(&render("json")).unwrap();
+    let html = embedded(&render("html"));
+    assert_eq!(strip_timings(html), strip_timings(json.clone()));
+    assert!(!json["moves"].as_array().unwrap().is_empty(), "expected cycle refactor moves: {json}");
 }

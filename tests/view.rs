@@ -1,8 +1,9 @@
-//! What the output shows first: refactor targets before local findings, every finding unless `--top`
-//! asks for fewer, and the history and health lines that say what the run covered.
+//! What the output shows first: refactor targets before local findings, every finding in full,
+//! and the history, health and budget lines that say what the run covered.
 
 mod support;
 
+use serde_json::Value;
 use std::process::Command;
 use support::{code, commit, json, repo, slopzero, write};
 use tempfile::TempDir;
@@ -43,7 +44,8 @@ fn a_refactor_target_prints_before_local_findings_and_holds_the_ones_inside_it()
     assert!(shape < local && local < out.find("P1[finally-overrides-error]").unwrap(), "{out}");
     assert!(out.contains("P2 target  src/big.ts  `route`  7 line(s), impact "), "{out}");
     assert!(out.contains("\n   cognitive-complexity  :1  "), "{out}");
-    assert!(out.contains("   also inside: 5 local finding(s) (fix the shape above first; slopzero --lane local src)\n"), "{out}");
+    assert!(out.contains("   also inside: 5 local finding(s) (fix the shape above first)\n"), "{out}");
+    assert!(!out.contains("--lane"), "removed --lane hint must not appear: {out}");
     assert!(!out.contains("loose-equality"), "a local finding inside a target is folded into it: {out}");
 
     let (status, report) = json(dir, &[]);
@@ -57,20 +59,12 @@ fn a_refactor_target_prints_before_local_findings_and_holds_the_ones_inside_it()
     );
     assert_eq!(target["inside"]["loose-equality"], 1);
     assert!(target["causes"].as_array().unwrap().iter().any(|k| k.as_str().unwrap().starts_with("cognitive-complexity:src/big.ts#route:")));
-
-    let out = text(dir, &["--lane", "local"]);
-    assert!(out.contains("P2[loose-equality]") && !out.contains("== Shape"), "{out}");
-    let out = text(dir, &["--lane", "shape"]);
-    assert!(out.contains("P1 blockers: 1") && out.contains("== Shape") && !out.contains("== Local"), "{out}");
-    let (status, report) = json(dir, &["--lane", "shape"]);
-    assert_eq!(status, 1, "the exit code counts every lane");
-    assert!(report["findings"].as_array().unwrap().iter().all(|f| f["lane"] == "shape"), "{report}");
-    assert_eq!(report["summary"]["by_lane"], serde_json::json!({ "shape": 2, "local": 7 }));
+    assert_eq!(report["findings"].as_array().unwrap().len(), report["summary"]["total"].as_u64().unwrap() as usize);
 }
 
 /// Production lines: 7 in `big.ts`, 7 in `load.ts`, 1 in `pick.ts`; `route`'s 7 are inside a target.
 #[test]
-fn json_schema_4_carries_lanes_targets_history_health_and_the_plan() {
+fn json_schema_carries_targets_history_health_budget_and_the_plan() {
     let td = targets_fixture();
     let (_, report) = json(td.path(), &[]);
     assert_eq!(report["schema"], 6);
@@ -81,6 +75,10 @@ fn json_schema_4_carries_lanes_targets_history_health_and_the_plan() {
     );
     assert_eq!(plan["stats"], serde_json::json!({ "positions": 0, "blunders": 0, "rejected": {}, "capped": false }));
     assert_eq!(plan["dag"], serde_json::json!({ "nodes": [], "roots": [], "waves": [], "unplayed": 0 }));
+    assert_eq!(plan["budget"]["limit_ms"], 20_000);
+    assert_eq!(plan["budget"]["complete"], true);
+    assert!(plan["budget"]["analysis_ms"].is_u64() && plan["budget"]["planning_ms"].is_u64());
+    assert_eq!(plan["budget"]["fixes"], serde_json::json!({ "found": 0, "checked": 0, "rejected": 0, "not_reached": 0 }));
     assert_eq!(report["clusters"], serde_json::json!([]));
     for t in report["targets"].as_array().unwrap() {
         assert!(t["move"].is_null(), "{t}");
@@ -128,54 +126,19 @@ fn noisy_fixture() -> TempDir {
 }
 
 #[test]
-fn no_finding_is_hidden_without_top() {
+fn no_finding_is_hidden_in_any_format() {
     let td = noisy_fixture();
     let dir = td.path();
     let heads =
         |out: &str| out.lines().filter(|l| l.starts_with("P3[")).map(|l| l[3..l.find(']').unwrap()].to_string()).collect::<Vec<_>>();
-    for args in [&[][..], &["--only", "boolean-naming"], &["--sort", "path"]] {
+    for args in [&[][..], &["--only", "boolean-naming"]] {
         let out = text(dir, args);
         assert_eq!(heads(&out).iter().filter(|r| *r == "boolean-naming").count(), 500, "{args:?}");
         assert!(!out.contains("more boolean-naming"), "{out}");
     }
-    let out = text(dir, &["--top", "4"]);
-    assert_eq!(heads(&out).len(), 4, "{out}");
-    assert!(out.contains("showing 4 of 503 finding(s)"), "{out}");
-    let (_, report) = json(dir, &["--top", "4"]);
-    assert_eq!(report["findings"].as_array().unwrap().len(), 503, "JSON is never capped");
-}
-
-#[test]
-fn top_reserves_most_of_its_room_for_refactor_targets() {
-    let td = targets_fixture();
-    let out = text(td.path(), &["--top", "1"]);
-    assert!(out.contains("P2 target  src/big.ts") && !out.contains("== Local"), "{out}");
-    assert!(out.contains("showing 1 of 1 refactor target(s) and 0 of 2 local finding(s)"), "{out}");
-    let out = text(td.path(), &["--top", "0"]);
-    assert!(!out.contains("== ") && out.contains("slopzero: 9 finding(s)"), "{out}");
-    assert_eq!(code(&slopzero(td.path(), &["--top", "0"])), 1);
-}
-
-#[test]
-fn summary_fits_one_screen() {
-    let td = targets_fixture();
-    let out = text(td.path(), &["--summary"]);
-    assert!(out.contains("\nP2  src/big.ts  `route`  7 line(s)  cognitive-complexity, too-many-positional; 5 local inside\n"), "{out}");
-    let top = out.lines().find_map(|l| l.strip_prefix("top rules: ")).unwrap_or_else(|| panic!("{out}"));
-    let counts: serde_json::Map<String, serde_json::Value> = top
-        .split(", ")
-        .map(|pair| pair.rsplit_once(' ').unwrap())
-        .map(|(rule, n)| (rule.to_string(), n.parse::<u64>().unwrap().into()))
-        .collect();
-    assert_eq!(
-        serde_json::Value::Object(counts),
-        json(td.path(), &[]).1["summary"]["by_rule"],
-        "every reported rule, as JSON counts them: {out}"
-    );
-    let all = "nested-ternary 2, cognitive-complexity 1, deep-nesting 1, finally-overrides-error 1, loose-equality 1, swallowed-error 1, too-many-positional 1, unthrowing-try 1";
-    assert_eq!(top, all, "the findings folded into the target and its causes count too");
-    assert!(out.contains("\nhistory: none") && out.contains("\nhealth: 53 "), "{out}");
-    assert!(!out.contains("  --> "), "{out}");
+    let (_, report) = json(dir, &[]);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 503);
+    assert_eq!(report["summary"]["total"], 503);
 }
 
 #[test]
@@ -204,9 +167,15 @@ fn init_writes_a_config_that_loads_and_never_overwrites_it() {
     let out = slopzero(td.path(), &["--init"]);
     assert_eq!(code(&out), 0);
     let printed = String::from_utf8_lossy(&out.stdout);
-    for recipe in ["  slopzero    ", "  slopzero --lane shape --summary ", "  slopzero --diff origin/main ", "slopzero --init-github"] {
+    for recipe in [
+        "slopzero --diff origin/main",
+        "slopzero --format html > report.html",
+        "slopzero --format json --budget 60s > report.json",
+        "slopzero --init-github",
+    ] {
         assert!(printed.contains(recipe), "{recipe} missing from {printed}");
     }
+    assert!(!printed.contains("--lane") && !printed.contains("--summary") && !printed.contains("T3 Code"), "{printed}");
     let config = std::fs::read_to_string(td.path().join(".slopzero.toml")).unwrap();
     assert_eq!(code(&slopzero(td.path(), &[])), 0, "the written config loads");
     let again = slopzero(td.path(), &["--init"]);
@@ -236,14 +205,42 @@ fn the_history_line_says_how_much_history_the_run_read() {
     assert!(out.contains("\nhistory: 1 commits read (shallow clone — run `git fetch --unshallow` for full history)\n"), "{out}");
 }
 
+fn strip_timings(mut value: Value) -> Value {
+    for ptr in ["/plan/budget", "/runs/0/properties/plan/budget"] {
+        if let Some(budget) = value.pointer_mut(ptr) {
+            budget["analysis_ms"] = serde_json::json!(0);
+            budget["planning_ms"] = serde_json::json!(0);
+        }
+    }
+    value
+}
+
 #[test]
-fn every_format_is_byte_identical_across_runs() {
+fn every_format_is_deterministic_across_runs() {
     let td = noisy_fixture();
     write(td.path(), "src/big.ts", ROUTE);
-    for args in [&["--format", "text"][..], &["--format", "json"], &["--format", "sarif"], &["--format", "html"], &["--summary"]] {
-        let first = slopzero(td.path(), args).stdout;
-        for _ in 0..5 {
-            assert_eq!(slopzero(td.path(), args).stdout, first, "{args:?}");
+    let first_text = slopzero(td.path(), &["--format", "text", "--budget", "none"]).stdout;
+    for _ in 0..3 {
+        assert_eq!(slopzero(td.path(), &["--format", "text", "--budget", "none"]).stdout, first_text);
+    }
+    for format in ["json", "sarif"] {
+        let parse = || -> Value {
+            let out = slopzero(td.path(), &["--format", format, "--budget", "none"]).stdout;
+            strip_timings(serde_json::from_slice(&out).unwrap())
+        };
+        let first = parse();
+        for _ in 0..3 {
+            assert_eq!(parse(), first, "{format}");
         }
+    }
+    let html_parts = || -> (Value, Value) {
+        let html = String::from_utf8(slopzero(td.path(), &["--format", "html", "--budget", "none"]).stdout).unwrap();
+        let data = html.split_once("id=\"slopzero-data\">").unwrap().1.split_once("</script>").unwrap().0;
+        let view = html.split_once("id=\"slopzero-view\">").unwrap().1.split_once("</script>").unwrap().0;
+        (strip_timings(serde_json::from_str(data).unwrap()), serde_json::from_str(view).unwrap())
+    };
+    let first_html = html_parts();
+    for _ in 0..3 {
+        assert_eq!(html_parts(), first_html, "html");
     }
 }

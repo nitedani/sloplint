@@ -29,6 +29,10 @@ fn exit_codes_follow_fail_on() {
     write(td.path(), ".slopzero.toml", "fail_on = \"p3\"\n[rules]\n\"finally-overrides-error\" = \"p3\"\n");
     assert_eq!(code(&slopzero(td.path(), &[])), 1);
     assert_eq!(code(&slopzero(td.path(), &["--fail-on", "error"])), 0, "the old name of p1");
+    write(td.path(), ".slopzero.toml", "fail_on = \"error\"\n[rules]\n\"finally-overrides-error\" = \"p3\"\n");
+    assert_eq!(code(&slopzero(td.path(), &[])), 0, "config accepts error alias for p1");
+    write(td.path(), ".slopzero.toml", "fail_on = \"warn\"\n[rules]\n\"finally-overrides-error\" = \"p3\"\n");
+    assert_eq!(code(&slopzero(td.path(), &[])), 1, "config accepts warn alias for p4");
     write(td.path(), ".slopzero.toml", "strict = true\n[rules]\n\"finally-overrides-error\" = \"p3\"\n");
     assert_eq!(code(&slopzero(td.path(), &[])), 1);
 }
@@ -68,9 +72,16 @@ fn invalid_input_exits_2() {
         &["--ignore", "no-such-rule"],
         &["--ignore", "parse-error"],
         &["--allow", "missing.allow"],
+        &["--allow", ".slopzero.allow", "--diff", "main"],
         &["--diff", "no-such-rev"],
         &["--diff", "main..no-such-rev"],
         &["--lang", "ts"],
+        &["--lane", "local"],
+        &["--summary"],
+        &["--top", "5"],
+        &["--sort", "path"],
+        &["--budget", "abc"],
+        &["--budget", "-5s"],
         &["--update-allow", "x.allow", "--diff", "main"],
         &["--format", "xml"],
         &["no-such-dir"],
@@ -82,7 +93,7 @@ fn invalid_input_exits_2() {
         "[rules]\n\"no-such-rule\" = \"p1\"\n",
         "[rules]\n\"finally-overrides-error\" = \"fatal\"\n",
         "[rules]\n\"finally-overrides-error\" = \"error\"\n",
-        "fail_on = \"error\"\n",
+        "budget = \"abc\"\n",
         "[rules]\n\"parse-error\" = \"off\"\n",
         "exclude = [\"[\"]\n",
         "[policy]\nno_console_log = true\n",
@@ -218,11 +229,25 @@ fn output_is_byte_identical_across_runs() {
         write(td.path(), &format!("src/m{i}/index.ts"), LOST_ERROR);
         write(td.path(), &format!("src/m{i}/c.tsx"), "export const C = (x: any) => (x.then ? 1 : 2)\n");
     }
-    for format in ["json", "sarif", "text"] {
-        let first = slopzero(td.path(), &["--format", format]).stdout;
-        assert!(!first.is_empty());
+    let first_text = slopzero(td.path(), &["--format", "text", "--budget", "none"]).stdout;
+    assert!(!first_text.is_empty());
+    for _ in 0..20 {
+        assert_eq!(slopzero(td.path(), &["--format", "text", "--budget", "none"]).stdout, first_text, "text output changed between runs");
+    }
+    let strip = |mut v: serde_json::Value| {
+        for ptr in ["/plan/budget", "/runs/0/properties/plan/budget"] {
+            if let Some(b) = v.pointer_mut(ptr) {
+                b["analysis_ms"] = serde_json::json!(0);
+                b["planning_ms"] = serde_json::json!(0);
+            }
+        }
+        v
+    };
+    for format in ["json", "sarif"] {
+        let parse = || strip(serde_json::from_slice(&slopzero(td.path(), &["--format", format, "--budget", "none"]).stdout).unwrap());
+        let first = parse();
         for _ in 0..20 {
-            assert_eq!(slopzero(td.path(), &["--format", format]).stdout, first, "{format} output changed between runs");
+            assert_eq!(parse(), first, "{format} output changed between runs");
         }
     }
 }
@@ -471,7 +496,7 @@ fn sarif_carries_rules_and_fingerprints() {
 }
 
 #[test]
-fn findings_sort_by_priority_and_top_caps_only_the_text() {
+fn findings_sort_canonically_by_priority_and_impact() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/a.ts", "export const pick = (a: boolean, b: boolean) => (a ? (b ? 1 : 2) : 3)\n");
     write(td.path(), "src/b.ts", "async function save() {}\nexport function run() {\n  save()\n}\n");
@@ -484,8 +509,7 @@ fn findings_sort_by_priority_and_top_caps_only_the_text() {
     assert_eq!(report["summary"]["by_priority"], serde_json::json!({ "P1": 2, "P2": 0, "P3": 1, "P4": 0 }));
     assert_eq!((report["findings"][2]["priority"].as_str(), report["findings"][2]["rank"].as_f64()), (Some("P3"), Some(50.0)));
     assert!(report["findings"][0].get("level").is_none(), "{report}");
-    assert_eq!(rules(&json(td.path(), &["--sort", "path"]).1), ["nested-ternary", "floating-promise", "finally-overrides-error"]);
-    let out = slopzero(td.path(), &["--top", "1"]);
+    let out = slopzero(td.path(), &[]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(code(&out), 1);
     let blockers =
@@ -494,11 +518,38 @@ fn findings_sort_by_priority_and_top_caps_only_the_text() {
         text.starts_with(&format!("{blockers}== Local: 3 finding(s) (P1: 2, P3: 1) ==\n\n-- P1 critical (2) --\n\nP1[floating-promise]: ")),
         "{text}"
     );
-    assert!(text.contains("showing 1 of 3 finding(s)") && !text.contains("P1[finally-overrides-error]"), "{text}");
+    assert!(text.contains("P1[finally-overrides-error]: "), "{text}");
     assert!(text.contains("slopzero: 3 finding(s) (P1: 2, P2: 0, P3: 1, P4: 0)"), "{text}");
-    let text = String::from_utf8_lossy(&slopzero(td.path(), &[]).stdout).to_string();
     assert_eq!(text.matches("-- P1 critical").count(), 1, "{text}");
     assert!(text.contains("\n-- P3 medium (1) --\n\nP3[nested-ternary]: "), "{text}");
+    assert!(text.contains("\nBudget 20s: analysis "), "{text}");
+}
+
+#[test]
+fn budget_flag_and_config_control_limit_without_altering_exit_code() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "src/load.ts", LOST_ERROR);
+    let (status, report) = json(td.path(), &[]);
+    assert_eq!(status, 1);
+    assert_eq!(report["plan"]["budget"]["limit_ms"], 20_000);
+    assert_eq!(report["plan"]["budget"]["complete"], true);
+
+    let (status, report) = json(td.path(), &["--budget", "1m"]);
+    assert_eq!(status, 1);
+    assert_eq!(report["plan"]["budget"]["limit_ms"], 60_000);
+
+    let (status, report) = json(td.path(), &["--budget", "none"]);
+    assert_eq!(status, 1);
+    assert!(report["plan"]["budget"]["limit_ms"].is_null());
+
+    write(td.path(), ".slopzero.toml", "budget = \"45s\"\n");
+    let (status, report) = json(td.path(), &[]);
+    assert_eq!(status, 1);
+    assert_eq!(report["plan"]["budget"]["limit_ms"], 45_000);
+
+    let (status, report) = json(td.path(), &["--budget", "10s"]);
+    assert_eq!(status, 1);
+    assert_eq!(report["plan"]["budget"]["limit_ms"], 10_000);
 }
 
 #[test]
@@ -1090,14 +1141,15 @@ fn html_is_one_self_contained_page_with_every_text_escaped() {
         "<section id=\"targets\">",
         "<details class=\"target\"><summary><span class=\"badge p3\">P3</span> <code>src/&lt;img src=x onerror=alert(1)&gt;.ts</code>",
         "<summary>1 local finding inside</summary>",
-        "<section id=\"local\">",
         "<input type=\"search\" id=\"q\"",
         "<script type=\"application/json\" id=\"slopzero-data\">",
-        r#"["P1","finally-overrides-error","src/load.ts","#,
+        "<script type=\"application/json\" id=\"slopzero-view\">",
+        "\"rule\":\"finally-overrides-error\"",
         "<dt>Git history</dt><dd>Unavailable</dd>",
     ] {
         assert!(html.contains(part), "{part} in {html}");
     }
+    assert!(!html.contains("<section id=\"local\">"), "dead local section removed");
     let panel = html.split_once(r#"<section id="summary">"#).unwrap().1.split_once("</section>").unwrap().0;
     assert!(!panel.contains("<pre>") && !panel.contains("slopzero:") && !panel.contains("P1 blockers"), "{panel}");
     assert_eq!(panel.matches("Files analyzed").count(), 1);
@@ -1117,11 +1169,27 @@ fn html_is_one_self_contained_page_with_every_text_escaped() {
 }
 
 #[test]
-fn help_shows_how_to_open_an_agent_report() {
+fn help_is_universal_and_documents_polyglot_html_json() {
     let td = TempDir::new().unwrap();
     let out = slopzero(td.path(), &["--help"]);
+    assert_eq!(code(&out), 0);
     let help = String::from_utf8(out.stdout).unwrap();
-    assert!(help.contains("T3 Code") && help.contains("slopzero --format html > report.html"), "{help}");
+    assert!(!help.contains("T3 Code"), "help must not contain vendor bias: {help}");
+    for removed in ["--lane", "--summary", "--top", "--sort"] {
+        assert!(!help.contains(removed), "removed flag {removed} still in help: {help}");
+    }
+    for required in [
+        "--budget <DURATION>",
+        "Which command to run",
+        "slopzero --format html > report.html",
+        "slopzero --format json --budget 60s > report.json",
+        "Reading the report from a program",
+        "<script type=\"application/json\" id=\"slopzero-data\">",
+        "plan.budget",
+        "Exit codes",
+    ] {
+        assert!(help.contains(required), "{required} missing from help: {help}");
+    }
 }
 
 #[test]
@@ -1131,6 +1199,6 @@ fn an_incomplete_scan_cannot_claim_full_health() {
     let (_, summary) = json(td.path(), &[]);
     assert_eq!(summary["files"]["unparsed"], 1);
     assert!(summary["summary"]["health"].is_null());
-    let text = slopzero(td.path(), &["--summary"]);
+    let text = slopzero(td.path(), &[]);
     assert!(String::from_utf8(text.stdout).unwrap().contains("incomplete scan"));
 }
