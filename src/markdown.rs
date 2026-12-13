@@ -99,11 +99,11 @@ impl<'t> Markdown<'t> {
                     let last = out.last_mut().expect("a paragraph continues");
                     last.text.push(' ');
                     last.starts.push(last.text.len());
-                    last.text.push_str(&prose(line.text));
+                    last.text.push_str(&author_text(line.text));
                     last.lines.end = i + 1;
                 }
                 Kind::Prose | Kind::Item | Kind::Heading | Kind::Table => {
-                    out.push(Paragraph { lines: i..i + 1, text: prose(line.text), starts: vec![0] });
+                    out.push(Paragraph { lines: i..i + 1, text: author_text(line.text), starts: vec![0] });
                 }
                 _ => {}
             }
@@ -388,6 +388,42 @@ pub fn prose(text: &str) -> String {
     blank_between(&mut out, b"\"", b"\"");
     blank_between(&mut out, "\u{201c}".as_bytes(), "\u{201d}".as_bytes());
     String::from_utf8(out).expect("blanking whole characters keeps UTF-8")
+}
+
+/// Mask inline syntax before splitting clauses so punctuation inside a diagnostic is inert.
+pub fn author_text(text: &str) -> String {
+    let mut raw = text.as_bytes().to_vec();
+    let mut i = 0;
+    while let Some(open) = find(&raw, i, b"[") {
+        let Some(close) = find(&raw, open + 1, b"]") else { break };
+        i = close + 1;
+        if matches!(raw.get(i), Some(b'(' | b'[' | b':')) {
+            blank(&mut raw, open, close);
+        }
+    }
+    let mut out = prose(std::str::from_utf8(&raw).expect("ASCII delimiters")).into_bytes();
+    blank_between(&mut out, "‘".as_bytes(), "’".as_bytes());
+    blank_between(&mut out, "«".as_bytes(), "»".as_bytes());
+    blank_between(&mut out, "„".as_bytes(), "“".as_bytes());
+    let mut i = 0;
+    while let Some(start) = find(&out, i, b"'") {
+        i = start + 1;
+        if start > 0 && out[start - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        if let Some(end) = (i..out.len()).find(|&j| out[j] == b'\'' && !out.get(j + 1).is_some_and(u8::is_ascii_alphanumeric)) {
+            blank(&mut out, start, end + 1);
+            i = end + 1;
+        }
+    }
+    String::from_utf8(out).expect("blanking whole characters keeps UTF-8")
+}
+
+pub fn clauses(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split(['.', ';', '!', '?', '\n']).filter_map(move |part| {
+        let phrase = part.trim_matches(|c: char| c.is_whitespace() || c == '*');
+        (!phrase.is_empty()).then(|| (phrase.as_ptr() as usize - text.as_ptr() as usize, phrase))
+    })
 }
 
 fn find(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {

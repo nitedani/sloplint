@@ -236,7 +236,7 @@ fn templates(doc: &Markdown, paragraphs: &[Paragraph], out: &mut Vec<Finding>) {
     let mut list_end = 0;
     for p in paragraphs {
         let first = &doc.lines[p.lines.start];
-        let raw = doc.lines[p.lines.clone()].iter().map(|l| l.text).collect::<Vec<_>>().join(" ");
+        let raw = &p.text;
         match first.kind {
             Kind::Item if markdown::is_bullet(first.text) => {
                 if !doc.lines[list_end..p.lines.start].iter().all(|l| matches!(l.kind, Kind::Blank | Kind::Comment)) {
@@ -248,7 +248,7 @@ fn templates(doc: &Markdown, paragraphs: &[Paragraph], out: &mut Vec<Finding>) {
                 list_end = p.lines.end;
             }
             Kind::Prose => {
-                let openers: Vec<_> = sentences(&raw).into_iter().map(|(at, s)| (opener(s), p.locate(at))).collect();
+                let openers: Vec<_> = sentences(raw).into_iter().map(|(at, s)| (opener(s), p.locate(at))).collect();
                 report_template(doc, &openers, "sentences", out);
             }
             _ => {}

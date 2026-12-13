@@ -2,10 +2,13 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::markdown::{self, Markdown};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
+use oxc_ast::{AstKind, ast::Expression};
+use oxc_span::GetSpan;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub static RULE: Rule = Rule {
     id: "ai-prose-comment",
-    summary: "A comment or Markdown paragraph in generated-sounding prose: one idiom (`it's worth noting`, `delve into`, `it's not X, it's Y`) or two buzzwords together (`robust`, `seamless`, `leverage`)",
+    summary: "Comment or Markdown prose that repeats an operation, announces a transition or makes an unsupported claim",
     help: "say it plainly, or delete it",
     profile: None,
     priority: Priority::P4,
@@ -88,35 +91,275 @@ const CODE_OPENERS: &[&str] =
     &["import ", "export ", "const ", "function ", "class ", "interface ", "if (", "for (", "while (", "switch (", "} else"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for (comment, body) in cx.prose() {
+    let mut repeated: BTreeMap<Vec<String>, Vec<_>> = BTreeMap::new();
+    let mut attached = BTreeSet::new();
+    for (comment, body) in cx.comments() {
         if comment.is_legal() || is_code(body) {
             continue;
         }
-        if let Some((_, witness)) = generated(&markdown::prose(body).to_ascii_lowercase()) {
-            out.push(cx.comment_finding(&RULE, comment, format!("this comment reads as generated prose ({witness})")));
+        let text = markdown::author_text(body).to_ascii_lowercase();
+        let start = comment.content_span().start;
+        if let Some((range, reason)) = diagnose(&text) {
+            let phrase = &body[range.clone()];
+            out.push(cx.text_finding(
+                &RULE,
+                start + range.start as u32,
+                start + range.end as u32,
+                phrase,
+                format!("remove `{phrase}`: {reason}"),
+            ));
+            continue;
+        }
+        if !cx.stands_alone(comment) || protected(&text) {
+            continue;
+        }
+        let Some((at, clause)) = markdown::clauses(&text).next() else { continue };
+        if !english(clause) || constraint(clause) {
+            continue;
+        }
+        let tokens = normalized(&body[at..at + clause.len()]);
+        if tokens.len() < 2 {
+            continue;
+        }
+        attached.insert(comment.attached_to);
+        repeated.entry(tokens).or_default().push((start + at as u32, &body[at..at + clause.len()], comment.attached_to));
+    }
+    if repeated.is_empty() {
+        return;
+    }
+    let mut actions = BTreeMap::new();
+    for node in cx.nodes() {
+        let kind = node.kind();
+        let start = kind.span().start;
+        if attached.contains(&start)
+            && !actions.contains_key(&start)
+            && let Some(words) = action(kind, cx.text())
+        {
+            actions.insert(start, words);
+        }
+    }
+    for (tokens, sites) in repeated {
+        let distinct = sites.iter().map(|(_, _, start)| start).collect::<BTreeSet<_>>();
+        let boilerplate = distinct.len() >= 3
+            && tokens.len() >= 3
+            && tokens.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "handle"
+                        | "process"
+                        | "perform"
+                        | "helper"
+                        | "function"
+                        | "method"
+                        | "operation"
+                        | "logic"
+                        | "task"
+                        | "implementation"
+                        | "necessary"
+                        | "required"
+                )
+            });
+        for (start, phrase, node) in sites {
+            let reason = if actions.get(&node).is_some_and(|(verb, operands)| {
+                let (action, objects) = tokens.split_first().expect("two or more words");
+                (verb.is_empty() && operands.first() == Some(action) || verb == action)
+                    && objects.iter().all(|word| operands.contains(word))
+            }) {
+                "it repeats the adjacent operation"
+            } else if boilerplate {
+                "the same introduction appears on unrelated operations"
+            } else {
+                continue;
+            };
+            out.push(cx.text_finding(&RULE, start, start + phrase.len() as u32, phrase, format!("remove `{phrase}`: {reason}")));
         }
     }
 }
 
+fn action(kind: AstKind<'_>, source: &str) -> Option<(&'static str, Vec<String>)> {
+    let (verb, span) = match kind {
+        AstKind::ExpressionStatement(s) => match s.expression.get_inner_expression() {
+            Expression::UpdateExpression(e) => (if e.operator.as_str() == "++" { "increment" } else { "decrement" }, e.argument.span()),
+            Expression::AssignmentExpression(e) => (
+                match e.operator.as_str() {
+                    "+=" => "increment",
+                    "-=" => "decrement",
+                    "=" => "set",
+                    _ => return None,
+                },
+                e.span,
+            ),
+            Expression::CallExpression(c) => {
+                if let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() {
+                    let mut words = normalized(m.property.name.as_str());
+                    words.extend(normalized(c.span.source_text(source)));
+                    return Some(("", words));
+                }
+                ("", c.span)
+            }
+            Expression::UnaryExpression(e) if e.operator.as_str() == "delete" => ("delete", e.argument.span()),
+            _ => return None,
+        },
+        AstKind::IfStatement(s) => ("check", s.test.span()),
+        AstKind::ReturnStatement(s) => ("return", s.argument.as_ref()?.span()),
+        AstKind::ThrowStatement(s) => ("throw", s.argument.span()),
+        AstKind::VariableDeclaration(v) if v.declarations.len() == 1 => {
+            let d = &v.declarations[0];
+            let mut words = normalized(d.init.as_ref()?.span().source_text(source));
+            words.extend(normalized(d.id.span().source_text(source)));
+            return Some(("", words));
+        }
+        AstKind::Function(f) => ("", f.id.as_ref()?.span),
+        _ => return None,
+    };
+    Some((verb, normalized(span.source_text(source))))
+}
+
+fn normalized(text: &str) -> Vec<String> {
+    super::words(text)
+        .into_iter()
+        .filter_map(|word| {
+            let stem = word.strip_suffix('s').filter(|w| !w.ends_with('s')).unwrap_or(&word);
+            match word.as_str() {
+                "a" | "an" | "the" | "to" | "of" | "if" | "is" | "has" | "this" | "we" | "now" => None,
+                "increase" | "advance" | "increments" | "increases" | "incrementing" => Some("increment".into()),
+                "decrease" | "decrements" | "decreases" | "decrementing" => Some("decrement".into()),
+                _ => Some(stem.to_string()),
+            }
+        })
+        .collect()
+}
+
+fn protected(text: &str) -> bool {
+    let head = text.trim_start_matches(|c: char| c.is_whitespace() || c == '*');
+    [
+        "@ts-",
+        "@license",
+        "@preserve",
+        "copyright",
+        "spdx-license-",
+        "eslint-",
+        "prettier-",
+        "slopzero-ignore",
+        "generated by",
+        "@generated",
+        "example:",
+        "for example,",
+        "worked example:",
+        "diagnostic:",
+        "@example",
+    ]
+    .iter()
+    .any(|prefix| head.starts_with(prefix))
+}
+
+fn english(text: &str) -> bool {
+    !text.chars().any(|c| c.is_alphabetic() && !c.is_ascii())
+        && !text.split_whitespace().any(|w| {
+            matches!(w, "und" | "oder" | "der" | "die" | "das" | "pour" | "avec" | "une" | "les" | "des" | "para" | "los" | "las" | "una")
+        })
+}
+
+fn constraint(text: &str) -> bool {
+    text.contains(['#', '%'])
+        || text.chars().any(|c| c.is_ascii_digit())
+        || text.split(|c: char| !c.is_alphabetic()).any(|w| {
+            matches!(
+                w,
+                "abi"
+                    | "unsafe"
+                    | "before"
+                    | "after"
+                    | "until"
+                    | "unless"
+                    | "because"
+                    | "must"
+                    | "never"
+                    | "only"
+                    | "order"
+                    | "otherwise"
+                    | "race"
+                    | "hazard"
+                    | "invariant"
+                    | "limit"
+                    | "avoid"
+                    | "prevents"
+            )
+        })
+}
+
+fn diagnose(text: &str) -> Option<(std::ops::Range<usize>, String)> {
+    if protected(text) {
+        return None;
+    }
+    if let Some((range, witness)) = generated(text) {
+        let phrase = &text[range.clone()];
+        if !phrase.is_empty()
+            && (IDIOMS.iter().any(|p| find(phrase, p).is_some()) || witness.contains("it's not X") || english(text) && !constraint(text))
+        {
+            return Some((range, format!("{witness} adds no explanation")));
+        }
+    }
+    for (start, phrase) in markdown::clauses(text) {
+        if !english(phrase) || constraint(phrase) {
+            continue;
+        }
+        let transition = matches!(
+            phrase,
+            "let's get started" | "let's move on" | "moving on" | "let's begin" | "next up" | "that concludes this section"
+        ) || phrase.ends_with("the next step")
+            && ["moving on", "now for", "let's move to"].iter().any(|p| phrase.starts_with(p));
+        let promotional = phrase.starts_with("this ")
+            && ["better", "easier", "cleaner", "simpler", "experience", "readability"].iter().any(|w| phrase.ends_with(w))
+            && phrase.split_whitespace().count() <= 6
+            || phrase.ends_with(" solution") && phrase.contains(" and ") && phrase.split_whitespace().count() <= 6
+            || phrase == "for a better user experience";
+        if transition || promotional {
+            return Some((
+                start..start + phrase.len(),
+                if transition { "it only announces a transition" } else { "it claims a benefit without saying what changes" }.to_owned(),
+            ));
+        }
+    }
+    None
+}
+
 fn check_markdown(doc: &Markdown, out: &mut Vec<Finding>) {
     for paragraph in doc.paragraphs() {
-        let Some((range, witness)) = generated(&paragraph.text.to_ascii_lowercase()) else { continue };
+        let Some((range, reason)) = diagnose(&paragraph.text.to_ascii_lowercase()) else { continue };
         let (line, from) = paragraph.locate(range.start);
         let to = from + range.len().min(doc.lines[line].text.len() - from);
-        let message = format!("this paragraph reads as generated prose ({witness})");
-        out.push(doc.finding(&RULE, line, from, to, &witness.replace('`', ""), message));
+        let phrase = &doc.lines[line].text[from..to];
+        out.push(doc.finding(&RULE, line, from, to, phrase, format!("remove `{phrase}`: {reason}")));
+    }
+}
+
+/// Technical noun phrases use these as terms of art, independently of the surrounding prose.
+fn technical(text: &str, at: usize, word: &str) -> bool {
+    let noun = text[at + word.len()..].split_whitespace().next().unwrap_or("").trim_end_matches(|c: char| !c.is_alphabetic());
+    match word {
+        "leverage" => matches!(noun, "score" | "scores" | "ratio" | "ratios" | "point" | "points" | "coefficient"),
+        "robust" => matches!(noun, "regression" | "estimator" | "estimators" | "covariance" | "variance" | "loss" | "statistics"),
+        _ => false,
     }
 }
 
 /// What makes lower-case `text` read as generated: the first idiom or contrast, else two different
 /// buzzwords or one beside an em-dash. Its bytes and the witness, in backticks.
 fn generated(text: &str) -> Option<(std::ops::Range<usize>, String)> {
-    let idiom = IDIOMS.iter().filter_map(|p| find(text, p).map(|at| (at..at + p.len(), p.to_string())));
+    let idiom = IDIOMS.iter().filter_map(|p| {
+        find(text, p).map(|at| {
+            let bytes = if text[at..].starts_with(p) { p.len() } else { p.replace('\'', "’").len() };
+            (at..at + bytes, p.to_string())
+        })
+    });
     if let Some((range, idiom)) = idiom.chain(contrast(text)).min_by_key(|(range, _)| range.start) {
         return Some((range, format!("`{idiom}`")));
     }
-    let mut words: Vec<(usize, &str)> =
-        BUZZWORDS.iter().filter_map(|forms| forms.iter().filter_map(|f| find(text, f).map(|at| (at, *f))).min()).collect();
+    let mut words: Vec<(usize, &str)> = BUZZWORDS
+        .iter()
+        .filter_map(|forms| forms.iter().filter_map(|f| find(text, f).filter(|&at| !technical(text, at, f)).map(|at| (at, *f))).min())
+        .collect();
     words.sort_unstable();
     let &(at, first) = words.first()?;
     let witness = words.iter().map(|(_, w)| format!("`{w}`")).collect::<Vec<_>>().join(", ");
@@ -131,7 +374,7 @@ fn generated(text: &str) -> Option<(std::ops::Range<usize>, String)> {
 fn contrast(text: &str) -> Option<(std::ops::Range<usize>, String)> {
     for opener in CONTRAST_OPENERS {
         let Some(at) = find(text, opener) else { continue };
-        let mut rest = &text[at + opener.len()..];
+        let mut rest = text[at..].strip_prefix(opener).or_else(|| text[at..].strip_prefix(&opener.replace('\'', "’")))?;
         rest = CONTRAST_QUALIFIERS.iter().find_map(|q| rest.strip_prefix(q)).unwrap_or(rest);
         let Some((cut, separator)) = rest.char_indices().find(|(_, c)| matches!(c, ',' | '.' | ';' | ':' | '\u{2014}')) else { continue };
         if cut == 0 || cut > MAX_CONTRAST {
