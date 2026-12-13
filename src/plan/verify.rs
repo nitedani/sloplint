@@ -1,14 +1,17 @@
 //! Judge proposals and the selected combination on fresh, linked revisions. Never invoke the planner from a build.
 
+use super::budget::Escrow;
 use super::patch::{Blocker, FileOp, Patch, materialize_lazy};
 use super::recheck::{self, Checked, Judge};
 use super::search::{self, Position};
-use super::{Board, Edit, Move, Plan, PlanCx, Scored, Unproven, dag, endstate};
+use super::{Board, Edit, Move, Plan, PlanCx, Scored, Spent, Unproven, dag, endstate};
 use crate::finding::Key;
 use crate::impact::{CauseSet, Model};
-use crate::model::{Program, RepoPath};
+use crate::model::{DeclId, Program, RepoPath};
+use crate::rules::pr_oversized::{MAX_FILES, MAX_LINES, changed_lines};
 use crate::{diff, targets};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 fn reject(plan: &mut Plan, mv: &Move, why: Blocker) {
     let mut advice = search::advice(mv, Unproven::NoGain);
@@ -105,6 +108,7 @@ struct Trials<'a> {
     review: bool,
     cycles: i32,
     seen: BTreeMap<Revision, Result<Observation, Blocker>>,
+    escrow: Escrow,
 }
 
 fn cyclic_files(program: &Program) -> i32 {
@@ -124,7 +128,10 @@ impl Trials<'_> {
         {
             return result.clone().map(|obs| (obs, None));
         }
-        let result = self.judge.judge(patch).and_then(|checked| {
+        let started = Instant::now();
+        let judged = self.judge.judge(patch);
+        self.escrow.record_judge(started.elapsed());
+        let result = judged.and_then(|checked| {
             if let Some((_, why)) = checked.regressions.first() {
                 return Err(Blocker::Regression(why.clone()));
             }
@@ -134,6 +141,11 @@ impl Trials<'_> {
         });
         self.seen.insert(revision, result.as_ref().map(|(e, _)| e.clone()).map_err(Clone::clone));
         result
+    }
+
+    fn cached(&self, patch: &Patch) -> Option<Result<Observation, Blocker>> {
+        let revision: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+        self.seen.get(&revision).cloned()
     }
 
     fn observe(&mut self, patch: &Patch) -> Result<Observation, Blocker> {
@@ -172,8 +184,7 @@ fn describe(mv: &mut Scored, patch: &Patch, cx: &PlanCx, model: &Model, impacts:
         .iter()
         .map(|f| {
             if f.unified.is_empty() {
-                crate::rules::pr_oversized::changed_lines(f.before.as_deref().unwrap_or_default(), f.after.as_deref().unwrap_or_default())
-                    as u32
+                changed_lines(f.before.as_deref().unwrap_or_default(), f.after.as_deref().unwrap_or_default()) as u32
             } else {
                 f.unified.lines().skip(2).filter(|s| s.starts_with(['+', '-'])).count() as u32
             }
@@ -203,54 +214,296 @@ fn describe(mv: &mut Scored, patch: &Patch, cx: &PlanCx, model: &Model, impacts:
     }
 }
 
+struct CandidateMeta {
+    old: usize,
+    writes: BTreeSet<RepoPath>,
+    reads: BTreeSet<RepoPath>,
+    decls: BTreeSet<DeclId>,
+    finding_ids: BTreeSet<usize>,
+    finding_keys: BTreeSet<Key>,
+    changes_cycles: bool,
+    file_count: usize,
+    line_est: usize,
+}
+
+fn build_metas(cx: &PlanCx, dag: &dag::RefactorDag, origin: &[usize], proposals: &[Scored], patches: &[Patch]) -> Vec<CandidateMeta> {
+    let mut importers_of: Vec<Vec<usize>> = vec![Vec::new(); cx.program.files.len()];
+    for from in 0..cx.program.files.len() {
+        for (_, to, _) in cx.program.imports.of(from) {
+            importers_of[to].push(from);
+        }
+    }
+    origin
+        .iter()
+        .enumerate()
+        .map(|(i, &old)| {
+            let patch = &patches[i];
+            let mv = &proposals[i];
+            let node = &dag.nodes[old];
+            let writes: BTreeSet<RepoPath> = patch.files.iter().map(|f| f.path.clone()).chain(patch.preimage.keys().cloned()).collect();
+            let mut reads: BTreeSet<RepoPath> =
+                node.footprint.files.iter().chain(&node.footprint.reads).map(|&f| cx.program.files[f].path.clone()).collect();
+            for wp in &writes {
+                if let Some(fid) = cx.program.file(wp) {
+                    for (_, dep, _) in cx.program.imports.of(fid) {
+                        reads.insert(cx.program.files[dep].path.clone());
+                    }
+                    for &imp in &importers_of[fid] {
+                        reads.insert(cx.program.files[imp].path.clone());
+                    }
+                }
+            }
+            let finding_ids: BTreeSet<usize> = mv.mv.aims.iter().chain(&mv.clears).copied().collect();
+            let finding_keys: BTreeSet<Key> = finding_ids.iter().map(|&idx| cx.reported[idx].finding.key()).collect();
+            CandidateMeta {
+                old,
+                writes,
+                reads,
+                decls: node.footprint.decls.clone(),
+                finding_ids,
+                finding_keys,
+                changes_cycles: mv.payoff.cyclic_files != 0,
+                file_count: patch.files.len(),
+                line_est: endstate::review::line_bound(patch),
+            }
+        })
+        .collect()
+}
+
+fn independent_pair(a: &CandidateMeta, b: &CandidateMeta, dag: &dag::RefactorDag, pa: &Patch, pb: &Patch) -> bool {
+    a.writes.is_disjoint(&b.writes)
+        && a.writes.is_disjoint(&b.reads)
+        && b.writes.is_disjoint(&a.reads)
+        && a.decls.is_disjoint(&b.decls)
+        && a.finding_ids.is_disjoint(&b.finding_ids)
+        && a.finding_keys.is_disjoint(&b.finding_keys)
+        && !(a.changes_cycles && b.changes_cycles)
+        && !dag.nodes[a.old].conflicts.contains(&b.old)
+        && !dag.nodes[b.old].conflicts.contains(&a.old)
+        && !dag.nodes[a.old].benefits_after.contains(&b.old)
+        && !dag.nodes[b.old].benefits_after.contains(&a.old)
+        && !intersect(pa, pb)
+}
+
+struct BatchState<'a, 'b> {
+    cx: &'a PlanCx<'a>,
+    proposals: &'b [Scored],
+    patches: &'b [Patch],
+    metas: &'b [CandidateMeta],
+    trials: &'b mut Trials<'a>,
+    verified: BTreeMap<usize, (Vec<usize>, i32)>,
+    failed: BTreeMap<usize, Blocker>,
+    not_reached: BTreeSet<usize>,
+    verified_batches: Vec<Vec<usize>>,
+}
+
+impl BatchState<'_, '_> {
+    /// Judge a batch of mutually independent moves in 1 `Judge::judge` call; on any regression
+    /// or lost credit, binary-split (`O(log k)`) to commit passing halves and reject culprits.
+    fn verify_batch(&mut self, ids: &[usize], allow_if_empty: bool) -> bool {
+        if ids.is_empty() {
+            return true;
+        }
+        let admitted =
+            self.trials.escrow.admits_trial(self.verified.len(), !self.verified.is_empty()) || (allow_if_empty && self.verified.is_empty());
+        if !admitted {
+            self.not_reached.extend(ids.iter().copied());
+            return false;
+        }
+        let observed = if let [id] = ids {
+            self.trials.observe(&self.patches[*id])
+        } else {
+            together(self.cx.program, self.patches, ids).and_then(|p| self.trials.observe(&p))
+        };
+        match observed {
+            Ok(obs) => {
+                if let [id] = ids {
+                    let (gain, cycles) = obs.marginal(&Observation::default(), self.cx, &self.proposals[*id]);
+                    if !gain.is_empty() || cycles < 0 {
+                        self.verified.insert(*id, (gain, cycles));
+                        self.verified_batches.push(vec![*id]);
+                        return true;
+                    }
+                    self.failed.insert(*id, Blocker::NoBenefit);
+                    return false;
+                }
+                let cycle_owner = ids.iter().copied().find(|&id| self.metas[id].changes_cycles);
+                if obs.cycles == 0 || cycle_owner.is_some() {
+                    let mut per_move = Vec::with_capacity(ids.len());
+                    let mut all_credited = true;
+                    for &id in ids {
+                        let (gain, _) = obs.marginal(&Observation::default(), self.cx, &self.proposals[id]);
+                        let cyc = if cycle_owner == Some(id) { obs.cycles } else { 0 };
+                        if gain.is_empty() && cyc >= 0 {
+                            all_credited = false;
+                            break;
+                        }
+                        per_move.push((id, gain, cyc));
+                    }
+                    if all_credited {
+                        for (id, gain, cyc) in per_move {
+                            self.verified.insert(id, (gain, cyc));
+                        }
+                        self.verified_batches.push(ids.to_vec());
+                        return true;
+                    }
+                }
+            }
+            Err(why) => {
+                if let [id] = ids {
+                    self.failed.insert(*id, why);
+                    return false;
+                }
+            }
+        }
+        let mid = ids.len() / 2;
+        self.verify_batch(&ids[..mid], allow_if_empty);
+        self.verify_batch(&ids[mid..], allow_if_empty);
+        false
+    }
+}
+
 pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Finding>, start: &Position) {
     if plan.moves.is_empty() {
         plan.endstate = endstate::compose(start, &mut plan.dag, &plan.moves, cx, &plan.links);
+        plan.budget = Spent { complete: true, ..Default::default() };
         return;
     }
+    let initial_found = plan.moves.len() as u32;
+    let mut rejected_count: u32 = 0;
+    let mut not_reached_count: u32 = 0;
+    let model = Model::new(cx.program);
     let judge = Judge::at(cx.program, cx.policy, raw);
-    let mut proposals = Vec::<Scored>::new();
-    let mut patches = Vec::new();
-    let mut origin = Vec::new();
+
+    let mut materialized = Vec::new();
     for (old, m) in std::mem::take(&mut plan.moves).into_iter().enumerate() {
-        let patch = match materialize_lazy(cx.program, &m.mv.edits) {
-            Ok(p) => p,
+        match materialize_lazy(cx.program, &m.mv.edits) {
+            Ok(p) => materialized.push((old, m, p)),
             Err(e) => {
                 reject(plan, &m.mv, e);
-                continue;
+                rejected_count += 1;
             }
-        };
+        }
+    }
+    // Pre-rank all candidate moves by impact::Score descending before judging.
+    materialized.sort_by(|a, b| {
+        search::compare(&a.1.payoff, &b.1.payoff).then_with(|| a.1.mv.edits.cmp(&b.1.mv.edits)).then_with(|| a.0.cmp(&b.0))
+    });
+    let mut origin = Vec::with_capacity(materialized.len());
+    let mut proposals = Vec::with_capacity(materialized.len());
+    let mut patches = Vec::with_capacity(materialized.len());
+    for (old, m, p) in materialized {
         origin.push(old);
         proposals.push(m);
-        patches.push(patch);
+        patches.push(p);
     }
+
     let index: BTreeMap<_, _> = origin.iter().enumerate().map(|(i, &old)| (old, i)).collect();
-    let mut failed = BTreeMap::new();
-    let mut cleared = BTreeMap::new();
     let before = cyclic_files(cx.program);
-    let mut trials = Trials { judge, review: false, cycles: before, seen: BTreeMap::from([(Vec::new(), Ok(Observation::default()))]) };
-    let mut cache = BTreeMap::from([(Vec::new(), Ok(Observation::default()))]);
-    let mut assess = |mut ids: Vec<usize>| {
-        ids.sort_unstable();
-        cache
-            .entry(ids.clone())
-            .or_insert_with(|| {
-                if let [id] = ids[..] {
-                    trials.observe(&patches[id])
-                } else {
-                    together(cx.program, &patches, &ids).and_then(|p| trials.observe(&p))
-                }
-            })
-            .clone()
+    let mut trials = Trials {
+        judge,
+        review: false,
+        cycles: before,
+        seen: BTreeMap::from([(Vec::new(), Ok(Observation::default()))]),
+        escrow: Escrow::new(cx.budget),
     };
-    for (i, &old) in origin.iter().enumerate() {
+
+    let (standalone_queue, dependent_queue): (Vec<usize>, Vec<usize>) =
+        (0..proposals.len()).partition(|&i| plan.dag.nodes[origin[i]].requirements.is_empty());
+    let metas = build_metas(cx, &plan.dag, &origin, &proposals, &patches);
+
+    // Phase 1: Anytime adaptive-batched verification of mutually independent standalone moves.
+    let mut batch_state = BatchState {
+        cx,
+        proposals: &proposals,
+        patches: &patches,
+        metas: &metas,
+        trials: &mut trials,
+        verified: BTreeMap::new(),
+        failed: BTreeMap::new(),
+        not_reached: BTreeSet::new(),
+        verified_batches: Vec::new(),
+    };
+    let mut remaining = standalone_queue;
+    let mut target_batch: usize = 8;
+    let mut consecutive_passes: u32 = 0;
+    let mut first_batch = true;
+    while !remaining.is_empty() {
+        let mut batch = Vec::new();
+        let mut next_remaining = Vec::new();
+        let mut batch_files = 0usize;
+        let mut batch_lines = 0usize;
+        for id in remaining {
+            let fits_size =
+                batch.is_empty() || (batch_files + metas[id].file_count <= MAX_FILES && batch_lines + metas[id].line_est <= MAX_LINES);
+            if batch.len() < target_batch
+                && fits_size
+                && batch.iter().all(|&other| independent_pair(&metas[id], &metas[other], &plan.dag, &patches[id], &patches[other]))
+            {
+                batch_files += metas[id].file_count;
+                batch_lines += metas[id].line_est;
+                batch.push(id);
+            } else {
+                next_remaining.push(id);
+            }
+        }
+        remaining = next_remaining;
+        if !first_batch && !batch_state.trials.escrow.admits_trial(batch_state.verified.len(), !batch_state.verified.is_empty()) {
+            batch_state.not_reached.extend(batch);
+            batch_state.not_reached.extend(remaining);
+            break;
+        }
+        let full_batch = batch.len() >= target_batch;
+        if batch_state.verify_batch(&batch, first_batch) {
+            consecutive_passes += 1;
+            if consecutive_passes >= 2 && full_batch {
+                target_batch = (target_batch * 2).min(16);
+                consecutive_passes = 0;
+            }
+        } else {
+            consecutive_passes = 0;
+            target_batch = (target_batch / 2).max(1);
+        }
+        first_batch = false;
+    }
+
+    let BatchState { mut verified, mut failed, mut not_reached, verified_batches, .. } = batch_state;
+
+    // Phase 2: Dependent moves proved with bounded `dag::prove_terms_bounded` in remaining budget.
+    let mut cache = BTreeMap::from([(Vec::new(), Ok(Observation::default()))]);
+    for i in dependent_queue {
+        let old = origin[i];
+        let verified_so_far = verified.len();
+        let needs_compose = verified_so_far > 0;
+        if !trials.escrow.admits_trial(verified_so_far, needs_compose) {
+            not_reached.insert(i);
+            continue;
+        }
         let providers: Vec<Vec<_>> =
             plan.dag.nodes[old].requirements.iter().filter_map(|term| term.iter().map(|n| index.get(n).copied()).collect()).collect();
         let mut credit: Option<(Vec<usize>, i32)> = None;
         let mut reason = Blocker::NoBenefit;
-        let terms = dag::prove_terms(&providers, |term| {
+        let mut hit_budget = false;
+        let terms = dag::prove_terms_bounded(&providers, |term| {
+            if !term.is_empty() && !trials.escrow.admits_refinement(verified_so_far, needs_compose) {
+                hit_budget = true;
+                return None;
+            }
+            let mut assess = |mut ids: Vec<usize>| {
+                ids.sort_unstable();
+                cache
+                    .entry(ids.clone())
+                    .or_insert_with(|| {
+                        if let [id] = ids[..] {
+                            trials.observe(&patches[id])
+                        } else {
+                            together(cx.program, &patches, &ids).and_then(|p| trials.observe(&p))
+                        }
+                    })
+                    .clone()
+            };
             let Ok(prefix) = assess(term.to_vec()) else {
-                return false;
+                return Some(false);
             };
             let mut ids = term.to_vec();
             ids.push(i);
@@ -260,38 +513,40 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                     if term.is_empty() {
                         reason = why;
                     }
-                    return false;
+                    return Some(false);
                 }
             };
             let (gain, cycles) = after.marginal(&prefix, cx, &proposals[i]);
             if gain.is_empty() && cycles >= 0 {
-                return false;
+                return Some(false);
             }
             if let Some((guaranteed, delta)) = &mut credit {
                 // A disjunction may only promise credit earned by every term.
                 let common: Vec<_> = guaranteed.iter().copied().filter(|n| gain.contains(n)).collect();
                 if common.is_empty() && cycles.max(*delta) >= 0 {
-                    return false;
+                    return Some(false);
                 }
                 *guaranteed = common;
                 *delta = cycles.max(*delta);
             } else {
                 credit = Some((gain, cycles));
             }
-            true
+            Some(true)
         });
         if let Some((gain, cycles)) = credit {
-            cleared.insert(i, gain);
-            proposals[i].payoff.cyclic_files = cycles;
+            verified.insert(i, (gain, cycles));
             plan.dag.nodes[old].requirements =
                 terms.into_iter().filter(|t| !t.is_empty()).map(|term| term.into_iter().map(|n| origin[n]).collect()).collect();
+        } else if hit_budget {
+            not_reached.insert(i);
         } else {
             failed.insert(i, reason);
         }
     }
+
     // A verified, zero-credit provider can be indispensable. Keep it only
     // when an independently checked term actually required its presence.
-    let mut needed: Vec<_> = cleared.keys().copied().collect();
+    let mut needed: Vec<_> = verified.keys().copied().collect();
     while let Some(i) = needed.pop() {
         for &provider in plan.dag.nodes[origin[i]].requirements.iter().flatten() {
             let Some(&j) = index.get(&provider) else {
@@ -299,39 +554,71 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             };
             if failed.get(&j) == Some(&Blocker::NoBenefit) {
                 failed.remove(&j);
-                cleared.insert(j, Vec::new());
-                proposals[j].payoff.cyclic_files = 0;
+                verified.insert(j, (Vec::new(), 0));
                 proposals[j].payoff.states_cut = Default::default();
                 needed.push(j);
             }
         }
     }
     loop {
-        let n = failed.len();
+        let prev_bad = failed.len() + not_reached.len();
         for (i, &old) in origin.iter().enumerate() {
+            if !verified.contains_key(&i) {
+                continue;
+            }
             let terms = &plan.dag.nodes[old].requirements;
-            if !terms.is_empty() && terms.iter().all(|term| term.iter().any(|id| index.get(id).is_none_or(|j| failed.contains_key(j)))) {
-                failed.insert(i, Blocker::Unsupported("no verified prerequisite set remains".into()));
+            if !terms.is_empty()
+                && terms
+                    .iter()
+                    .all(|term| term.iter().any(|id| index.get(id).is_none_or(|j| failed.contains_key(j) || not_reached.contains(j))))
+            {
+                let only_budget = terms.iter().any(|term| term.iter().all(|id| index.get(id).is_some_and(|j| !failed.contains_key(j))));
+                verified.remove(&i);
+                if only_budget {
+                    not_reached.insert(i);
+                } else {
+                    failed.insert(i, Blocker::Unsupported("no verified prerequisite set remains".into()));
+                }
             }
         }
-        if n == failed.len() {
+        if prev_bad == failed.len() + not_reached.len() {
             break;
         }
     }
-    let model = Model::new(cx.program);
+
+    debug_assert_eq!(verified.len() + failed.len() + not_reached.len(), proposals.len());
     let mut available = Vec::new();
     for (i, (mut m, patch)) in proposals.into_iter().zip(patches).enumerate() {
         if let Some(e) = failed.remove(&i) {
             reject(plan, &m.mv, e);
+            rejected_count += 1;
             continue;
         }
-        m.clears = cleared.remove(&i).unwrap();
+        if not_reached.contains(&i) {
+            let mut advice = search::advice(&m.mv, Unproven::NoGain);
+            advice.classification = "not_reached";
+            advice.reason = "budget reached before verification".into();
+            plan.advice.push(advice);
+            not_reached_count += 1;
+            continue;
+        }
+        let (gain, cycles) = verified.remove(&i).unwrap();
+        m.clears = gain;
+        m.payoff.cyclic_files = cycles;
         describe(&mut m, &patch, cx, &model, &start.impacts);
-        available.push((m, patch, origin[i]));
+        available.push((m, patch, origin[i], i));
     }
     available.sort_by(|a, b| search::compare(&a.0.payoff, &b.0.payoff).then_with(|| a.0.mv.edits.cmp(&b.0.mv.edits)));
+    let prop_to_final: BTreeMap<usize, usize> = available.iter().enumerate().map(|(new_id, a)| (a.3, new_id)).collect();
+    let final_batches: Vec<Vec<usize>> = verified_batches
+        .into_iter()
+        .filter_map(|batch| {
+            let mapped: Option<Vec<usize>> = batch.into_iter().map(|i| prop_to_final.get(&i).copied()).collect();
+            mapped.filter(|b| !b.is_empty())
+        })
+        .collect();
     let order: Vec<_> = available.iter().map(|a| a.2).collect();
-    (plan.moves, plan.patches) = available.into_iter().map(|(m, p, _)| (m, p)).unzip();
+    (plan.moves, plan.patches) = available.into_iter().map(|(m, p, _, _)| (m, p)).unzip();
     let mut dag = plan.dag.project(&order);
     for (i, a) in plan.patches.iter().enumerate() {
         for (j, b) in plan.patches.iter().enumerate().skip(i + 1) {
@@ -344,17 +631,30 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     plan.dag = dag;
     plan.best.fill(None);
     plan.lines.clear();
+
+    // Phase 3: Final composed endstate selection + spare-time `discover` rounds.
     let mut tried = BTreeSet::new();
     let mut after_first = false;
+    let mut rounds: u32 = 1;
+    let mut discovered_added: u32 = 0;
     loop {
-        let Some(checked) = choose(plan, cx, &mut trials, start, after_first) else {
+        let will_discover = !plan.moves.is_empty() && trials.escrow.admits_refinement(plan.moves.len(), true);
+        let Some(checked) = choose(plan, cx, &mut trials, start, after_first, will_discover, &final_batches) else {
             break;
         };
-        if !discover(plan, cx, &mut trials, &checked, &mut tried) {
+        if !trials.escrow.admits_refinement(plan.moves.len(), true) {
+            break;
+        }
+        rounds += 1;
+        let before_discover = plan.moves.len();
+        let found_more = discover(plan, cx, &mut trials, &checked, &mut tried, &model, &start.impacts);
+        discovered_added += (plan.moves.len() - before_discover) as u32;
+        if !found_more {
             break;
         }
         after_first = true;
     }
+
     let rank = crate::impact::rank(plan, &start.impacts);
     let mut by_score: Vec<_> = (0..plan.moves.len()).collect();
     by_score.sort_by_cached_key(|&id| std::cmp::Reverse(rank.score(plan, id)));
@@ -376,6 +676,22 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         patch.ensure_unified();
     }
     plan.endstate.patch.ensure_unified();
+
+    let checked_count = plan.moves.len() as u32;
+    let total_found = initial_found + discovered_added;
+    plan.budget = Spent {
+        limit_ms: cx.budget.limit_ms(),
+        analysis_ms: 0,
+        planning_ms: 0,
+        complete: not_reached_count == 0,
+        rounds,
+        judge_runs: trials.escrow.judge_runs(),
+        found: total_found,
+        checked: checked_count,
+        rejected: rejected_count,
+        not_reached: not_reached_count,
+    };
+    assert_eq!(plan.budget.found, plan.budget.checked + plan.budget.rejected + plan.budget.not_reached);
 }
 
 /// A stuck preimage depends only on its connected writers. Follow each
@@ -434,9 +750,18 @@ fn local_conflict(plan: &Plan, cx: &PlanCx, ids: &[usize], failure: &Blocker) ->
     Some((dag::Conflict { all, absent }, minimal))
 }
 
-fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, after_first: bool) -> Option<Checked> {
+fn choose(
+    plan: &mut Plan,
+    cx: &PlanCx,
+    trials: &mut Trials,
+    start: &Position,
+    after_first: bool,
+    need_program: bool,
+    verified_batches: &[Vec<usize>],
+) -> Option<Checked> {
     let mut exclusions = std::mem::take(&mut plan.endstate.excluded_for_regression);
     let checked = loop {
+        let mut greedy_fallback = false;
         let select = |dag: &dag::RefactorDag| {
             if trials.review {
                 endstate::review::select(dag, &plan.moves, &plan.patches, cx)
@@ -445,12 +770,19 @@ fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, a
             }
         };
         let mut end = if after_first {
-            let selected = select(&plan.dag);
+            let selected = if trials.review {
+                endstate::review::select(&plan.dag, &plan.moves, &plan.patches, cx)
+            } else {
+                let (sel, fb) = endstate::select_with_budget(&plan.dag, &plan.moves, cx.budget);
+                greedy_fallback = fb;
+                sel
+            };
             plan.dag.waves = plan.dag.layers(&selected);
             endstate::EndState {
                 included: plan.dag.waves.concat(),
                 cyclic_files_before: start.cyclic_files() as usize,
                 states_cut: selected.iter().map(|&id| plan.moves[id].payoff.states_cut.clone()).sum(),
+                greedy_fallback,
                 ..Default::default()
             }
         } else {
@@ -469,28 +801,14 @@ fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, a
             trials.review = true;
             continue;
         }
-        let mut check = |ids: &[usize], need_program| -> Result<_, Blocker> {
-            let patch = together(cx.program, &plan.patches, ids)?;
-            let (evidence, checked) = trials.check(&patch, need_program)?;
-            let claims: BTreeSet<_> = ids.iter().flat_map(|&id| plan.moves[id].clears.iter().copied()).collect();
-            let mut closed = evidence.closed;
-            for i in claims {
-                let Some(count) = closed.get_mut(&cx.reported[i].finding.key()).filter(|n| **n > 0) else {
-                    return Err(Blocker::NoBenefit);
-                };
-                *count -= 1;
-            }
-            Ok((checked, patch, evidence.cycles))
-        };
-        match check(ids, true) {
-            Ok((checked, patch, cycle_delta)) => {
-                let checked = checked.expect("selected revision requested its linked program");
-                end.findings_cured = checked.closed.values().sum();
-                end.cyclic_files_after = (end.cyclic_files_before as i32 + cycle_delta) as usize;
+        match check_selection(plan, cx, trials, ids, need_program) {
+            Ok((checked, patch, evidence)) => {
+                end.findings_cured = evidence.closed.values().sum();
+                end.cyclic_files_after = (end.cyclic_files_before as i32 + evidence.cycles) as usize;
                 end.patch = patch;
                 end.verified_zero_regressions = true;
                 plan.endstate = end;
-                break Some(checked);
+                break checked;
             }
             Err(failure) => {
                 let why = failure.reason();
@@ -501,6 +819,24 @@ fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, a
                     exclusions.extend(ids.iter().map(|&id| (id, why.clone())));
                     continue;
                 }
+                if cx.budget.is_limited() && !trials.escrow.admits_refinement(plan.moves.len(), true) {
+                    // Budget expired during multi-batch conflict recovery: emit the highest-scoring
+                    // already-verified batch from `trials.seen` so zero unverified patches escape.
+                    if let Some(fallback) = best_cached_verified_batch(plan, cx, trials, start, verified_batches) {
+                        exclusions.extend(ids.iter().filter(|id| !fallback.included.contains(id)).map(|&id| (id, why.clone())));
+                        plan.endstate = fallback;
+                    } else {
+                        exclusions.extend(ids.iter().map(|&id| (id, why.clone())));
+                        plan.endstate = endstate::EndState {
+                            cyclic_files_before: start.cyclic_files() as usize,
+                            cyclic_files_after: start.cyclic_files() as usize,
+                            verified_zero_regressions: true,
+                            greedy_fallback: true,
+                            ..Default::default()
+                        };
+                    }
+                    break None;
+                }
                 if let Some((exact, relevant)) =
                     writer_conflict(plan, cx.program, ids, &failure).or_else(|| local_conflict(plan, cx, ids, &failure))
                 {
@@ -508,7 +844,8 @@ fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, a
                     plan.dag.forbidden.push(exact);
                     continue;
                 }
-                let failing = dag::isolate(ids.clone(), |trial| check(trial, false).is_err_and(|e| e == failure));
+                let failing =
+                    dag::isolate(ids.clone(), |trial| check_selection(plan, cx, trials, trial, false).is_err_and(|e| e == failure));
                 for &id in &failing {
                     exclusions.push((id, why.clone()));
                 }
@@ -522,6 +859,67 @@ fn choose(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, start: &Position, a
     exclusions.dedup();
     plan.endstate.excluded_for_regression.extend(exclusions);
     checked
+}
+
+fn check_selection(
+    plan: &Plan,
+    cx: &PlanCx,
+    trials: &mut Trials,
+    ids: &[usize],
+    need_program: bool,
+) -> Result<(Option<Checked>, Patch, Observation), Blocker> {
+    let patch = together(cx.program, &plan.patches, ids)?;
+    let (evidence, checked) = trials.check(&patch, need_program)?;
+    let claims: BTreeSet<_> = ids.iter().flat_map(|&id| plan.moves[id].clears.iter().copied()).collect();
+    let mut closed = evidence.closed.clone();
+    for i in claims {
+        let Some(count) = closed.get_mut(&cx.reported[i].finding.key()).filter(|n| **n > 0) else {
+            return Err(Blocker::NoBenefit);
+        };
+        *count -= 1;
+    }
+    Ok((checked, patch, evidence))
+}
+
+fn best_cached_verified_batch(
+    plan: &mut Plan,
+    cx: &PlanCx,
+    trials: &Trials,
+    start: &Position,
+    verified_batches: &[Vec<usize>],
+) -> Option<endstate::EndState> {
+    let mut best: Option<(usize, endstate::EndState, Vec<Vec<usize>>)> = None;
+    for batch in verified_batches {
+        let Ok(patch) = together(cx.program, &plan.patches, batch) else { continue };
+        if trials.review && endstate::review::exceeds_limits(&patch, cx) {
+            continue;
+        }
+        let Some(Ok(evidence)) = trials.cached(&patch) else { continue };
+        let waves = plan.dag.layers(batch);
+        if waves.is_empty() {
+            continue;
+        }
+        let cured: usize = evidence.closed.values().sum();
+        if best.as_ref().is_none_or(|(prev, ..)| cured > *prev) {
+            let before = start.cyclic_files() as usize;
+            let end = endstate::EndState {
+                patch,
+                included: waves.concat(),
+                excluded_for_regression: Vec::new(),
+                cyclic_files_before: before,
+                cyclic_files_after: (before as i32 + evidence.cycles) as usize,
+                findings_cured: cured,
+                states_cut: batch.iter().map(|&id| plan.moves[id].payoff.states_cut.clone()).sum(),
+                verified_zero_regressions: true,
+                greedy_fallback: true,
+            };
+            best = Some((cured, end, waves));
+        }
+    }
+    best.map(|(_, end, waves)| {
+        plan.dag.waves = waves;
+        end
+    })
 }
 
 /// A recipe discovered on a later revision may read many changed files.
@@ -556,47 +954,50 @@ fn prerequisites(
             }
         }
     }
-    dag::prove_terms(&[providers.into_iter().collect()], |term| {
+    dag::prove_terms_bounded(&[providers.into_iter().collect()], |term| {
+        if !term.is_empty() && !trials.escrow.admits_refinement(plan.moves.len(), true) {
+            return None;
+        }
         if term.iter().any(|&i| plan.dag.nodes[i].conflicts.iter().any(|j| term.contains(j))) {
-            return false;
+            return Some(false);
         }
         if !term.is_empty() && plan.dag.layers(term).is_empty() {
-            return false;
+            return Some(false);
         }
         let Ok(prefix) = together(cx.program, &plan.patches, term) else {
-            return false;
+            return Some(false);
         };
         let Ok(base) = prefix.apply(&cx.program.snapshot) else {
-            return false;
+            return Some(false);
         };
         let Ok(head) = patch.apply(&base) else {
-            return false;
+            return Some(false);
         };
         let Ok(combined) = Patch::between_lazy(&cx.program.snapshot, &head) else {
-            return false;
+            return Some(false);
         };
         let Ok(after) = trials.observe(&combined) else {
-            return false;
+            return Some(false);
         };
         let mut closed = after.closed;
         if !term.is_empty() {
             let Ok(before) = trials.observe(&prefix) else {
-                return false;
+                return Some(false);
             };
             for (k, n) in before.closed {
                 let Some(count) = closed.get_mut(&k).filter(|v| **v >= n) else {
-                    return false;
+                    return Some(false);
                 };
                 *count -= n;
             }
         }
         for &i in aims {
             let Some(n) = closed.get_mut(&cx.reported[i].finding.key()).filter(|v| **v > 0) else {
-                return false;
+                return Some(false);
             };
             *n -= 1;
         }
-        true
+        Some(true)
     })
 }
 
@@ -604,7 +1005,15 @@ type Attempt = (Vec<usize>, BTreeMap<RepoPath, u128>, Vec<Edit>);
 
 /// Generate on the committed candidate revision. Re-open selection with all
 /// alternatives whenever an additional observed cause can be cured.
-fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked, tried: &mut BTreeSet<Attempt>) -> bool {
+fn discover(
+    plan: &mut Plan,
+    cx: &PlanCx,
+    trials: &mut Trials,
+    checked: &Checked,
+    tried: &mut BTreeSet<Attempt>,
+    base_model: &Model,
+    base_impacts: &[u64],
+) -> bool {
     let count = plan.moves.len();
     let keys: BTreeMap<Key, usize> = cx.reported.iter().enumerate().map(|(i, f)| (f.finding.key(), i)).collect();
 
@@ -614,13 +1023,17 @@ fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked
     let follow_up = trials.review.then(|| checked.follow_up(cx.policy));
     let after = &checked.program;
     let reported = diff::full_scan(after, checked.findings.clone(), cx.policy);
-    let model = Model::new(after);
-    let impacts: Vec<_> = reported.iter().map(|f| model.impact(f)).collect();
-    let targets = targets::synthesize(&reported, &impacts, &targets::Extents::of(after, |_| true), &after.snapshot);
-    let next = PlanCx { program: after, policy: cx.policy, reported: &reported, targets: &targets, budget: cx.budget };
+    let empty_targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
+    let next = PlanCx { program: after, policy: cx.policy, reported: &reported, targets: &empty_targets, budget: cx.budget };
     let board = Board::new(after);
     for g in super::GENERATORS {
+        if !trials.escrow.admits_refinement(plan.moves.len(), true) {
+            break;
+        }
         for mut mv in g.seeds(&next).into_iter().chain(g.on(&board, &next)) {
+            if !trials.escrow.admits_refinement(plan.moves.len(), true) {
+                return plan.moves.len() != count;
+            }
             let aims: Vec<_> = mv.aims.iter().filter_map(|&i| keys.get(&reported[i].finding.key()).copied()).collect();
             if aims.is_empty() || mv.edits.is_empty() || aims.iter().all(|i| checked.closed.contains_key(&cx.reported[*i].finding.key())) {
                 continue;
@@ -654,7 +1067,10 @@ fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked
                 continue;
             }
             let clears: Vec<_> = if let Some(judge) = &follow_up {
-                let Ok(candidate) = judge.judge(&patch) else { continue };
+                let started = Instant::now();
+                let judged = judge.judge(&patch);
+                trials.escrow.record_judge(started.elapsed());
+                let Ok(candidate) = judged else { continue };
                 if !candidate.regressions.is_empty() {
                     continue;
                 }
@@ -694,8 +1110,7 @@ fn discover(plan: &mut Plan, cx: &PlanCx, trials: &mut Trials, checked: &Checked
             let id = plan.moves.len();
             let mut scored =
                 Scored { mv, clears, payoff: Default::default(), touches: vec![], carries: vec![], explanation: String::new() };
-            let model = Model::new(cx.program);
-            describe(&mut scored, &patch, cx, &model, &cx.reported.iter().map(|f| model.impact(f)).collect::<Vec<_>>());
+            describe(&mut scored, &patch, cx, base_model, base_impacts);
             let mut requirements = prerequisites(plan, cx, trials, &patch, &reads, &scored.clears);
             if requirements.is_empty() {
                 continue;

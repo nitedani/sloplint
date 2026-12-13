@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_BUDGET: Duration = Duration::from_secs(20);
+pub const RENDER_RESERVE: Duration = Duration::from_millis(250);
 
 /// Wall-clock deadline for one run.
 #[derive(Clone, Copy, Debug)]
@@ -30,11 +31,7 @@ impl Budget {
 
     /// Bound the run to `limit` starting from `started` (the process start time).
     pub fn of(limit: Duration, started: Instant) -> Self {
-        Self {
-            started,
-            deadline: started.checked_add(limit),
-            limit_ms: Some(limit.as_millis().min(u64::MAX as u128) as u64),
-        }
+        Self { started, deadline: started.checked_add(limit), limit_ms: Some(limit.as_millis().min(u64::MAX as u128) as u64) }
     }
 
     pub fn from_option(limit: Option<Duration>, started: Instant) -> Self {
@@ -77,6 +74,72 @@ impl Budget {
     }
 }
 
+/// Dynamic time-budget controller for the merge-queue planner.
+/// Tracks the exponential moving average of `Judge::judge` wall cost and reserves escrow
+/// for closing endstate verification and output rendering.
+#[derive(Clone, Copy, Debug)]
+pub struct Escrow {
+    budget: Budget,
+    ema_judge: Duration,
+    judge_runs: u32,
+}
+
+impl Escrow {
+    pub fn new(budget: Budget) -> Self {
+        Self { budget, ema_judge: Duration::ZERO, judge_runs: 0 }
+    }
+
+    pub fn budget(&self) -> Budget {
+        self.budget
+    }
+
+    pub fn judge_runs(&self) -> u32 {
+        self.judge_runs
+    }
+
+    pub fn ema_judge(&self) -> Duration {
+        self.ema_judge
+    }
+
+    /// Record one completed `Judge::judge` run's observed wall time.
+    pub fn record_judge(&mut self, elapsed: Duration) {
+        self.judge_runs = self.judge_runs.saturating_add(1);
+        if self.judge_runs == 1 {
+            self.ema_judge = elapsed;
+        } else {
+            let prev_ns = self.ema_judge.as_nanos();
+            let cur_ns = elapsed.as_nanos();
+            let next_ns = (prev_ns * 3 + cur_ns) / 4;
+            self.ema_judge = Duration::from_nanos(next_ns.min(u64::MAX as u128) as u64);
+        }
+    }
+
+    /// Time reserved for final composed endstate verification (when >= 2 verified moves need
+    /// a closing check) plus output rendering.
+    pub fn endstate_escrow(&self, verified_count: usize, needs_compose: bool) -> Duration {
+        if verified_count >= 2 && needs_compose { self.ema_judge.saturating_add(RENDER_RESERVE) } else { RENDER_RESERVE }
+    }
+
+    /// Whether starting another verification trial fits before the deadline after escrow.
+    /// Always admits the first judge run so fixable repositories never emit 0 patches.
+    pub fn admits_trial(&self, verified_count: usize, needs_compose: bool) -> bool {
+        if !self.budget.is_limited() || self.judge_runs == 0 {
+            return true;
+        }
+        let needed = self.ema_judge.saturating_add(self.endstate_escrow(verified_count, needs_compose));
+        self.budget.admits(needed)
+    }
+
+    /// Whether spare-time refinement (`discover`, prerequisite proving, additional isolation) fits.
+    pub fn admits_refinement(&self, verified_count: usize, needs_compose: bool) -> bool {
+        if !self.budget.is_limited() {
+            return true;
+        }
+        let needed = self.ema_judge.saturating_add(self.endstate_escrow(verified_count, needs_compose));
+        self.budget.admits(needed)
+    }
+}
+
 /// Complete accounting for how a run spent its time budget and what happened to every candidate.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Spent {
@@ -109,15 +172,12 @@ pub fn parse_budget(raw: &str) -> Result<Option<Duration>, String> {
     } else {
         (s.as_str(), 1_000)
     };
-    let value: u64 = num.trim().parse().map_err(|_| {
-        format!("invalid budget `{raw}`: expected a duration like 20s, 1m, 500ms, or `none`")
-    })?;
+    let value: u64 =
+        num.trim().parse().map_err(|_| format!("invalid budget `{raw}`: expected a duration like 20s, 1m, 500ms, or `none`"))?;
     if value == 0 {
         return Ok(None);
     }
-    let ms = value
-        .checked_mul(unit_ms)
-        .ok_or_else(|| format!("budget `{raw}` is too large"))?;
+    let ms = value.checked_mul(unit_ms).ok_or_else(|| format!("budget `{raw}` is too large"))?;
     Ok(Some(Duration::from_millis(ms)))
 }
 
@@ -146,5 +206,21 @@ mod tests {
         assert!(b.admits(Duration::from_secs(3600)));
         assert_eq!(b.left(), None);
         assert_eq!(b.limit_ms(), None);
+    }
+
+    #[test]
+    fn escrow_always_admits_first_judge_and_tracks_ema() {
+        let expired = Budget::of(Duration::from_millis(1), Instant::now() - Duration::from_secs(1));
+        assert!(expired.expired());
+        let mut escrow = Escrow::new(expired);
+        assert!(escrow.admits_trial(0, false));
+        escrow.record_judge(Duration::from_millis(100));
+        assert_eq!(escrow.judge_runs(), 1);
+        assert_eq!(escrow.ema_judge(), Duration::from_millis(100));
+        assert!(!escrow.admits_trial(1, true));
+        assert_eq!(escrow.endstate_escrow(1, true), RENDER_RESERVE);
+        assert_eq!(escrow.endstate_escrow(2, true), Duration::from_millis(100) + RENDER_RESERVE);
+        escrow.record_judge(Duration::from_millis(200));
+        assert_eq!(escrow.ema_judge(), Duration::from_millis(125));
     }
 }

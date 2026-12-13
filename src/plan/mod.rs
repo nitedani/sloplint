@@ -87,13 +87,8 @@ pub fn run_with_budget(
     plan.budget.limit_ms = budget.limit_ms();
     plan.budget.analysis_ms = analysis_ms;
     plan.budget.planning_ms = plan_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    if plan.budget.found == 0 && !plan.moves.is_empty() {
-        plan.budget.checked = plan.moves.len() as u32;
-        plan.budget.found = plan.budget.checked + plan.budget.rejected + plan.budget.not_reached;
-        plan.budget.complete = plan.budget.not_reached == 0;
-    } else if plan.budget.found == 0 {
-        plan.budget.complete = true;
-    }
+    plan.budget.complete = plan.budget.not_reached == 0;
+    assert_eq!(plan.budget.found, plan.budget.checked + plan.budget.rejected + plan.budget.not_reached);
     plan
 }
 

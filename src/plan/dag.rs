@@ -153,30 +153,27 @@ pub fn isolate(mut ids: Vec<usize>, mut fails: impl FnMut(&[usize]) -> bool) -> 
 /// Breadth-first order tests every proper subset (including each withdrawal)
 /// before admitting a term. No superset of an accepted term can be minimal.
 #[allow(dead_code, reason = "called by closure tests")]
-pub fn prove_terms(providers: &[Vec<usize>], sufficient: impl FnMut(&[usize]) -> bool) -> Vec<Vec<usize>> {
-    prove_terms_bounded(providers, |_| true, sufficient)
+pub fn prove_terms(providers: &[Vec<usize>], mut sufficient: impl FnMut(&[usize]) -> bool) -> Vec<Vec<usize>> {
+    prove_terms_bounded(providers, |term| Some(sufficient(term)))
 }
 
-/// Same as `prove_terms`, stopping before testing any non-empty subset that `admit` declines.
-pub fn prove_terms_bounded(
-    providers: &[Vec<usize>],
-    mut admit: impl FnMut(&[usize]) -> bool,
-    mut sufficient: impl FnMut(&[usize]) -> bool,
-) -> Vec<Vec<usize>> {
+/// Same as `prove_terms`, stopping immediately when `probe` returns `None` (e.g. budget spent).
+pub fn prove_terms_bounded(providers: &[Vec<usize>], mut probe: impl FnMut(&[usize]) -> Option<bool>) -> Vec<Vec<usize>> {
     let mut minimal = Vec::<Vec<usize>>::new();
     let mut pending = BTreeSet::from([Vec::<usize>::new()]);
     while !pending.is_empty() {
         let mut next = BTreeSet::new();
         for term in pending {
-            if !term.is_empty() && !admit(&term) {
-                return minimal;
-            }
             if minimal.iter().any(|t| t.iter().all(|i| term.binary_search(i).is_ok())) {
                 continue;
             }
-            if sufficient(&term) {
-                minimal.push(term);
-                continue;
+            match probe(&term) {
+                None => return minimal,
+                Some(true) => {
+                    minimal.push(term);
+                    continue;
+                }
+                Some(false) => {}
             }
             for group in providers.iter().filter(|g| term.iter().all(|i| g.contains(i))) {
                 for &id in group {
