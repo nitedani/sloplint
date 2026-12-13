@@ -242,6 +242,14 @@ function target(t) {
   return el('article', '', summary, expand(heading, body, t.priority <= 'P2'));
 }
 
+function savePatch(bytes) {
+  const save = document.createElement('a');
+  save.download = 'slopzero.patch';
+  save.href = URL.createObjectURL(new Blob([bytes]));
+  save.click();
+  setTimeout(() => URL.revokeObjectURL(save.href),1000);
+}
+
 function copyButton(label, bytes) {
   const status = document.createElement('span');
   status.className = 'status';
@@ -257,6 +265,10 @@ function copyButton(label, bytes) {
       field.value = bytes;
       field.setAttribute('aria-label', label);
       status.replaceChildren('Select Copy or press Ctrl+C / ⌘C', field);
+      if (field.value !== bytes) {
+        // Text controls normalize CRLF, so also offer the original bytes.
+        status.append(button('Save patch with original line endings', () => savePatch(bytes)));
+      }
       field.focus();
       field.select();
     }
@@ -324,7 +336,7 @@ function filePatch(file) {
   return file.header + file.hunks.join('');
 }
 
-function diff(file) {
+function diff(file, hunks = file.hunks) {
   const path = file.path ?? file.oldPath;
   const label = el('div', 'tools', pathLabel(path));
   if (!file.path) label.append('Removed');
@@ -338,7 +350,7 @@ function diff(file) {
     pressed(unified, single);
     container.replaceChildren();
     if (!single) container.append(el('div','split labels',el('b','','Before'),el('b','','After')));
-    for (const patch of file.hunks) {
+    for (const patch of hunks) {
       container.append(el('div','tools',el('code','',patch.split('\n',1)[0]),copyButton('Copy hunk',file.header+patch)),hunk(patch,single));
     }
   }
@@ -348,11 +360,16 @@ function diff(file) {
 
 function patchView(files, parent) {
   const patch = el('div','patch',copyButton('Copy full patch',files.map(filePatch).join('')));
-  const other = new Set(parent.map(filePatch));
-  const delta = files.filter(f => !other.has(filePatch(f)));
-  for (const file of delta) patch.append(diff(file));
-  if (delta.length !== files.length) {
-    patch.append(expand('Full independent patch', () => el('div','',...files.map(diff)),false));
+  const shared = new Map(parent.map(f => [f.header,new Set(f.hunks)]));
+  let collapsed = false;
+  for (const file of files) {
+    const common = shared.get(file.header);
+    const hunks = file.hunks.filter(h => !common?.has(h));
+    if (hunks.length || !common) patch.append(diff(file,hunks));
+    if (common && (!hunks.length || hunks.length < file.hunks.length)) collapsed = true;
+  }
+  if (collapsed) {
+    patch.append(expand('Full independent patch', () => el('div','',...files.map(f => diff(f))),false));
   }
   return patch;
 }
@@ -430,7 +447,7 @@ function searchEntry(item, section, index) {
   let text;
   if (item.rule) {
     row.id = (section === 'local' ? 'l-' : 'f-') + item.index;
-    text = [item.rule,item.message,item.path,item.source,item.traceInput,JSON.stringify(item.trace)];
+    text = [item.rule,item.message,item.path,item.source,item.traceInput,item.help,JSON.stringify(item.trace),JSON.stringify(item.evidence)];
     row.rules.push(item.rule);
     row.priorities.push(item.priority);
   } else if (item.members) {
