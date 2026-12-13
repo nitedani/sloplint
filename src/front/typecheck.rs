@@ -617,8 +617,8 @@ type_rule!(
 /// The repository root for a snapshot built in memory, which has no directory of its own.
 const VIRTUAL_ROOT: &str = "/repo";
 
-/// What a repository without a `tsconfig.json` is checked with; `noUncheckedIndexedAccess` keeps a
-/// bounds check such as `if (items[0] === undefined)` from reading as an unnecessary condition.
+/// What a file no `tsconfig.json` above it governs is checked with; `noUncheckedIndexedAccess` keeps
+/// a bounds check such as `if (items[0] === undefined)` from reading as an unnecessary condition.
 const DEFAULT_OPTIONS: &str = r#"{"strict":true,"noUncheckedIndexedAccess":true,"target":"ESNext","module":"ESNext","moduleResolution":"bundler","jsx":"preserve","noEmit":true}"#;
 
 /// The checker spreads one run over every core itself, so a base and a head take turns.
@@ -678,8 +678,8 @@ pub fn check(program: &Program, policy: &Policy) -> Result<Vec<Finding>, String>
     for (path, text) in snapshot.texts().filter(|(path, _)| !markdown::is_doc(path)) {
         source_overrides.insert(format!("{root}/{path}"), text.to_string());
     }
-    if !snapshot.paths().iter().any(|p| p.file_name() == "tsconfig.json") {
-        source_overrides.insert(format!("{root}/tsconfig.json"), default_tsconfig(program));
+    if let Some(tsconfig) = default_tsconfig(program) {
+        source_overrides.insert(format!("{root}/tsconfig.json"), tsconfig);
     }
     let configs = configs
         .into_iter()
@@ -713,15 +713,28 @@ fn options(tsrs: &str) -> Value {
     }
 }
 
-/// A strict config that lists the snapshot's TypeScript files, so nothing else on disk joins them.
-fn default_tsconfig(program: &Program) -> String {
+/// A strict root config that lists the TypeScript files no `tsconfig.json` above them governs, so
+/// nothing else on disk joins them; `None` when every file has a config.
+fn default_tsconfig(program: &Program) -> Option<String> {
+    let configs: Vec<&str> = program
+        .snapshot
+        .paths()
+        .iter()
+        .filter(|p| p.file_name() == "tsconfig.json")
+        .map(|p| p.as_str().strip_suffix("tsconfig.json").expect("the file name").trim_end_matches('/'))
+        .collect();
     let files: Vec<&str> = program
         .snapshot
         .texts()
-        .map(|(path, _)| path.as_str())
-        .filter(|path| [".ts", ".tsx", ".mts", ".cts"].iter().any(|ext| path.ends_with(ext)))
+        .map(|(path, _)| path)
+        .filter(|path| {
+            [".ts", ".tsx", ".mts", ".cts"].iter().any(|ext| path.as_str().ends_with(ext)) && !configs.iter().any(|dir| path.is_under(dir))
+        })
+        .map(RepoPath::as_str)
         .collect();
-    format!(r#"{{"compilerOptions":{DEFAULT_OPTIONS},"files":{}}}"#, serde_json::to_string(&files).expect("strings serialize"))
+    (!files.is_empty()).then(|| {
+        format!(r#"{{"compilerOptions":{DEFAULT_OPTIONS},"files":{}}}"#, serde_json::to_string(&files).expect("strings serialize"))
+    })
 }
 
 /// Where the snapshot's files are, as tsrs reads them.
