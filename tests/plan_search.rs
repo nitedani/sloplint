@@ -269,16 +269,18 @@ fn the_plan_prints_by_default_in_text_json_and_html() {
     let report = fx.report(&plan);
     let text = output::render(Format::Text, &report);
     for line in [
-        "== Refactors: 1 independent group(s); apply in any order or in parallel ==\n",
+        "== Refactors · 1 group ==\n",
         "\n1. src/react.ts: ",
         "\n   break-cycle: move `isReact` from src/stream.ts into src/react.ts   cycle 2 → 0 files\n",
         "\n      Unlocks: src/react.ts: ",
-        "\n        split-module: split `render` off src/stream.ts and delete `equal`   2 parts, the largest 10 lines, 1 names cross\n",
+        "\n        split-module: split `render` off src/stream.ts and delete `equal`   2 parts, largest 10 lines, 1 name shared\n",
         "\nnot offered: 1 would grow a cycle\n",
         "\n   move: break-cycle: move `isReact` from src/stream.ts into src/react.ts   cycle 2 → 0 files\n",
     ] {
         assert!(text.contains(line), "{line:?} in:\n{text}");
     }
+    assert!(!text.contains("apply in any order"));
+    assert!(text.contains("2 refactors selected · 3 findings resolved"), "{text}");
     assert_eq!(text.matches("split `render` off src/stream.ts").count(), 1, "each move once in the plan: {text}");
     assert!(text.find("== Refactors").unwrap() < text.find("== Shape").unwrap(), "{text}");
 

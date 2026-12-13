@@ -1,7 +1,7 @@
 //! The plan as a person reads it: each independent root problem once, with the refactors it
 //! unlocks and its genuine alternatives under it, best return first.
 
-use super::Report;
+use super::{Report, count};
 use crate::plan::{Move, Payoff};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,9 +37,7 @@ pub struct Entry {
     pub relation: Relation,
 }
 
-/// Every move of the plan, once, in groups no move of another group interacts with. Groups by the
-/// impact their first move cures and unlocks, the highest first, like targets and clusters; inside
-/// a group, siblings by return on cost. `--top n` keeps the first `n` groups.
+/// Group related edits once for reading. Only the combined patch has been checked as a whole.
 pub fn groups(report: &Report) -> Vec<Vec<Entry>> {
     let mut groups = all_groups(report);
     groups.truncate(report.top.unwrap_or(usize::MAX));
@@ -49,81 +47,86 @@ pub fn groups(report: &Report) -> Vec<Vec<Entry>> {
 pub(super) fn all_groups(report: &Report) -> Vec<Vec<Entry>> {
     let plan = report.plan;
     let dag = &plan.dag;
-    let rank = &report.rank;
     let mut ordered: Vec<usize> = (0..dag.nodes.len()).collect();
     ordered.sort_by_cached_key(|&n| {
         let i = dag.nodes[n].move_index;
-        (std::cmp::Reverse(rank.score(plan, i)), i)
+        (std::cmp::Reverse(report.rank.score(plan, i)), i)
     });
-    let mut before: Vec<Vec<usize>> = vec![Vec::new(); dag.nodes.len()];
+    let mut rank = vec![0; ordered.len()];
+    for (i, &id) in ordered.iter().enumerate() {
+        rank[id] = i;
+    }
+    let mut selected = vec![false; ordered.len()];
+    for &id in &plan.endstate.included {
+        selected[id] = true;
+    }
+    let mut neighbors = vec![Vec::new(); ordered.len()];
     for node in &dag.nodes {
         for &u in &node.unlocks {
-            before[u].push(node.id);
+            neighbors[node.id].push((u, Relation::Then));
+            neighbors[u].push((node.id, Relation::First));
         }
+        neighbors[node.id].extend(node.conflicts.iter().map(|&i| (i, Relation::OrInstead)));
+        neighbors[node.id].extend(node.requires.iter().map(|&i| (i, Relation::First)));
     }
-    let mut placed = vec![false; dag.nodes.len()];
-    let mut groups = Vec::new();
-    for pass in [false, true] {
-        for &root in &ordered {
-            if placed[root] || (!pass && !dag.nodes[root].requires.is_empty()) {
-                continue;
-            }
-            placed[root] = true;
-            let mut group = vec![Entry { mv: dag.nodes[root].move_index, parent: None, depth: 0, relation: Relation::Root }];
-            grow(report, &before, &ordered, &mut placed, &mut group, root, 0);
-            groups.push(group);
-        }
+    for edges in &mut neighbors {
+        edges.sort_by_key(|&(id, _)| rank[id]);
+        edges.dedup_by_key(|e| e.0);
     }
-    groups
-}
 
-fn grow(report: &Report, before: &[Vec<usize>], by_return: &[usize], placed: &mut [bool], group: &mut Vec<Entry>, node: usize, at: usize) {
-    let dag = &report.plan.dag;
-    let n = &dag.nodes[node];
-    let related = |m: usize| {
-        if n.unlocks.contains(&m) {
-            Some(Relation::Then)
-        } else if n.conflicts.contains(&m) {
-            Some(Relation::OrInstead)
-        } else if n.requires.contains(&m) || before[node].contains(&m) {
-            Some(Relation::First)
-        } else {
-            None
-        }
-    };
-    let children: Vec<(usize, Relation)> = by_return.iter().filter_map(|&m| related(m).map(|r| (m, r))).collect();
-    for (child, relation) in children {
-        if std::mem::replace(&mut placed[child], true) {
+    // Prefer a selected root over an incompatible alternative, even when the
+    // other edit has a better individual score. Preserve the ranking across groups.
+    let mut roots = ordered;
+    roots.sort_by_key(|&id| {
+        let node = &dag.nodes[id];
+        (!node.requires.is_empty(), !selected[id] && node.conflicts.iter().any(|&i| selected[i]))
+    });
+    let mut placed = vec![false; roots.len()];
+    let mut groups = Vec::new();
+    for root in roots {
+        if placed[root] {
             continue;
         }
-        group.push(Entry { mv: dag.nodes[child].move_index, parent: Some(at), depth: group[at].depth + 1, relation });
-        let index = group.len() - 1;
-        grow(report, before, by_return, placed, group, child, index);
+        let mut group = Vec::new();
+        let mut stack = vec![(root, None, 0, Relation::Root)];
+        while let Some((id, parent, depth, relation)) = stack.pop() {
+            if std::mem::replace(&mut placed[id], true) {
+                continue;
+            }
+            let at = group.len();
+            group.push(Entry { mv: dag.nodes[id].move_index, parent, depth, relation });
+            stack.extend(neighbors[id].iter().rev().map(|&(i, rel)| (i, Some(at), depth + 1, rel)));
+        }
+        groups.push((rank[root], group));
     }
+    groups.sort_by_key(|g| g.0);
+    groups.into_iter().map(|(_, group)| group).collect()
 }
 
-/// How an alternative differs from the move it replaces: only what changes.
+/// Only the differences between two alternatives.
 pub fn delta(ours: &Payoff, theirs: &Payoff) -> String {
     let mut parts = Vec::new();
-    let cleared = |p: &Payoff| p.cleared.iter().sum::<u32>() as i64;
-    let mut more_fewer = |n: i64, noun: &str| match n {
-        0 => {}
-        n if n > 0 => parts.push(format!("{n} more {noun}")),
-        n => parts.push(format!("{} fewer {noun}", -n)),
-    };
-    more_fewer(cleared(ours) - cleared(theirs), "finding(s) cleared");
-    more_fewer(i64::from(theirs.cyclic_files) - i64::from(ours.cyclic_files), "file(s) out of a cycle");
-    more_fewer(i64::from(ours.cost.files_edited) - i64::from(theirs.cost.files_edited), "file(s) edited");
-    more_fewer(i64::from(ours.cost.lines_moved) - i64::from(theirs.cost.lines_moved), "line(s) moved");
-    if ours.states_cut > theirs.states_cut {
-        parts.push(format!("{} more impossible state(s) cut", ours.states_cut.difference(&theirs.states_cut)));
-    } else if ours.states_cut < theirs.states_cut {
-        parts.push(format!("{} fewer impossible state(s) cut", theirs.states_cut.difference(&ours.states_cut)));
+    let cleared = |p: &Payoff| p.cleared.iter().copied().map(i64::from).sum::<i64>();
+    for (n, noun, action) in [
+        (cleared(ours) - cleared(theirs), "finding", "resolved"),
+        (i64::from(theirs.cyclic_files) - i64::from(ours.cyclic_files), "file", "out of a cycle"),
+        (i64::from(ours.cost.files_edited) - i64::from(theirs.cost.files_edited), "file", "edited"),
+        (i64::from(ours.cost.lines_moved) - i64::from(theirs.cost.lines_moved), "line", "moved"),
+    ] {
+        if n != 0 {
+            let direction = if n > 0 { "more" } else { "fewer" };
+            parts.push(format!("{} {action}", count(n.unsigned_abs(), &format!("{direction} {noun}"))));
+        }
     }
-    match parts.is_empty() {
-        true => "the same effect by other edits".to_string(),
-        false => parts.join(", "),
+    if ours.states_cut != theirs.states_cut {
+        let (n, direction) = if ours.states_cut > theirs.states_cut {
+            (ours.states_cut.difference(&theirs.states_cut), "more")
+        } else {
+            (theirs.states_cut.difference(&ours.states_cut), "fewer")
+        };
+        parts.push(format!("{} removed", count(n, &format!("{direction} impossible state"))));
     }
+    if parts.is_empty() { "same measured outcome".to_string() } else { parts.join(", ") }
 }
 
 /// The steps of `ours` that `theirs` does not have, word for word.
@@ -131,23 +134,20 @@ pub fn own_steps<'m>(ours: &'m Move, theirs: &Move) -> Vec<&'m str> {
     ours.steps.iter().map(|s| s.text.as_str()).filter(|text| !theirs.steps.iter().any(|t| t.text == *text)).collect()
 }
 
-/// `Applying all 14 non-conflicting moves together: …`, from the composed end state.
+/// Report the checked selection, which can exclude individually useful edits.
 pub fn endstate_line(report: &Report) -> Option<String> {
     let end = &report.plan.endstate;
     if end.included.is_empty() {
         return None;
     }
-    let mut parts = Vec::new();
+    let mut parts =
+        vec![format!("{} selected", count(end.included.len(), "refactor")), format!("{} resolved", count(end.findings_cured, "finding"))];
     if end.cyclic_files_before != end.cyclic_files_after {
-        parts.push(format!("files in a cycle {} → {}", end.cyclic_files_before, end.cyclic_files_after));
+        parts.push(format!("files in cycles {} → {}", end.cyclic_files_before, end.cyclic_files_after));
     }
-    parts.push(format!("cures {} finding(s)", end.findings_cured));
     if !end.states_cut.is_zero() {
-        parts.push(format!("cuts {} impossible state(s)", end.states_cut));
+        parts.push(format!("{} removed", count(&end.states_cut, "impossible state")));
     }
-    parts.push(match end.verified_zero_regressions {
-        true => "0 regressions".to_string(),
-        false => "regressions remain".to_string(),
-    });
-    Some(format!("Applying all {} non-conflicting move(s) together: {}", end.included.len(), parts.join(", ")))
+    parts.push(if end.verified_zero_regressions { "no new or worsened findings" } else { "regression check incomplete" }.to_owned());
+    Some(parts.join(" · "))
 }

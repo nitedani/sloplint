@@ -309,7 +309,7 @@ fn plan_section(out: &mut String, report: &Report) {
     }
     let groups = refactors::groups(report);
     if !groups.is_empty() {
-        let _ = writeln!(out, "== Refactors: {} independent group(s); apply in any order or in parallel ==\n", groups.len());
+        let _ = writeln!(out, "== Refactors · {} ==\n", count(groups.len(), "group"));
         if let Some(line) = refactors::endstate_line(report) {
             let _ = writeln!(out, "{line}\n");
         }
@@ -319,7 +319,7 @@ fn plan_section(out: &mut String, report: &Report) {
                 let indent = "   ".repeat(entry.depth + 1);
                 match entry.relation {
                     refactors::Relation::Root => {
-                        let _ = writeln!(out, "{}. {}: {}", n + 1, move_path(report, &scored.mv), payoff_text(&scored.payoff));
+                        let _ = writeln!(out, "{}. {}: {}", n + 1, move_path(report, &scored.mv), payoff_summary(&scored.payoff));
                         move_steps(out, &scored.mv, "   ", "   ");
                     }
                     refactors::Relation::OrInstead => {
@@ -339,7 +339,7 @@ fn plan_section(out: &mut String, report: &Report) {
                             "{indent}{}: {}: {}",
                             relation.label(),
                             move_path(report, &scored.mv),
-                            payoff_text(&scored.payoff)
+                            payoff_summary(&scored.payoff)
                         );
                         if !report.summary {
                             move_steps(out, &scored.mv, &format!("{indent}  "), &format!("{indent}  "));
@@ -388,7 +388,7 @@ fn advice_section(out: &mut String, report: &Report) {
     if advice.is_empty() {
         return;
     }
-    let _ = writeln!(out, "== Advice: {} suggestion(s) without a proven edit ==\n", advice.len());
+    let _ = writeln!(out, "== Advice · {} without a checked patch ==\n", count(advice.len(), "suggestion"));
     for (n, a) in advice.iter().enumerate().take(report.top.unwrap_or(usize::MAX)) {
         let path = a.aims.first().map_or(".", |&i| report.reported[i].finding.path.as_str());
         let _ = writeln!(out, "{}. {}: {path} ({} · {})", n + 1, a.kind.as_str(), a.classification.replace('_', " "), a.reason);
@@ -415,36 +415,6 @@ fn rejected(plan: &Plan, name: fn(&Blunder) -> &'static str) -> Vec<(&'static st
     ranked
 }
 
-/// What a payoff proves, in words: findings cleared by priority, files leaving cycles, states cut.
-fn payoff_text(p: &Payoff) -> String {
-    let mut parts = Vec::new();
-    let cleared: u32 = p.cleared.iter().sum();
-    if cleared > 0 {
-        let by: Vec<String> = Priority::ALL
-            .iter()
-            .zip(p.cleared)
-            .filter(|(_, n)| *n > 0)
-            .map(|(priority, n)| format!("{} ×{n}", priority.as_str()))
-            .collect();
-        parts.push(format!("clears {cleared} finding(s) ({})", by.join(", ")));
-    }
-    match p.cyclic_files {
-        0 => {}
-        n if n < 0 => parts.push(format!("{} file(s) leave a cycle", -n)),
-        n => parts.push(format!("{n} file(s) join a cycle")),
-    }
-    if !p.states_cut.is_zero() {
-        parts.push(format!("{} impossible state(s) cut", p.states_cut));
-    }
-    if p.carried > 0 {
-        parts.push(format!("carries {} finding(s) with the code", p.carried));
-    }
-    match parts.is_empty() {
-        true => "no finding cleared".to_string(),
-        false => parts.join(", "),
-    }
-}
-
 /// A short reading of a line or move, with the same measures as the plain log.
 fn payoff_summary(p: &Payoff) -> String {
     let mut parts = Vec::new();
@@ -457,8 +427,7 @@ fn payoff_summary(p: &Payoff) -> String {
         parts.push(format!("{} {direction} a cycle", count(p.cyclic_files.unsigned_abs(), "file")));
     }
     if !p.states_cut.is_zero() {
-        let plural = if p.states_cut.as_u64() == Some(1) { "" } else { "s" };
-        parts.push(format!("{} impossible state{plural} removed", p.states_cut));
+        parts.push(format!("{} removed", count(&p.states_cut, "impossible state")));
     }
     if p.carried > 0 {
         parts.push(format!("{} carried", count(p.carried, "finding")));
@@ -466,9 +435,9 @@ fn payoff_summary(p: &Payoff) -> String {
     if parts.is_empty() { "No finding cleared".to_owned() } else { parts.join(", ") }
 }
 
-fn count(n: impl Into<u64>, noun: &str) -> String {
-    let n = n.into();
-    let plural = if n == 1 { "" } else { "s" };
+fn count(n: impl std::fmt::Display, noun: &str) -> String {
+    let n = n.to_string();
+    let plural = if n == "1" { "" } else { "s" };
     format!("{n} {noun}{plural}")
 }
 
@@ -477,11 +446,11 @@ fn proof_text(proof: &Proof) -> String {
     match proof {
         Proof::Acyclic { before, after, .. } => format!("cycle {before} → {after} files"),
         Proof::Split { parts, largest_lines, crossing_names } => {
-            format!("{parts} parts, the largest {largest_lines} lines, {crossing_names} names cross")
+            format!("{}, largest {}, {} shared", count(parts, "part"), count(largest_lines, "line"), count(crossing_names, "name"))
         }
         Proof::States { raw, reachable, variants } => format!("states {raw} → {reachable}, {variants} variants"),
         Proof::Demand { sites: 0 } => "nothing uses it".to_string(),
-        Proof::Demand { sites } => format!("{sites} site(s)"),
+        Proof::Demand { sites } => count(sites, "site"),
         Proof::OrderKept => "evaluation order kept".to_string(),
     }
 }
@@ -530,7 +499,7 @@ fn target_move(out: &mut String, report: &Report, t: usize) {
             let _ = writeln!(out, "      clears  {}", rules.join(", "));
         }
         if !scored.carries.is_empty() {
-            let _ = writeln!(out, "      carries {} finding(s) with the code", scored.carries.len());
+            let _ = writeln!(out, "      carries {} with the code", count(scored.carries.len(), "finding"));
         }
     } else if let Some(Some(blunder)) = plan.blocked.get(t) {
         let _ = writeln!(out, "   move: none yet: {}", blocked_reason(report, t, blunder));
