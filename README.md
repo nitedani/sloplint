@@ -61,6 +61,7 @@ Run `slopzero --study <name>` (or `--study all --format html`) to run determinis
 | `replay` | Proves React Strict Mode effect replay destination drift across the 48-mount navigation matrix |
 | `buffers` | Proves hidden backing-`ArrayBuffer` retention across queued typed-array views and Pareto copy schedules |
 | `leases` | Solves closed-form and Floyd–Warshall DBM lease inequalities to expose client-renew vs server-expiry gaps and unanswered-reply stalls |
+| `bodies` | Solves HTTP response-body ownership transfer and cancellation across error, redirect, retry, and abort paths |
 
 ## How slopzero compares
 
