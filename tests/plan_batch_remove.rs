@@ -720,3 +720,95 @@ console.log('SIX-MAP-PROTO-OK');
     assert_eq!(node_out.status.code(), Some(0), "{}", String::from_utf8_lossy(&node_out.stderr));
     assert!(String::from_utf8_lossy(&node_out.stdout).contains("SIX-MAP-PROTO-OK"));
 }
+
+#[test]
+fn four_param_with_pick_and_functional_flatmap_reduce_delegation_batches_cleanly() {
+    let state_ts = r#"export interface State {
+  on: boolean;
+  switches?: Record<string, string>;
+  paces?: Record<string, string>;
+  agents?: Record<string, number>;
+}
+
+const PICKS = ['switches', 'paces', 'agents'] as const;
+type PickKey = (typeof PICKS)[number];
+
+export function withPick<K extends PickKey>(
+  state: State,
+  key: K,
+  command: string,
+  pick: NonNullable<State[K]>[string] | undefined,
+): State {
+  const picks: Record<string, unknown> = state[key] ?? {};
+  if (pick === undefined && !Object.hasOwn(picks, command)) return state;
+  const { [command]: _previous, ...others } = picks;
+  const kept = pick === undefined ? others : { ...picks, [command]: pick };
+  const next = { ...state };
+  if (Object.keys(kept).length) Object.assign(next, { [key]: kept });
+  else delete next[key];
+  return next;
+}
+
+export function withoutCommand(state: State, command: string): State {
+  return PICKS.reduce((rest, key) => withPick(rest, key, command, undefined), state);
+}
+
+export function withoutName(state: State, name: string): State {
+  const named = PICKS.flatMap(key => Object.keys(state[key] ?? {})).filter(command => command.split(' ')[0] === name);
+  return named.reduce(withoutCommand, state);
+}
+"#;
+
+    let scheduler_ts = r#"import { withoutName } from './state.ts';
+import type { State } from './state.ts';
+
+export function pruneGivenUp(state: State, givenUp: readonly string[]): State {
+  return givenUp.reduce(withoutName, state);
+}
+"#;
+
+    let (dir, report) = scan(
+        &[APP_PKG, STRICT_TSCONFIG, ("src/state.ts", state_ts), ("src/scheduler.ts", scheduler_ts)],
+        &["--only", "repeated-immutable-map-rebuild"],
+    );
+    assert_eq!(rule_findings(&report, "repeated-immutable-map-rebuild").len(), 1, "{report:#}");
+    let patched = verified_patch_files(&report);
+    assert!(
+        patched.iter().any(|(p, d)| p == "src/state.ts" && d.contains("withoutNameBatch")),
+        "expected withoutNameBatch in state.ts: {patched:#?}"
+    );
+    assert!(
+        patched.iter().any(|(p, d)| p == "src/scheduler.ts" && d.contains("withoutNameBatch(state, givenUp)")),
+        "expected batched reduce replacement in scheduler.ts: {patched:#?}"
+    );
+
+    let fix_out = Command::new(env!("CARGO_BIN_EXE_slopzero"))
+        .current_dir(dir.path())
+        .args(["--fix", "--only", "repeated-immutable-map-rebuild", "--fail-on", "none"])
+        .output()
+        .unwrap();
+    assert_eq!(fix_out.status.code(), Some(0));
+
+    let harness = r#"
+import assert from 'node:assert/strict';
+import { pruneGivenUp } from './src/scheduler.ts';
+
+const s = {
+  on: true,
+  switches: { 'triage quick': '2026-01-01', triageX: '2026-01-02' },
+  paces: { 'triage quick': '1h' },
+  agents: { keep: 2 },
+};
+assert.equal(pruneGivenUp(s, ['missing']), s, 'miss must return exact === state');
+const out = pruneGivenUp(s, ['triage']);
+assert.notEqual(out, s);
+assert.equal(out.agents, s.agents, 'untouched map preserves ===');
+assert.equal('paces' in out, false, 'emptied optional map deleted');
+assert.deepEqual(out.switches, { triageX: '2026-01-02' });
+console.log('WITH-PICK-FUNCTIONAL-OK');
+"#;
+    write(dir.path(), "verify.mjs", harness);
+    let node_out = Command::new("node").current_dir(dir.path()).arg("verify.mjs").output().unwrap();
+    assert_eq!(node_out.status.code(), Some(0), "{}", String::from_utf8_lossy(&node_out.stderr));
+    assert!(String::from_utf8_lossy(&node_out.stdout).contains("WITH-PICK-FUNCTIONAL-OK"));
+}

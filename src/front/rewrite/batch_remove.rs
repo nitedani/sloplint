@@ -270,6 +270,11 @@ struct FileScanCx<'a> {
     type_decls: &'a BTreeMap<String, TypeDeclInfo>,
 }
 
+struct SingleFieldDeleteHelper {
+    requires_undefined_4th: bool,
+    drop_when_empty: bool,
+}
+
 fn extract_helpers_in_file(file: FileId, path: &RepoPath, text: &str) -> Vec<RemovalHelper> {
     let lines = LineIndex::new(text);
     with_semantic(path, text, |prog, sem| {
@@ -278,11 +283,15 @@ fn extract_helpers_in_file(file: FileId, path: &RepoPath, text: &str) -> Vec<Rem
         let candidates = collect_top_level_candidates(prog);
         let scan_cx = FileScanCx { file, text, lines: &lines, sem, field_consts: &field_consts, type_decls: &type_decls };
 
-        // Pass 1: direct single-map and inline multi-field state helpers.
+        // Pass 0: single-field set-or-delete helpers `(state, fieldKey, entryKey[, value])`.
+        let single_field_helpers: BTreeMap<String, SingleFieldDeleteHelper> =
+            candidates.iter().filter_map(|c| analyze_single_field_delete_helper(c).map(|h| (c.name.clone(), h))).collect();
+
+        // Pass 1: direct single-map, inline multi-field, and `FIELDS.reduce(singleFieldHelper)` state helpers.
         let mut helpers: Vec<RemovalHelper> = Vec::new();
         let mut seen_names: BTreeSet<String> = BTreeSet::new();
         for cand in &candidates {
-            if let Some(h) = analyze_candidate(&scan_cx, cand, &[]) {
+            if let Some(h) = analyze_candidate(&scan_cx, cand, &[], &single_field_helpers) {
                 seen_names.insert(h.name.clone());
                 helpers.push(h);
             }
@@ -294,7 +303,7 @@ fn extract_helpers_in_file(file: FileId, path: &RepoPath, text: &str) -> Vec<Rem
             if seen_names.contains(&cand.name) {
                 continue;
             }
-            if let Some(h) = analyze_candidate(&scan_cx, cand, &pass1_snapshot) {
+            if let Some(h) = analyze_candidate(&scan_cx, cand, &pass1_snapshot, &single_field_helpers) {
                 seen_names.insert(h.name.clone());
                 helpers.push(h);
             }
@@ -529,7 +538,12 @@ fn classify_record_type(ty: &TSType<'_>) -> (bool, bool) {
     }
 }
 
-fn analyze_candidate(scan: &FileScanCx<'_>, cand: &CandidateFn<'_>, prior_helpers: &[RemovalHelper]) -> Option<RemovalHelper> {
+fn analyze_candidate(
+    scan: &FileScanCx<'_>,
+    cand: &CandidateFn<'_>,
+    prior_helpers: &[RemovalHelper],
+    single_field_helpers: &BTreeMap<String, SingleFieldDeleteHelper>,
+) -> Option<RemovalHelper> {
     let (file, text, lines, sem, field_consts, type_decls) =
         (scan.file, scan.text, scan.lines, scan.sem, scan.field_consts, scan.type_decls);
     if cand.is_async || cand.is_generator || cand.params.rest.is_some() || cand.params.items.len() != 2 {
@@ -564,6 +578,42 @@ fn analyze_candidate(scan: &FileScanCx<'_>, cand: &CandidateFn<'_>, prior_helper
     }
 
     let prior_map: BTreeMap<&str, &RemovalHelper> = prior_helpers.iter().map(|h| (h.name.as_str(), h)).collect();
+
+    // Functional Pass-1 form: `return FIELDS.reduce((acc, fieldKey) => withPick(acc, fieldKey, command, undefined), state)`.
+    if let Some(fields) =
+        try_match_field_reduce_helper(cand.body, &state_param, &key_param, field_consts, state_type_info, single_field_helpers)
+    {
+        return Some(RemovalHelper {
+            file,
+            name: cand.name.clone(),
+            exported: cand.exported,
+            span: lines.span(cand.decl_span.start, cand.decl_span.end),
+            fn_end: cand.stmt_end,
+            state_param,
+            type_params_text,
+            state_type_text,
+            return_type_text,
+            shape: HelperShape::StateFields { fields },
+        });
+    }
+
+    // Functional Pass-2 form: `const matched = FIELDS.flatMap(k => Object.keys(state[k] ?? {})).filter(...); return matched.reduce(delegate, state)`.
+    if !prior_map.is_empty()
+        && let Some(fields) = try_match_functional_delegated_helper(cand.body, &state_param, &key_param, field_consts, &prior_map)
+    {
+        return Some(RemovalHelper {
+            file,
+            name: cand.name.clone(),
+            exported: cand.exported,
+            span: lines.span(cand.decl_span.start, cand.decl_span.end),
+            fn_end: cand.stmt_end,
+            state_param,
+            type_params_text,
+            state_type_text,
+            return_type_text,
+            shape: HelperShape::StateFields { fields },
+        });
+    }
 
     let mut analyzer = BodyAnalyzer {
         sem,
@@ -643,6 +693,361 @@ fn analyze_candidate(scan: &FileScanCx<'_>, cand: &CandidateFn<'_>, prior_helper
         return_type_text,
         shape,
     })
+}
+
+/// Recognize a pure single-field immutable delete (or set-or-delete when 4th param is `undefined`)
+/// helper: `(state, fieldKey, entryKey[, value]) => State`.
+fn analyze_single_field_delete_helper(cand: &CandidateFn<'_>) -> Option<SingleFieldDeleteHelper> {
+    if cand.is_async || cand.is_generator || cand.params.rest.is_some() {
+        return None;
+    }
+    let n = cand.params.items.len();
+    if n != 3 && n != 4 {
+        return None;
+    }
+    let state_param = cand.params.items[0].pattern.get_binding_identifier()?.name.as_str();
+    let field_param = cand.params.items[1].pattern.get_binding_identifier()?.name.as_str();
+    let entry_param = cand.params.items[2].pattern.get_binding_identifier()?.name.as_str();
+    let val_param = if n == 4 { Some(cand.params.items[3].pattern.get_binding_identifier()?.name.as_str()) } else { None };
+
+    let mut picks_vars: BTreeSet<&str> = BTreeSet::new();
+    let mut fresh_state_vars: BTreeSet<&str> = BTreeSet::new();
+    let mut has_noop_return = false;
+    let mut has_omit_destructure = false;
+    let mut has_assign_or_set = false;
+    let mut drop_when_empty = false;
+
+    for stmt in &cand.body.statements {
+        match stmt {
+            Statement::VariableDeclaration(v) => {
+                for d in &v.declarations {
+                    if let BindingPattern::ObjectPattern(pat) = &d.id
+                        && let Some(init) = &d.init
+                        && ident_name(unwrap_ts_expr(init)).is_some_and(|id| picks_vars.contains(id))
+                        && pat.properties.len() == 1
+                        && pat.rest.is_some()
+                        && pat.properties[0].key.is_computed()
+                        && pat.properties[0].key.as_expression().is_some_and(|e| ident_name(unwrap_ts_expr(e)) == Some(entry_param))
+                    {
+                        has_omit_destructure = true;
+                        continue;
+                    }
+                    let id = d.id.get_binding_identifier()?;
+                    let Some(init) = &d.init else { continue };
+                    let inner = unwrap_ts_expr(init);
+                    if is_state_field_lookup_or_empty(inner, state_param, field_param) {
+                        picks_vars.insert(id.name.as_str());
+                    } else if let Expression::ObjectExpression(obj) = inner
+                        && single_spread_object(obj).is_some_and(|sp| ident_name(unwrap_ts_expr(sp)) == Some(state_param))
+                    {
+                        fresh_state_vars.insert(id.name.as_str());
+                    }
+                }
+            }
+            Statement::IfStatement(i) => {
+                if is_return_ident_stmt(&i.consequent, state_param) && cond_checks_missing_key(&i.test, &picks_vars, entry_param, val_param)
+                {
+                    has_noop_return = true;
+                }
+                if stmt_assigns_fresh_state_field(&i.consequent, &fresh_state_vars, field_param) {
+                    has_assign_or_set = true;
+                }
+                if i.alternate.as_ref().is_some_and(|a| stmt_deletes_fresh_state_field(a, &fresh_state_vars, field_param)) {
+                    drop_when_empty = true;
+                }
+                if stmt_deletes_fresh_state_field(&i.consequent, &fresh_state_vars, field_param) {
+                    drop_when_empty = true;
+                }
+                if i.alternate.as_ref().is_some_and(|a| stmt_assigns_fresh_state_field(a, &fresh_state_vars, field_param)) {
+                    has_assign_or_set = true;
+                }
+            }
+            Statement::ExpressionStatement(e) => {
+                if expr_assigns_fresh_state_field(&e.expression, &fresh_state_vars, field_param) {
+                    has_assign_or_set = true;
+                }
+            }
+            Statement::ReturnStatement(r) => {
+                if r.argument.as_ref().is_some_and(|e| ident_name(unwrap_ts_expr(e)) == Some(state_param)) {
+                    has_noop_return = true;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if has_noop_return && has_omit_destructure && has_assign_or_set {
+        Some(SingleFieldDeleteHelper { requires_undefined_4th: val_param.is_some(), drop_when_empty })
+    } else {
+        None
+    }
+}
+
+fn is_state_field_lookup_or_empty(expr: &Expression<'_>, state_param: &str, field_param: &str) -> bool {
+    match unwrap_ts_expr(expr) {
+        Expression::LogicalExpression(l) if matches!(l.operator, LogicalOperator::Coalesce | LogicalOperator::Or) => {
+            is_state_field_lookup(&l.left, state_param, field_param)
+                && matches!(unwrap_ts_expr(&l.right), Expression::ObjectExpression(o) if o.properties.is_empty())
+        }
+        other => is_state_field_lookup(other, state_param, field_param),
+    }
+}
+
+fn is_state_field_lookup(expr: &Expression<'_>, state_param: &str, field_param: &str) -> bool {
+    matches!(
+        unwrap_ts_expr(expr),
+        Expression::ComputedMemberExpression(m)
+            if ident_name(unwrap_ts_expr(&m.object)) == Some(state_param)
+                && ident_name(unwrap_ts_expr(&m.expression)) == Some(field_param)
+    )
+}
+
+fn is_return_ident_stmt(stmt: &Statement<'_>, name: &str) -> bool {
+    matches!(
+        single_stmt_in(stmt),
+        Some(Statement::ReturnStatement(r))
+            if r.argument.as_ref().is_some_and(|e| ident_name(unwrap_ts_expr(e)) == Some(name))
+    )
+}
+
+fn cond_checks_missing_key(expr: &Expression<'_>, picks_vars: &BTreeSet<&str>, entry_param: &str, val_param: Option<&str>) -> bool {
+    fn has_missing_check(e: &Expression<'_>, picks_vars: &BTreeSet<&str>, entry_param: &str) -> bool {
+        match unwrap_ts_expr(e) {
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => match unwrap_ts_expr(&u.argument) {
+                Expression::CallExpression(c) if is_object_static_method(&c.callee, "hasOwn") && c.arguments.len() == 2 => {
+                    c.arguments[0].as_expression().and_then(|a| ident_name(unwrap_ts_expr(a))).is_some_and(|n| picks_vars.contains(n))
+                        && c.arguments[1].as_expression().is_some_and(|a| ident_name(unwrap_ts_expr(a)) == Some(entry_param))
+                }
+                Expression::BinaryExpression(b) if b.operator == BinaryOperator::In => {
+                    ident_name(unwrap_ts_expr(&b.left)) == Some(entry_param)
+                        && ident_name(unwrap_ts_expr(&b.right)).is_some_and(|n| picks_vars.contains(n))
+                }
+                _ => false,
+            },
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+                has_missing_check(&l.left, picks_vars, entry_param) || has_missing_check(&l.right, picks_vars, entry_param)
+            }
+            _ => false,
+        }
+    }
+    fn checks_val_undefined(e: &Expression<'_>, val_param: &str) -> bool {
+        match unwrap_ts_expr(e) {
+            Expression::BinaryExpression(b) if matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality) => {
+                (ident_name(unwrap_ts_expr(&b.left)) == Some(val_param) && ident_name(unwrap_ts_expr(&b.right)) == Some("undefined"))
+                    || (ident_name(unwrap_ts_expr(&b.right)) == Some(val_param) && ident_name(unwrap_ts_expr(&b.left)) == Some("undefined"))
+            }
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+                checks_val_undefined(&l.left, val_param) || checks_val_undefined(&l.right, val_param)
+            }
+            _ => false,
+        }
+    }
+    has_missing_check(expr, picks_vars, entry_param) && val_param.is_none_or(|vp| checks_val_undefined(expr, vp))
+}
+
+fn stmt_assigns_fresh_state_field(stmt: &Statement<'_>, fresh_state_vars: &BTreeSet<&str>, field_param: &str) -> bool {
+    matches!(
+        single_stmt_in(stmt),
+        Some(Statement::ExpressionStatement(e)) if expr_assigns_fresh_state_field(&e.expression, fresh_state_vars, field_param)
+    )
+}
+
+fn expr_assigns_fresh_state_field(expr: &Expression<'_>, fresh_state_vars: &BTreeSet<&str>, field_param: &str) -> bool {
+    match unwrap_ts_expr(expr) {
+        Expression::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign => {
+            matches!(
+                &a.left,
+                AssignmentTarget::ComputedMemberExpression(m)
+                    if ident_name(unwrap_ts_expr(&m.object)).is_some_and(|n| fresh_state_vars.contains(n))
+                        && ident_name(unwrap_ts_expr(&m.expression)) == Some(field_param)
+            )
+        }
+        Expression::CallExpression(c) if is_object_static_method(&c.callee, "assign") && c.arguments.len() == 2 => {
+            c.arguments[0].as_expression().and_then(|a| ident_name(unwrap_ts_expr(a))).is_some_and(|n| fresh_state_vars.contains(n))
+                && c.arguments[1].as_expression().is_some_and(|a| match unwrap_ts_expr(a) {
+                    Expression::ObjectExpression(obj) if obj.properties.len() == 1 => matches!(
+                        &obj.properties[0],
+                        ObjectPropertyKind::ObjectProperty(p)
+                            if p.key.is_computed()
+                                && p.key.as_expression().is_some_and(|e| ident_name(unwrap_ts_expr(e)) == Some(field_param))
+                    ),
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+fn stmt_deletes_fresh_state_field(stmt: &Statement<'_>, fresh_state_vars: &BTreeSet<&str>, field_param: &str) -> bool {
+    matches!(
+        single_stmt_in(stmt),
+        Some(Statement::ExpressionStatement(e))
+            if matches!(
+                unwrap_ts_expr(&e.expression),
+                Expression::UnaryExpression(u)
+                    if u.operator == UnaryOperator::Delete
+                        && matches!(
+                            unwrap_ts_expr(&u.argument),
+                            Expression::ComputedMemberExpression(m)
+                                if ident_name(unwrap_ts_expr(&m.object)).is_some_and(|n| fresh_state_vars.contains(n))
+                                    && ident_name(unwrap_ts_expr(&m.expression)) == Some(field_param)
+                        )
+            )
+    )
+}
+
+/// Match `return FIELD_LIST.reduce((acc, fieldVar) => singleHelper(acc, fieldVar, keyParam[, undefined]), stateParam)`.
+fn try_match_field_reduce_helper(
+    body: &FunctionBody<'_>,
+    state_param: &str,
+    key_param: &str,
+    field_consts: &BTreeMap<String, Vec<String>>,
+    state_type_info: Option<&TypeDeclInfo>,
+    single_field_helpers: &BTreeMap<String, SingleFieldDeleteHelper>,
+) -> Option<Vec<MapFieldSpec>> {
+    if body.statements.len() != 1 || single_field_helpers.is_empty() {
+        return None;
+    }
+    let Statement::ReturnStatement(ret) = &body.statements[0] else { return None };
+    let Expression::CallExpression(call) = unwrap_ts_expr(ret.argument.as_ref()?) else { return None };
+    let Expression::StaticMemberExpression(m) = unwrap_ts_expr(&call.callee) else { return None };
+    if m.property.name != "reduce" || call.arguments.len() != 2 {
+        return None;
+    }
+    let field_list =
+        extract_string_array(&m.object).or_else(|| ident_name(unwrap_ts_expr(&m.object)).and_then(|n| field_consts.get(n).cloned()))?;
+    if ident_name(unwrap_ts_expr(call.arguments[1].as_expression()?)) != Some(state_param) {
+        return None;
+    }
+    let Expression::ArrowFunctionExpression(arr) = unwrap_ts_expr(call.arguments[0].as_expression()?) else {
+        return None;
+    };
+    if arr.params.items.len() != 2 {
+        return None;
+    }
+    let acc_var = arr.params.items[0].pattern.get_binding_identifier()?.name.as_str();
+    let field_var = arr.params.items[1].pattern.get_binding_identifier()?.name.as_str();
+    let Expression::CallExpression(inner) = unwrap_ts_expr(arrow_single_return_expr(arr)?) else {
+        return None;
+    };
+    let callee = ident_name(unwrap_ts_expr(&inner.callee))?;
+    let sfh = single_field_helpers.get(callee)?;
+    let expected_args = if sfh.requires_undefined_4th { 4 } else { 3 };
+    if inner.arguments.len() != expected_args {
+        return None;
+    }
+    if ident_name(unwrap_ts_expr(inner.arguments[0].as_expression()?)) != Some(acc_var)
+        || ident_name(unwrap_ts_expr(inner.arguments[1].as_expression()?)) != Some(field_var)
+        || ident_name(unwrap_ts_expr(inner.arguments[2].as_expression()?)) != Some(key_param)
+    {
+        return None;
+    }
+    if sfh.requires_undefined_4th && ident_name(unwrap_ts_expr(inner.arguments[3].as_expression()?)) != Some("undefined") {
+        return None;
+    }
+    let mut fields = Vec::with_capacity(field_list.len());
+    for name in field_list {
+        let mut optional = sfh.drop_when_empty;
+        if let Some(ti) = state_type_info
+            && let Some(fi) = ti.fields.get(&name)
+        {
+            if !fi.is_record {
+                return None;
+            }
+            optional |= fi.optional;
+        }
+        fields.push(MapFieldSpec { field: name, optional, drop_when_empty: sfh.drop_when_empty, matcher: KeyMatcher::Exact });
+    }
+    Some(fields)
+}
+
+/// Match functional Pass-2 delegation:
+/// `const matched = FIELDS.flatMap(k => Object.keys(state[k] ?? {})).filter(cmd => matcher(cmd, keyParam));`
+/// `return matched.reduce(delegate, state);`
+fn try_match_functional_delegated_helper(
+    body: &FunctionBody<'_>,
+    state_param: &str,
+    key_param: &str,
+    field_consts: &BTreeMap<String, Vec<String>>,
+    prior_map: &BTreeMap<&str, &RemovalHelper>,
+) -> Option<Vec<MapFieldSpec>> {
+    let (filter_expr, reduce_call) = match body.statements.as_slice() {
+        [Statement::VariableDeclaration(v), Statement::ReturnStatement(ret)] if v.declarations.len() == 1 => {
+            let d = &v.declarations[0];
+            let var_name = d.id.get_binding_identifier()?.name.as_str();
+            let init = d.init.as_ref()?;
+            let Expression::CallExpression(red) = unwrap_ts_expr(ret.argument.as_ref()?) else { return None };
+            let Expression::StaticMemberExpression(rm) = unwrap_ts_expr(&red.callee) else { return None };
+            if rm.property.name != "reduce" || ident_name(unwrap_ts_expr(&rm.object)) != Some(var_name) {
+                return None;
+            }
+            (init, red)
+        }
+        [Statement::ReturnStatement(ret)] => {
+            let Expression::CallExpression(red) = unwrap_ts_expr(ret.argument.as_ref()?) else { return None };
+            let Expression::StaticMemberExpression(rm) = unwrap_ts_expr(&red.callee) else { return None };
+            if rm.property.name != "reduce" {
+                return None;
+            }
+            (&rm.object, red)
+        }
+        _ => return None,
+    };
+
+    // Verify `.reduce(delegate, stateParam)`
+    if reduce_call.arguments.len() != 2 {
+        return None;
+    }
+    let delegate_name = ident_name(unwrap_ts_expr(reduce_call.arguments[0].as_expression()?))?;
+    if ident_name(unwrap_ts_expr(reduce_call.arguments[1].as_expression()?)) != Some(state_param) {
+        return None;
+    }
+    let delegate = prior_map.get(delegate_name)?;
+    let HelperShape::StateFields { fields: delegate_fields } = &delegate.shape else { return None };
+
+    // Verify `FIELDS.flatMap(k => Object.keys(state[k] ?? {})).filter(cmd => matcher)`
+    let Expression::CallExpression(filter_call) = unwrap_ts_expr(filter_expr) else { return None };
+    let Expression::StaticMemberExpression(fm) = unwrap_ts_expr(&filter_call.callee) else { return None };
+    if fm.property.name != "filter" || filter_call.arguments.len() != 1 {
+        return None;
+    }
+    let Expression::ArrowFunctionExpression(filter_arrow) = unwrap_ts_expr(filter_call.arguments[0].as_expression()?) else {
+        return None;
+    };
+    let matcher = extract_predicate_arrow(filter_arrow, key_param, false)?;
+
+    let Expression::CallExpression(flat_call) = unwrap_ts_expr(&fm.object) else { return None };
+    let Expression::StaticMemberExpression(flm) = unwrap_ts_expr(&flat_call.callee) else { return None };
+    if flm.property.name != "flatMap" || flat_call.arguments.len() != 1 {
+        return None;
+    }
+    let field_list =
+        extract_string_array(&flm.object).or_else(|| ident_name(unwrap_ts_expr(&flm.object)).and_then(|n| field_consts.get(n).cloned()))?;
+    let Expression::ArrowFunctionExpression(flat_arrow) = unwrap_ts_expr(flat_call.arguments[0].as_expression()?) else {
+        return None;
+    };
+    if flat_arrow.params.items.len() != 1 {
+        return None;
+    }
+    let field_var = flat_arrow.params.items[0].pattern.get_binding_identifier()?.name.as_str();
+    let Expression::CallExpression(keys_call) = unwrap_ts_expr(arrow_single_return_expr(flat_arrow)?) else {
+        return None;
+    };
+    if !is_object_static_method(&keys_call.callee, "keys")
+        || keys_call.arguments.len() != 1
+        || !is_state_field_lookup_or_empty(keys_call.arguments[0].as_expression()?, state_param, field_var)
+    {
+        return None;
+    }
+
+    // Require every discovered field to be covered by the delegate helper.
+    let delegate_by_name: BTreeMap<&str, &MapFieldSpec> = delegate_fields.iter().map(|f| (f.field.as_str(), f)).collect();
+    let mut out = Vec::with_capacity(field_list.len());
+    for name in field_list {
+        let df = delegate_by_name.get(name.as_str())?;
+        out.push(MapFieldSpec { field: df.field.clone(), optional: df.optional, drop_when_empty: df.drop_when_empty, matcher });
+    }
+    Some(out)
 }
 
 fn is_collection_type_text(ty: &str) -> bool {
