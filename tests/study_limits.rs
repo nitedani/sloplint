@@ -487,7 +487,10 @@ fn diff_contrast_formats_round_trip_and_thread_count_determinism() {
     let html_out = slopzero(td_round.path(), &["--study", "limits", "--format", "html"]);
     assert_eq!(code(&html_out), 0);
     let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildEvidenceDisclosure"), "HTML must use shared one-sentence/one-disclosure Evidence card");
+    assert!(
+        html.contains("study-evidence") && html.contains("buildCardBody"),
+        "HTML must use shared one-sentence/one-disclosure Evidence card"
+    );
     let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
     assert_eq!(strip_timings(serde_json::from_str(embedded).unwrap()), strip_timings(j1.clone()));
 
