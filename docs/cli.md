@@ -35,6 +35,7 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | Command | Result |
 |---|---|
 | `slopzero` | Terminal report with every finding and verified fixes (default `20s` budget) |
+| `slopzero --fix` | Apply every verified fix and refactor from the combined end-state directly to disk (like `eslint --fix`) |
 | `slopzero --diff origin/main` | New and worsened findings since the merge base with `origin/main` |
 | `slopzero --format html > report.html` | Self-contained HTML report for user review that also embeds the exact `--format json` payload in `<script type="application/json" id="slopzero-data">` (required for AI agents presenting results to users) |
 | `slopzero --format json --budget 60s > report.json` | Headless JSON report for CI and scripts without a human viewer |
@@ -49,7 +50,7 @@ The process exits with `0` below the threshold, `1` when a finding reaches it, o
 
 ### Reviewing HTML
 
-Open `report.html` in a browser or embedded viewer to filter by search, priority, rule, or scope, and inspect individual or combined patches. Use **Copy finding for agent** to copy the full path, source and trace. Use **←** and **→** to step between findings and **Esc** to return to the list. **Show all** expands the list. **All diffs** shows the combined patch when several edits are available.
+Open `report.html` in a browser or embedded viewer to filter by search, priority, rule, or scope, and inspect individual or combined patches. Use **Copy finding for agent** to copy the full path, source and trace. Use **←** and **→** to step between findings and **Esc** to return to the list. **Show all** expands the list. **All diffs** shows the full file-by-file combined diff with per-file `+`/`-` stats, jump list, collapse controls, unified/split layout, and **Copy full patch**.
 
 ### Reading the report from a program or AI agent
 

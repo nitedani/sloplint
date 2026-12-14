@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 const RECIPES: &str = concat!(
     "  Scan a repository                     slopzero\n",
+    "  Apply verified fixes and refactors    slopzero --fix\n",
     "  Check a branch or pull request        slopzero --diff origin/main\n",
     "  HTML report (required for AI agents)  slopzero --format html > report.html\n",
     "  CI and scripts                        slopzero --format json --budget 60s > report.json\n",
@@ -49,6 +50,7 @@ const AFTER_HELP: &str = concat!(
     "  NEVER run slopzero twice for json + text, and NEVER replace the HTML report with a text dump.\n\n",
     "Which command to run\n",
     "  Scan a repository                     slopzero\n",
+    "  Apply verified fixes and refactors    slopzero --fix\n",
     "  Check a branch or pull request        slopzero --diff origin/main\n",
     "  HTML report (human + agent JSON)      slopzero --format html > report.html\n",
     "  CI and scripts                        slopzero --format json --budget 60s > report.json\n",
@@ -99,6 +101,10 @@ struct Cli {
     /// Stop looking for more fixes after this long: 20s, 1m, or none. Every rule always runs and every finding is always reported; a longer budget checks more fixes [default: 20s]
     #[arg(help_heading = "Report", value_name = "DURATION", long, value_parser = parse_budget_arg)]
     budget: Option<BudgetArg>,
+
+    /// Write every verified fix and refactor from the combined end-state directly to disk (like eslint --fix)
+    #[arg(help_heading = "Report", long, conflicts_with_all = ["diff", "update_allow", "dump_flow"])]
+    fix: bool,
 
     /// Exit 1 when a finding has this priority or higher: p1 (highest) to p4, or none [default: fail_on in .slopzero.toml, otherwise p1]
     #[arg(help_heading = "Rules and thresholds", value_name = "LEVEL", long, value_enum)]
@@ -368,6 +374,25 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
         format => output::render(format, &report),
     };
     profile.mark("render");
+    let mut cured_indices: BTreeSet<usize> = BTreeSet::new();
+    if cli.fix {
+        let applied_files = apply_endstate_fixes(&location.root, &plan)?;
+        for &node in &plan.endstate.included {
+            if let Some(m) = plan.moves.get(plan.dag.nodes[node].move_index) {
+                cured_indices.extend(m.clears.iter().copied());
+            }
+        }
+        if applied_files > 0 {
+            eprintln!(
+                "slopzero: applied {} verified fix(es) across {} file(s) ({} finding(s) cured)",
+                plan.endstate.included.len(),
+                applied_files,
+                cured_indices.len()
+            );
+        } else {
+            eprintln!("slopzero: no verified fixes to apply");
+        }
+    }
     print!("{output}");
 
     let fail_on = match (cli.fail_on, policy.strict) {
@@ -375,8 +400,52 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
         (_, true) => FailOn::P4,
         (fail_on, false) => fail_on.or(policy.fail_on).unwrap_or(FailOn::P1),
     };
-    let failed = fail_on.threshold().is_some_and(|threshold| reported.iter().any(|r| r.priority <= threshold));
+    let failed = fail_on
+        .threshold()
+        .is_some_and(|threshold| reported.iter().enumerate().any(|(idx, r)| !cured_indices.contains(&idx) && r.priority <= threshold));
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+/// Writes the composed, zero-regression end-state patch to disk after confirming every file's
+/// preimage still matches what was analyzed, so concurrent edits are never overwritten.
+fn apply_endstate_fixes(root: &std::path::Path, plan: &plan::Plan) -> Result<usize, String> {
+    if !plan.endstate.verified_zero_regressions || plan.endstate.patch.files.is_empty() {
+        return Ok(0);
+    }
+    for change in &plan.endstate.patch.files {
+        let full = root.join(change.path.as_str());
+        match &change.before {
+            Some(expected) => {
+                let current =
+                    std::fs::read_to_string(&full).map_err(|e| format!("cannot read {} before applying fix: {e}", change.path))?;
+                if current.as_str() != expected.as_ref() {
+                    return Err(format!("refusing --fix: {} changed on disk since analysis started", change.path));
+                }
+            }
+            None => {
+                if full.exists() {
+                    return Err(format!("refusing --fix: target new file {} already exists on disk", change.path));
+                }
+            }
+        }
+    }
+    for change in &plan.endstate.patch.files {
+        let full = root.join(change.path.as_str());
+        match &change.after {
+            Some(text) => {
+                if let Some(parent) = full.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("cannot create directory for {}: {e}", change.path))?;
+                }
+                std::fs::write(&full, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", change.path))?;
+            }
+            None => {
+                if full.exists() {
+                    std::fs::remove_file(&full).map_err(|e| format!("cannot remove {}: {e}", change.path))?;
+                }
+            }
+        }
+    }
+    Ok(plan.endstate.patch.files.len())
 }
 
 /// The commit `HEAD` names when the head is a git repository's worktree.

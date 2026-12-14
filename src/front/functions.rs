@@ -123,17 +123,25 @@ fn functions_inner(cx: &Cx, bindings: &ImportBindings, full: bool) -> Vec<Functi
             }
             AstKind::CatchClause(clause) => {
                 let mut enclosing = cx.ancestors(node.id()).take_while(|(id, _)| *id != index.functions()[owner]);
-                let in_loop = enclosing.any(|(_, k)| {
-                    matches!(
+                let mut try_has_exit = false;
+                let mut in_loop = false;
+                for (_, k) in &mut enclosing {
+                    if let AstKind::TryStatement(try_stmt) = k {
+                        try_has_exit = block_exits(&try_stmt.block.body);
+                    }
+                    if matches!(
                         k,
                         AstKind::ForStatement(_)
                             | AstKind::ForInStatement(_)
                             | AstKind::ForOfStatement(_)
                             | AstKind::WhileStatement(_)
                             | AstKind::DoWhileStatement(_)
-                    )
-                });
-                function.retry_loop |= in_loop && !clause.body.body.is_empty();
+                    ) {
+                        in_loop = true;
+                        break;
+                    }
+                }
+                function.retry_loop |= in_loop && try_has_exit && !clause.body.body.is_empty();
             }
             _ => {}
         }
@@ -436,6 +444,32 @@ fn arrow_statements(body: &oxc_ast::ast::ArrowFunctionBody) -> usize {
         oxc_ast::ast::ArrowFunctionBody::FunctionBody(b) => b.statements.len(),
         _ => 1,
     }
+}
+
+/// Whether a `try` block exits the enclosing loop on success (`return` or `break`), distinguishing
+/// a retry loop from a per-item `for..of` error-isolation loop.
+fn block_exits(stmts: &[Statement<'_>]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Statement::ReturnStatement(_) | Statement::BreakStatement(_) => return true,
+            Statement::BlockStatement(b) if block_exits(&b.body) => return true,
+            Statement::IfStatement(i)
+                if block_exits(std::slice::from_ref(&i.consequent))
+                    || i.alternate.as_ref().is_some_and(|a| block_exits(std::slice::from_ref(a))) =>
+            {
+                return true;
+            }
+            Statement::TryStatement(t)
+                if block_exits(&t.block.body)
+                    || t.handler.as_ref().is_some_and(|h| block_exits(&h.body.body))
+                    || t.finalizer.as_ref().is_some_and(|f| block_exits(&f.body)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn parameters(cx: &Cx, params: &FormalParameters) -> Vec<Param> {

@@ -1,7 +1,11 @@
 //! High-signal local anti-slop rules mined from production bug reviews and real-world incidents:
 //! - `async-read-before-await` (P1)
+//! - `fanout-shared-mutable-payload` (P1)
+//! - `unbounded-stream-buffer` (P1)
 //! - `url-credential-leak-in-log` (P1)
 //! - `date-utc-two-digit-year` (P2)
+//! - `hardcoded-posix-path-split` (P2)
+//! - `shallow-clone-nested-mutable` (P2)
 //! - `defensive-optional-chain-after-assert` (P3)
 //! - `spread-concat-then-iterate` (P3)
 //! - `repeated-branch-subexpression` (P4)
@@ -10,7 +14,10 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::AstKind;
-use oxc_ast::ast::{ArrayExpressionElement, BinaryOperator, BindingPattern, ChainElement, Expression, IfStatement, Statement};
+use oxc_ast::ast::{
+    ArrayExpressionElement, AssignmentTarget, BinaryOperator, BindingPattern, ChainElement, Expression, ForStatementLeft, IfStatement,
+    ObjectPropertyKind, PropertyKey, Statement,
+};
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -101,6 +108,66 @@ pub static REPEATED_BRANCH_SUBEXPRESSION: Rule = Rule {
     suppressible: true,
     max: None,
     run: Run::Local(check_repeated_branch_subexpression),
+    rewitness: None,
+};
+
+pub static FANOUT_SHARED_MUTABLE_PAYLOAD: Rule = Rule {
+    id: "fanout-shared-mutable-payload",
+    summary: "A loop delivering the same mutable binary buffer (`Uint8Array`/`ArrayBuffer`/`Buffer`/`DataView`) to multiple listeners without cloning per recipient",
+    help: "copy the buffer per recipient (e.g. `buf.slice()` or `new Uint8Array(buf)`) so one listener mutating or transferring it cannot corrupt other listeners",
+    profile: None,
+    priority: Priority::P1,
+    category: Category::Correctness,
+    lane: Lane::Local,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check_fanout_shared_mutable_payload),
+    rewitness: None,
+};
+
+pub static UNBOUNDED_STREAM_BUFFER: Rule = Rule {
+    id: "unbounded-stream-buffer",
+    summary: "A stream reader loop or `'data'` handler accumulating chunks into memory without enforcing a byte or length cap",
+    help: "track total bytes read and abort or reject once a maximum byte limit is exceeded",
+    profile: None,
+    priority: Priority::P1,
+    category: Category::Correctness,
+    lane: Lane::Local,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check_unbounded_stream_buffer),
+    rewitness: None,
+};
+
+pub static SHALLOW_CLONE_NESTED_MUTABLE: Rule = Rule {
+    id: "shallow-clone-nested-mutable",
+    summary: "A shallow clone (`{ ...orig }` or `Object.assign({}, orig)`) followed by mutating a nested property or collection in place, corrupting the original",
+    help: "clone the nested property too (e.g. `{ ...orig, items: [...orig.items] }` or `structuredClone(orig)`) before mutating it",
+    profile: None,
+    priority: Priority::P2,
+    category: Category::Correctness,
+    lane: Lane::Local,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check_shallow_clone_nested_mutable),
+    rewitness: None,
+};
+
+pub static HARDCODED_POSIX_PATH_SPLIT: Rule = Rule {
+    id: "hardcoded-posix-path-split",
+    summary: "Calling `.split('/')`, `.startsWith('/')`, `.endsWith('/')`, or `.lastIndexOf('/')` directly on a raw OS filesystem path without separator normalization",
+    help: "use `path.sep` / `path.parse()` or normalize backslashes first (`.replaceAll('\\\\', '/')`) so Windows paths do not break",
+    profile: None,
+    priority: Priority::P2,
+    category: Category::Correctness,
+    lane: Lane::Local,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check_hardcoded_posix_path_split),
     rewitness: None,
 };
 
@@ -665,6 +732,555 @@ fn check_async_read_before_await(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
+const BINARY_BUFFER_TYPES: &[&str] = &[
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int8Array",
+    "Uint16Array",
+    "Int16Array",
+    "Uint32Array",
+    "Int32Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
+    "ArrayBuffer",
+    "DataView",
+    "Buffer",
+];
+
+fn is_binary_buffer_type(ty_text: &str) -> bool {
+    BINARY_BUFFER_TYPES.iter().any(|t| contains_ident_token(ty_text, t))
+}
+
+fn is_binary_buffer_expr(expr: &Expression) -> bool {
+    match expr.get_inner_expression() {
+        Expression::NewExpression(n) => {
+            matches!(n.callee.get_inner_expression(), Expression::Identifier(id) if BINARY_BUFFER_TYPES.contains(&id.name.as_str()))
+        }
+        Expression::CallExpression(c) => match c.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(m) => {
+                let method = m.property.name.as_str();
+                matches!(
+                    (m.object.get_inner_expression(), method),
+                    (Expression::Identifier(id), "from" | "alloc" | "allocUnsafe" | "concat") if id.name.as_str() == "Buffer"
+                ) || matches!(method, "encode" | "subarray")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn collect_outer_binary_buffers(cx: &Cx, enclosing_fn: oxc_syntax::node::NodeId, loop_start: u32) -> BTreeSet<String> {
+    let mut bufs = BTreeSet::new();
+    let fn_span = cx.semantic.nodes().kind(enclosing_fn).span();
+    let text = cx.text();
+    // Typed parameters of enclosing function
+    let params = match cx.semantic.nodes().kind(enclosing_fn) {
+        AstKind::Function(f) => Some(&f.params),
+        AstKind::ArrowFunctionExpression(f) => Some(&f.params),
+        _ => None,
+    };
+    if let Some(params) = params {
+        for p in &params.items {
+            if let BindingPattern::BindingIdentifier(id) = &p.pattern
+                && let Some(ann) = &p.type_annotation
+                && is_binary_buffer_type(&text[ann.span.start as usize..ann.span.end as usize])
+            {
+                bufs.insert(id.name.to_string());
+            }
+        }
+    }
+    // Local buffer variables declared before the loop inside the same function
+    for node in cx.nodes() {
+        let AstKind::VariableDeclarator(decl) = node.kind() else { continue };
+        if !fn_span.contains_inclusive(decl.span) || decl.span.start >= loop_start {
+            continue;
+        }
+        let BindingPattern::BindingIdentifier(id) = &decl.id else { continue };
+        let typed_buf =
+            decl.type_annotation.as_ref().is_some_and(|ann| is_binary_buffer_type(&text[ann.span.start as usize..ann.span.end as usize]));
+        let init_buf = decl.init.as_ref().is_some_and(is_binary_buffer_expr);
+        if typed_buf || init_buf {
+            bufs.insert(id.name.to_string());
+        }
+    }
+    bufs
+}
+
+const FANOUT_METHODS: &[&str] = &["emit", "send", "notify", "dispatch", "deliver", "onMessage", "handle", "call", "postMessage", "next"];
+
+fn check_fanout_shared_mutable_payload(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
+    for node in cx.nodes() {
+        let (loop_span, loop_var, body_span) = match node.kind() {
+            AstKind::ForOfStatement(f) => {
+                let var = match &f.left {
+                    ForStatementLeft::VariableDeclaration(vd) => vd.declarations.first().and_then(|d| match &d.id {
+                        BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                (f.span, var, f.body.span())
+            }
+            AstKind::CallExpression(call) => {
+                let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { continue };
+                if m.property.name.as_str() != "forEach" {
+                    continue;
+                }
+                let Some(cb) = call.arguments.first().and_then(|a| a.as_expression()) else { continue };
+                let (var, bspan) = match cb.get_inner_expression() {
+                    Expression::ArrowFunctionExpression(f) => (
+                        f.params.items.first().and_then(|p| match &p.pattern {
+                            BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                            _ => None,
+                        }),
+                        f.body.span(),
+                    ),
+                    Expression::FunctionExpression(f) => (
+                        f.params.items.first().and_then(|p| match &p.pattern {
+                            BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                            _ => None,
+                        }),
+                        f.body.as_ref().map_or(f.span, |b| b.span),
+                    ),
+                    _ => continue,
+                };
+                (call.span, var, bspan)
+            }
+            _ => continue,
+        };
+        let Some(loop_var) = loop_var else { continue };
+        let Some(enclosing_fn) = cx.enclosing_function(node.id()) else { continue };
+        let outer_bufs = collect_outer_binary_buffers(cx, enclosing_fn, loop_span.start);
+        if outer_bufs.is_empty() {
+            continue;
+        }
+        // Scan calls inside the loop body that invoke the loop variable directly (`listener(buf)`)
+        // or call a delivery method on it (`sub.send(buf)`), passing a bare outer buffer identifier.
+        for inner in cx.nodes() {
+            let AstKind::CallExpression(call) = inner.kind() else { continue };
+            if !body_span.contains_inclusive(call.span) {
+                continue;
+            }
+            let invokes_recipient = match call.callee.get_inner_expression() {
+                Expression::Identifier(id) => id.name.as_str() == loop_var,
+                Expression::StaticMemberExpression(m) => {
+                    matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name.as_str() == loop_var)
+                        && FANOUT_METHODS.contains(&m.property.name.as_str())
+                }
+                _ => false,
+            };
+            if !invokes_recipient {
+                continue;
+            }
+            for arg in &call.arguments {
+                let Some(expr) = arg.as_expression() else { continue };
+                if let Expression::Identifier(id) = expr.get_inner_expression()
+                    && outer_bufs.contains(id.name.as_str())
+                {
+                    out.push(cx.finding(
+                        &FANOUT_SHARED_MUTABLE_PAYLOAD,
+                        inner.id(),
+                        format!(
+                            "passing shared mutable buffer `{}` directly to `{loop_var}` inside a fan-out loop lets one recipient corrupt or detach bytes for the others",
+                            id.name
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+const STREAM_CAP_HINTS: &[&str] = &[
+    "byteLength",
+    "maxBytes",
+    "maxSize",
+    "maxLength",
+    "limit",
+    "MAX_",
+    "totalBytes",
+    "receivedBytes",
+    "bufferedBytes",
+    "bytesRead",
+    "chunkSize",
+    "contentLength",
+    "highWaterMark",
+];
+
+fn body_has_size_cap(cx: &Cx, body_span: oxc_span::Span, body_text: &str) -> bool {
+    if STREAM_CAP_HINTS.iter().any(|h| body_text.contains(h)) {
+        return true;
+    }
+    if body_text.contains(".length >")
+        || body_text.contains(".length >=")
+        || body_text.contains(".length<")
+        || body_text.contains(".size >")
+        || body_text.contains(".size >=")
+    {
+        return true;
+    }
+    // AST check: any `if (<numeric comparison>) { return | throw | break | destroy | abort | end | close }`
+    // inside the loop/handler bounds the buffered size even when named `size`, `total`, `n`, etc.
+    let text = cx.text();
+    for inner in cx.nodes() {
+        let AstKind::IfStatement(stmt) = inner.kind() else { continue };
+        if !body_span.contains_inclusive(stmt.span) {
+            continue;
+        }
+        let test_span = stmt.test.span();
+        let test_text = &text[test_span.start as usize..test_span.end as usize];
+        let has_rel = test_text.contains('>') || test_text.contains('<');
+        if !has_rel {
+            continue;
+        }
+        let cons_span = stmt.consequent.span();
+        let cons_text = &text[cons_span.start as usize..cons_span.end as usize];
+        if cons_text.contains("return")
+            || cons_text.contains("throw")
+            || cons_text.contains("break")
+            || cons_text.contains("destroy")
+            || cons_text.contains("abort")
+            || cons_text.contains("close")
+            || cons_text.contains("end(")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_bounded_event_or_stdin(cx: &Cx, right: &Expression, body_span: oxc_span::Span) -> bool {
+    let text = cx.text();
+    let rspan = right.span();
+    let rtext = &text[rspan.start as usize..rspan.end as usize];
+    // CLI reading process.stdin is standard terminal input, not an untrusted network body.
+    if rtext.contains("process.stdin") {
+        return true;
+    }
+    // Domain async iterators bounded by an AbortSignal and an explicit `break` sentinel
+    // (e.g. `for await (const event of host.events(run, stop.signal)) { if (...) break }`).
+    let has_signal = rtext.contains("signal") || rtext.contains("Signal");
+    let body_text = &text[body_span.start as usize..body_span.end as usize];
+    has_signal && body_text.contains("break")
+}
+
+fn body_accumulates_chunk(cx: &Cx, body_span: oxc_span::Span, chunk_name: &str) -> bool {
+    for inner in cx.nodes() {
+        if !body_span.contains_inclusive(inner.kind().span()) {
+            continue;
+        }
+        match inner.kind() {
+            AstKind::CallExpression(call) => {
+                if let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
+                    && m.property.name.as_str() == "push"
+                    && call.arguments.iter().any(|a| {
+                        a.as_expression().is_some_and(
+                            |e| matches!(e.get_inner_expression(), Expression::Identifier(id) if id.name.as_str() == chunk_name),
+                        )
+                    })
+                {
+                    return true;
+                }
+            }
+            AstKind::AssignmentExpression(assign)
+                if assign.operator == oxc_syntax::operator::AssignmentOperator::Addition
+                    && matches!(assign.right.get_inner_expression(), Expression::Identifier(id) if id.name.as_str() == chunk_name) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn check_unbounded_stream_buffer(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
+    let text = cx.text();
+    for node in cx.nodes() {
+        match node.kind() {
+            AstKind::ForOfStatement(f) if f.r#await => {
+                let chunk_name = match &f.left {
+                    ForStatementLeft::VariableDeclaration(vd) => vd.declarations.first().and_then(|d| match &d.id {
+                        BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                let Some(chunk_name) = chunk_name else { continue };
+                let body_span = f.body.span();
+                if is_bounded_event_or_stdin(cx, &f.right, body_span) {
+                    continue;
+                }
+                let body_text = &text[body_span.start as usize..body_span.end as usize];
+                if body_accumulates_chunk(cx, body_span, chunk_name) && !body_has_size_cap(cx, body_span, body_text) {
+                    out.push(cx.finding(
+                        &UNBOUNDED_STREAM_BUFFER,
+                        node.id(),
+                        format!("`for await` accumulates `{chunk_name}` chunks into memory without a byte or length cap"),
+                    ));
+                }
+            }
+            AstKind::CallExpression(call) => {
+                let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { continue };
+                if !matches!(m.property.name.as_str(), "on" | "addListener") || call.arguments.len() < 2 {
+                    continue;
+                }
+                let is_data_event = call.arguments[0]
+                    .as_expression()
+                    .is_some_and(|e| matches!(e.get_inner_expression(), Expression::StringLiteral(s) if s.value.as_str() == Some("data")));
+                if !is_data_event {
+                    continue;
+                }
+                let Some(cb) = call.arguments[1].as_expression() else { continue };
+                let (chunk_name, body_span) = match cb.get_inner_expression() {
+                    Expression::ArrowFunctionExpression(f) => (
+                        f.params.items.first().and_then(|p| match &p.pattern {
+                            BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                            _ => None,
+                        }),
+                        f.body.span(),
+                    ),
+                    Expression::FunctionExpression(f) => (
+                        f.params.items.first().and_then(|p| match &p.pattern {
+                            BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                            _ => None,
+                        }),
+                        f.body.as_ref().map_or(f.span, |b| b.span),
+                    ),
+                    _ => continue,
+                };
+                let Some(chunk_name) = chunk_name else { continue };
+                let body_text = &text[body_span.start as usize..body_span.end as usize];
+                if body_accumulates_chunk(cx, body_span, chunk_name) && !body_has_size_cap(cx, body_span, body_text) {
+                    out.push(cx.finding(
+                        &UNBOUNDED_STREAM_BUFFER,
+                        node.id(),
+                        format!("`'data'` listener accumulates `{chunk_name}` chunks into memory without a byte or length cap"),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+const MUTATING_COLLECTION_METHODS: &[&str] =
+    &["push", "pop", "splice", "sort", "reverse", "shift", "unshift", "set", "delete", "add", "clear", "fill", "copyWithin"];
+
+fn shallow_clone_overridden_keys(init: &Expression) -> Option<BTreeSet<String>> {
+    match init.get_inner_expression() {
+        Expression::ObjectExpression(obj) => {
+            let mut has_spread = false;
+            let mut overridden = BTreeSet::new();
+            for prop in &obj.properties {
+                match prop {
+                    ObjectPropertyKind::SpreadProperty(_) => has_spread = true,
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        if let PropertyKey::StaticIdentifier(id) = &p.key {
+                            overridden.insert(id.name.to_string());
+                        }
+                    }
+                    ObjectPropertyKind::MethodProperty(m) => {
+                        if let PropertyKey::StaticIdentifier(id) = &m.key {
+                            overridden.insert(id.name.to_string());
+                        }
+                    }
+                }
+            }
+            has_spread.then_some(overridden)
+        }
+        Expression::CallExpression(call) => {
+            let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return None };
+            if !matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name.as_str() == "Object")
+                || m.property.name.as_str() != "assign"
+                || call.arguments.len() < 2
+            {
+                return None;
+            }
+            let first_empty_obj = call.arguments[0]
+                .as_expression()
+                .is_some_and(|e| matches!(e.get_inner_expression(), Expression::ObjectExpression(o) if o.properties.is_empty()));
+            first_empty_obj.then(BTreeSet::new)
+        }
+        _ => None,
+    }
+}
+
+fn check_shallow_clone_nested_mutable(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
+    for node in cx.nodes() {
+        let stmts: &[Statement] = match node.kind() {
+            AstKind::BlockStatement(b) => &b.body,
+            AstKind::FunctionBody(b) => &b.statements,
+            _ => continue,
+        };
+        // Track `const copy = { ...orig }` -> set of top-level keys already cloned/overridden.
+        let mut clones: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for stmt in stmts {
+            if let Statement::VariableDeclaration(vd) = stmt {
+                for d in &vd.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && let Some(init) = &d.init
+                        && let Some(overridden) = shallow_clone_overridden_keys(init)
+                    {
+                        clones.insert(id.name.to_string(), overridden);
+                    }
+                }
+                continue;
+            }
+            if clones.is_empty() {
+                continue;
+            }
+            let sp = stmt.span();
+            // First check if this statement directly overwrites `copy.prop = ...` (marking `prop` safe).
+            if let Statement::ExpressionStatement(es) = stmt
+                && let Expression::AssignmentExpression(assign) = es.expression.get_inner_expression()
+                && let AssignmentTarget::StaticMemberExpression(m) = &assign.left
+                && let Expression::Identifier(obj) = m.object.get_inner_expression()
+                && let Some(overridden) = clones.get_mut(obj.name.as_str())
+            {
+                overridden.insert(m.property.name.to_string());
+                continue;
+            }
+            // Check nested property mutations (`copy.a.b = ...`) or nested mutating calls (`copy.a.push(...)`).
+            for inner in cx.nodes() {
+                if !sp.contains_inclusive(inner.kind().span()) {
+                    continue;
+                }
+                match inner.kind() {
+                    AstKind::AssignmentExpression(assign) => {
+                        let (nested_obj, prop_name) = match &assign.left {
+                            AssignmentTarget::StaticMemberExpression(outer) => {
+                                (outer.object.get_inner_expression(), outer.property.name.as_str())
+                            }
+                            AssignmentTarget::ComputedMemberExpression(outer) => (outer.object.get_inner_expression(), "[...]"),
+                            _ => continue,
+                        };
+                        if let Expression::StaticMemberExpression(mid) = nested_obj
+                            && let Expression::Identifier(root) = mid.object.get_inner_expression()
+                            && let Some(overridden) = clones.get(root.name.as_str())
+                            && !overridden.contains(mid.property.name.as_str())
+                        {
+                            out.push(cx.finding(
+                                &SHALLOW_CLONE_NESTED_MUTABLE,
+                                inner.id(),
+                                format!(
+                                    "`{}.{}.{prop_name}` mutates a nested property on shallow clone `{}`; clone `{}` first to avoid corrupting the original",
+                                    root.name, mid.property.name, root.name, mid.property.name
+                                ),
+                            ));
+                        }
+                    }
+                    AstKind::CallExpression(call) => {
+                        let Expression::StaticMemberExpression(outer) = call.callee.get_inner_expression() else { continue };
+                        if !MUTATING_COLLECTION_METHODS.contains(&outer.property.name.as_str()) {
+                            continue;
+                        }
+                        if let Expression::StaticMemberExpression(mid) = outer.object.get_inner_expression()
+                            && let Expression::Identifier(root) = mid.object.get_inner_expression()
+                            && let Some(overridden) = clones.get(root.name.as_str())
+                            && !overridden.contains(mid.property.name.as_str())
+                        {
+                            out.push(cx.finding(
+                                &SHALLOW_CLONE_NESTED_MUTABLE,
+                                inner.id(),
+                                format!(
+                                    "`{}.{}.{}()` mutates a nested collection on shallow clone `{}`; clone `{}` first to avoid corrupting the original",
+                                    root.name, mid.property.name, outer.property.name, root.name, mid.property.name
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn is_raw_os_path_expr(expr: &Expression) -> bool {
+    match expr.get_inner_expression() {
+        Expression::Identifier(id) => matches!(id.name.as_str(), "__dirname" | "__filename"),
+        Expression::CallExpression(call) => match call.callee.get_inner_expression() {
+            Expression::Identifier(id) => matches!(id.name.as_str(), "fileURLToPath"),
+            Expression::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str();
+                match m.object.get_inner_expression() {
+                    Expression::Identifier(obj) => {
+                        (matches!(obj.name.as_str(), "path" | "nodePath")
+                            && matches!(prop, "join" | "resolve" | "dirname" | "normalize" | "relative"))
+                            || (obj.name.as_str() == "process" && prop == "cwd")
+                            || (obj.name.as_str() == "os" && matches!(prop, "tmpdir" | "homedir"))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_posix_slash_arg(arg: Option<&Expression>) -> bool {
+    arg.is_some_and(|e| matches!(e.get_inner_expression(), Expression::StringLiteral(s) if s.value.as_str() == Some("/")))
+}
+
+fn check_hardcoded_posix_path_split(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
+    let text = cx.text();
+    // Collect locals initialized directly from raw OS path expressions (never normalized).
+    let mut raw_path_locals: BTreeSet<String> = BTreeSet::new();
+    for node in cx.nodes() {
+        let AstKind::VariableDeclarator(d) = node.kind() else { continue };
+        let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+        if let Some(init) = &d.init
+            && is_raw_os_path_expr(init)
+        {
+            raw_path_locals.insert(id.name.to_string());
+        }
+    }
+    // Exclude any local that gets reassigned or normalized in the file.
+    if text.contains("replaceAll('\\\\'") || text.contains("replace(/\\\\/g") || text.contains("toPosixPath") {
+        // Keep direct expression calls like `path.resolve(...).split('/')` even if other code normalizes.
+        raw_path_locals.clear();
+    }
+    for node in cx.nodes() {
+        let AstKind::CallExpression(call) = node.kind() else { continue };
+        let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { continue };
+        let method = m.property.name.as_str();
+        if !matches!(method, "split" | "startsWith" | "endsWith" | "lastIndexOf") {
+            continue;
+        }
+        if !is_posix_slash_arg(call.arguments.first().and_then(|a| a.as_expression())) {
+            continue;
+        }
+        let receiver = m.object.get_inner_expression();
+        let is_raw =
+            is_raw_os_path_expr(receiver) || matches!(receiver, Expression::Identifier(id) if raw_path_locals.contains(id.name.as_str()));
+        if is_raw {
+            out.push(cx.finding(
+                &HARDCODED_POSIX_PATH_SPLIT,
+                node.id(),
+                format!("`.{method}('/')` on an OS filesystem path breaks on Windows `\\` separators; use `path.sep` or normalize first"),
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::config::{Filters, Policy};
@@ -698,6 +1314,27 @@ export function readVal(x: { v: number } | null, assert: (v: unknown) => asserts
   assert(x)
   return x?.v
 }
+export function fanout(listeners: Array<(buf: Uint8Array) => void>, payload: Uint8Array) {
+  for (const listener of listeners) {
+    listener(payload)
+  }
+}
+export async function readAll(stream: AsyncIterable<Uint8Array>) {
+  const chunks: Uint8Array[] = []
+  for await (const chunk of stream) {
+    chunks.push(chunk)
+  }
+  return chunks
+}
+export function mutateClone(orig: { items: string[] }) {
+  const copy = { ...orig }
+  copy.items.push('x')
+  return copy
+}
+import path from 'node:path'
+export function topDir(name: string) {
+  return path.resolve(name).split('/')
+}
 "#;
         let found = rules_on(code);
         for expected in [
@@ -706,6 +1343,10 @@ export function readVal(x: { v: number } | null, assert: (v: unknown) => asserts
             "date-utc-two-digit-year",
             "spread-concat-then-iterate",
             "defensive-optional-chain-after-assert",
+            "fanout-shared-mutable-payload",
+            "unbounded-stream-buffer",
+            "shallow-clone-nested-mutable",
+            "hardcoded-posix-path-split",
         ] {
             assert!(found.iter().any(|r| r == expected), "expected {expected} in {found:?}");
         }
@@ -714,6 +1355,7 @@ export function readVal(x: { v: number } | null, assert: (v: unknown) => asserts
     #[test]
     fn skips_safe_patterns_for_mined_rules() {
         let code = r#"
+import path from 'node:path'
 export function safeConnect(redisUrl: string) {
   throw new Error(`Cannot connect to ${new URL(redisUrl).hostname}`)
 }
@@ -738,11 +1380,38 @@ export function sideEffectsInBranches(cond: boolean, ctrl: { abort: () => void; 
     ctrl.abort()
   }
 }
+export function safeFanout(listeners: Array<(buf: Uint8Array) => void>, payload: Uint8Array) {
+  for (const listener of listeners) {
+    listener(payload.slice())
+  }
+}
+export async function safeReadAll(stream: AsyncIterable<Uint8Array>, maxBytes: number) {
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for await (const chunk of stream) {
+    total += chunk.byteLength
+    if (total > maxBytes) throw new Error('too large')
+    chunks.push(chunk)
+  }
+  return chunks
+}
+export function safeMutateClone(orig: { items: string[] }) {
+  const copy = { ...orig, items: [...orig.items] }
+  copy.items.push('x')
+  return copy
+}
+export function safePosixPath(name: string) {
+  return path.posix.resolve(name).split('/')
+}
 "#;
         let found = rules_on(code);
         assert!(!found.iter().any(|r| r == "url-credential-leak-in-log"), "{found:?}");
         assert!(!found.iter().any(|r| r == "date-utc-two-digit-year"), "{found:?}");
         assert!(!found.iter().any(|r| r == "async-read-before-await"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "fanout-shared-mutable-payload"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "unbounded-stream-buffer"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "shallow-clone-nested-mutable"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "hardcoded-posix-path-split"), "{found:?}");
         assert!(!found.iter().any(|r| r == "repeated-branch-subexpression"), "{found:?}");
     }
 }

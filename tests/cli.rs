@@ -1208,3 +1208,21 @@ fn an_incomplete_scan_cannot_claim_full_health() {
     let text = slopzero(td.path(), &[]);
     assert!(String::from_utf8(text.stdout).unwrap().contains("incomplete scan"));
 }
+
+#[test]
+fn fix_flag_applies_verified_patches_and_conflicts_with_diff() {
+    let td = repo(&[("src/app.ts", "export function names(groups: string[][]) {\n  return groups.map((g) => g).flat()\n}\n")]);
+    let dir = td.path();
+    let conflict = slopzero(dir, &["--fix", "--diff", "main"]);
+    assert_eq!(code(&conflict), 2, "--fix must conflict with --diff");
+
+    let out = slopzero(dir, &["--fix", "--only", "redundant-array-pass", "--fail-on", "p4"]);
+    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("applied 1 verified fix(es) across 1 file(s)"), "{stderr}");
+    let updated = fs::read_to_string(dir.join("src/app.ts")).unwrap();
+    assert!(updated.contains("groups.flatMap((g) => g)"), "{updated}");
+
+    let rescan = slopzero(dir, &["--only", "redundant-array-pass", "--fail-on", "p4"]);
+    assert_eq!(code(&rescan), 0, "re-scan after --fix must be clean");
+}

@@ -203,7 +203,7 @@ impl<'c, 's, 'a> Trace<'c, 's, 'a> {
         }
 
         let shared_map = matches!(fact.receiver, Owner::Module | Owner::This);
-        let map_check = shared_map && (name == "get" || name == "has" && self.negated(node));
+        let map_check = shared_map && ((name == "get" && !self.inside_exit_stmt(node)) || name == "has" && self.negated(node));
         let map_write = shared_map && ((name == "set" && args.len() >= 2) || name == "add");
         if map_check || path_check(name) {
             event.kind = AsyncEventKind::Check;
@@ -228,6 +228,23 @@ impl<'c, 's, 'a> Trace<'c, 's, 'a> {
 
     fn negated(&self, id: NodeId) -> bool {
         matches!(self.cx.parent(id).1, AstKind::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot)
+    }
+
+    /// Whether `id` sits inside a `throw` or `return` statement of the current function (an exiting
+    /// read, never a pre-await guard checking whether to proceed).
+    fn inside_exit_stmt(&self, id: NodeId) -> bool {
+        let mut cur = id;
+        loop {
+            let (parent, kind) = self.cx.parent(cur);
+            if parent == cur {
+                return false;
+            }
+            match kind {
+                AstKind::ThrowStatement(_) | AstKind::ReturnStatement(_) => return true,
+                AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::BlockStatement(_) => return false,
+                _ => cur = parent,
+            }
+        }
     }
 
     fn key(&self, expression: &Expression) -> String {

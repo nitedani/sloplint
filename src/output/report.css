@@ -93,10 +93,11 @@ header bdi::before { content:""; height:18px; width:1px; flex:none; background:v
 #summary p { margin-top:12px }
 aside { gap:16px; flex-wrap:wrap; padding:12px 0; border-bottom:1px solid var(--line) }
 nav { gap:24px; flex-wrap:wrap; font-weight:500; font-size:14px }
-nav > a { position:relative; color:var(--muted) }
+nav > a { position:relative; color:var(--muted); white-space:nowrap }
+nav > a > span { flex:none; white-space:nowrap }
 nav a[aria-current=page],.secondary:has([aria-current=page]) summary { color:var(--ink) }
 nav > a[aria-current=page]::after { content:""; position:absolute; bottom:-13px; inset-inline:0; height:2px; background:var(--brand) }
-.total { margin-left:auto; color:var(--muted); font:400 12px/20px var(--mono) }
+.total { margin-left:4px; flex:none; color:var(--muted); font:400 12px/20px var(--mono) }
 .secondary .icon { stroke-width:3 }
 .secondary .panel { left:0; right:auto; min-width:216px }
 #filters { gap:4px; margin-left:auto }
@@ -428,3 +429,11 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 .embedded main > section>article:not(.finding) { padding-block:6px; border-bottom:0 }
 .embedded .issue:focus-visible { outline-offset:0 }
 .embedded .reader-bar .back { gap:6px; white-space:nowrap }
+.file-index { display:grid; gap:2px; padding:8px; margin-bottom:16px; border:1px solid var(--line); border-radius:10px; background:var(--paper); max-height:240px; overflow:auto }
+.file-index-item { width:100%; min-height:32px; padding:4px 8px; justify-content:flex-start; gap:8px; border-radius:6px; font-size:13px; text-align:left }
+.file-index-path { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:400 13px/18px var(--mono); color:var(--ink) }
+.file-status { flex:none; width:18px; height:18px; display:inline-flex; align-items:center; justify-content:center; border-radius:4px; font:600 11px/1 var(--mono) }
+.file-status-a { background:var(--plus); color:var(--success) }
+.file-status-d { background:var(--minus); color:var(--p1) }
+.file-status-m,.file-status-r { background:var(--soft); color:var(--accent) }
+.file-fold { margin-left:auto; font-size:12px; padding:4px 8px; min-height:30px }

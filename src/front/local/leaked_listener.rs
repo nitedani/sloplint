@@ -98,7 +98,9 @@ fn is_local(cx: &Cx, target: &Expression, function: NodeId, bin: bool) -> bool {
         AstKind::VariableDeclarator(_) => cx.enclosing_function(declaration) == Some(function),
         AstKind::FormalParameter(_) => {
             cx.enclosing_function(declaration) == Some(function)
-                && (cx.is_callback(function) || matches!(id.name.as_str(), "req" | "res" | "socket" | "stream" | "child" | "page" | "proc"))
+                && (cx.is_callback(function)
+                    || matches!(id.name.as_str(), "req" | "res" | "socket" | "stream" | "child" | "page" | "proc")
+                    || helper_takes_local_emitter(cx, function, declaration))
         }
         AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_) => {
             matches!(cx.parent(declaration).1, AstKind::ImportDeclaration(d) if matches!(d.source.value.as_str(), Some("node:process" | "process")))
@@ -106,4 +108,47 @@ fn is_local(cx: &Cx, target: &Expression, function: NodeId, bin: bool) -> bool {
         }
         _ => false,
     }
+}
+
+/// A non-exported helper function whose parameter at `param_node` is only ever called in this file
+/// with a locally-created variable (e.g. `recordAttempts(commands)` where `commands = redis.duplicate(...)`).
+fn helper_takes_local_emitter(cx: &Cx, function: NodeId, param_node: NodeId) -> bool {
+    let AstKind::Function(f) = cx.semantic.nodes().kind(function) else { return false };
+    let Some(fn_id) = &f.id else { return false };
+    if matches!(cx.parent(function).1, AstKind::ExportNamedDeclaration(_) | AstKind::ExportDefaultDeclaration(_)) {
+        return false;
+    }
+    let Some(param_idx) = f.params.items.iter().position(|p| p.span == cx.semantic.nodes().kind(param_node).span()) else {
+        return false;
+    };
+    let scoping = cx.semantic.scoping();
+    let Some(fn_sym) = fn_id.symbol_id.get() else { return false };
+    let mut saw_call = false;
+    for reference in scoping.get_resolved_references(fn_sym) {
+        let ref_node = reference.node_id();
+        let (parent_id, parent_kind) = cx.parent(ref_node);
+        let AstKind::CallExpression(call) = parent_kind else { return false };
+        if !matches!(call.callee.get_inner_expression(), Expression::Identifier(id) if id.span == cx.semantic.nodes().kind(ref_node).span())
+        {
+            return false;
+        }
+        let Some(arg) = call.arguments.get(param_idx).and_then(|a| a.as_expression()) else { return false };
+        let Some(caller_fn) = cx.enclosing_function(parent_id) else { return false };
+        let arg_is_local = match arg.get_inner_expression() {
+            Expression::NewExpression(_) | Expression::CallExpression(_) => true,
+            Expression::Identifier(arg_id) => {
+                arg_id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).is_some_and(|sym| {
+                    let decl = scoping.symbol_declaration(sym);
+                    matches!(cx.semantic.nodes().kind(decl), AstKind::VariableDeclarator(_))
+                        && cx.enclosing_function(decl) == Some(caller_fn)
+                })
+            }
+            _ => false,
+        };
+        if !arg_is_local {
+            return false;
+        }
+        saw_call = true;
+    }
+    saw_call
 }

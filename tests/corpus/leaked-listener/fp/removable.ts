@@ -11,6 +11,7 @@ declare const server: { on(event: string, handler: (req: { on(e: string, h: (c: 
 server.on('request', (req) => {
   const chunks: string[] = []
   req.on('data', (chunk) => chunks.push(chunk))
+  // ^ unbounded-stream-buffer
 })
 export function open(url: string, log: (type: string) => void) {
   const socket = new WebSocket(url)

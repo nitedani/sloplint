@@ -637,7 +637,7 @@ impl State {
 
     fn test(&self, on: Local, test: &Test) -> Option<bool> {
         let value = self.get(on);
-        if let Test::Eq { other, strict: true } = test
+        if let Test::Eq { other, .. } = test
             && (value.nullish() && self.present.contains(other) || self.present.contains(&on) && self.get(*other).nullish())
         {
             return Some(false);
@@ -981,6 +981,7 @@ impl Solver<'_> {
         let version = |value| Version { value, definition: site, phase: state.phase };
         let mut why = Vec::new();
         let mut step = Step::NORMAL;
+        let mut result_present = false;
         let result = match op {
             Op::Const { value, .. } => match value {
                 Const::Undefined => Value::Undefined,
@@ -1001,19 +1002,36 @@ impl Solver<'_> {
             }
             Op::Copy { from, .. } | Op::Assert { from, .. } => {
                 why = state.reasons(*from);
+                result_present = state.present.contains(from);
                 state.get(*from)
             }
-            Op::Unary { op: UnOp::Not, a, .. } => state.get(*a).truthy().map_or(Value::Unknown, |v| Value::Bool(!v)),
+            Op::Concat { .. } => {
+                result_present = true;
+                Value::Unknown
+            }
+            Op::Unary { op: UnOp::Not, a, .. } => {
+                result_present = true;
+                state.get(*a).truthy().map_or(Value::Unknown, |v| Value::Bool(!v))
+            }
             Op::Unary { op: UnOp::Void, .. } => Value::Undefined,
             Op::Unary { op: UnOp::TypeOf, a, .. } => {
+                result_present = true;
                 type_of(self.program, case, &state.get(*a)).map_or(Value::Unknown, |name| Value::Text(name.into()))
             }
             Op::Binary { op, a, b, .. } if matches!(op, BinOp::Eq | BinOp::NotEq | BinOp::StrictEq | BinOp::StrictNotEq) => {
+                result_present = true;
                 let strict = matches!(op, BinOp::StrictEq | BinOp::StrictNotEq);
                 let negate = matches!(op, BinOp::NotEq | BinOp::StrictNotEq);
                 state.test(*a, &Test::Eq { other: *b, strict }).map_or(Value::Unknown, |equal| Value::Bool(equal != negate))
             }
-            Op::Binary { op: BinOp::InstanceOf, a, .. } => state.test(*a, &Test::InstanceOf(*a)).map_or(Value::Unknown, Value::Bool),
+            Op::Binary { op: BinOp::InstanceOf, a, .. } => {
+                result_present = true;
+                state.test(*a, &Test::InstanceOf(*a)).map_or(Value::Unknown, Value::Bool)
+            }
+            Op::Binary { .. } => {
+                result_present = true;
+                Value::Unknown
+            }
             Op::Closure { function, .. } => Value::Function(self.program.functions_of(file).start + function, context.entry),
             Op::LoadOuter { slot, .. } => {
                 let Some(place) = Place::binding(self.program, file, slot, context.enclosing) else { return Step::NORMAL };
@@ -1250,6 +1268,11 @@ impl Solver<'_> {
                                 _ => Value::Bool(false),
                             };
                         }
+                        if !row.nullable
+                            && !matches!(row.tag, crate::model::TyTag::Unknown | crate::model::TyTag::Null | crate::model::TyTag::Undefined)
+                        {
+                            result_present = true;
+                        }
                         (row.effects, row.throws)
                     }
                     Some(interp::Target::Function { summary, .. }) => {
@@ -1355,6 +1378,9 @@ impl Solver<'_> {
                 _ => None,
             };
             state.set(to, result, why);
+            if result_present {
+                state.present.insert(to);
+            }
             if let Some(input) = promise {
                 state.promises.insert(to, input);
             }
@@ -1537,18 +1563,82 @@ impl Solver<'_> {
         if !roots.is_empty() {
             heap.extend_from(state.heap.reachable(roots));
         }
-        let input = Context::new(body, Some(site), call.enclosing, phase, args, heap);
+        let stateless_leaf = !args.is_empty()
+            && call.enclosing.is_none()
+            && self.needs.captured.get(&body).is_none_or(|c| c.is_empty())
+            && self.summaries[call.id].effects.is_pure()
+            && body.flow(self.program).is_some_and(|flow| {
+                !flow.ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        Op::Alloc { .. } | Op::Closure { .. } | Op::LoadOuter { .. } | Op::StoreOuter { .. } | Op::Call { new: true, .. }
+                    )
+                })
+            });
+        // Once a pure non-allocating leaf helper (e.g. `hasProp`, `isObject`) is called from 8+
+        // sites, normalize `entry: None` so identical `(args, heap)` inputs share one context
+        // instead of hitting `MAX_CONTEXTS_PER_BODY`.
+        let entry = if stateless_leaf && self.per_body.get(&body).copied().unwrap_or(0) >= 8 { None } else { Some(site) };
+        let input = Context::new(body, entry, call.enclosing, phase, args, heap);
         let existing = self.cases.get_key_value(&input).map(|(key, _)| key).or_else(|| self.queued.get(&input)).cloned();
         let context = if let Some(ctx) = existing {
             ctx
-        } else if self.per_body.get(&body).copied().unwrap_or(0) >= MAX_CONTEXTS_PER_BODY {
-            let root_ctx = Context::root(body);
-            self.cases
-                .get_key_value(&root_ctx)
-                .map(|(key, _)| key)
-                .or_else(|| self.queued.get(&root_ctx))
-                .cloned()
-                .unwrap_or_else(|| Arc::new(root_ctx))
+        } else if !stateless_leaf && self.per_body.get(&body).copied().unwrap_or(0) >= MAX_CONTEXTS_PER_BODY {
+            // Sound summary-based fallback when a high-fan-in utility (e.g. `objectAssign`)
+            // hits the per-body context cap: invalidate every mutable argument, receiver, and
+            // written outer slot per `self.summaries[call.id]` so the caller never observes stale
+            // `Absent`/`Undefined` fields after the call.
+            let summary = &self.summaries[call.id];
+            let mut writes = BTreeSet::new();
+            if summary.this.mutates.kind != MutationKind::None || summary.effects.any(Effects::CLOBBERS.with(Effects::UNKNOWN)) {
+                writes.extend(object(&call.receiver));
+            }
+            for (arg, param) in call.args.iter().zip(&summary.params) {
+                if param.mutates.kind != MutationKind::None || summary.effects.any(Effects::CLOBBERS.with(Effects::UNKNOWN)) {
+                    writes.extend(object(arg));
+                }
+            }
+            if summary.effects.any(Effects::CLOBBERS.with(Effects::UNKNOWN)) {
+                for arg in &call.args {
+                    writes.extend(object(arg));
+                }
+            }
+            if !writes.is_empty() {
+                let escaped = state.heap.reachable(writes.iter().cloned());
+                writes.extend(escaped.values().filter_map(|v| object(&v.value)));
+                for version in escaped.values() {
+                    if let Value::Function(id, enclosing) = version.value {
+                        self.escape(state, case, site, id, enclosing);
+                    }
+                }
+                for root in writes {
+                    if call.later {
+                        state.deferred.insert(Place(root, Selector::Unknown));
+                    } else {
+                        state.invalidate(Place(root, Selector::Unknown), site);
+                    }
+                }
+            }
+            for fact in &summary.outer {
+                if fact.access != crate::model::Access::Read
+                    && let Some(place) = Place::binding(self.program, fact.file, &fact.slot, call.enclosing)
+                {
+                    if call.later {
+                        state.deferred.insert(place);
+                    } else {
+                        state.invalidate(place, site);
+                    }
+                }
+            }
+            if call.later {
+                return Step::NORMAL;
+            }
+            let asynchronous = self.program.function(call.id).is_async;
+            if let Some(to) = source.ops[site.op as usize].defines() {
+                state.set(to, Value::Unknown, vec![site]);
+            }
+            let throws = !asynchronous && summary.throws.may();
+            return Step { normal: true, throws, exception: throws.then(|| Box::new(state.clone())) };
         } else {
             *self.per_body.entry(body).or_default() += 1;
             Arc::new(input)

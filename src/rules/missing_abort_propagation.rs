@@ -105,7 +105,10 @@ fn tests_aborted(statement: &str) -> bool {
     };
     let condition = open[..end].trim();
     let reads = |c: char| c.is_alphanumeric() || "_$.?".contains(c);
-    condition.ends_with(".aborted") && condition.chars().all(reads)
+    condition.split("||").any(|arm| {
+        let arm = arm.trim();
+        arm.ends_with(".aborted") && arm.chars().all(reads)
+    })
 }
 
 /// Reports function `id` when it takes a signal and never reads it.

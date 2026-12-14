@@ -1402,7 +1402,7 @@ impl<'p> Walk<'p, '_> {
                 }
                 Val::SILENT
             }
-            Api::Fetch | Api::NewRequest | Api::Socket => {
+            Api::Fetch | Api::Socket => {
                 if let Some(l) = local(0) {
                     self.url_args.insert(l);
                 }
@@ -1412,6 +1412,15 @@ impl<'p> Walk<'p, '_> {
                     Api::Fetch => Val { may: may::FETCHING | (first.may & may::FED), src: at + 1, ..Val::SILENT },
                     _ => Val::SILENT,
                 }
+            }
+            Api::NewRequest => {
+                // Constructing a `Request` does not perform a network request; check URL authority
+                // injection here and propagate taint so a later `fetch(req)` still catches SSRF.
+                if let Some(l) = local(0) {
+                    self.url_args.insert(l);
+                }
+                self.sink(at, Sink::UrlUse, first);
+                first.carried()
             }
             Api::NewUrl => {
                 if let Some(l) = local(0) {

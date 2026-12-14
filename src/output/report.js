@@ -693,14 +693,17 @@ function fileName(file) {
   return file.path ?? file.oldPath;
 }
 
-function stats(file) {
+function hunkCounts(file) {
   const hunks = file.hunks.join('');
-  const plus = hunks.match(/^\+/gm)?.length ?? 0;
-  const minus = hunks.match(/^-/gm)?.length ?? 0;
+  return {plus: hunks.match(/^\+/gm)?.length ?? 0, minus: hunks.match(/^-/gm)?.length ?? 0};
+}
+
+function stats(file) {
+  const {plus,minus} = hunkCounts(file);
   return el('span','stats',el('span','plus','+'+plus),el('span','minus','−'+minus));
 }
 
-function diff(file, {single, original, inline, multiple}) {
+function diff(file, {single, original, inline, multiple, collapsible = false}) {
   const title = el('figcaption','tools',icon('file'),pathLabel(fileName(file)));
   const renamed = file.path && file.path !== file.oldPath;
   const from = file.renamedFrom ?? (renamed && file.oldPath);
@@ -717,7 +720,18 @@ function diff(file, {single, original, inline, multiple}) {
     }
     body.append(hunk(text,single));
   }
-  return inline ? body : el('figure','',title,body);
+  if (inline) return body;
+  if (collapsible) {
+    const fold = button('Collapse',() => {
+      const hidden = body.hidden = !body.hidden;
+      fold.textContent = hidden ? 'Expand' : 'Collapse';
+      fold.setAttribute(expanded,String(!hidden));
+    });
+    fold.className = 'file-fold quiet';
+    fold.setAttribute(expanded,'true');
+    title.append(fold);
+  }
+  return el('figure','',title,body);
 }
 
 function differentFiles(files,parent) {
@@ -732,7 +746,7 @@ function differentFiles(files,parent) {
 }
 
 const contextLine = /^ /m;
-function patchView(files, {parent = [], original = files, inline = false}) {
+function patchView(files, {parent = [], original = files, inline = false, collapsible = false}) {
   const list = el('div','files');
   const split = iconButton('diffs','Before / After',() => render(false));
   const unified = iconButton('unified','Unified',() => render(true));
@@ -779,9 +793,10 @@ function patchView(files, {parent = [], original = files, inline = false}) {
     }
     list.replaceChildren();
     if (!shown.length) list.append(el('p','muted','No additional hunks.'));
-    for (const file of shown) {
+    for (const [idx,file] of shown.entries()) {
       const slot = el('div','file');
-      const drawFile = () => slot.append(diff(file,{single:mode,original:sources.get(file.header),inline,multiple:original.length > 1}));
+      slot.dataset.fileIndex = String(idx);
+      const drawFile = () => slot.append(diff(file,{single:mode,original:sources.get(file.header),inline,multiple:original.length > 1,collapsible}));
       list.append(slot);
       if (shown.length > 6) {
         const lines = file.hunks.reduce((n,h) => n + (h.match(/\n/g)?.length ?? 0),0);
@@ -1072,8 +1087,7 @@ function catalog() {
     host.tabIndex = -1;
     host.setAttribute(ariaLabel,title);
     const number = el('span','total',items.length);
-    const tab = link(section,el('span','',title));
-    if (section !== 'diffs') tab.append(number);
+    const tab = link(section,el('span','',title),number);
     addTab(section,tab,items.length);
     const rows = items.map((item,i) => searchEntry(item,section,i));
     const view = {section,title,rows,render,host,tab,number};
@@ -1388,12 +1402,62 @@ function deferredFiles() {
 }
 const {lazy,pending,defer,mount} = deferredFiles();
 
+function fileIndexRow(file, idx, patch) {
+  const name = fileName(file);
+  const tag = !file.path ? 'D' : !file.oldPath ? 'A' : file.renamedFrom ? 'R' : 'M';
+  const jump = el(
+    'button',
+    'file-index-item',
+    el('span','file-status file-status-'+tag.toLowerCase(),tag),
+    el('bdi','file-index-path',shortPath(name)),
+    stats(file),
+  );
+  jump.type = 'button';
+  jump.title = name;
+  jump.onclick = () => {
+    const slot = patch.querySelector('.file[data-file-index="'+idx+'"]');
+    if (!slot) return;
+    mount(slot);
+    const body = slot.querySelector('.changes');
+    if (body?.hidden) slot.querySelector('.file-fold')?.click();
+    slot.scrollIntoView({behavior:'smooth',block:'start'});
+  };
+  return jump;
+}
+
 function combinedReview(rows) {
   const files = rows.map(r => r.item);
   const box = el('div','combined');
-  const patch = patchView(files,{original:combined});
+  const patch = patchView(files,{original:combined,collapsible:files.length > 1});
+  const totals = files.reduce((acc,f) => {
+    const c = hunkCounts(f);
+    return {plus:acc.plus + c.plus, minus:acc.minus + c.minus};
+  },{plus:0,minus:0});
   const label = files.length === combined.length ? count(files.length,'file') : files.length+' of '+count(combined.length,'file');
-  patch.querySelector('.review').prepend(el('strong','',label));
+  const reviewBar = patch.querySelector('.review');
+  const totalBadge = el('span','stats',el('span','plus','+'+totals.plus),el('span','minus','−'+totals.minus));
+  reviewBar.prepend(el('strong','',label),totalBadge);
+  if (files.length > 1) {
+    let allCollapsed = false;
+    const toggleAll = button('Collapse all',() => {
+      allCollapsed = !allCollapsed;
+      toggleAll.textContent = allCollapsed ? 'Expand all' : 'Collapse all';
+      for (const slot of patch.querySelectorAll('.file')) {
+        if (!allCollapsed) mount(slot);
+        const body = slot.querySelector('.changes');
+        const fold = slot.querySelector('.file-fold');
+        if (body && fold) {
+          body.hidden = allCollapsed;
+          fold.textContent = allCollapsed ? 'Expand' : 'Collapse';
+          fold.setAttribute(expanded,String(!allCollapsed));
+        }
+      }
+    });
+    toggleAll.className = 'quiet';
+    reviewBar.querySelector('.copy').before(toggleAll);
+    const index = el('div','file-index', ...files.map((file,idx) => fileIndexRow(file,idx,patch)));
+    reviewBar.after(index);
+  }
   if (files.length !== combined.length) patch.querySelector('.copy').lastChild.textContent = 'Copy full patch';
   if (!plan.endstate.zero_regressions) box.append(el('p','','Regressions remain'));
   box.append(patch);
