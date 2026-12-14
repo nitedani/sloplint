@@ -63,12 +63,13 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | `slopzero --study redaction` | Prove log-redactor vs formatter traversal disagreements across enumerable Symbol keys (`util.inspect` / `console.log` vs `JSON.stringify`) |
 | `slopzero --study schema` | Prove JSON Schema `allOf` closed×open composition acceptance-boundary false accepts across all 1,024 finite 3-key cases and reachable exports |
 | `slopzero --study scopes` | Prove concurrent scope ownership & predecessor-chain corruption across all 576 out-of-order entry/exit schedules (including quiescence-hidden leaks) |
+| `slopzero --study limits` | Prove SQL pagination cardinality and dropped `LIMIT 0` queries across simple `SELECT` and `UNION ALL` compound blocks |
 | `slopzero --study negotiation` | Prove RFC 9110 §12.5.1 HTTP content-negotiation specificity & quality selection across the 4,800-request wildcard matrix and 320 no-wildcard controls |
 | `slopzero --study all --format html > study.html` | Run all studies and render the interactive HTML Study Laboratory |
 
 Every enabled rule always runs and every finding is always reported in full. `--budget` (`20s` default, `60s`, `1m`, `500ms`, or `none`) bounds how long slopzero spends checking candidate fixes; it never drops findings and never changes the exit code.
 
-`--study <consumers|chunks|restart|ci|parity|wake|memo|fields|replay|buffers|bindings|leases|bodies|redaction|schema|scopes|negotiation|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
+`--study <consumers|chunks|restart|ci|parity|wake|memo|fields|replay|buffers|bindings|leases|bodies|redaction|schema|scopes|limits|negotiation|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
 
 Use `--fix --dry-run` to preview planned file modifications, additions, deletions and line counts without writing to disk. Use `--patch <FILE>` to export the composed diff for `git apply` without mutating the working tree. Add `--fix-rules <RULES>` (comma-separated or repeated) to restrict `--fix` or `--patch` to verified moves for those rules.
 
