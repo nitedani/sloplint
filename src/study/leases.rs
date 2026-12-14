@@ -207,10 +207,34 @@ fn pair_automata(ir: &LeaseProgramIr) -> Vec<LeasePair<'_>> {
 }
 
 fn score_pair(renewer: &LeaseRenewerIr, holder: &LeaseHolderIr, route_links: &[RouteLinkIr], sole_pair: bool) -> (usize, PairingBasis) {
+    // A renewer with a known interval strictly longer than the holder's known expiry cannot be
+    // renewing that lease (e.g. a 20s renewer vs an unrelated 2s handshake timeout in the same repo).
+    if !sole_pair
+        && let (DurationValue::Known(r_ms), DurationValue::Known(h_ms)) = (&renewer.renew_ms, &holder.expire_ms)
+        && *h_ms < *r_ms
+    {
+        return (0, PairingBasis::SameLiveOwnerAssumption);
+    }
+
     let r_tokens: BTreeSet<&str> = renewer.protocol_tokens.iter().map(String::as_str).collect();
     let h_tokens: BTreeSet<&str> = holder.protocol_tokens.iter().map(String::as_str).collect();
 
-    // 1. Check verified route/dispatcher files linking renewer tokens -> holder path.
+    // Direct shared protocol tokens & shared imported constants modules.
+    let shared_tokens: Vec<String> = r_tokens.intersection(&h_tokens).map(|s| (*s).to_string()).collect();
+    let r_mods: BTreeSet<&str> = renewer.imported_const_modules.iter().map(String::as_str).collect();
+    let h_mods: BTreeSet<&str> = holder.imported_const_modules.iter().map(String::as_str).collect();
+    let shared_modules: Vec<String> = r_mods.intersection(&h_mods).map(|s| (*s).to_string()).collect();
+
+    let mut base_score = 0usize;
+    for tok in &shared_tokens {
+        base_score += if tok.starts_with('/') || tok.starts_with("x-") { 35 } else { 12 };
+    }
+    base_score += shared_modules.len() * 25;
+    let common_prefix = common_dir_depth(&renewer.path, &holder.path);
+    base_score += common_prefix * 3;
+
+    // 1. Check verified route/dispatcher files linking renewer tokens -> holder path (pick highest-scoring link).
+    let mut best_route: Option<(usize, PairingBasis)> = None;
     for link in route_links {
         if !link.target_paths.iter().any(|p| p == &holder.path) {
             continue;
@@ -218,30 +242,22 @@ fn score_pair(renewer: &LeaseRenewerIr, holder: &LeaseHolderIr, route_links: &[R
         let shared: Vec<String> = link.tokens.iter().filter(|t| r_tokens.contains(t.as_str())).cloned().collect();
         if !shared.is_empty() {
             let bonus = shared.iter().map(|t| if t.starts_with('/') || t.starts_with("x-") { 40 } else { 15 }).sum::<usize>();
-            return (100 + bonus, PairingBasis::VerifiedRoute { via_path: link.path.clone(), tokens: shared });
+            let total = 100 + bonus + base_score;
+            if best_route.as_ref().is_none_or(|(best, _)| total > *best) {
+                best_route = Some((total, PairingBasis::VerifiedRoute { via_path: link.path.clone(), tokens: shared }));
+            }
         }
     }
-
-    // 2. Direct shared protocol tokens & shared imported constants modules.
-    let shared_tokens: Vec<String> = r_tokens.intersection(&h_tokens).map(|s| (*s).to_string()).collect();
-    let r_mods: BTreeSet<&str> = renewer.imported_const_modules.iter().map(String::as_str).collect();
-    let h_mods: BTreeSet<&str> = holder.imported_const_modules.iter().map(String::as_str).collect();
-    let shared_modules: Vec<String> = r_mods.intersection(&h_mods).map(|s| (*s).to_string()).collect();
-
-    let mut score = 0usize;
-    for tok in &shared_tokens {
-        score += if tok.starts_with('/') || tok.starts_with("x-") { 35 } else { 12 };
+    if let Some(found) = best_route {
+        return found;
     }
-    score += shared_modules.len() * 25;
-    let common_prefix = common_dir_depth(&renewer.path, &holder.path);
-    score += common_prefix * 3;
 
     if !shared_tokens.is_empty() || !shared_modules.is_empty() {
-        return (score, PairingBasis::ProtocolTokens { tokens: shared_tokens, shared_modules });
+        return (base_score, PairingBasis::ProtocolTokens { tokens: shared_tokens, shared_modules });
     }
 
     if sole_pair || common_prefix >= 1 {
-        return (score.max(1), PairingBasis::SameLiveOwnerAssumption);
+        return (base_score.max(1), PairingBasis::SameLiveOwnerAssumption);
     }
 
     (0, PairingBasis::SameLiveOwnerAssumption)

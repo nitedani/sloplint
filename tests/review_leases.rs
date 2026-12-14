@@ -372,3 +372,37 @@ export function debounce(fn: () => void, delayMs: number) {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["cases"], serde_json::json!([]));
 }
+
+#[test]
+fn does_not_cross_pair_renewer_with_shorter_unrelated_timeout() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "package.json", r#"{"name":"lease-pairing","private":true,"type":"module"}"#);
+    write(td.path(), "src/constants.ts", &format!("{CONSTANTS_TS}\nexport const UPGRADE_TIMEOUT_MS = 2_000;\n"));
+    write(
+        td.path(),
+        "src/server/a_upgrade.ts",
+        r#"
+import { UPGRADE_TIMEOUT_MS } from '../constants.js'
+export class Upgrade {
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private pending = new Set<string>()
+  start(id: string) {
+    this.pending.add(id)
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = setTimeout(() => { this.pending.clear() }, UPGRADE_TIMEOUT_MS)
+  }
+}
+"#,
+    );
+    write(td.path(), "src/client/sender.ts", TELEFUNC_SHAPE_SENDER_TS);
+    write(td.path(), "src/server/z_holder.ts", TELEFUNC_SHAPE_HOLDER_TS);
+
+    let out = slopzero(td.path(), &["--study", "leases", "--format", "json"]);
+    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 1, "expected 1 paired lease case: {report}");
+    let title = cases[0]["title"].as_str().unwrap();
+    assert!(!title.contains("Upgrade"), "20s renewer must not cross-pair with unrelated 2s Upgrade timeout: {title}");
+    assert_eq!(cases[0]["interactive"]["expire_ms"], 60_000);
+}
