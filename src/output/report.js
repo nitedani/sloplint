@@ -84,6 +84,7 @@ const compactOps = {
       compactOps.encodedBlock('slopzero-data'),
       compactOps.encodedBlock('slopzero-view'),
     ]);
+    const openGz = '<' + 'script type="application/gzip+base64" id="';
     const closeScript = '<' + '/script>';
     const closeDoc = '<' + '/body>\n<' + '/html>';
     const scriptTag = compactOps.modScript ? compactOps.modScript.outerHTML : '';
@@ -93,8 +94,8 @@ const compactOps = {
       document.head.outerHTML,
       '<body>',
       initialBody,
-      '<script type="application/gzip+base64" id="slopzero-data-gz">' + dataGz + closeScript,
-      '<script type="application/gzip+base64" id="slopzero-view-gz">' + viewGz + closeScript,
+      openGz + 'slopzero-data-gz">' + dataGz + closeScript,
+      openGz + 'slopzero-view-gz">' + viewGz + closeScript,
       scriptTag,
       closeDoc,
     ].join('\n');
