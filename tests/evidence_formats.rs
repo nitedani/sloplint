@@ -196,3 +196,50 @@ fn html_data_matches_json_whole_document_including_cycle_plan() {
     assert_eq!(strip_timings(html), strip_timings(json.clone()));
     assert!(!json["moves"].as_array().unwrap().is_empty(), "expected cycle refactor moves: {json}");
 }
+
+#[test]
+fn clears_indices_preserve_twin_key_occurrences_and_match_findings_cured() {
+    let dir = support::repo(&[
+        ("package.json", r#"{"name":"twins","private":true,"main":"src/main.ts","type":"module"}"#),
+        ("src/main.ts", "import { used } from './other'\nexport function main() { return used() }\n"),
+        (
+            "src/other.ts",
+            "export function used() { return 1 }\nexport function unused(x: unknown): [\n  any,\n  any,\n] {\n  return [x, x]\n}\n",
+        ),
+    ]);
+    let render =
+        |format: &str| String::from_utf8(support::slopzero(dir.path(), &["--format", format, "--fail-on", "none"]).stdout).unwrap();
+    let json: Value = serde_json::from_str(&render("json")).unwrap();
+    let html = embedded(&render("html"));
+    assert_eq!(strip_timings(html), strip_timings(json.clone()));
+
+    let findings = json["findings"].as_array().unwrap();
+    let any_indices: Vec<usize> =
+        findings.iter().filter(|f| f["rule"] == "any-type").map(|f| f["index"].as_u64().unwrap() as usize).collect();
+    assert_eq!(any_indices.len(), 2, "expected two twin any-type findings: {findings:?}");
+    assert_eq!(
+        findings[any_indices[0]]["key"], findings[any_indices[1]]["key"],
+        "expected twin any-type findings in the same function to share a key"
+    );
+
+    let moves = json["moves"].as_array().unwrap();
+    let included = json["plan"]["endstate"]["included"].as_array().unwrap();
+    let nodes = json["plan"]["dag"]["nodes"].as_array().unwrap();
+    let mut cleared_indices = std::collections::BTreeSet::new();
+    let mut cleared_keys = std::collections::BTreeSet::new();
+    for node_id in included {
+        let mv_idx = nodes[node_id.as_u64().unwrap() as usize]["move"].as_u64().unwrap() as usize;
+        let mv = &moves[mv_idx];
+        let indices: Vec<usize> = mv["clearsIndices"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+        let keys: Vec<&str> = mv["clears"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(indices.len(), keys.len(), "clearsIndices and clears must stay aligned");
+        for (&idx, &k) in indices.iter().zip(&keys) {
+            assert_eq!(findings[idx]["key"].as_str().unwrap(), k);
+            cleared_indices.insert(idx);
+            cleared_keys.insert(k.to_string());
+        }
+    }
+    assert!(any_indices.iter().all(|i| cleared_indices.contains(i)), "both twin indices cleared: {cleared_indices:?}");
+    assert!(cleared_indices.len() > cleared_keys.len(), "twin key collapses in key set but stays distinct in clearsIndices");
+    assert_eq!(json["plan"]["endstate"]["findings_cured"].as_u64().unwrap() as usize, cleared_indices.len());
+}

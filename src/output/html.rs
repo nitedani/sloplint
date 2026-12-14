@@ -119,6 +119,9 @@ fn run_details(report: &Report) -> String {
         let _ = write!(out, "<dt>{label}</dt><dd>{}</dd>", esc(&value));
     };
     row("Files analyzed", files.analyzed.to_string());
+    if let Some(health) = report.targets.health {
+        row("Health", format!("{health} / 100"));
+    }
     for (name, n) in [
         ("Could not parse", files.unparsed),
         ("Skipped", files.skipped.len()),
@@ -152,7 +155,17 @@ fn run_details(report: &Report) -> String {
     }
     let budget = &report.plan.budget;
     if !budget.complete {
-        row("Fixes checked", format!("{} of {} ({} not reached)", budget.checked + budget.rejected, budget.found, budget.not_reached));
+        row(
+            "Fix candidates checked",
+            format!(
+                "{} of {} ({} verified, {} rejected, {} not reached)",
+                budget.checked + budget.rejected,
+                budget.found,
+                budget.checked,
+                budget.rejected,
+                budget.not_reached
+            ),
+        );
     }
     out.push_str("</dl>");
     if report.policy_changed {

@@ -41,7 +41,7 @@ def check(page, url):
     page.goto(url + root)
     page.locator(root + " .unified").first.wait_for()
     assert page.locator(root).evaluate("n => n.open && n === document.activeElement")
-    page.get_by_role("button", name="Before / After").click()
+    page.locator(root).get_by_role("button", name="Before / After").click()
     page.locator(root + " .split").first.wait_for()
     page.locator(root + " > summary").focus()
     page.keyboard.press("Enter")
@@ -50,7 +50,7 @@ def check(page, url):
     page.locator('nav a[href="#diffs"]').focus()
     page.keyboard.press("Enter")
     page.locator("#diffs .changes").first.wait_for()
-    assert page.locator("main .patch").count() == 1
+    assert page.locator("#diffs > .combined > .patch").count() == 1
     assert page.locator("main article").count() == 0
     page.go_back()
     page.wait_for_function("id => document.activeElement.id === id", arg=root[1:])
@@ -175,7 +175,7 @@ def embedded_review(page, binary, root):
     page.locator("iframe").evaluate("(frame, source) => frame.srcdoc = source", html)
     frame = page.frame_locator("iframe")
     frame.locator("html.embedded").wait_for()
-    assert not frame.locator("#hero").is_visible()
+    assert frame.locator("#hero").count() == 0
     assert frame.locator(".compact-btn").count() == 0
     for width in (320, 360, 390, 728, 1440):
         page.set_viewport_size({"width":width, "height":680})
@@ -260,12 +260,12 @@ def embedded_review(page, binary, root):
     assert "Run details" not in context and "slopzero:" not in context
     frame.get_by_role("button", name="Close", exact=True).click()
     frame.locator(".reader-bar .back").click()
-    frame.locator('a[href="#plan"]').click()
-    frame.locator("#plan details > summary").first.click()
-    frame.locator("#plan .patch").first.wait_for()
     frame.locator('a[href="#diffs"]').click()
     frame.locator("#diffs .unified").first.wait_for()
-    assert frame.locator("main .patch").count() == 1
+    assert frame.locator("#diffs > .combined > .patch").count() == 1
+    frame.locator("#diffs .patch-edit-selection > summary").click()
+    frame.locator("#diffs .move-inspect > summary").first.click()
+    frame.locator("#diffs .move-inspect .patch").first.wait_for()
     frame.locator("#summary summary").first.click()
     panel = frame.locator("#summary .panel").inner_text()
     assert panel.count("Files analyzed") == 1 and "slopzero:" not in panel
@@ -357,11 +357,12 @@ def diff_studio(page, binary, root):
     page.emulate_media(color_scheme="light")
     page.goto(url)
 
-    # 2. Executive priority & fixable filter strip in Findings.
+    # 2. Priority filter strip (no redundant total on All) & In patch / Has proposed change filters.
     strip = page.locator("#problems .filter-strip")
     strip.wait_for()
     all_cards = page.locator("#problems article.finding").count()
     assert all_cards >= 4, all_cards
+    assert strip.locator('.pill[data-priority="all"] .pill-count').count() == 0
     priorities_present = page.evaluate("""() =>
         [...document.querySelectorAll('#problems .filter-strip .pill[data-priority]')].map(b => b.dataset.priority)
     """)
@@ -380,25 +381,21 @@ def diff_studio(page, binary, root):
     strip.locator('.pill[data-priority="all"]').click()
     assert page.locator("#problems article.finding").count() == all_cards
 
-    fixable_pill = strip.locator('.pill[data-filter="fixable"]')
-    fixable_pill.click()
-    assert fixable_pill.get_attribute("aria-pressed") == "true"
-    fixable_cards = page.locator("#problems article.finding").count()
-    assert 0 < fixable_cards < all_cards, (fixable_cards, all_cards)
-    fixable_pill.click()
+    page.locator("#options > summary").click()
+    page.locator("#fix").select_option("in-patch")
+    in_patch_cards = page.locator("#problems article.finding").count()
+    assert 0 < in_patch_cards < all_cards, (in_patch_cards, all_cards)
+    page.locator("#fix").select_option("proposed")
+    proposed_cards = page.locator("#problems article.finding").count()
+    assert in_patch_cards <= proposed_cards < all_cards, (in_patch_cards, proposed_cards, all_cards)
+    page.locator("#fix").select_option("")
+    page.locator("#options > summary").click()
     assert page.locator("#problems article.finding").count() == all_cards
 
-    # 3. Syntax highlighting in Refactors (Unified + Split) and All diffs (Unified + Split).
-    page.locator('nav a[href="#plan"]').click()
-    page.locator("#plan details > summary").first.click()
-    page.locator("#plan .unified").first.wait_for()
-    assert page.locator("#plan .unified .tok-kw").count() > 0
-    page.locator("#plan").get_by_role("button", name="Before / After").first.click()
-    page.locator("#plan .split").first.wait_for()
-    assert page.locator("#plan .split .tok-kw").count() > 0
-
-    page.locator('nav a[href="#diffs"]').click()
+    # 3. Unified Patch view (#plan alias + #diffs) with syntax highlighting (Unified + Split).
+    page.goto(url + "#plan")
     page.locator("#diffs .unified").first.wait_for()
+    assert page.locator('nav a[href="#diffs"]').get_attribute("aria-current") == "page"
     for cls in (".tok-kw", ".tok-str", ".tok-num", ".tok-type", ".tok-fn", ".tok-cmt"):
         assert page.locator("#diffs .unified " + cls).count() > 0, f"missing {cls} in unified diff"
     # Long >400-char line skips tokenizing gracefully; XSS payload never executes or injects DOM.
@@ -409,21 +406,30 @@ def diff_studio(page, binary, root):
     }"""), "long minified line should skip syntax highlighting"
     assert page.locator('img[src="x"]').count() == 0
 
-    page.locator("#diffs").get_by_role("button", name="Before / After").click()
+    page.locator("#diffs .patch-bar").get_by_role("button", name="Before / After").click()
     page.locator("#diffs .split").first.wait_for()
     assert page.locator("#diffs .split .tok-kw").count() > 0
     assert page.locator("#diffs .split .tok-fn").count() > 0
-    page.locator("#diffs").get_by_role("button", name="Unified").click()
+    page.locator("#diffs .patch-bar").get_by_role("button", name="Unified").click()
     page.locator("#diffs .unified").first.wait_for()
 
-    # 4. Interactive Per-Refactor Patch Picker + Copy .patch + Download .patch.
+    # 4. Collapsed-by-default Edit selection disclosure, honest Preview state, Restore, Copy & Download .patch.
+    edit_disclosure = page.locator("#diffs .patch-edit-selection")
+    assert not edit_disclosure.evaluate("d => d.open"), "Edit selection must start collapsed even when <= 6 moves"
+    assert page.locator("#diffs .patch-preview-bar").is_hidden()
     summary = page.locator("#diffs .patch-summary")
-    assert f"{included_count} / {included_count} refactors" in summary.inner_text()
-    checkboxes = page.locator('#diffs .patch-picker input[type="checkbox"]')
+    assert f"{data['plan']['endstate']['findings_cured']} findings resolved" in summary.inner_text()
+
+    edit_disclosure.locator("> summary").click()
+    assert edit_disclosure.evaluate("d => d.open")
+    checkboxes = edit_disclosure.locator('input[type="checkbox"]')
     assert checkboxes.count() == included_count
 
     checkboxes.first.uncheck()
-    assert f"{included_count - 1} / {included_count} refactors" in summary.inner_text()
+    preview_bar = page.locator("#diffs .patch-preview-bar")
+    preview_bar.wait_for()
+    assert "Preview · selection changed" in preview_bar.inner_text()
+    assert "Restore verified patch" in preview_bar.inner_text()
 
     page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
         configurable: true, value: {writeText: async text => { window.selectedPatch = text; }}
@@ -440,7 +446,7 @@ def diff_studio(page, binary, root):
     subset_file.write_text(selected_patch)
     subprocess.check_call(["git", "apply", "--check", str(subset_file)], cwd=root)
 
-    # Verify Download .patch produces a valid Blob download named slopzero-fixes.patch.
+    # Verify Download patch produces a valid Blob download named slopzero-fixes.patch.
     with page.expect_download() as dl_info:
         page.locator('#diffs button[data-action="download-patch"]').click()
     download = dl_info.value
@@ -449,15 +455,14 @@ def diff_studio(page, binary, root):
     download.save_as(str(dl_path))
     assert dl_path.read_text() == selected_patch
 
-    # Toggle None -> empty state + disabled export buttons -> toggle All -> restored.
-    page.locator("#diffs").get_by_role("button", name="Deselect all refactors").click()
-    assert f"0 / {included_count} refactors" in summary.inner_text()
+    # Toggle None -> empty state + disabled export buttons -> Restore verified patch.
+    edit_disclosure.get_by_role("button", name="Deselect all refactors").click()
     assert "No refactors selected." in page.locator("#diffs").inner_text()
     assert copy_btn.is_disabled()
     assert page.locator('#diffs button[data-action="download-patch"]').is_disabled()
 
-    page.locator("#diffs").get_by_role("button", name="Select all refactors", exact=True).click()
-    assert f"{included_count} / {included_count} refactors" in summary.inner_text()
+    page.locator('#diffs button[data-action="restore-verified"]').click()
+    assert preview_bar.is_hidden()
     assert not copy_btn.is_disabled()
 
     # #slopzero-data stays 1:1 untouched.
@@ -472,36 +477,27 @@ def diff_studio(page, binary, root):
     empty_path = empty_dir / "report.html"
     empty_path.write_bytes(empty_html)
     page.goto(empty_path.as_uri() + "#diffs")
-    assert page.locator("#diffs .patch-picker").count() == 0
+    assert page.locator("#diffs .patch-edit-selection").count() == 0
     assert not errors, errors
 
 
-def assert_hero_no_overlap(page, label):
-    ok = page.evaluate("""() => {
-        const hero = document.getElementById('hero');
-        if (!hero || hero.hidden) return {ok: false, reason: 'hero hidden'};
-        const hr = hero.getBoundingClientRect();
-        const header = document.querySelector('header')?.getBoundingClientRect();
-        if (header && header.bottom > hr.top + 0.5) return {ok: false, reason: 'header overlaps hero'};
-        const panels = [...hero.querySelectorAll('.hero-health, .hero-priorities, .hero-wins')].map(el => ({
-            cls: el.className, r: el.getBoundingClientRect()
-        }));
-        if (panels.length !== 3) return {ok: false, reason: 'missing hero panels', count: panels.length};
-        for (let i = 0; i < panels.length; i++) {
-            const a = panels[i].r;
-            if (a.width <= 0 || a.height <= 0) return {ok: false, reason: 'empty panel', panel: panels[i].cls};
-            for (let j = i + 1; j < panels.length; j++) {
-                const b = panels[j].r;
-                const xOverlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
-                const yOverlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
-                if (xOverlap > 1 && yOverlap > 1) {
-                    return {ok: false, reason: 'panel overlap', a: panels[i].cls, b: panels[j].cls};
-                }
-            }
-        }
-        return {ok: document.documentElement.scrollWidth <= innerWidth, scrollWidth: document.documentElement.scrollWidth, innerWidth};
+def assert_first_screen_budget(page, label, max_finding_top, max_excerpt_top):
+    metrics = page.evaluate("""async () => {
+        await document.fonts.ready;
+        await new Promise(requestAnimationFrame);
+        const finding = document.querySelector('#problems article.finding');
+        const excerpt = document.querySelector('#problems article.finding .excerpt');
+        return {
+            findingTop: finding ? Math.round(finding.getBoundingClientRect().top + window.scrollY) : null,
+            excerptTop: excerpt ? Math.round(excerpt.getBoundingClientRect().top + window.scrollY) : null,
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+        };
     }""")
-    assert ok["ok"], (label, ok)
+    assert metrics["scrollWidth"] <= metrics["innerWidth"], (label, metrics)
+    assert metrics["findingTop"] is not None and metrics["findingTop"] <= max_finding_top, (label, metrics, max_finding_top)
+    assert metrics["excerptTop"] is not None and metrics["excerptTop"] <= max_excerpt_top, (label, metrics, max_excerpt_top)
+    return metrics
 
 
 def flagship_ux_and_compact(page, browser, binary, root):
@@ -540,30 +536,35 @@ def flagship_ux_and_compact(page, browser, binary, root):
     report_path = root / "flagship.html"
     report_path.write_bytes(html)
     url = report_path.as_uri()
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
     page.goto(url)
 
-    # 1. Executive Health Dashboard Hero across light/dark and desktop/tablet/phone viewports.
-    page.locator("#hero .hero-gauge svg circle.gauge-arc").wait_for()
+    # 1. Hero-free "Less Is More" first screen: Health lives in Run details, first excerpt meets viewport budget.
+    assert page.locator("#hero").count() == 0
     data = page.evaluate("JSON.parse(document.getElementById('slopzero-data').textContent)")
     expected_health = str(data["summary"]["health"])
-    assert page.locator("#hero .hero-score-num").inner_text().strip() == expected_health
-    assert page.locator("#hero").get_attribute("data-health-band") in ("good", "warn", "bad")
-    assert page.locator("#hero .hero-bar .hero-seg").count() >= 1
+    page.locator("#summary > details > summary").click()
+    assert f"{expected_health} / 100" in page.locator("#summary .panel").inner_text()
+    page.keyboard.press("Escape")
+
+    assert_first_screen_budget(page, "flagship-desktop-1440", 320, 400)
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert_first_screen_budget(page, "flagship-mobile-390", 340, 450)
 
     for scheme in ("light", "dark"):
         page.emulate_media(color_scheme=scheme)
         for vp in ({"width": 1440, "height": 900}, {"width": 820, "height": 1080}, {"width": 390, "height": 844}, {"width": 320, "height": 568}):
             page.set_viewport_size(vp)
-            assert_hero_no_overlap(page, ("hero", scheme, vp))
-            assert_nav_no_overlap(page, ("hero-nav", scheme, vp))
+            assert_nav_no_overlap(page, ("flagship-nav", scheme, vp))
 
     page.set_viewport_size({"width": 1440, "height": 900})
     page.emulate_media(color_scheme="light")
 
-    # Clickable P1 chip in Hero filters Findings & syncs state.
-    p1_chip = page.locator('#hero .hero-chip[data-hero-priority="P1"]')
-    p1_chip.click()
-    assert p1_chip.get_attribute("aria-pressed") == "true"
+    # Clickable P1 pill in filter-strip filters Findings.
+    p1_pill = page.locator('#problems .filter-strip .pill[data-priority="P1"]')
+    p1_pill.click()
+    assert p1_pill.get_attribute("aria-pressed") == "true"
     p1_badges = page.locator("#problems article.finding .meta .badge").all_inner_texts()
     assert p1_badges and all(b == "P1" for b in p1_badges), p1_badges
 
@@ -599,25 +600,22 @@ def flagship_ux_and_compact(page, browser, binary, root):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
     page.set_viewport_size({"width": 1440, "height": 900})
-    p1_chip.click()
-    assert p1_chip.get_attribute("aria-pressed") == "false"
+    page.locator('#problems .filter-strip .pill[data-priority="all"]').click()
 
-    # Hero 1-click jump to All diffs & sticky file headers.
-    page.locator("#hero .hero-cta").first.click()
+    # Unified Patch tab & sticky file headers.
+    page.locator('nav a[href="#diffs"]').click()
     page.locator("#diffs .file-head").first.wait_for()
     assert page.locator("#diffs .file-head").first.evaluate("el => getComputedStyle(el).position") == "sticky"
     diffs_files_orig = page.locator("#diffs .file").count()
     assert diffs_files_orig >= 1
 
-    # Clicking P1 chip from All diffs switches back to Findings filtered to P1.
-    p1_chip.click()
-    page.locator("#problems .trace-strip").first.wait_for()
-    assert p1_chip.get_attribute("aria-pressed") == "true"
-    p1_chip.click()
+    page.locator('nav a[href="#problems"]').click()
+    page.locator("#problems article.finding").first.wait_for()
 
-    # 3. Compact HTML Export & DecompressionStream('gzip') Round-Trip.
+    # 3. Compact HTML Export (inside More menu) & DecompressionStream('gzip') Round-Trip.
     orig_findings_count = page.locator("#problems article.finding").count()
     orig_raw_data = page.locator("#slopzero-data").text_content()
+    page.locator("#summary > details > summary").click()
     with page.expect_download() as dl_info:
         page.locator('button[data-action="download-compact-html"]').click()
     dl = dl_info.value
@@ -639,8 +637,7 @@ def flagship_ux_and_compact(page, browser, binary, root):
 
     # Open compact HTML directly in Playwright Chrome and verify identical rendering with 0 errors.
     page.goto(compact_path.as_uri())
-    page.locator("#hero .hero-score-num").wait_for()
-    assert page.locator("#hero .hero-score-num").inner_text().strip() == expected_health
+    page.locator("#problems article.finding").first.wait_for()
     assert page.locator("#problems article.finding").count() == orig_findings_count
     assert page.locator("#problems .trace-strip .trace-crumb").count() == crumb_count
     # Pristine snapshot ensures no duplicate icons on reboot.
@@ -886,16 +883,16 @@ def arch_map_and_simulator(page, binary, root):
     overview_svg.locator('.arch-node[data-node-id="orders.ts"]').click()
     page.wait_for_function("() => location.hash.startsWith('#f-')")
 
-    # 4. Live "After Selected Refactors" Health & Cycle Simulator in All diffs.
+    # 4. Live Cycle impact in unified Patch view: shows affected cycle only when selected move breaks it.
     page.locator('nav a[href="#diffs"]').click()
-    sim_bar = page.locator("#diffs .sim-bar")
-    sim_bar.wait_for()
-    sim_all = sim_bar.inner_text()
+    summary = page.locator("#diffs .patch-summary")
+    summary.wait_for()
+    sim_all = summary.inner_text()
     assert "cycles: 2 → 0" in sim_all, sim_all
     assert f"Health {orig_health} → 100" in sim_all, sim_all
-    assert "findings" in sim_all and "P2:" in sim_all, sim_all
-    assert sim_bar.get_attribute("data-sim-cycles-after") == "0"
-    assert sim_bar.get_attribute("data-sim-health") == "100"
+    assert "findings resolved" in sim_all, sim_all
+    assert summary.get_attribute("data-sim-cycles-after") == "0"
+    assert summary.get_attribute("data-sim-health") == "100"
 
     preview_card = page.locator("#diffs .diffs-cycle-slot .arch-map").first
     preview_card.wait_for()
@@ -903,29 +900,31 @@ def arch_map_and_simulator(page, binary, root):
     assert "Cycle broken" in preview_card.inner_text()
     assert_arch_svg_no_overlap(preview_card.locator(".arch-map-svg"), "diffs-cycle-broken")
 
-    # Uncheck the break-cycle refactor: cycles delta drops back to 2 -> 2 and health drops back!
-    break_cb = page.locator(f'#diffs .patch-picker input[type="checkbox"][data-move="{break_cycle_idx}"]')
+    # Open Edit selection & uncheck break-cycle: unrelated cycle diagram hides & Preview banner appears!
+    page.locator("#diffs .patch-edit-selection > summary").click()
+    break_cb = page.locator(f'#diffs .patch-edit-selection input[type="checkbox"][data-move="{break_cycle_idx}"]')
     break_cb.uncheck()
-    sim_unchecked = sim_bar.inner_text()
-    assert "cycles: 2 → 2" in sim_unchecked, sim_unchecked
-    assert sim_bar.get_attribute("data-sim-cycles-after") == "2"
-    assert sim_bar.get_attribute("data-sim-health") == str(orig_health)
-    assert preview_card.get_attribute("data-cycle-state") == "active"
-    assert "Cycle active" in preview_card.inner_text()
+    sim_unchecked = summary.inner_text()
+    assert "cycles: 2 → 2" not in sim_unchecked, sim_unchecked
+    assert summary.get_attribute("data-sim-cycles-after") == "2"
+    assert summary.get_attribute("data-sim-health") == str(orig_health)
+    assert page.locator("#diffs .diffs-cycle-slot").is_hidden()
+    assert page.locator("#diffs .diffs-cycle-slot .arch-map").count() == 0
+    assert "Preview · selection changed" in page.locator("#diffs .patch-preview-bar").inner_text()
 
-    # Re-check the break-cycle refactor: cycles returns to 2 -> 0 and health returns to 100!
-    break_cb.check()
-    assert "cycles: 2 → 0" in sim_bar.inner_text()
-    assert sim_bar.get_attribute("data-sim-cycles-after") == "0"
-    assert sim_bar.get_attribute("data-sim-health") == "100"
-    assert preview_card.get_attribute("data-cycle-state") == "broken"
+    # Restore verified patch: cycles returns to 2 -> 0, health returns to 100, affected cycle preview returns!
+    page.locator('#diffs button[data-action="restore-verified"]').click()
+    assert "cycles: 2 → 0" in summary.inner_text()
+    assert summary.get_attribute("data-sim-cycles-after") == "0"
+    assert summary.get_attribute("data-sim-health") == "100"
+    assert page.locator("#diffs .diffs-cycle-slot .arch-map").first.get_attribute("data-cycle-state") == "broken"
 
-    # Mobile check on All diffs simulator & cycle preview.
+    # Mobile check on Patch affected cycle preview.
     for scheme in ("light", "dark"):
         page.emulate_media(color_scheme=scheme)
         for vp in ({"width": 1440, "height": 900}, {"width": 390, "height": 844}, {"width": 320, "height": 568}):
             page.set_viewport_size(vp)
-            assert_arch_svg_no_overlap(preview_card.locator(".arch-map-svg"), ("diffs-sim", scheme, vp))
+            assert_arch_svg_no_overlap(page.locator("#diffs .diffs-cycle-slot .arch-map-svg").first, ("diffs-sim", scheme, vp))
 
     # #slopzero-data stays 1:1 untouched.
     assert page.locator("#slopzero-data").text_content() == raw_before
@@ -1379,6 +1378,265 @@ def study_laboratory(page, binary, root):
     assert not errors, errors
 
 
+def twin_key_counting_and_alternatives(page, binary, root):
+    errors = []
+    page.on("pageerror", lambda error: errors.append("pageerror: " + str(error)))
+    page.on("console", lambda msg: errors.append("console: " + msg.text) if msg.type == "error" else None)
+    page.on("request", lambda req: None if req.url.startswith(("file:", "blob:", "data:")) else errors.append("net: " + req.url))
+
+    (root / "package.json").write_text('{"name":"twins-ui","private":true,"main":"src/main.ts","type":"module"}')
+    (root / "src").mkdir()
+    (root / "src" / "main.ts").write_text("import { used } from './other'\nexport function main() { return used() }\n")
+    (root / "src" / "other.ts").write_text(
+        "export function used() { return 1 }\n"
+        "export function unused(x: unknown): [\n"
+        "  any,\n"
+        "  any,\n"
+        "] {\n"
+        "  return [x, x]\n"
+        "}\n"
+    )
+    shell_html = subprocess.check_output([binary, "--format", "html", "--fail-on", "none", "."], cwd=root).decode("utf-8")
+
+    # Mutate embedded JSON to exercise exact twin-key occurrence counting (1, 1, 2, 1),
+    # partial budget badge, Alternatives disclosure, and unrelated cycle suppression.
+    marker = '<script type="application/json" id="slopzero-data">'
+    start = shell_html.index(marker) + len(marker)
+    end = shell_html.index("</script>", start)
+    data = json.loads(shell_html[start:end])
+
+    any_rows = [f for f in data["findings"] if f["rule"] == "any-type"]
+    assert len(any_rows) == 2 and any_rows[0]["key"] == any_rows[1]["key"], any_rows
+    twin_key = any_rows[0]["key"]
+    idx0, idx1 = any_rows[0]["index"], any_rows[1]["index"]
+
+    # Add an unrelated module-cycle finding so we can assert it NEVER renders above unrelated diffs.
+    cycle_idx = len(data["findings"])
+    data["findings"].append({
+        "index": cycle_idx,
+        "rule": "module-cycle",
+        "priority": "P2",
+        "lane": "shape",
+        "target": None,
+        "category": "architecture",
+        "rank": 50.0,
+        "status": "new",
+        "key": "module-cycle:src/cycA.ts#<module>:deadbeef",
+        "measure": 2,
+        "base_measure": None,
+        "path": "src/cycA.ts",
+        "span": {"line": 1, "column": 1, "start": 0, "end": 10},
+        "message": "Import cycle across 2 files: src/cycA.ts, src/cycB.ts",
+        "help": "break the cycle",
+        "witness": [
+            {"path": "src/cycA.ts", "span": {"line": 1, "column": 1, "start": 0, "end": 10}, "note": "imports src/cycB.ts"},
+            {"path": "src/cycB.ts", "span": {"line": 1, "column": 1, "start": 0, "end": 10}, "note": "imports src/cycA.ts"},
+        ],
+        "links": [],
+        "impact": 20,
+    })
+
+    # Construct 3 included moves clearing twin0 ([idx0]), twin1 ([idx1]), and twin0 again ([idx0]),
+    # plus 1 alternative non-included move with an exclusion reason.
+    patch_file = {
+        "path": "src/other.ts",
+        "oldPath": "src/other.ts",
+        "header": "--- a/src/other.ts\n+++ b/src/other.ts\n",
+        "hunks": ["@@ -3,2 +3,2 @@\n-  const a: any = 1\n+  const a: number = 1\n"],
+    }
+    patch_file_b = {
+        "path": "src/other.ts",
+        "oldPath": "src/other.ts",
+        "header": "--- a/src/other.ts\n+++ b/src/other.ts\n",
+        "hunks": ["@@ -4,1 +4,1 @@\n-  const b: any = 2\n+  const b: number = 2\n"],
+    }
+    patch_file_alt = {
+        "path": "src/other.ts",
+        "oldPath": "src/other.ts",
+        "header": "--- a/src/other.ts\n+++ b/src/other.ts\n",
+        "hunks": ["@@ -3,2 +3,2 @@\n-  any,\n+  unknown,\n"],
+    }
+    data["plan"]["patches"] = [
+        {"id": "p-a", "files": [patch_file]},
+        {"id": "p-b", "files": [patch_file_b]},
+        {"id": "p-c", "files": [patch_file]},
+        {"id": "p-alt", "files": [patch_file_alt]},
+        {"id": "p-end", "files": [patch_file, patch_file_b]},
+    ]
+    base_payoff = {
+        "cleared": {"P1": 0, "P2": 1, "P3": 0, "P4": 0},
+        "targets_cleared": 0,
+        "cyclic_files": 0,
+        "states_cut": 0,
+        "carried": 0,
+        "touched": 0,
+        "cost": {"inverted": 0, "newly_exported": 0, "callers": 0, "files_edited": 1, "decls_moved": 0, "lines_moved": 0},
+    }
+    def mk_move(pid, step, indices):
+        return {
+            "kind": "tighten-types",
+            "path": "src/other.ts",
+            "outcome": "1 finding cleared",
+            "patchId": pid,
+            "certificateId": "cert-" + pid,
+            "aims": [twin_key],
+            "steps": [{"text": step, "at": None}],
+            "edits": [],
+            "text": None,
+            "value": 10,
+            "leverage": 1,
+            "roi": 10,
+            "score": {"band": 1, "value": 10, "expense": 1, "source": "verified"},
+            "proof": {"kind": "order_kept"},
+            "explanation": "1 file changed",
+            "postcondition": "verified",
+            "payoff": base_payoff,
+            "clears": [twin_key for _ in indices],
+            "clearsIndices": indices,
+            "carries": [],
+            "touches": [],
+        }
+
+    data["moves"] = [
+        mk_move("p-a", "Tighten first twin any on line 3", [idx0]),
+        mk_move("p-b", "Tighten second twin any on line 4", [idx1]),
+        mk_move("p-c", "Alternate pass clearing line 3 again", [idx0]),
+        mk_move("p-alt", "Alternative non-selected rewrite", [idx0]),
+    ]
+    data["plan"]["dag"] = {
+        "nodes": [
+            {"id": 0, "move": 0, "conflicts": [], "requires": [], "unlocks": [], "requiresAny": [], "benefitsAfter": []},
+            {"id": 1, "move": 1, "conflicts": [], "requires": [], "unlocks": [], "requiresAny": [], "benefitsAfter": []},
+            {"id": 2, "move": 2, "conflicts": [], "requires": [], "unlocks": [], "requiresAny": [], "benefitsAfter": []},
+            {"id": 3, "move": 3, "conflicts": [0], "requires": [], "unlocks": [], "requiresAny": [], "benefitsAfter": []},
+        ],
+        "roots": [0, 1, 2, 3],
+        "waves": [[0, 1, 2]],
+        "unplayed": 0,
+    }
+    data["plan"]["constraints"] = [
+        {"node": 0, "requiresAny": [], "benefitsAfter": [], "conflicts": []},
+        {"node": 1, "requiresAny": [], "benefitsAfter": [], "conflicts": []},
+        {"node": 2, "requiresAny": [], "benefitsAfter": [], "conflicts": []},
+        {"node": 3, "requiresAny": [], "benefitsAfter": [], "conflicts": [0]},
+    ]
+    data["plan"]["forbidden"] = []
+    data["plan"]["groups"] = [[
+        {"move": 0, "parent": None, "relation": "primary"},
+        {"move": 1, "parent": None, "relation": "primary"},
+        {"move": 2, "parent": None, "relation": "primary"},
+        {"move": 3, "parent": 0, "relation": "orinstead", "delta": "1 more file edited", "steps": ["Alternative step"]},
+    ]]
+    data["plan"]["endstate"] = {
+        "included": [0, 1, 2],
+        "patchId": "p-end",
+        "filesChanged": 1,
+        "excluded": [{"node": 3, "reason": "Excluded because move #1 already clears this finding"}],
+        "cyclic_files_before": 2,
+        "cyclic_files_after": 2,
+        "findings_cured": 2,
+        "states_cut": 0,
+        "zero_regressions": True,
+        "greedy": False,
+    }
+    data["plan"]["budget"] = {
+        "limit_ms": 20000,
+        "analysis_ms": 800,
+        "planning_ms": 1200,
+        "complete": False,
+        "rounds": 1,
+        "judge_runs": 10,
+        "fixes": {"found": 1021, "checked": 29, "rejected": 83, "not_reached": 909},
+    }
+
+    # Extend #slopzero-view rows with one row for the added cycle finding so unpack() matches indices.
+    vmarker = '<script type="application/json" id="slopzero-view">'
+    vstart = shell_html.index(vmarker) + len(vmarker)
+    vend = shell_html.index("</script>", vstart)
+    view_obj = json.loads(shell_html[vstart:vend])
+    view_obj["rows"].append(["import { b } from './cycB'", [0, 6], [], []])
+
+    encoded_data = json.dumps(data).replace("<", "\\u003c")
+    encoded_view = json.dumps(view_obj).replace("<", "\\u003c")
+    mutated = shell_html[:start] + encoded_data + shell_html[end:vstart] + encoded_view + shell_html[vend:]
+    twin_path = root / "twins.html"
+    twin_path.write_text(mutated, encoding="utf-8")
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
+    page.goto(twin_path.as_uri())
+
+    # 1. Partial budget badge shows crisp "112 / 1,021 checked" with accessible label, never "partial budget".
+    checked_pill = page.locator("header .checked-status")
+    checked_pill.wait_for()
+    assert "112" in checked_pill.inner_text() and "checked" in checked_pill.inner_text(), checked_pill.inner_text()
+    assert checked_pill.get_attribute("aria-label") == "Fix candidates checked"
+    assert "partial budget" not in page.locator("body").inner_text().lower()
+
+    # Check first-screen layout budget on non-trace report at desktop & mobile.
+    assert_first_screen_budget(page, "twins-desktop-1440", 320, 400)
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert_first_screen_budget(page, "twins-mobile-390", 340, 450)
+    page.set_viewport_size({"width": 1440, "height": 900})
+
+    # 2. Patch view: unrelated cycle diagram is NOT shown, full verified selection reads findings_cured = 2.
+    page.locator('nav a[href="#diffs"]').click()
+    summary = page.locator("#diffs .patch-summary")
+    summary.wait_for()
+    assert summary.get_attribute("data-sim-findings") == "2"
+    assert "2 findings resolved" in summary.inner_text()
+    assert "cycles: 2 → 2" not in summary.inner_text()
+    assert page.locator("#diffs .diffs-cycle-slot").is_hidden()
+    assert page.locator("#diffs .diffs-cycle-slot .arch-map").count() == 0
+
+    # 3. Twin-key occurrence counting: select {0} -> 1, {1} -> 1, {0,1} -> 2, {0,2} -> 1!
+    edit_sel = page.locator("#diffs .patch-edit-selection")
+    assert not edit_sel.evaluate("d => d.open")
+    edit_sel.locator("> summary").click()
+    cb0 = edit_sel.locator('input[type="checkbox"][data-move="0"]')
+    cb1 = edit_sel.locator('input[type="checkbox"][data-move="1"]')
+    cb2 = edit_sel.locator('input[type="checkbox"][data-move="2"]')
+
+    # Only move 0 (clears [idx0]) -> 1
+    cb1.uncheck()
+    cb2.uncheck()
+    assert summary.get_attribute("data-sim-findings") == "1", summary.inner_text()
+    assert "1 finding resolved" in summary.inner_text()
+    assert "Preview · selection changed" in page.locator("#diffs .patch-preview-bar").inner_text()
+
+    # Only move 1 (clears [idx1]) -> 1
+    cb0.uncheck()
+    cb1.check()
+    assert summary.get_attribute("data-sim-findings") == "1", summary.inner_text()
+
+    # Move 0 + Move 1 (clears [idx0, idx1]) -> 2
+    cb0.check()
+    assert summary.get_attribute("data-sim-findings") == "2", summary.inner_text()
+    assert "2 findings resolved" in summary.inner_text()
+
+    # Move 0 + Move 2 (both clear [idx0]) -> 1!
+    cb1.uncheck()
+    cb2.check()
+    assert summary.get_attribute("data-sim-findings") == "1", summary.inner_text()
+    assert "1 finding resolved" in summary.inner_text()
+
+    # Restore verified patch -> back to full verified count (2) & preview hidden.
+    page.locator('#diffs button[data-action="restore-verified"]').click()
+    assert summary.get_attribute("data-sim-findings") == "2"
+    assert page.locator("#diffs .patch-preview-bar").is_hidden()
+
+    # 4. Alternatives disclosure preserves exclusion reasons & #m-3 deep-link navigation.
+    alts = page.locator("#diffs .patch-alternatives")
+    assert not alts.evaluate("d => d.open")
+    assert "Alternatives (1)" in alts.locator("> summary").inner_text()
+    page.goto(twin_path.as_uri() + "#m-3")
+    page.locator("#m-3 .unified").first.wait_for()
+    assert alts.evaluate("d => d.open")
+    assert page.locator("#m-3").evaluate("n => n.open && n === document.activeElement")
+    assert "Excluded because move #1 already clears this finding" in alts.inner_text()
+    assert not errors, errors
+
+
 if __name__ == "__main__":
     flags = Path("/etc/devnet/chrome-gpu-flags")
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
@@ -1395,6 +1653,8 @@ if __name__ == "__main__":
                 diff_studio(page, Path(sys.argv[1]).resolve(), Path(studio))
             with tempfile.TemporaryDirectory() as flagship:
                 flagship_ux_and_compact(page, browser, Path(sys.argv[1]).resolve(), Path(flagship))
+            with tempfile.TemporaryDirectory() as twins_dir:
+                twin_key_counting_and_alternatives(page, Path(sys.argv[1]).resolve(), Path(twins_dir))
             with tempfile.TemporaryDirectory() as repro_dir:
                 regression_test_generator(page, Path(sys.argv[1]).resolve(), Path(repro_dir))
             with tempfile.TemporaryDirectory() as arch_dir:

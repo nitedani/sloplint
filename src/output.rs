@@ -955,6 +955,7 @@ fn plan_and_moves_json(report: &Report) -> (Value, Value, Value, Value) {
                 "proof": proof, "explanation":scored.explanation, "postcondition":proof_text(&m.proof),
                 "payoff": payoff_json(&scored.payoff),
                 "clears": keys(&scored.clears),
+                "clearsIndices": scored.clears,
                 "carries": keys(&scored.carries),
                 "touches": keys(&scored.touches),
             })
