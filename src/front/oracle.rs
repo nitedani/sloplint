@@ -1,5 +1,6 @@
 //! TypeScript evidence for a snapshot. Only owned answers leave the checker pool.
 
+pub(crate) mod consumer;
 pub(crate) mod dom;
 use super::typecheck;
 use crate::model::{FileId, Literal, Nullability, Program, RepoPath, Resolution, TyTag};
