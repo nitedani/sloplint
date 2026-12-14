@@ -22,6 +22,7 @@ mod names;
 mod narrowing;
 pub mod oracle;
 mod react;
+mod regexp_language;
 mod renders;
 mod resolve;
 mod retry_protocol;
@@ -158,6 +159,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             retry_protocol: Default::default(),
             literal_catalog: Default::default(),
             constructor_projection: Default::default(),
+            regexp_language: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -263,6 +265,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         retry_protocol: retry_protocol::extract(cx, &bindings),
         literal_catalog: literal_catalog::extract(cx),
         constructor_projection: constructor_projection::extract(cx, &module.imports, &module.bindings),
+        regexp_language: regexp_language::extract(cx, &module.bindings),
         decls,
         functions,
         statements,

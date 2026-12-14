@@ -1,0 +1,6 @@
+{
+  "name": "reordered-const-pieces",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

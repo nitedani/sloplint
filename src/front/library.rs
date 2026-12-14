@@ -141,6 +141,7 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<Module> {
         retry_protocol: Default::default(),
         literal_catalog: Default::default(),
         constructor_projection: Default::default(),
+        regexp_language: Default::default(),
     });
     let mut top_level = BTreeMap::<_, Vec<_>>::new();
     let mut exported = BTreeMap::<_, Vec<_>>::new();

@@ -40,6 +40,10 @@ pub use literal_catalog::*;
 mod constructor_projection;
 pub use constructor_projection::*;
 
+#[path = "model/regexp_language.rs"]
+mod regexp_language;
+pub use regexp_language::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -344,6 +348,8 @@ pub struct SourceFacts {
     pub literal_catalog: LiteralCatalogFacts,
     /// Repeated constructor object-literal projections and class constructor metadata.
     pub constructor_projection: ConstructorProjectionFacts,
+    /// Constant extension-matcher regular expressions used solely for boolean `.test(...)`.
+    pub regexp_language: RegExpLanguageFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

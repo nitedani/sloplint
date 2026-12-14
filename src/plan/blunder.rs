@@ -406,7 +406,10 @@ fn check_rewritten_file(
         MoveKind::RepairAsync | MoveKind::RepairSafety | MoveKind::RepairResource | MoveKind::ProtectMutation | MoveKind::TightenTypes
     ) || matches!(
         candidate.proof,
-        super::Proof::Semantic { strategy: "consolidate-retry-protocol" | "consolidate-constructor-projection", .. }
+        super::Proof::Semantic {
+            strategy: "consolidate-retry-protocol" | "consolidate-constructor-projection" | "consolidate-regexp-language",
+            ..
+        }
     ) {
         return None;
     }

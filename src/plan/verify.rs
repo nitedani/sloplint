@@ -1511,6 +1511,11 @@ fn check_selection(
     {
         return Err(Blocker::Regression("constructor projection slot-destination proof failed on composed patch".into()));
     }
+    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-regexp-language", .. }))
+        && !crate::front::rewrite::regexp_language::verify_composed_patch(cx.program, &patch)
+    {
+        return Err(Blocker::Regression("regexp language DFA equivalence proof failed on composed patch".into()));
+    }
     if !need_program {
         let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
         if !trials.seen.contains_key(&rev) {
@@ -1593,6 +1598,15 @@ fn compose_mixed_endstate(
         };
         if trials.review && endstate::review::exceeds_limits(&patch, cx) {
             selected.pop();
+            continue;
+        }
+        if ordered
+            .iter()
+            .any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-regexp-language", .. }))
+            && !crate::front::rewrite::regexp_language::verify_composed_patch(cx.program, &patch)
+        {
+            selected
+                .retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-regexp-language", .. }));
             continue;
         }
         let selected_moves: Vec<&Scored> = ordered.iter().map(|&id| &plan.moves[id]).collect();

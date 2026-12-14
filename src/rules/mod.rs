@@ -66,6 +66,7 @@ mod phantom_option_member;
 pub(crate) mod pr_oversized;
 mod prop_drilling;
 mod pure_forwarder;
+pub(crate) mod regexp_language;
 mod repeated_dispatch;
 mod reset_effect;
 pub(crate) mod retry_protocol;
@@ -399,6 +400,7 @@ pub static RULES: &[&Rule] = &[
     &listener_dispatch::RULE,
     &literal_catalog::RULE,
     &front::local::pack_bindings::DUPLICATE_OBJECT_OR_CLASS_MEMBER,
+    &regexp_language::RULE,
     &retry_protocol::RULE,
     &front::local::duplicate_settlement::RULE,
     &front::local::duplicate_store_factory::RULE,

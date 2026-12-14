@@ -22,6 +22,7 @@ mod listener_dispatch;
 mod literal_catalog;
 pub mod patch;
 mod recheck;
+mod regexp_language;
 pub mod registry_contract;
 mod retry_protocol;
 mod safety_fix;
@@ -91,6 +92,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &retry_protocol::ConsolidateRetryProtocol,
     &literal_catalog::DeriveLiteralCatalog,
     &constructor_projection::ConsolidateConstructorProjection,
+    &regexp_language::ConsolidateRegExpLanguage,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,

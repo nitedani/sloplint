@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 448 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 449 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -15,7 +15,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
 | architecture | 45 | `module-cycle`, `unused-export`, `layer-inversion` |
-| duplication | 12 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
+| duplication | 13 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
 | contracts | 33 | `flag-parameter`, `optionality-regression`, `speculative-option` |
 | readability | 41 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
@@ -255,6 +255,7 @@ What the program shows about declarations whose every use slopzero sees: what ea
 | `duplicate-constructor-projection` | P3 | shape | duplication | Three or more source files in the same package constructing the same resolved class with the same ordered object-literal key projection while each caller keeps its own argument expressions |
 | `duplicate-listener-dispatch` | P3 | shape | duplication | Three or more structurally compatible synchronous listener-dispatch loops that can share a `visit`/`deliver` helper without altering completion timing, abort semantics, or byte-view ownership |
 | `duplicate-literal-catalog` | P3 | shape | duplication | A string-literal union type alias that repeats the exact set of literals already listed in an immutable runtime catalog array in the same package |
+| `duplicate-regexp-language` | P3 | shape | duplication | Three or more source files in the same package defining private constant extension-matcher regexes that recognize the exact same DFA language and are used only for boolean `.test(...)` |
 | `duplicate-union` | P3 | shape | duplication | A string-literal union of three or more members declared again with the same members in another file; a re-export and generated files aside |
 | `phantom-option-member` | P3 | shape | contracts | A member of a destructured options parameter, or a `p.m ?? e` read, that no call passes; or an optional member of a type that code reads and nothing sets |
 | `redundant-sort-pass` | P3 | shape | correctness | Three or more consecutive pure boolean `.sort()` passes on the same array that can collapse into one linear O(n) stable bin-scatter pass while keeping any leading non-transitive comparator intact |
