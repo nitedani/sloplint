@@ -40,7 +40,7 @@ fn is_delta(rule: RuleId) -> bool {
 /// Without each finding that another rule's finding replaces: one that lists it in `shadows` and
 /// covers its span in the same file. Runs before suppressions, so hiding the specific finding does
 /// not bring back the generic one.
-fn shadow(findings: Vec<Finding>) -> Vec<Finding> {
+pub(crate) fn shadow(findings: Vec<Finding>) -> Vec<Finding> {
     let shadowers: Vec<&Finding> = findings.iter().filter(|f| !f.rule.rule().shadows.is_empty()).collect();
     let shadowed: Vec<bool> = findings
         .iter()

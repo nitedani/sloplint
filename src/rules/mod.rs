@@ -431,6 +431,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::hoistable_inner_function::RULE,
     &front::local::hot_path_allocation::RULE,
     &hotspot_function::RULE,
+    &front::local::mined_rules::HTTP_HEADER_CASE_OR_MEDIA_TYPE,
     &hub_module::RULE,
     &front::local::identical_branches::RULE,
     &front::local::identical_operands::RULE,

@@ -251,7 +251,10 @@ fn satellite(after: &Position, candidate: &Move, program: &Program) -> Option<Bl
 /// Bug-fixing moves (`RepairAsync`, `RepairSafety`, `RepairResource`, `ProtectMutation`)
 /// intentionally repair buggy awaits/throws/cleanups/mutations and are verified by `Judge::judge`.
 fn behavior_kept(candidate: &Move, cx: &PlanCx) -> Option<Blunder> {
-    if matches!(candidate.kind, MoveKind::RepairAsync | MoveKind::RepairSafety | MoveKind::RepairResource | MoveKind::ProtectMutation) {
+    if matches!(
+        candidate.kind,
+        MoveKind::RepairAsync | MoveKind::RepairSafety | MoveKind::RepairResource | MoveKind::ProtectMutation | MoveKind::TightenTypes
+    ) {
         return None;
     }
     let program = cx.program;

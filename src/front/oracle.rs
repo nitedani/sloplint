@@ -94,6 +94,40 @@ pub fn apply_enriched(program: &mut Program, enriched: Enriched) -> typecheck::C
     enriched.checks
 }
 
+/// Fast single-project TypeScript semantic + lint check for signature-stable local patches.
+/// Compiles ONLY the tsconfig project(s) owning `changed` and checks/lints ONLY `changed`,
+/// skipping oracle queries, untouched files, and whole-program rebuild stages.
+pub fn check_files_fast(
+    base: &Program,
+    snapshot: &crate::snapshot::Snapshot,
+    policy: &crate::config::Policy,
+    changed: &[FileId],
+    after_facts: &BTreeMap<FileId, &crate::model::FileFacts>,
+) -> Result<(Projects, Vec<crate::finding::Finding>), String> {
+    let mut checks = typecheck::Checks::schedule_for(base, policy, changed);
+    if checks.files.is_empty() {
+        return Ok((Projects::default(), Vec::new()));
+    }
+    let unconfigured: BTreeSet<&RepoPath> = typecheck::unconfigured_ts(base).into_iter().collect();
+    let (separate_lint, shared_lint): (Vec<FileId>, Vec<FileId>) = if unconfigured.is_empty() {
+        (Vec::new(), checks.files.clone())
+    } else {
+        checks.files.iter().copied().partition(|&f| unconfigured.contains(&base.files[f].path))
+    };
+    let snapshot_files = typecheck::sources_from(snapshot);
+    let mut projects = Projects::default();
+    if !separate_lint.is_empty() {
+        projects.lint = checks.separate_files(base, separate_lint, Arc::clone(&snapshot_files), None)?;
+    }
+    if !shared_lint.is_empty() {
+        let empty = Queries::new();
+        let (_, batch) = collect(base, &empty, Some((&mut checks, shared_lint)), snapshot_files, None)?;
+        projects.oracle = batch;
+    }
+    let findings = checks.finish_fast(base, snapshot, after_facts)?;
+    Ok((projects, findings))
+}
+
 #[cfg(test)]
 pub fn types(program: &Program, queries: &Queries) -> Result<Types, String> {
     evidence(program, queries)

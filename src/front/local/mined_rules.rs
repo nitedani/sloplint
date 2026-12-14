@@ -171,6 +171,21 @@ pub static HARDCODED_POSIX_PATH_SPLIT: Rule = Rule {
     rewitness: None,
 };
 
+pub static HTTP_HEADER_CASE_OR_MEDIA_TYPE: Rule = Rule {
+    id: "http-header-case-or-media-type",
+    summary: "Case-sensitive or parameter-blind HTTP header / `Content-Type` handling (spreading unknown headers over a hardcoded header key, exact `=== 'application/json'` check, or uppercase `req.headers['Content-Type']`)",
+    help: "use `new Headers(...)` or lowercase keys before merging/lookup, and parse the media type via `.split(';', 1)[0].trim().toLowerCase()`",
+    profile: None,
+    priority: Priority::P2,
+    category: Category::Correctness,
+    lane: Lane::Local,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check_http_header_case_or_media_type),
+    rewitness: None,
+};
+
 const CREDENTIAL_URL_NAMES: &[&str] = &[
     "redisurl",
     "databaseurl",
@@ -1281,6 +1296,224 @@ fn check_hardcoded_posix_path_split(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
+const KNOWN_HTTP_HEADERS: &[&str] = &[
+    "content-type",
+    "authorization",
+    "accept",
+    "cache-control",
+    "user-agent",
+    "cookie",
+    "set-cookie",
+    "origin",
+    "host",
+    "content-length",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-requested-with",
+];
+
+const KNOWN_MEDIA_TYPES: &[&str] = &[
+    "application/json",
+    "multipart/form-data",
+    "application/x-www-form-urlencoded",
+    "text/plain",
+    "text/html",
+    "application/xml",
+    "application/octet-stream",
+];
+
+fn is_known_http_header(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    KNOWN_HTTP_HEADERS.contains(&lower.as_str())
+}
+
+fn object_has_known_http_header_key(obj: &oxc_ast::ast::ObjectExpression) -> Option<String> {
+    for prop in &obj.properties {
+        match prop {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                if let Some(k) = super::key_name(&p.key)
+                    && is_known_http_header(k)
+                {
+                    return Some(k.to_string());
+                }
+            }
+            ObjectPropertyKind::SpreadProperty(sp) => {
+                if let Expression::ConditionalExpression(c) = sp.argument.get_inner_expression() {
+                    for branch in [&c.consequent, &c.alternate] {
+                        if let Expression::ObjectExpression(inner) = branch.get_inner_expression()
+                            && let Some(k) = object_has_known_http_header_key(inner)
+                        {
+                            return Some(k);
+                        }
+                    }
+                }
+            }
+            ObjectPropertyKind::MethodProperty(_) => {}
+        }
+    }
+    None
+}
+
+fn is_direct_content_type_expr(expr: &Expression) -> bool {
+    match expr.get_inner_expression() {
+        Expression::ChainExpression(c) => match &c.expression {
+            oxc_ast::ast::ChainElement::CallExpression(call) => is_content_type_getter(call),
+            oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => is_content_type_index(m),
+            _ => false,
+        },
+        Expression::CallExpression(call) => is_content_type_getter(call),
+        Expression::ComputedMemberExpression(m) => is_content_type_index(m),
+        _ => false,
+    }
+}
+
+fn is_content_type_getter(call: &oxc_ast::ast::CallExpression) -> bool {
+    let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return false };
+    if !matches!(m.property.name.as_str(), "get" | "header") {
+        return false;
+    }
+    call.arguments.first().and_then(|a| a.as_expression()).is_some_and(|e| {
+        matches!(e.get_inner_expression(), Expression::StringLiteral(s) if s.value.as_str().is_some_and(|v| v.eq_ignore_ascii_case("content-type")))
+    })
+}
+
+fn is_content_type_index(m: &oxc_ast::ast::ComputedMemberExpression) -> bool {
+    matches!(m.expression.get_inner_expression(), Expression::StringLiteral(s) if s.value.as_str().is_some_and(|v| v.eq_ignore_ascii_case("content-type")))
+}
+
+fn is_raw_content_type_ident(cx: &Cx, expr: &Expression) -> bool {
+    let Expression::Identifier(id) = expr.get_inner_expression() else { return false };
+    let scoping = cx.semantic.scoping();
+    let Some(sym) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { return false };
+    let AstKind::VariableDeclarator(decl) = cx.semantic.nodes().kind(scoping.symbol_declaration(sym)) else { return false };
+    let Some(init) = &decl.init else { return false };
+    let span = init.span();
+    let init_text = &cx.text()[span.start as usize..span.end as usize];
+    if init_text.contains("toLowerCase") || init_text.contains("split(") {
+        return false;
+    }
+    is_direct_content_type_expr(init)
+}
+
+fn check_http_header_case_or_media_type(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
+    let text = cx.text();
+    for node in cx.nodes() {
+        match node.kind() {
+            // (a) Plain object literal mixing a hardcoded HTTP header key with `...callerHeaders`
+            // without case-insensitive normalization (causes duplicate headers / HTTP 415).
+            AstKind::ObjectExpression(obj) => {
+                let Some(hdr_key) = object_has_known_http_header_key(obj) else { continue };
+                let has_caller_header_spread = obj.properties.iter().any(|p| {
+                    let ObjectPropertyKind::SpreadProperty(sp) = p else { return false };
+                    let inner = sp.argument.get_inner_expression();
+                    if matches!(inner, Expression::ConditionalExpression(_) | Expression::ObjectExpression(_)) {
+                        return false;
+                    }
+                    let s = inner.span();
+                    let raw = &text[s.start as usize..s.end as usize];
+                    raw.to_ascii_lowercase().contains("header")
+                });
+                if !has_caller_header_spread {
+                    continue;
+                }
+                let fn_has_case_guard = cx.enclosing_function(node.id()).is_some_and(|fn_id| {
+                    let fspan = cx.semantic.nodes().kind(fn_id).span();
+                    let ftext = &text[fspan.start as usize..fspan.end as usize];
+                    ftext.contains("toLowerCase") || ftext.contains("new Headers")
+                });
+                if fn_has_case_guard {
+                    continue;
+                }
+                out.push(cx.finding(
+                    &HTTP_HEADER_CASE_OR_MEDIA_TYPE,
+                    node.id(),
+                    format!(
+                        "spreading caller headers alongside `{hdr_key}` in a plain object sends duplicate headers if the caller uses different casing; merge with `new Headers(...)` or check keys case-insensitively"
+                    ),
+                ));
+            }
+            // (b) Uppercase HTTP header key on Node `req.headers['Content-Type']` (always undefined on IncomingMessage).
+            AstKind::ComputedMemberExpression(m) => {
+                let Expression::StringLiteral(s) = m.expression.get_inner_expression() else { continue };
+                let Some(key) = s.value.as_str() else { continue };
+                if !key.bytes().any(|b| b.is_ascii_uppercase()) || !is_known_http_header(key) {
+                    continue;
+                }
+                let is_req_headers = match m.object.get_inner_expression() {
+                    Expression::StaticMemberExpression(sm) => {
+                        sm.property.name.as_str() == "headers"
+                            && matches!(sm.object.get_inner_expression(), Expression::Identifier(id) if matches!(id.name.as_str(), "req" | "request" | "incoming"))
+                    }
+                    _ => false,
+                };
+                if is_req_headers {
+                    out.push(cx.finding(
+                        &HTTP_HEADER_CASE_OR_MEDIA_TYPE,
+                        node.id(),
+                        format!("Node HTTP request headers are lowercased; `{key}` should be `{}`", key.to_ascii_lowercase()),
+                    ));
+                }
+            }
+            // (c) Exact equality `contentType === 'application/json'` (breaks when `; charset=utf-8` or uppercase is sent).
+            AstKind::BinaryExpression(b)
+                if matches!(
+                    b.operator,
+                    BinaryOperator::StrictEquality
+                        | BinaryOperator::StrictInequality
+                        | BinaryOperator::Equality
+                        | BinaryOperator::Inequality
+                ) =>
+            {
+                let check_pair = |lhs: &Expression, rhs: &Expression| -> Option<String> {
+                    let Expression::StringLiteral(s) = rhs.get_inner_expression() else { return None };
+                    let media = s.value.as_str()?;
+                    let lower = media.to_ascii_lowercase();
+                    if !KNOWN_MEDIA_TYPES.contains(&lower.as_str()) {
+                        return None;
+                    }
+                    if is_direct_content_type_expr(lhs) || is_raw_content_type_ident(cx, lhs) { Some(media.to_string()) } else { None }
+                };
+                if let Some(media) = check_pair(&b.left, &b.right).or_else(|| check_pair(&b.right, &b.left)) {
+                    out.push(cx.finding(
+                        &HTTP_HEADER_CASE_OR_MEDIA_TYPE,
+                        node.id(),
+                        format!(
+                            "exact comparison against `{media}` fails when `Content-Type` includes parameters (e.g. `; charset=utf-8`) or different casing; compare `contentType.split(';', 1)[0].trim().toLowerCase()`"
+                        ),
+                    ));
+                }
+            }
+            // (d) Case-sensitive `req.headers.get('content-type')?.startsWith('application/json')` without `.toLowerCase()`.
+            AstKind::CallExpression(call) => {
+                let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { continue };
+                if m.property.name.as_str() != "startsWith" {
+                    continue;
+                }
+                let Some(arg) = call.arguments.first().and_then(|a| a.as_expression()) else { continue };
+                let Expression::StringLiteral(s) = arg.get_inner_expression() else { continue };
+                let Some(media) = s.value.as_str() else { continue };
+                if !KNOWN_MEDIA_TYPES.contains(&media.to_ascii_lowercase().as_str()) {
+                    continue;
+                }
+                if is_direct_content_type_expr(&m.object) || is_raw_content_type_ident(cx, &m.object) {
+                    out.push(cx.finding(
+                        &HTTP_HEADER_CASE_OR_MEDIA_TYPE,
+                        node.id(),
+                        format!(
+                            "case-sensitive `.startsWith('{media}')` on `Content-Type` misses uppercase media types per RFC 9110; lowercase and strip `;` parameters first"
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::config::{Filters, Policy};
@@ -1335,6 +1568,12 @@ import path from 'node:path'
 export function topDir(name: string) {
   return path.resolve(name).split('/')
 }
+export function mergeHeaders(callerHeaders: Record<string, string>) {
+  return { 'content-type': 'application/json', ...callerHeaders }
+}
+export function isJson(req: Request) {
+  return req.headers.get('content-type') === 'application/json'
+}
 "#;
         let found = rules_on(code);
         for expected in [
@@ -1347,6 +1586,7 @@ export function topDir(name: string) {
             "unbounded-stream-buffer",
             "shallow-clone-nested-mutable",
             "hardcoded-posix-path-split",
+            "http-header-case-or-media-type",
         ] {
             assert!(found.iter().any(|r| r == expected), "expected {expected} in {found:?}");
         }
@@ -1403,6 +1643,15 @@ export function safeMutateClone(orig: { items: string[] }) {
 export function safePosixPath(name: string) {
   return path.posix.resolve(name).split('/')
 }
+export function safeContentType(req: Request) {
+  const media = req.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+  return media === 'application/json'
+}
+export function safeMergeHeaders(callerHeaders: Record<string, string>) {
+  const headers = new Headers(callerHeaders)
+  if (!headers.has('content-type')) headers.set('content-type', 'application/json')
+  return headers
+}
 "#;
         let found = rules_on(code);
         assert!(!found.iter().any(|r| r == "url-credential-leak-in-log"), "{found:?}");
@@ -1412,6 +1661,7 @@ export function safePosixPath(name: string) {
         assert!(!found.iter().any(|r| r == "unbounded-stream-buffer"), "{found:?}");
         assert!(!found.iter().any(|r| r == "shallow-clone-nested-mutable"), "{found:?}");
         assert!(!found.iter().any(|r| r == "hardcoded-posix-path-split"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "http-header-case-or-media-type"), "{found:?}");
         assert!(!found.iter().any(|r| r == "repeated-branch-subexpression"), "{found:?}");
     }
 }

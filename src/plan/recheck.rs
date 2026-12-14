@@ -408,6 +408,11 @@ pub(super) struct Checked {
     pub regressions: Vec<(crate::model::RepoPath, String)>,
 }
 
+pub(super) struct FastChecked {
+    pub closed: BTreeMap<Key, usize>,
+    pub regressions: Vec<(crate::model::RepoPath, String)>,
+}
+
 impl Checked {
     pub fn follow_up<'a>(&'a self, policy: &'a Policy) -> Judge<'a> {
         Judge { base: &self.program, policy, visible: self.findings.clone(), raw: self.raw.clone(), delta_targets: Vec::new() }
@@ -553,6 +558,195 @@ impl<'a> Judge<'a> {
         profile.mark("verify");
         Ok(Checked { program: head, raw: current, findings, closed, regressions })
     }
+
+    /// Signature-stable single-file fast Judge: verifies local/type-aware syntax rewrites that
+    /// keep every edited file's imports, exports, and exported signatures unchanged by running
+    /// only `front::analyze_file` + single-project `tsrs` on the edited file(s). Returns `None`
+    /// to fall back to full `self.judge(patch)` whenever cross-file or program rules may be affected.
+    /// The final composed end-state is always certified by full `self.judge`.
+    pub fn try_judge_fast(
+        &self,
+        patch: &Patch,
+        moves: &[&super::Scored],
+        reported: &[crate::diff::Reported],
+    ) -> Option<Result<FastChecked, Blocker>> {
+        if !patch.mapping.is_empty() || patch.files.is_empty() || moves.is_empty() {
+            return None;
+        }
+        // Only syntax-rewrite local/type/async/safety/expr moves with no cycle or Run::Program aims.
+        for mv in moves {
+            if mv.payoff.cyclic_files != 0 {
+                return None;
+            }
+            if !matches!(
+                mv.mv.kind,
+                super::MoveKind::RepairAsync
+                    | super::MoveKind::RepairSafety
+                    | super::MoveKind::RepairResource
+                    | super::MoveKind::TightenTypes
+                    | super::MoveKind::ProtectMutation
+                    | super::MoveKind::FlattenControlFlow
+                    | super::MoveKind::PruneLocal
+                    | super::MoveKind::ReplaceChunk
+            ) {
+                return None;
+            }
+            for &aim in &mv.mv.aims {
+                let run = &reported.get(aim)?.finding.rule.rule().run;
+                if !matches!(run, Run::Local(_) | Run::TypeAware(_)) {
+                    return None;
+                }
+            }
+        }
+        let mut changed_ids = Vec::with_capacity(patch.files.len());
+        let mut analyzed: Vec<(FileId, &crate::model::RepoPath, crate::front::FileAnalysis)> = Vec::with_capacity(patch.files.len());
+        for change in &patch.files {
+            let after = change.after.as_deref()?;
+            let file_id = self.base.file(&change.path)?;
+            let analysis = analyze_as(self.base, self.policy, file_id, after);
+            if !analysis.facts.parsed {
+                return Some(Err(Blocker::Regression(format!("cannot parse {}", change.path))));
+            }
+            if !same_module_surface(&self.base.files[file_id], &analysis.facts) {
+                return None;
+            }
+            changed_ids.push(file_id);
+            analyzed.push((file_id, &change.path, analysis));
+        }
+        let snapshot = match patch.apply(&self.base.snapshot) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let after_facts: BTreeMap<FileId, &crate::model::FileFacts> = analyzed.iter().map(|(id, _, a)| (*id, &a.facts)).collect();
+        let (projects, typecheck_findings) =
+            match crate::front::oracle::check_files_fast(self.base, &snapshot, self.policy, &changed_ids, &after_facts) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(Blocker::Unsupported(e))),
+            };
+        let mut regressions = Vec::new();
+        for &(_, path, _) in &analyzed {
+            let prior_type_errors = self.base.checker.type_errors_for(path);
+            for (code, count) in projects.type_errors_for(path) {
+                if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
+                    regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
+                }
+            }
+        }
+        let changed_paths: BTreeSet<&crate::model::RepoPath> = patch.files.iter().map(|f| &f.path).collect();
+        let mut raw_after: Vec<Finding> = analyzed.iter().flat_map(|(_, _, a)| a.findings.iter().cloned()).collect();
+        raw_after.extend(typecheck_findings.into_iter().filter(|f| changed_paths.contains(&f.path)));
+        let raw_after_counts = counts(&raw_after);
+
+        let active = |rule: crate::finding::RuleId, path: &crate::model::RepoPath| {
+            self.policy.priority(rule, path, self.base.profile(path)).is_some()
+        };
+        raw_after.retain(|f| active(f.rule, &f.path));
+        let shadowed = crate::gate::shadow(raw_after);
+        let mut supps: BTreeMap<crate::model::RepoPath, Vec<crate::model::Suppression>> = BTreeMap::new();
+        for (_, path, a) in &analyzed {
+            if !a.facts.suppressions.is_empty() {
+                supps.insert((*path).clone(), a.facts.suppressions.clone());
+            }
+        }
+        let gated_after =
+            crate::rules::suppression::apply(supps.iter().map(|(p, s)| (p, s.as_slice())), shadowed, |rule, path| active(rule, path));
+        let mut after_counts: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut after_sample: BTreeMap<Key, &Finding> = BTreeMap::new();
+        for f in &gated_after {
+            let k = f.key();
+            *after_counts.entry(k.clone()).or_default() += 1;
+            after_sample.entry(k).or_insert(f);
+        }
+        let mut before_counts: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut before_path: BTreeMap<Key, &crate::model::RepoPath> = BTreeMap::new();
+        for f in &self.visible {
+            if changed_paths.contains(&f.path) && matches!(f.rule.rule().run, Run::Local(_) | Run::TypeAware(_)) {
+                let k = f.key();
+                *before_counts.entry(k.clone()).or_default() += 1;
+                before_path.entry(k).or_insert(&f.path);
+            }
+        }
+        for (key, &n_after) in &after_counts {
+            let n_before = before_counts.get(key).copied().unwrap_or_default();
+            if n_after > n_before
+                && let Some(f) = after_sample.get(key)
+            {
+                regressions.push((f.path.clone(), format!("New {} at {}:{}", f.rule.name(), f.path, f.span.line)));
+            }
+        }
+        let mut closed = BTreeMap::new();
+        for (key, &n_before) in &before_counts {
+            let n_after = after_counts.get(key).copied().unwrap_or_default();
+            if n_after < n_before {
+                let delta = n_before - n_after;
+                let base_raw = self.raw.get(key).copied().unwrap_or_default();
+                let cur_raw = raw_after_counts.get(key).copied().unwrap_or_default();
+                if base_raw > 0 && cur_raw >= base_raw {
+                    if let Some(p) = before_path.get(key) {
+                        regressions.push(((*p).clone(), format!("newly masked {}", key.as_str())));
+                    }
+                } else {
+                    *closed.entry(key.clone()).or_default() += delta;
+                }
+            }
+        }
+        Some(Ok(FastChecked { closed, regressions }))
+    }
+}
+
+fn same_uses(a: &crate::model::Uses, b: &crate::model::Uses) -> bool {
+    use crate::model::Uses;
+    match (a, b) {
+        (Uses::Nothing, Uses::Nothing) => true,
+        (Uses::All { type_only: x }, Uses::All { type_only: y }) => x == y,
+        (Uses::Names(xs), Uses::Names(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.name == y.name && x.value == y.value)
+        }
+        _ => false,
+    }
+}
+
+/// True when `after` keeps the exact same import edges, exported names, and exported function
+/// signatures as `before` — so no other file's imports or type checks can break.
+fn same_module_surface(before: &crate::model::FileFacts, after: &crate::model::FileFacts) -> bool {
+    if before.imports.len() != after.imports.len() || before.exports.len() != after.exports.len() {
+        return false;
+    }
+    let same_imports = before
+        .imports
+        .iter()
+        .zip(&after.imports)
+        .all(|(a, b)| a.specifier == b.specifier && a.kind == b.kind && a.type_only == b.type_only && same_uses(&a.uses, &b.uses));
+    if !same_imports {
+        return false;
+    }
+    let same_exports = before.exports.iter().zip(&after.exports).all(|(a, b)| a.name == b.name && a.type_only == b.type_only);
+    if !same_exports {
+        return false;
+    }
+    #[derive(PartialEq, Eq)]
+    struct ExportedSig<'a> {
+        name: Option<&'a str>,
+        is_async: bool,
+        is_generator: bool,
+        returns: Option<&'a str>,
+        params: Vec<Option<&'a str>>,
+    }
+    fn exported_sigs(facts: &crate::model::FileFacts) -> Vec<ExportedSig<'_>> {
+        facts
+            .functions
+            .iter()
+            .filter(|f| !f.exported_as.is_empty())
+            .map(|f| ExportedSig {
+                name: f.name.as_deref(),
+                is_async: f.is_async,
+                is_generator: f.is_generator,
+                returns: f.returns.as_deref(),
+                params: f.params.iter().map(|p| p.type_text.as_deref()).collect(),
+            })
+            .collect()
+    }
+    exported_sigs(before) == exported_sigs(after)
 }
 
 /// Files whose `missing()` import diagnostics can differ between `base` and `head`: changed files,

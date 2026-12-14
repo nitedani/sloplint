@@ -255,7 +255,14 @@ impl<'p> At<'_, 'p> {
         let decl = declared(program, self.file, *import, name)?;
         let referrers = program.referrers.get(&(self.file, index))?;
         let home = program.symbols.decls[decl].0;
-        if program.roots.contains(&self.file) || referrers.iter().any(|r| r.interface) || home == self.file {
+        let dynamically_loaded = program.files.iter().enumerate().any(|(file, facts)| {
+            facts
+                .imports
+                .iter()
+                .enumerate()
+                .any(|(i, imp)| imp.kind == crate::model::ImportKind::Dynamic && program.imports.target(file, i) == Some(self.file))
+        });
+        if program.roots.contains(&self.file) || referrers.iter().any(|r| r.interface) || home == self.file || dynamically_loaded {
             return None;
         }
         // Referrers include consumers further along the re-export chain.

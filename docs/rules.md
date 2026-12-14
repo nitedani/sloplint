@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 418 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 419 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 122 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 123 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -35,6 +35,7 @@ What one file's syntax, scopes and control flow show.
 | `edge-top-level-node-import` | P1 | local | architecture | A top-level static `node:*` builtin import in an edge/worker-targeted package crashes non-Node runtimes at module load |
 | `fanout-shared-mutable-payload` | P1 | local | correctness | A loop delivering the same mutable binary buffer (`Uint8Array`/`ArrayBuffer`/`Buffer`/`DataView`) to multiple listeners without cloning per recipient |
 | `hardcoded-posix-path-split` | P2 | local | correctness | Calling `.split('/')`, `.startsWith('/')`, `.endsWith('/')`, or `.lastIndexOf('/')` directly on a raw OS filesystem path without separator normalization |
+| `http-header-case-or-media-type` | P2 | local | correctness | Case-sensitive or parameter-blind HTTP header / `Content-Type` handling (spreading unknown headers over a hardcoded header key, exact `=== 'application/json'` check, or uppercase `req.headers['Content-Type']`) |
 | `node-engine-unsupported-api` | P1 | local | correctness | A runtime API newer than the package's declared `engines.node` minimum version crashes on supported Node releases |
 | `repeated-branch-subexpression` | P4 | local | readability | The same non-trivial call expression repeated verbatim across every branch of an `if`/`else` |
 | `shallow-clone-nested-mutable` | P2 | local | correctness | A shallow clone (`{ ...orig }` or `Object.assign({}, orig)`) followed by mutating a nested property or collection in place, corrupting the original |

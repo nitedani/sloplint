@@ -670,9 +670,18 @@ pub(super) type FrameSlots = Vec<Mutex<Result<Vec<Frame>, String>>>;
 
 impl Checks {
     pub(super) fn schedule(program: &Program, policy: &Policy) -> Self {
+        let all: Vec<FileId> = (0..program.files.len()).collect();
+        Self::schedule_for(program, policy, &all)
+    }
+
+    pub(super) fn schedule_for(program: &Program, policy: &Policy, subset: &[FileId]) -> Self {
         let mut files = Vec::new();
         let mut configs = BTreeMap::new();
-        for (id, facts) in program.files.iter().enumerate().filter(|(_, f)| f.parsed) {
+        for &id in subset {
+            let Some(facts) = program.files.get(id) else { continue };
+            if !facts.parsed {
+                continue;
+            }
             files.push(id);
             if facts.kind != FileKind::Source {
                 continue;
@@ -845,7 +854,19 @@ impl Checks {
         if self.files.is_empty() {
             return Ok(vec![]);
         }
-        findings(program, &root(program), self.saved)
+        findings_on(program, &program.snapshot, &root(program), self.saved, None)
+    }
+
+    pub(super) fn finish_fast(
+        self,
+        base: &Program,
+        snapshot: &Snapshot,
+        after_facts: &BTreeMap<FileId, &crate::model::FileFacts>,
+    ) -> Result<Vec<Finding>, String> {
+        if self.files.is_empty() {
+            return Ok(vec![]);
+        }
+        findings_on(base, snapshot, &root(base), self.saved, Some(after_facts))
     }
 }
 
@@ -894,7 +915,10 @@ fn options(tsrs: &str) -> Value {
 
 /// The snapshot, including in-tree symlinks, sharing `Arc<str>` buffers directly.
 pub(super) fn sources(program: &Program) -> std::sync::Arc<BTreeMap<String, std::sync::Arc<str>>> {
-    let snapshot = &program.snapshot;
+    sources_from(&program.snapshot)
+}
+
+pub(super) fn sources_from(snapshot: &Snapshot) -> std::sync::Arc<BTreeMap<String, std::sync::Arc<str>>> {
     let mut files: BTreeMap<String, std::sync::Arc<str>> = snapshot
         .texts()
         .filter(|(path, _)| !markdown::is_doc(path))
@@ -951,10 +975,10 @@ fn checker_pool() -> &'static rayon::ThreadPool {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, std::num::NonZero::get).div_ceil(2).clamp(2, 16));
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, std::num::NonZero::get).clamp(2, 32));
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
-            .stack_size(256 << 20)
+            .stack_size(128 << 20)
             .thread_name(|i| format!("slopzero-typecheck-{i}"))
             .build()
             .expect("create typecheck thread pool")
@@ -1101,7 +1125,14 @@ fn collect_raw_frames<'a>(frames: &'a [Frame], root: &str, target: &RepoPath) ->
         .collect()
 }
 
-fn filter_file(program: &Program, partial: &[bool], path: RepoPath, mut frames: Vec<(&'static Rule, &Frame)>) -> Vec<Finding> {
+fn filter_file(
+    program: &Program,
+    snapshot: &Snapshot,
+    after_facts: Option<&BTreeMap<FileId, &crate::model::FileFacts>>,
+    partial: &[bool],
+    path: RepoPath,
+    mut frames: Vec<(&'static Rule, &Frame)>,
+) -> Vec<Finding> {
     let blind: Vec<&Rule> = frames.iter().filter(|(_, frame)| frame.message.id == NO_STRICT_NULL_CHECKS).map(|(rule, _)| *rule).collect();
     frames.retain(|(rule, _)| !blind.iter().any(|r| std::ptr::eq(*r, *rule)));
     let file = program.file(&path);
@@ -1114,7 +1145,7 @@ fn filter_file(program: &Program, partial: &[bool], path: RepoPath, mut frames: 
     if frames.is_empty() {
         return Vec::new();
     }
-    let Some(text) = program.snapshot.text(&path) else { return Vec::new() };
+    let Some(text) = snapshot.text(&path) else { return Vec::new() };
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path.as_str()).unwrap_or_default();
     let parsed = Parser::new(&allocator, text, source_type).parse();
@@ -1125,7 +1156,8 @@ fn filter_file(program: &Program, partial: &[bool], path: RepoPath, mut frames: 
         let range = frame.range.unwrap_or(Range { pos: 0, end: 0 });
         if std::ptr::eq(rule, &FILTER_FIRST)
             && !file.is_some_and(|file| {
-                program.files[file]
+                let facts = after_facts.and_then(|m| m.get(&file).copied()).unwrap_or(&program.files[file]);
+                facts
                     .rewrites
                     .get(&(range.pos, range.end))
                     .is_some_and(|pass| pass.usage == crate::model::ArrayUse::Find && crate::flow::arrays::equivalent(program, file, pass))
@@ -1171,9 +1203,15 @@ fn filter_file(program: &Program, partial: &[bool], path: RepoPath, mut frames: 
 }
 
 /// Rule diagnostics as findings; the checker's own messages about the code's types are left to `tsc`.
-fn findings(program: &Program, root: &str, saved: Vec<Arc<Saved>>) -> Result<Vec<Finding>, String> {
+fn findings_on(
+    program: &Program,
+    snapshot: &Snapshot,
+    root: &str,
+    saved: Vec<Arc<Saved>>,
+    after_facts: Option<&BTreeMap<FileId, &crate::model::FileFacts>>,
+) -> Result<Vec<Finding>, String> {
     for project in &saved {
-        project.prepared.get_or_init(|| prepare_saved(&project.answers.frames, &program.snapshot, root));
+        project.prepared.get_or_init(|| prepare_saved(&project.answers.frames, snapshot, root));
     }
     let mut missing = BTreeSet::new();
     let mut by_file: BTreeMap<RepoPath, FileWork<'_>> = BTreeMap::new();
@@ -1212,7 +1250,7 @@ fn findings(program: &Program, root: &str, saved: Vec<Arc<Saved>>) -> Result<Vec
         .into_par_iter()
         .map(|(path, work)| match work {
             FileWork::Cached(items, _) => {
-                if program.snapshot.text(&path).is_none() {
+                if snapshot.text(&path).is_none() {
                     return Vec::new();
                 }
                 let is_partial = program.file(&path).is_some_and(|file| partial[file]);
@@ -1222,7 +1260,7 @@ fn findings(program: &Program, root: &str, saved: Vec<Arc<Saved>>) -> Result<Vec
                     .map(|(_, finding)| finding.clone())
                     .collect()
             }
-            FileWork::Recompute(frames) => filter_file(program, &partial, path, frames),
+            FileWork::Recompute(frames) => filter_file(program, snapshot, after_facts, &partial, path, frames),
         })
         .collect();
     Ok(per_file.into_iter().flatten().collect())

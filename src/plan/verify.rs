@@ -236,6 +236,7 @@ struct CandidateMeta {
     finding_keys: BTreeSet<Key>,
     changes_cycles: bool,
     local_semantic: bool,
+    fast_eligible: bool,
     file_count: usize,
     line_est: usize,
 }
@@ -272,6 +273,15 @@ fn build_metas(cx: &PlanCx, dag: &dag::RefactorDag, origin: &[usize], proposals:
             let local_semantic = matches!(mv.mv.proof, super::Proof::Semantic { .. })
                 && mv.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. }))
                 && mv.payoff.cyclic_files == 0;
+            let fast_eligible = local_semantic
+                && patch.mapping.is_empty()
+                && !mv.mv.aims.is_empty()
+                && patch.files.iter().all(|f| f.after.is_some() && cx.program.file(&f.path).is_some())
+                && mv.mv.aims.iter().all(|&a| {
+                    cx.reported
+                        .get(a)
+                        .is_some_and(|r| matches!(r.finding.rule.rule().run, crate::rules::Run::Local(_) | crate::rules::Run::TypeAware(_)))
+                });
             CandidateMeta {
                 old,
                 writes,
@@ -281,6 +291,7 @@ fn build_metas(cx: &PlanCx, dag: &dag::RefactorDag, origin: &[usize], proposals:
                 finding_keys,
                 changes_cycles: mv.payoff.cyclic_files != 0,
                 local_semantic,
+                fast_eligible,
                 file_count: patch.files.len(),
                 line_est: endstate::review::line_bound(patch),
             }
@@ -343,13 +354,15 @@ fn pack_next_batch(
         return Vec::new();
     }
     let ordered: Vec<usize> = if fast_lane {
-        let mut by_cost: Vec<(std::cmp::Reverse<u64>, usize, usize)> = remaining
+        let mut by_cost: Vec<(bool, std::cmp::Reverse<u64>, usize, usize)> = remaining
             .iter()
             .enumerate()
-            .map(|(pos, &id)| (std::cmp::Reverse(search::score(&proposals[id].payoff).band), blast_radius(&metas[id]), pos))
+            .map(|(pos, &id)| {
+                (!metas[id].fast_eligible, std::cmp::Reverse(search::score(&proposals[id].payoff).band), blast_radius(&metas[id]), pos)
+            })
             .collect();
         by_cost.sort_unstable();
-        by_cost.into_iter().map(|(_, _, pos)| remaining[pos]).collect()
+        by_cost.into_iter().map(|(_, _, _, pos)| remaining[pos]).collect()
     } else {
         std::mem::take(remaining)
     };
@@ -359,17 +372,23 @@ fn pack_next_batch(
     let mut batch_files = 0usize;
     let mut batch_lines = 0usize;
     let mut batch_pkg: Option<&str> = None;
+    let mut batch_fast: Option<bool> = None;
     let mut deferred = Vec::new();
     for id in ordered {
         let pkg = metas[id].writes.iter().next().map(package_key);
         let fits_size =
             batch.is_empty() || (batch_files + metas[id].file_count <= MAX_FILES && batch_lines + metas[id].line_est <= MAX_LINES);
+        let same_lane = batch_fast.is_none_or(|f| f == metas[id].fast_eligible);
         let independent = batch.len() < lane_cap
             && fits_size
+            && same_lane
             && batch.iter().all(|&other| independent_pair(&metas[id], &metas[other], dag, &patches[id], &patches[other]));
         if independent && (batch_pkg.is_none() || batch_pkg == pkg) {
             if batch_pkg.is_none() {
                 batch_pkg = pkg;
+            }
+            if batch_fast.is_none() {
+                batch_fast = Some(metas[id].fast_eligible);
             }
             batch_files += metas[id].file_count;
             batch_lines += metas[id].line_est;
@@ -581,10 +600,28 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
 
     #[cfg(feature = "profiling")]
     let t_mat = std::time::Instant::now();
-    let raw_moves = std::mem::take(&mut plan.moves);
-    let mat_results: Vec<(usize, Scored, Result<Patch, Blocker>)> = raw_moves
+    let mut indexed_raw: Vec<(usize, Scored)> = std::mem::take(&mut plan.moves).into_iter().enumerate().collect();
+    // Rank candidates BEFORE materializing so under tight budgets we never spend seconds
+    // parsing & local-checking thousands of P4 candidates before dispatching Judge batch #1.
+    indexed_raw.sort_by(|a, b| {
+        search::compare(&a.1.payoff, &b.1.payoff).then_with(|| a.1.mv.edits.cmp(&b.1.mv.edits)).then_with(|| a.0.cmp(&b.0))
+    });
+    let mat_cap = if cx.budget.is_limited() {
+        let left_ms = cx.budget.left().map_or(0, |d| d.as_millis() as usize);
+        if left_ms < 5_000 { 256 } else { 640 }
+    } else {
+        usize::MAX
+    };
+    let tail_raw = if indexed_raw.len() > mat_cap { indexed_raw.split_off(mat_cap) } else { Vec::new() };
+    for (_, m) in tail_raw {
+        let mut advice = search::advice(&m.mv, Unproven::NoGain);
+        advice.classification = "not_reached";
+        advice.reason = "budget reached before verification".into();
+        plan.advice.push(advice);
+        not_reached_count += 1;
+    }
+    let mat_results: Vec<(usize, Scored, Result<Patch, Blocker>)> = indexed_raw
         .into_par_iter()
-        .enumerate()
         .map(|(old, m)| {
             let res = materialize_lazy(cx.program, &m.mv.edits).and_then(|p| {
                 // Fast parallel per-move syntax & local-rule pre-filter (~0.2ms/move) so local
@@ -609,15 +646,12 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     }
     #[cfg(feature = "profiling")]
     eprintln!(
-        "{{\"stage\":\"verify-materialize\",\"ms\":{},\"ok\":{},\"rejected\":{}}}",
+        "{{\"stage\":\"verify-materialize\",\"ms\":{},\"ok\":{},\"rejected\":{},\"deferred\":{}}}",
         t_mat.elapsed().as_millis(),
         materialized.len(),
-        rejected_count
+        rejected_count,
+        not_reached_count
     );
-    // Pre-rank all candidate moves by impact::Score descending before judging.
-    materialized.sort_by(|a, b| {
-        search::compare(&a.1.payoff, &b.1.payoff).then_with(|| a.1.mv.edits.cmp(&b.1.mv.edits)).then_with(|| a.0.cmp(&b.0))
-    });
     let mut origin = Vec::with_capacity(materialized.len());
     let mut proposals = Vec::with_capacity(materialized.len());
     let mut patches = Vec::with_capacity(materialized.len());
@@ -641,27 +675,24 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         (0..proposals.len()).partition(|&i| plan.dag.nodes[origin[i]].requirements.is_empty());
     let metas = build_metas(cx, &plan.dag, &origin, &proposals, &patches);
 
-    // Phase 1: Continuous barrier-free worker pool bounded to 4 concurrent rebuilds so
-    // each Judge worker saturates Rayon + tsrs without spiking peak RSS or thrashing cores.
+    // Phase 1: Parallel Judge worker pool. Signature-stable local/type-aware batches run
+    // through `try_judge_fast` (~10 MB RAM, single tsconfig project only), scaling cleanly up
+    // to 16 parallel workers on 32-core boxes; structural/cross-file batches fall back to full `judge`.
     let cores = rayon::current_num_threads();
+    let has_fast_candidates = standalone_queue.iter().any(|&i| metas[i].local_semantic);
+    let worker_ceiling = if has_fast_candidates { cores.div_ceil(2).clamp(4, 16) } else { cores.div_ceil(3).clamp(2, 8) };
     let max_workers = if !cx.budget.is_limited() {
-        cores.div_ceil(4).clamp(2, 4)
-    } else if cx.budget.left().is_some_and(|l| l < Duration::from_secs(2)) {
-        1
-    } else if cx.budget.left().is_some_and(|l| l < Duration::from_secs(5)) {
+        worker_ceiling
+    } else if cx.budget.left().is_some_and(|l| l < Duration::from_millis(500)) {
         2
+    } else if cx.budget.left().is_some_and(|l| l < Duration::from_secs(6)) {
+        worker_ceiling.min(8)
     } else {
-        cores.div_ceil(4).clamp(2, 4)
+        worker_ceiling
     }
     .min(standalone_queue.len().max(1));
-    let initial_batch: usize = if cx.budget.expired() || cx.budget.left().is_some_and(|l| l < Duration::from_secs(2)) {
-        1
-    } else if standalone_queue.len() >= 16 {
-        8
-    } else {
-        4
-    };
-    let tight_budget = cx.budget.left().is_some_and(|l| l < Duration::from_secs(2));
+    let tight_budget = cx.budget.left().is_some_and(|l| l < Duration::from_secs(6));
+    let initial_batch: usize = if tight_budget || standalone_queue.len() < 16 { 4 } else { 8 };
     let pool_state = Mutex::new(PoolState {
         remaining: standalone_queue,
         bisect_queue: VecDeque::new(),
@@ -680,33 +711,68 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let base_cycles = trials.cycles;
     let dag_ref = &plan.dag;
     let pool_view = PoolView { cx, proposals: &proposals, patches: &patches, metas: &metas };
+    // Cap concurrent full whole-program `Judge::judge` rebuilds to 4 to keep peak RSS bounded,
+    // while `try_judge_fast` batches run up to 16-wide with <50 MB each.
+    let full_judge_permits = (Mutex::new(0usize), Condvar::new());
+    let max_full_judges = cores.div_ceil(8).clamp(2, 4);
     let run_judge = |ids: &[usize], patch: &Patch| {
         let started = Instant::now();
         let mut reg_paths = BTreeSet::new();
         let mut partial_obs = None;
-        let res = judge_ref.judge(patch).and_then(|checked| {
-            let cycles = cyclic_files(&checked.program);
-            let obs = Observation { closed: checked.closed, cycles: cycles - base_cycles };
-            if let Some((_, why)) = checked.regressions.first() {
-                for (p, _) in &checked.regressions {
-                    reg_paths.insert(p.clone());
+        let batch_moves: Vec<&Scored> = ids.iter().map(|&i| &proposals[i]).collect();
+        let mut used_fast = false;
+        let res = if let Some(fast_res) = judge_ref.try_judge_fast(patch, &batch_moves, cx.reported) {
+            used_fast = true;
+            fast_res.and_then(|checked| {
+                let obs = Observation { closed: checked.closed, cycles: 0 };
+                if let Some((_, why)) = checked.regressions.first() {
+                    for (p, _) in &checked.regressions {
+                        reg_paths.insert(p.clone());
+                    }
+                    partial_obs = Some(obs);
+                    return Err(Blocker::Regression(why.clone()));
                 }
-                partial_obs = Some(obs);
-                return Err(Blocker::Regression(why.clone()));
+                Ok(obs)
+            })
+        } else {
+            {
+                let mut active = full_judge_permits.0.lock().unwrap_or_else(|e| e.into_inner());
+                while *active >= max_full_judges {
+                    active = full_judge_permits.1.wait(active).unwrap_or_else(|e| e.into_inner());
+                }
+                *active += 1;
             }
-            Ok(obs)
-        });
+            let out = judge_ref.judge(patch).and_then(|checked| {
+                let cycles = cyclic_files(&checked.program);
+                let obs = Observation { closed: checked.closed, cycles: cycles - base_cycles };
+                if let Some((_, why)) = checked.regressions.first() {
+                    for (p, _) in &checked.regressions {
+                        reg_paths.insert(p.clone());
+                    }
+                    partial_obs = Some(obs);
+                    return Err(Blocker::Regression(why.clone()));
+                }
+                Ok(obs)
+            });
+            {
+                let mut active = full_judge_permits.0.lock().unwrap_or_else(|e| e.into_inner());
+                *active = active.saturating_sub(1);
+                full_judge_permits.1.notify_one();
+            }
+            out
+        };
         let elapsed = started.elapsed();
         #[cfg(feature = "profiling")]
         eprintln!(
-            "{{\"stage\":\"batch-outcome\",\"n\":{},\"ms\":{},\"ok\":{},\"reg_paths\":{},\"why\":{:?}}}",
+            "{{\"stage\":\"batch-outcome\",\"fast\":{},\"n\":{},\"ms\":{},\"ok\":{},\"reg_paths\":{},\"why\":{:?}}}",
+            used_fast,
             ids.len(),
             elapsed.as_millis(),
             res.is_ok(),
             reg_paths.len(),
             res.as_ref().err().map(Blocker::reason).unwrap_or_default()
         );
-        let _ = ids;
+        let _ = (ids, used_fast);
         (elapsed, res, reg_paths, partial_obs)
     };
 
@@ -774,7 +840,11 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                             let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 let reserve = st.escrow.endstate_escrow(st.verified.len(), !st.verified.is_empty());
-                                let admit_margin = st.escrow.ema_judge().max(Duration::from_millis(400));
+                                let admit_margin = if st.verified.is_empty() {
+                                    Duration::from_millis(250)
+                                } else {
+                                    st.escrow.ema_judge().max(Duration::from_millis(400))
+                                };
                                 let budget_ok =
                                     st.dispatched == 0 || cx.budget.left().is_some_and(|left| left > reserve.saturating_add(admit_margin));
                                 if st.stopped || !budget_ok {
