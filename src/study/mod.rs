@@ -13,6 +13,7 @@ pub mod limits;
 pub mod memo;
 pub mod negotiation;
 pub mod parity;
+pub mod publication;
 pub mod redaction;
 pub mod replay;
 pub mod restart;
@@ -46,6 +47,7 @@ pub enum StudyKind {
     Schema,
     Scopes,
     Limits,
+    Publication,
     Negotiation,
     All,
 }
@@ -70,6 +72,7 @@ impl StudyKind {
             Self::Schema => "schema",
             Self::Scopes => "scopes",
             Self::Limits => "limits",
+            Self::Publication => "publication",
             Self::Negotiation => "negotiation",
             Self::All => "all",
         }
@@ -177,6 +180,7 @@ pub fn run(
         StudyKind::Schema => schema::run(head, base),
         StudyKind::Scopes => scopes::run(head, base),
         StudyKind::Limits => limits::run(head, base),
+        StudyKind::Publication => publication::run(head, base),
         StudyKind::Negotiation => negotiation::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
@@ -196,6 +200,7 @@ pub fn run(
             all.extend(schema::run(head, base));
             all.extend(scopes::run(head, base));
             all.extend(limits::run(head, base));
+            all.extend(publication::run(head, base));
             all.extend(negotiation::run(head, base));
             all
         }

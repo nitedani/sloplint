@@ -38,6 +38,7 @@ pub mod study_limits;
 pub mod study_memo;
 pub mod study_negotiation;
 pub mod study_parity;
+pub mod study_publication;
 pub mod study_redaction;
 pub mod study_replay;
 pub mod study_restart;
