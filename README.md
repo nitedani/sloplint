@@ -70,6 +70,9 @@ Run `slopzero --study <name>` (or `--study all --format html`) to run determinis
 | `negotiation` | Proves RFC 9110 §12.5.1 HTTP content-negotiation specificity & quality selection across the 4,800-request wildcard matrix |
 | `drain` | Proves Node/Web stream backpressure violations and premature writes before `'drain'` across 126 chunk sequences × H ∈ {1, 2, 3} |
 | `hydration` | Proves SSR hydration comment-nesting & marker-depth parity across all balanced forests (0–4 nested pairs) via bounded DFA intersection |
+| `upsert` | Proves SQL upsert conflict-action preservation across chained builder methods and dialect joins over 158 clause lists and 1,264 conflict masks |
+| `sourcemaps` | Proves stack-frame wrapper-prefix UTF-16 offset composition and ECMA-426 source-map remap fidelity across first-line and later-line coordinates |
+| `route-match` | Proves route-selection vs active-state hook pathname percent-decoding parity across the 135-path matrix (lost matches, changed captures, and `%2F` preservation) |
 
 ## How slopzero compares
 
