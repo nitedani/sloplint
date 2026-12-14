@@ -301,7 +301,7 @@ fn analyze_function(
     if input.is_async || input.is_generator || input.params.rest.is_some() || input.params.items.is_empty() {
         return;
     }
-    let Some((required, defaults)) = parse_params(cx, input.params) else { return };
+    let Some((required, defaults)) = parse_params(cx, input.params, top_consts) else { return };
     if required.is_empty() || required.len() > 3 || input.params.items.len() > 4 {
         return;
     }
@@ -361,7 +361,7 @@ fn analyze_function(
     }
 }
 
-fn parse_params(cx: &Cx, params: &FormalParameters) -> Option<(Vec<SymbolId>, Vec<DefaultParam>)> {
+fn parse_params(cx: &Cx, params: &FormalParameters, top_consts: &[TopConst]) -> Option<(Vec<SymbolId>, Vec<DefaultParam>)> {
     let mut required = Vec::new();
     let mut defaults = Vec::new();
     for (index, param) in params.items.iter().enumerate() {
@@ -378,14 +378,17 @@ fn parse_params(cx: &Cx, params: &FormalParameters) -> Option<(Vec<SymbolId>, Ve
             return None;
         }
         if let Some(init) = &param.initializer {
-            let value = int_literal(init)?;
-            defaults.push(DefaultParam {
-                symbol,
-                name: id.name.to_string(),
-                value,
-                param_index: index,
-                span: cx.span(param.span.start, param.span.end),
-            });
+            let (name, value, span) = if let Some(value) = int_literal(init) {
+                (id.name.to_string(), value, cx.span(param.span.start, param.span.end))
+            } else if let Expression::Identifier(ref_id) = init.get_inner_expression()
+                && let Some(ref_sym) = cx.index().symbol(ref_id)
+                && let Some(tc) = top_consts.iter().find(|tc| tc.symbol == ref_sym)
+            {
+                (tc.name.clone(), tc.value, tc.span)
+            } else {
+                return None;
+            };
+            defaults.push(DefaultParam { symbol, name, value, param_index: index, span });
         } else if param.optional || !defaults.is_empty() {
             return None;
         } else {

@@ -153,3 +153,32 @@ export function quotaTone(used: number, expected: number): 'ok' | 'near' | 'over
     let findings = scan(&[("src/quota-bar.ts", src), ("src/quota-bar.test.ts", QUOTA_BAR_TEST_TS)]);
     assert!(findings.is_empty(), "{findings:?}");
 }
+
+#[test]
+fn default_param_referencing_top_level_const_matches_openagent_quota_bar() {
+    let src = r#"
+const NEAR_BAND = 5
+export function quotaTone(percentUsed: number, boundaryPercent: number, band = NEAR_BAND) {
+  if (percentUsed >= 100) return 'full'
+  if (percentUsed > boundaryPercent + band) return 'over'
+  if (percentUsed >= boundaryPercent - band) return 'near'
+  return 'under'
+}
+"#;
+    let test = r#"
+import { quotaTone } from './quota-bar'
+test('quotaTone', () => {
+  expect(quotaTone(10, 43)).toBe('under')
+  expect(quotaTone(41, 43)).toBe('near')
+  expect(quotaTone(46, 43)).toBe('near')
+  expect(quotaTone(60, 43)).toBe('over')
+  expect(quotaTone(100, 43)).toBe('full')
+  expect(quotaTone(100, 100)).toBe('full')
+  expect(quotaTone(99, 100)).toBe('near')
+})
+"#;
+    let findings = scan(&[("src/quota-bar.ts", src), ("src/quota-bar.test.ts", test)]);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let msg = findings[0]["message"].as_str().unwrap();
+    assert!(msg.contains("NEAR_BAND = 5") && msg.contains("3..=16") && msg.contains("all 7 tests"), "msg={msg}");
+}

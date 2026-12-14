@@ -150,7 +150,7 @@ export function checkAll(
 }
 "#
         ),
-        vec![r, r, r, r, r, r, r, r, r, r]
+        vec![r; 9]
     );
 
     // FP: .pathname, stripped query/hash, local fs paths, enclosing guard, non-extension suffix, URL object type, tests
@@ -348,6 +348,15 @@ export function freshClientDial(cb: () => void) {
   const socket = net.connect(8080)
   socket.once('error', cb)
   return socket
+}
+
+export function bareConnectAndUpgradeClose(server: { on(ev: string, cb: (r: unknown, s: Sock) => void): void }, cb: () => void) {
+  const socket = connect(8080, '127.0.0.1')
+  socket.once('error', cb)
+  server.on('upgrade', (_req, sock) => {
+    sock.once('finish', cb)
+    sock.end('HTTP/1.1 400 Bad Request\r\n\r\n')
+  })
 }
 
 export function nonLifecycleEvent(socket: Sock, cb: () => void) {

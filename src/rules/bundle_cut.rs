@@ -94,7 +94,9 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                         internal_edges[file].push((to, edge));
                     }
                 }
-                Resolution::External(pkg) if !import.specifier.starts_with("node:") && !pkg.starts_with("node:") => {
+                Resolution::External(pkg)
+                    if !import.specifier.starts_with("node:") && !pkg.starts_with("node:") && !is_core_ui_runtime_package(pkg) =>
+                {
                     external_edges[file].push((pkg.clone(), edge));
                 }
                 Resolution::Builtin | Resolution::Asset | Resolution::Unresolved | Resolution::External(_) => {}
@@ -165,6 +167,10 @@ fn is_production_file(program: &Program, file: FileId) -> bool {
         return false;
     }
     !is_excluded_path(facts.path.as_str())
+}
+
+fn is_core_ui_runtime_package(pkg: &str) -> bool {
+    matches!(pkg, "react" | "react-dom" | "vue" | "@vue/server-renderer" | "solid-js" | "svelte" | "preact")
 }
 
 fn is_excluded_path(path: &str) -> bool {

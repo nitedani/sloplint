@@ -479,11 +479,15 @@ fn check_url_extension_check_with_query(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
+    let mut seen = BTreeSet::new();
     for node in cx.nodes() {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Some((target, ext_label)) = extract_extension_check_target(call) else { continue };
         let Some(origin) = resolve_unstripped_url(cx, target, 0) else { continue };
         if is_url_stripped_or_guarded(cx, node.id(), target, &origin) {
+            continue;
+        }
+        if !seen.insert((cx.enclosing_function(node.id()), origin.key().to_string())) {
             continue;
         }
         let target_snippet = target.span().source_text(cx.text()).trim();
@@ -770,7 +774,7 @@ fn is_url_stripped_or_guarded(cx: &Cx, call_node: NodeId, target: &Expression, o
 
 const SOCKET_LIFECYCLE_EVENTS: &[&str] = &["close", "error", "end", "finish"];
 const BARE_SOCKET_NAMES: &[&str] = &["socket", "netSocket", "rawSocket"];
-const SOCKET_CLEANUP_METHODS: &[&str] = &["off", "removeListener", "removeAllListeners"];
+const SOCKET_CLEANUP_METHODS: &[&str] = &["off", "removeListener", "removeAllListeners", "end", "destroy"];
 
 fn check_socket_once_listener_leak(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
@@ -813,6 +817,7 @@ fn is_fresh_socket_constructor(expr: &Expression) -> bool {
                 ["net", "connect" | "createConnection"]
                     | ["tls", "connect"]
                     | ["dgram", "createSocket"]
+                    | ["connect"]
                     | ["createConnection"]
                     | ["createSocket"]
             )
@@ -922,7 +927,7 @@ fn is_connection_lifecycle_callback(cx: &Cx, fn_id: NodeId) -> bool {
             .first()
             .and_then(Argument::as_expression)
             .and_then(static_string_value)
-            .is_some_and(|ev| matches!(ev, "connection" | "secureConnection"))
+            .is_some_and(|ev| matches!(ev, "connection" | "secureConnection" | "upgrade"))
 }
 
 fn cleanup_search_spans(cx: &Cx, enclosing_fn: NodeId) -> Vec<Span> {
@@ -964,7 +969,7 @@ fn has_socket_cleanup(cx: &Cx, enclosing_fn: NodeId, target_keys: &BTreeSet<Stri
         if !recv_keys.iter().any(|k| target_keys.contains(k)) {
             continue;
         }
-        if method == "removeAllListeners" && call.arguments.is_empty() {
+        if matches!(method, "end" | "destroy") || (method == "removeAllListeners" && call.arguments.is_empty()) {
             return true;
         }
         match call.arguments.first().and_then(Argument::as_expression).and_then(static_string_value) {
