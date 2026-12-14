@@ -9,6 +9,7 @@ pub mod clocks;
 pub mod consumer;
 pub mod drain;
 pub mod fields;
+pub mod hydration;
 pub mod leases;
 pub mod limits;
 pub mod memo;
@@ -51,6 +52,7 @@ pub enum StudyKind {
     Publication,
     Negotiation,
     Drain,
+    Hydration,
     All,
 }
 
@@ -77,6 +79,7 @@ impl StudyKind {
             Self::Publication => "publication",
             Self::Negotiation => "negotiation",
             Self::Drain => "drain",
+            Self::Hydration => "hydration",
             Self::All => "all",
         }
     }
@@ -186,6 +189,7 @@ pub fn run(
         StudyKind::Publication => publication::run(head, base),
         StudyKind::Negotiation => negotiation::run(head, base),
         StudyKind::Drain => drain::run(head, base),
+        StudyKind::Hydration => hydration::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -207,6 +211,7 @@ pub fn run(
             all.extend(publication::run(head, base));
             all.extend(negotiation::run(head, base));
             all.extend(drain::run(head, base));
+            all.extend(hydration::run(head, base));
             all
         }
     };
