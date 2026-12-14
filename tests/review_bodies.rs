@@ -592,3 +592,49 @@ fn diff_mode_contrasts_broken_base_to_fixed_head_and_roundtrips_html_compact() {
     let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
     assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(report));
 }
+
+#[test]
+fn nested_consumption_expressions_and_ternary_return_are_tracked_accurately() {
+    let td = repo(&[
+        ("package.json", r#"{"name":"nested-bodies","private":true,"type":"module"}"#),
+        (
+            "src/clients.ts",
+            r#"
+export async function chainedMemberJson(url: string) {
+  const resp = await fetch(url);
+  const items = (await resp.json()).results;
+  return items;
+}
+
+export async function wrappedCallText(url: string) {
+  const resp = await fetch(url);
+  return JSON.parse((await resp.text()).trim());
+}
+
+export async function ternaryOkOnlyConsumesOkBranch(url: string) {
+  const resp = await fetch(url);
+  return resp.ok ? (await resp.text()) === 'OK' : null;
+}
+"#,
+        ),
+    ]);
+
+    let out = slopzero(td.path(), &["--study", "bodies", "--format", "json"]);
+    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cases = report["cases"].as_array().unwrap();
+    let by_name = |needle: &str| cases.iter().find(|c| c["id"].as_str().unwrap_or("").contains(needle)).unwrap();
+
+    // Unconditional chained member & wrapped call consumption -> zero leaks!
+    assert_eq!(by_name("chainedMemberJson")["status"], "exhaustive_within_scope", "chainedMemberJson: {report}");
+    assert_eq!(by_name("wrappedCallText")["status"], "exhaustive_within_scope", "wrappedCallText: {report}");
+
+    // Ternary `resp.ok ? (await resp.text()) === 'OK' : null` leaks ONLY on the `!resp.ok` branch!
+    let ternary = by_name("ternaryOkOnlyConsumesOkBranch");
+    assert_eq!(ternary["status"], "witness", "ternary: {report}");
+    assert!(
+        ternary["headline"].as_str().unwrap().contains("1/2") || ternary["headline"].as_str().unwrap().contains("2/4"),
+        "expected only the !resp.ok half of traces to leak, got: {}",
+        ternary["headline"]
+    );
+}

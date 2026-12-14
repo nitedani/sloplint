@@ -6,9 +6,9 @@ use crate::front::local::{LineIndex, callee_name, key_name};
 use crate::model::{FileId, FileKind, Program};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression, ChainElement, Class, ClassElement,
-    Declaration, ExportDefaultDeclarationKind, Expression, FormalParameter, Function, ImportDeclarationSpecifier, LogicalOperator,
-    ObjectPropertyKind, Statement, TSType, UnaryOperator, VariableDeclaration,
+    Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression, ChainElement,
+    Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameter, Function, ImportDeclarationSpecifier,
+    LogicalOperator, ObjectPropertyKind, Statement, TSType, UnaryOperator, VariableDeclaration,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
@@ -1093,14 +1093,29 @@ impl<'a> FnLowerer<'a> {
             }
             Expression::LogicalExpression(log) if log.operator == LogicalOperator::And => {
                 let pred = self.classify_pred(&log.left);
+                self.lower_effect_expr(&log.left, ops);
                 let mut then_ops = Vec::new();
                 self.lower_effect_expr(&log.right, &mut then_ops);
                 if !then_ops.is_empty() {
                     ops.push(BodyOp::If { pred, then_ops, else_ops: Vec::new(), span: self.ctx.span(log.span) });
                 }
             }
+            Expression::LogicalExpression(log) => {
+                self.lower_effect_expr(&log.left, ops);
+                let mut right_ops = Vec::new();
+                self.lower_effect_expr(&log.right, &mut right_ops);
+                if !right_ops.is_empty() {
+                    ops.push(BodyOp::If {
+                        pred: BodyPred::Other,
+                        then_ops: right_ops,
+                        else_ops: Vec::new(),
+                        span: self.ctx.span(log.span),
+                    });
+                }
+            }
             Expression::ConditionalExpression(cond) => {
                 let pred = self.classify_pred(&cond.test);
+                self.lower_effect_expr(&cond.test, ops);
                 let mut then_ops = Vec::new();
                 let mut else_ops = Vec::new();
                 self.lower_effect_expr(&cond.consequent, &mut then_ops);
@@ -1139,13 +1154,87 @@ impl<'a> FnLowerer<'a> {
                 Some(src)
             }
             Expression::ChainExpression(chain) => {
-                if let ChainElement::CallExpression(call) = &chain.expression {
-                    return self.lower_call_expr(call, target, false, ops);
+                match &chain.expression {
+                    ChainElement::CallExpression(call) => return self.lower_call_expr(call, target, false, ops),
+                    ChainElement::StaticMemberExpression(m) => self.lower_effect_expr(&m.object, ops),
+                    ChainElement::ComputedMemberExpression(m) => {
+                        self.lower_effect_expr(&m.object, ops);
+                        self.lower_effect_expr(&m.expression, ops);
+                    }
+                    _ => {}
                 }
                 None
             }
             Expression::CallExpression(call) => self.lower_call_expr(call, target, false, ops),
-            Expression::UnaryExpression(u) if u.operator == UnaryOperator::Void => self.lower_value_expr(&u.argument, target, ops),
+            Expression::UnaryExpression(u) => {
+                if u.operator == UnaryOperator::Void {
+                    return self.lower_value_expr(&u.argument, target, ops);
+                }
+                self.lower_effect_expr(&u.argument, ops);
+                None
+            }
+            Expression::StaticMemberExpression(m) => {
+                self.lower_effect_expr(&m.object, ops);
+                None
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.lower_effect_expr(&m.object, ops);
+                self.lower_effect_expr(&m.expression, ops);
+                None
+            }
+            Expression::BinaryExpression(b) => {
+                self.lower_effect_expr(&b.left, ops);
+                self.lower_effect_expr(&b.right, ops);
+                None
+            }
+            Expression::LogicalExpression(_) | Expression::ConditionalExpression(_) => {
+                self.lower_effect_expr(inner, ops);
+                None
+            }
+            Expression::ObjectExpression(obj) => {
+                for prop in &obj.properties {
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(p) => self.lower_effect_expr(&p.value, ops),
+                        ObjectPropertyKind::SpreadProperty(s) => self.lower_effect_expr(&s.argument, ops),
+                        ObjectPropertyKind::MethodProperty(_) => {}
+                    }
+                }
+                None
+            }
+            Expression::ArrayExpression(arr) => {
+                for elem in &arr.elements {
+                    match elem {
+                        ArrayExpressionElement::SpreadElement(s) => self.lower_effect_expr(&s.argument, ops),
+                        ArrayExpressionElement::Elision(_) => {}
+                        _ => {
+                            if let Some(e) = elem.as_expression() {
+                                self.lower_effect_expr(e, ops);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Expression::TemplateLiteral(t) => {
+                for e in &t.expressions {
+                    self.lower_effect_expr(e, ops);
+                }
+                None
+            }
+            Expression::SequenceExpression(seq) => {
+                for e in &seq.expressions {
+                    self.lower_effect_expr(e, ops);
+                }
+                None
+            }
+            Expression::NewExpression(ne) => {
+                for arg in &ne.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        self.lower_effect_expr(e, ops);
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -1260,8 +1349,43 @@ impl<'a> FnLowerer<'a> {
             return bind_name;
         }
 
-        // 10. Unresolved external call that may receive a Response/Body/Reader at runtime.
-        // The solver only activates this opaque block when the passed variable holds a live response.
+        // 9b. Immediately invoked arrow/function expression (`void (async () => { ... })()`).
+        match call.callee.get_inner_expression() {
+            Expression::ArrowFunctionExpression(arrow) => {
+                if let ArrowFunctionBody::FunctionBody(b) = &arrow.body {
+                    for s in &b.statements {
+                        self.lower_stmt(s, ops);
+                    }
+                } else if let Some(expr) = arrow.body.as_expression() {
+                    self.lower_effect_expr(expr, ops);
+                }
+                return None;
+            }
+            Expression::FunctionExpression(func) => {
+                if let Some(body) = &func.body {
+                    for s in &body.statements {
+                        self.lower_stmt(s, ops);
+                    }
+                }
+                return None;
+            }
+            _ => {}
+        }
+
+        // 10. Lower any nested consumption/fetch effects in chained callee receiver or arguments
+        // (e.g. `(await res.text()).trim()`, `JSON.parse(await res.text())`), and flag unresolved
+        // external calls that receive a live Response/Body/Reader directly.
+        if let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() {
+            self.lower_effect_expr(&m.object, ops);
+        } else if let Expression::ComputedMemberExpression(m) = call.callee.get_inner_expression() {
+            self.lower_effect_expr(&m.object, ops);
+            self.lower_effect_expr(&m.expression, ops);
+        }
+        for arg in &call.arguments {
+            if let Some(e) = arg.as_expression() {
+                self.lower_effect_expr(e, ops);
+            }
+        }
         if let Some(ext_name) = callee_name(&call.callee)
             && !BENIGN_EXTERNAL_CALLEES.contains(&ext_name)
             && !is_benign_member_call(&call.callee)
