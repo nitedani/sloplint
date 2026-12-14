@@ -81,13 +81,14 @@ impl Budget {
 pub struct Escrow {
     budget: Budget,
     ema_judge: Duration,
+    ema_full_judge: Duration,
     ema_wave: Duration,
     judge_runs: u32,
 }
 
 impl Escrow {
     pub fn new(budget: Budget) -> Self {
-        Self { budget, ema_judge: Duration::ZERO, ema_wave: Duration::ZERO, judge_runs: 0 }
+        Self { budget, ema_judge: Duration::ZERO, ema_full_judge: Duration::ZERO, ema_wave: Duration::ZERO, judge_runs: 0 }
     }
 
     pub fn budget(&self) -> Budget {
@@ -102,9 +103,27 @@ impl Escrow {
         self.ema_judge
     }
 
+    pub fn ema_full_judge(&self) -> Duration {
+        self.ema_full_judge
+    }
+
     /// Record one completed `Judge::judge` run's observed wall time.
     pub fn record_judge(&mut self, elapsed: Duration) {
         self.record_wave(elapsed, 1);
+    }
+
+    /// Record one completed judge run, tracking full-rebuild latency separately from fast-lane
+    /// latency so late full judges are never dispatched with insufficient remaining budget.
+    pub fn record_judge_kind(&mut self, elapsed: Duration, is_full: bool) {
+        self.record_wave(elapsed, 1);
+        if is_full {
+            self.ema_full_judge = if self.ema_full_judge.is_zero() {
+                elapsed
+            } else {
+                let next_ns = (self.ema_full_judge.as_nanos() * 3 + elapsed.as_nanos()) / 4;
+                Duration::from_nanos(next_ns.min(u64::MAX as u128) as u64)
+            };
+        }
     }
 
     /// Record a wave of `runs` parallel `Judge::judge` calls that completed in `wall` time.

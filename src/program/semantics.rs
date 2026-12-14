@@ -233,6 +233,7 @@ struct Solver<'p> {
     case_keys: Vec<Arc<Context>>,
     work: VecDeque<Arc<Context>>,
     queued: HashSet<Arc<Context>>,
+    active: HashSet<Arc<Context>>,
     readers: Readers,
     functions: &'p BTreeMap<Place, FunctionId>,
     /// Many contexts make precisely the same read at a site. Keep one representative
@@ -241,9 +242,14 @@ struct Solver<'p> {
     /// Number of distinct specialized contexts created per body, bounded so fan-in hubs
     /// fall back soundly to `Context::root(body)` instead of exploding combinatorially.
     per_body: HashMap<Body, usize>,
+    /// Lazily cached `interp::Cx` per function ID (`Rc` decouples borrow from `&mut self`).
+    interpreters: Vec<Option<Option<Rc<interp::Cx<'p>>>>>,
+    /// Lazily cached pure non-allocating leaf flag per function ID.
+    stateless_leaf_cache: Vec<Option<bool>>,
 }
 
 const MAX_CONTEXTS_PER_BODY: usize = 32;
+const MAX_INLINE_DFS_DEPTH: usize = 24;
 
 impl<'p> Solver<'p> {
     fn from_cases(
@@ -266,6 +272,7 @@ impl<'p> Solver<'p> {
             *per_body.entry(ctx.body).or_default() += 1;
         }
         let queued: HashSet<_> = items.iter().cloned().collect();
+        let fn_count = program.calls.functions.len();
         Self {
             program,
             summaries,
@@ -274,11 +281,41 @@ impl<'p> Solver<'p> {
             case_keys,
             work: items.into_iter().collect(),
             queued,
+            active: HashSet::with_capacity(MAX_INLINE_DFS_DEPTH),
             readers: Readers::default(),
             functions,
             accesses: BTreeMap::new(),
             per_body,
+            interpreters: vec![None; fn_count],
+            stateless_leaf_cache: vec![None; fn_count],
         }
+    }
+
+    fn interpreter(&mut self, id: FunctionId) -> Option<Rc<interp::Cx<'p>>> {
+        if let Some(cached) = &self.interpreters[id] {
+            return cached.clone();
+        }
+        let built = interp::Cx::new(self.program, self.summaries, id).map(Rc::new);
+        self.interpreters[id] = Some(built.clone());
+        built
+    }
+
+    fn is_stateless_leaf_body(&mut self, id: FunctionId, body: Body) -> bool {
+        if let Some(cached) = self.stateless_leaf_cache[id] {
+            return cached;
+        }
+        let val = self.needs.captured.get(&body).is_none_or(|c| c.is_empty())
+            && self.summaries[id].effects.is_pure()
+            && body.flow(self.program).is_some_and(|flow| {
+                !flow.ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        Op::Alloc { .. } | Op::Closure { .. } | Op::LoadOuter { .. } | Op::StoreOuter { .. } | Op::Call { new: true, .. }
+                    )
+                })
+            });
+        self.stateless_leaf_cache[id] = Some(val);
+        val
     }
 
     fn into_cases(mut self) -> BTreeMap<Arc<Context>, Arc<Case>> {
@@ -298,12 +335,15 @@ impl<'p> Solver<'p> {
 struct Readers {
     ids: HashMap<Arc<Context>, usize>,
     callers: Vec<BTreeMap<Arc<Context>, usize>>,
+    visit_mark: Vec<u32>,
+    visit_gen: u32,
 }
 
 impl Readers {
     fn id(&mut self, context: &Arc<Context>) -> usize {
         *self.ids.entry(context.clone()).or_insert_with(|| {
             self.callers.push(BTreeMap::new());
+            self.visit_mark.push(0);
             self.callers.len() - 1
         })
     }
@@ -319,16 +359,21 @@ impl Readers {
     }
 
     /// Closure, getter and module edges can close a component during solving.
-    fn recursive(&self, context: &Arc<Context>) -> bool {
+    fn recursive(&mut self, context: &Arc<Context>) -> bool {
         let Some(&start) = self.ids.get(context) else { return false };
+        self.visit_gen = self.visit_gen.wrapping_add(1);
+        if self.visit_gen == 0 {
+            self.visit_mark.fill(0);
+            self.visit_gen = 1;
+        }
+        let stamp = self.visit_gen;
         let mut work: Vec<_> = self.callers[start].values().copied().collect();
-        let mut seen = vec![false; self.callers.len()];
         while let Some(caller) = work.pop() {
             if caller == start {
                 return true;
             }
-            if !seen[caller] {
-                seen[caller] = true;
+            if self.visit_mark[caller] != stamp {
+                self.visit_mark[caller] = stamp;
                 work.extend(self.callers[caller].values().copied());
             }
         }
@@ -799,36 +844,43 @@ fn enqueue(inputs: &mut [Option<State>], work: &mut BTreeSet<usize>, order: &[us
 
 impl Solver<'_> {
     fn run_worklist(&mut self) {
-        let mut interpreters = BTreeMap::new();
         while let Some(context) = self.work.pop_front() {
-            self.queued.remove(&context);
-            let cx = match context.body {
-                Body::Function(id) => interpreters.entry(id).or_insert_with(|| interp::Cx::new(self.program, self.summaries, id)).as_ref(),
-                Body::Module(_) => None,
-            };
-            let mut next = self.evaluate(&context, cx);
-            let previous = self.cases.get(&context);
-            if let Some(old) = previous
-                && (old.result.is_some() || old.thrown.is_some())
-                && !next.same_output(old)
-                && self.readers.recursive(&context)
-            {
-                next.widen(old);
+            if !self.queued.remove(&context) {
+                continue;
             }
-            // A first visit stalled at a callee still has no exit to publish. Waking all
-            // its callers here would replay their prefixes without any new evidence.
-            if previous.map_or(next.result.is_some() || next.thrown.is_some(), |old| !next.same_output(old)) {
-                for reader in self.readers.of(&context) {
-                    if self.queued.insert(reader.clone()) {
-                        self.work.push_back(reader.clone());
-                    }
+            self.solve_context(context);
+        }
+    }
+
+    fn solve_context(&mut self, context: Arc<Context>) {
+        self.active.insert(context.clone());
+        let cx = match context.body {
+            Body::Function(id) => self.interpreter(id),
+            Body::Module(_) => None,
+        };
+        let mut next = self.evaluate(&context, cx.as_deref());
+        self.active.remove(&context);
+        let previous = self.cases.get(&context);
+        if let Some(old) = previous
+            && (old.result.is_some() || old.thrown.is_some())
+            && !next.same_output(old)
+            && self.readers.recursive(&context)
+        {
+            next.widen(old);
+        }
+        // A first visit stalled at a callee still has no exit to publish. Waking all
+        // its callers here would replay their prefixes without any new evidence.
+        if previous.map_or(next.result.is_some() || next.thrown.is_some(), |old| !next.same_output(old)) {
+            for reader in self.readers.of(&context) {
+                if !self.active.contains(reader) && self.queued.insert(reader.clone()) {
+                    self.work.push_back(reader.clone());
                 }
             }
-            if !self.cases.contains_key(&context) {
-                self.case_keys.push(context.clone());
-            }
-            self.cases.insert(context, Arc::new(next));
         }
+        if !self.cases.contains_key(&context) {
+            self.case_keys.push(context.clone());
+        }
+        self.cases.insert(context, Arc::new(next));
     }
 
     fn record(&mut self, case: &mut Case, site: Site, access: Access) {
@@ -1563,18 +1615,7 @@ impl Solver<'_> {
         if !roots.is_empty() {
             heap.extend_from(state.heap.reachable(roots));
         }
-        let stateless_leaf = !args.is_empty()
-            && call.enclosing.is_none()
-            && self.needs.captured.get(&body).is_none_or(|c| c.is_empty())
-            && self.summaries[call.id].effects.is_pure()
-            && body.flow(self.program).is_some_and(|flow| {
-                !flow.ops.iter().any(|op| {
-                    matches!(
-                        op,
-                        Op::Alloc { .. } | Op::Closure { .. } | Op::LoadOuter { .. } | Op::StoreOuter { .. } | Op::Call { new: true, .. }
-                    )
-                })
-            });
+        let stateless_leaf = !args.is_empty() && call.enclosing.is_none() && self.is_stateless_leaf_body(call.id, body);
         // Once a pure non-allocating leaf helper (e.g. `hasProp`, `isObject`) is called from 8+
         // sites, normalize `entry: None` so identical `(args, heap)` inputs share one context
         // instead of hitting `MAX_CONTEXTS_PER_BODY`.
@@ -1647,6 +1688,11 @@ impl Solver<'_> {
         self.readers.subscribe(&context, parent);
         if call.later {
             case.events.insert(Site { continuation: Edge::Suspend, ..site });
+        }
+        if !self.cases.contains_key(&context) && !call.later && !self.active.contains(&context) && self.active.len() < MAX_INLINE_DFS_DEPTH
+        {
+            self.queued.remove(&context);
+            self.solve_context(context.clone());
         }
         let Some(answer) = self.cases.get(&context) else {
             if self.queued.insert(context.clone()) {

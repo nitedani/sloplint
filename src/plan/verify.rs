@@ -853,13 +853,22 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                     pool_cvar.notify_all();
                                     return;
                                 }
+                                let full_cost = st.escrow.ema_full_judge().max(Duration::from_millis(2500));
+                                let full_fits =
+                                    st.dispatched == 0 || cx.budget.left().is_some_and(|left| left > reserve.saturating_add(full_cost));
                                 let ids = if let Some(half) = st.bisect_queue.pop_front() {
                                     let half_full = half.iter().any(|&id| !metas_ref[id].fast_eligible);
-                                    if half_full && st.full_in_flight >= max_full_judges {
-                                        st.bisect_queue.push_back(half);
+                                    if half_full && (!full_fits || st.full_in_flight >= max_full_judges) {
+                                        if full_fits {
+                                            st.bisect_queue.push_back(half);
+                                        }
                                         if st.remaining.iter().any(|&id| metas_ref[id].fast_eligible) {
                                             let cap = st.target_batch.min(4);
                                             pack_next_batch(&mut st.remaining, proposals_ref, metas_ref, dag_ref, patches_ref, true, cap)
+                                        } else if !full_fits {
+                                            st.stopped = true;
+                                            pool_cvar.notify_all();
+                                            return;
                                         } else {
                                             st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                                             continue;
@@ -870,8 +879,13 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 } else if !st.remaining.is_empty() {
                                     // Interleave fast low-blast-radius leaf batches with high-impact core refactors
                                     // under limited budgets so quick wins commit continuously across workers.
-                                    let must_fast = st.full_in_flight >= max_full_judges;
+                                    let must_fast = !full_fits || st.full_in_flight >= max_full_judges;
                                     if must_fast && !st.remaining.iter().any(|&id| metas_ref[id].fast_eligible) {
+                                        if !full_fits {
+                                            st.stopped = true;
+                                            pool_cvar.notify_all();
+                                            return;
+                                        }
                                         st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                                         continue;
                                     }
@@ -932,7 +946,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                         if is_full {
                             st.full_in_flight -= 1;
                         }
-                        st.escrow.record_judge(elapsed);
+                        st.escrow.record_judge_kind(elapsed, is_full);
                         st.seen.insert(rev, res.clone());
                         st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
                         pool_cvar.notify_all();
@@ -1281,6 +1295,24 @@ fn choose(
         {
             trials.review = true;
             continue;
+        }
+        // If a limited budget is already spent and this selection requires a slow full rebuild
+        // (not fast-certifiable), compose disjoint fast moves immediately instead of overshooting
+        // the wall-time budget by another 10-20s full judge.
+        if cx.budget.is_limited()
+            && !need_program
+            && !trials.escrow.admits_refinement(plan.moves.len(), true)
+            && ids.iter().any(|&id| !trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported))
+            && let Some(fallback) = compose_disjoint_fast_batches(plan, cx, trials, start, verified_batches)
+                .or_else(|| best_cached_verified_batch(plan, cx, trials, start, verified_batches))
+        {
+            exclusions.extend(
+                ids.iter()
+                    .filter(|id| !fallback.included.contains(id))
+                    .map(|&id| (id, "budget exhausted before full-judge endstate".to_string())),
+            );
+            plan.endstate = fallback;
+            break None;
         }
         match check_selection(plan, cx, trials, ids, need_program) {
             Ok((checked, patch, evidence)) => {

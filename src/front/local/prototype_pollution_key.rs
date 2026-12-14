@@ -39,13 +39,16 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.nodes() {
         let AstKind::AssignmentExpression(a) = node.kind() else { continue };
         let AssignmentTarget::ComputedMemberExpression(m) = &a.left else { continue };
+        if is_primitive_literal(&a.right) {
+            continue;
+        }
         let (Some(key), Some(target)) = (symbol_of(&m.expression), root(&m.object).and_then(&symbol_of)) else { continue };
         let Some((loop_span, source)) = key_loop(cx, key).or_else(|| foreach_key_loop(cx, key)) else { continue };
         let target_is_exposed = super::is_parameter(cx, target) || is_returned_plain_object(cx, target);
         if !target_is_exposed || symbol_of(source) == Some(target) || is_literal_object(cx, source) {
             continue;
         }
-        if guarded(cx, loop_span) {
+        if guarded(cx, loop_span, node.id(), key) {
             continue;
         }
         let name = m.expression.span().source_text(cx.text());
@@ -177,9 +180,56 @@ fn is_literal_object(cx: &Cx, source: &Expression) -> bool {
     )
 }
 
+/// Assigning a primitive literal (`true`, `false`, number, string, `undefined`) to `obj['__proto__']`
+/// is a strict no-op per ES6 `Object.prototype.__proto__` setter (only objects/null alter `[[Prototype]]`).
+fn is_primitive_literal(expr: &Expression<'_>) -> bool {
+    match expr.get_inner_expression() {
+        Expression::BooleanLiteral(_) | Expression::NumericLiteral(_) | Expression::StringLiteral(_) | Expression::BigIntLiteral(_) => true,
+        Expression::Identifier(id) if id.name == "undefined" => true,
+        Expression::UnaryExpression(u)
+            if matches!(u.operator, oxc_ast::ast::UnaryOperator::UnaryNegation | oxc_ast::ast::UnaryOperator::LogicalNot) =>
+        {
+            is_primitive_literal(&u.argument)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `test` is an allow-list membership check (`ALLOW.includes(key)` or `ALLOW.has(key)`).
+fn is_allowlist_check(cx: &Cx, test: &Expression<'_>, key: SymbolId) -> bool {
+    let Expression::CallExpression(call) = test.get_inner_expression() else { return false };
+    let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return false };
+    if !matches!(m.property.name.as_str(), "includes" | "has") {
+        return false;
+    }
+    let Some(Expression::Identifier(id)) = call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression)
+    else {
+        return false;
+    };
+    id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id()) == Some(key)
+}
+
 /// A loop that names `__proto__`, `constructor` or `prototype`, calls `hasOwn`/`hasOwnProperty`,
-/// or calls a `*safe*` key check.
-fn guarded(cx: &Cx, span: oxc_span::Span) -> bool {
+/// calls a `*safe*` key check, or guards the write behind a positive allow-list check
+/// (`if (ALLOWED.includes(key)) { target[key] = ... }` or `if (!ALLOWED.includes(key)) ... else { target[key] = ... }`).
+fn guarded(cx: &Cx, span: oxc_span::Span, assign_node: oxc_semantic::NodeId, key: SymbolId) -> bool {
+    let assign_span = cx.semantic.nodes().kind(assign_node).span();
+    let allowlisted = cx.ancestors(assign_node).any(|(_, k)| {
+        let AstKind::IfStatement(ifs) = k else { return false };
+        if !span.contains_inclusive(ifs.span) {
+            return false;
+        }
+        match ifs.test.get_inner_expression() {
+            Expression::UnaryExpression(u) if u.operator == oxc_ast::ast::UnaryOperator::LogicalNot => {
+                is_allowlist_check(cx, &u.argument, key)
+                    && ifs.alternate.as_ref().is_some_and(|alt| alt.span().contains_inclusive(assign_span))
+            }
+            test => is_allowlist_check(cx, test, key) && ifs.consequent.span().contains_inclusive(assign_span),
+        }
+    });
+    if allowlisted {
+        return true;
+    }
     cx.nodes().filter(|n| span.contains_inclusive(n.kind().span())).any(|n| match n.kind() {
         AstKind::StringLiteral(s) => s.value.as_str().is_some_and(|v| KEYS.contains(&v)),
         AstKind::CallExpression(call) => super::callee_chain(&call.callee).iter().any(|name| {
