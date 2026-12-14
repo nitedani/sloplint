@@ -15,6 +15,7 @@ pub mod redaction;
 pub mod replay;
 pub mod restart;
 pub mod schema;
+pub mod scopes;
 pub mod wake;
 
 use crate::model::Program;
@@ -41,6 +42,7 @@ pub enum StudyKind {
     Bodies,
     Redaction,
     Schema,
+    Scopes,
     All,
 }
 
@@ -62,6 +64,7 @@ impl StudyKind {
             Self::Bodies => "bodies",
             Self::Redaction => "redaction",
             Self::Schema => "schema",
+            Self::Scopes => "scopes",
             Self::All => "all",
         }
     }
@@ -166,6 +169,7 @@ pub fn run(
         StudyKind::Bodies => bodies::run(head, base),
         StudyKind::Redaction => redaction::run(head, base),
         StudyKind::Schema => schema::run(head, base),
+        StudyKind::Scopes => scopes::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -182,6 +186,7 @@ pub fn run(
             all.extend(bodies::run(head, base));
             all.extend(redaction::run(head, base));
             all.extend(schema::run(head, base));
+            all.extend(scopes::run(head, base));
             all
         }
     };

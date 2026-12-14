@@ -4550,6 +4550,48 @@ const studyOps = {
     render();
     return el('div', 'study-widget study-schema-lab', head, compare, detailSlot);
   },
+  scopesStepRow(step) {
+    const mismatch = step.mismatch === true;
+    const tag = mismatch
+      ? 'Wrong (' + String(step.actual_active ?? '') + ' ≠ ' + String(step.expected_active ?? '') + ')'
+      : 'OK (' + String(step.actual_active ?? '') + ')';
+    const detail = 'chain: ' + String(step.chain ?? '') + ' · ' + String(step.cleanup ?? '');
+    return el('div', 'study-ci-row study-scopes-row',
+      studyOps.pill(studyOps.toneClass(!mismatch), tag),
+      studyOps.codePath(String(step.op ?? '')),
+      studyOps.note(detail),
+    );
+  },
+  scopesBadge(sc) {
+    if (sc.quiescence_hidden === true) return studyOps.pill(studyOps.toneClass(false), 'Quiescence-hidden leak');
+    if (sc.breaks === true) return studyOps.pill(studyOps.toneClass(false), 'Wrong owner');
+    return studyOps.pill(studyOps.toneClass(true), 'Clean');
+  },
+  buildScopesLab(spec) {
+    const scenarios = Array.isArray(spec.scenarios) ? spec.scenarios : [];
+    if (!scenarios.length) return null;
+    const defaultIdx = Math.max(0, scenarios.findIndex(s => s.id === spec.default_scenario));
+    const row = studyOps.switchRow('Schedule');
+    const badgeSlot = el('span', '');
+    const listSlot = studyOps.listBox();
+    const detailSlot = studyOps.cmdBox();
+    const buttons = scenarios.map((sc, idx) => studyOps.toggleBtn(sc.label ?? sc.id, () => pick(idx)));
+    row.append(...buttons);
+
+    function pick(idx) {
+      const sc = scenarios[idx] ?? scenarios[0];
+      buttons.forEach((btn, i) => pressed(btn, i === idx));
+      badgeSlot.replaceChildren(studyOps.scopesBadge(sc));
+      const steps = Array.isArray(sc.steps) ? sc.steps : [];
+      listSlot.replaceChildren(...steps.map(st => studyOps.scopesStepRow(st)));
+      detailSlot.replaceChildren(studyOps.note(String(sc.summary ?? '')));
+    }
+
+    const head = studyOps.widgetHead('Scope ownership · ' + String(spec.scope_name ?? 'scope'), badgeSlot, row);
+    const listWrap = studyOps.listPane('Predecessor chain & cleanup attachment', listSlot);
+    pick(defaultIdx);
+    return el('div', 'study-widget study-scopes-lab', head, listWrap, detailSlot);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -4567,6 +4609,7 @@ const studyOps = {
     if (spec.kind === 'bodies') return studyOps.buildBodiesLab(spec);
     if (spec.kind === 'redaction') return studyOps.buildRedactionLab(spec);
     if (spec.kind === 'schema') return studyOps.buildSchemaLab(spec);
+    if (spec.kind === 'scopes') return studyOps.buildScopesLab(spec);
     return null;
   },
   buildAlternatives(alts) {
