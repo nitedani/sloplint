@@ -646,11 +646,30 @@ fn is_const_literal_or_regex_binding(cx: &Cx, expr: &Expression, depth: u8) -> b
         Expression::Identifier(_) => {
             let Some(sym) = symbol_of(cx, inner) else { return false };
             let decl = cx.semantic.scoping().symbol_declaration(sym);
+            let parent_id = cx.semantic.nodes().parent_id(decl);
             let is_const = matches!(
-                cx.semantic.nodes().parent_kind(decl),
+                cx.semantic.nodes().kind(parent_id),
                 AstKind::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const
             );
-            is_const && local_initializer(cx, sym).is_some_and(|init| is_const_literal_or_regex_binding(cx, init, depth + 1))
+            if is_const && local_initializer(cx, sym).is_some_and(|init| is_const_literal_or_regex_binding(cx, init, depth + 1)) {
+                return true;
+            }
+            // `for (const field of ['description', 'keywords'])` iterates over fixed literal constants.
+            if let AstKind::ForOfStatement(for_of) = cx.semantic.nodes().parent_kind(parent_id)
+                && let Expression::ArrayExpression(arr) = for_of.right.get_inner_expression()
+                && !arr.elements.is_empty()
+                && arr.elements.iter().all(|el| {
+                    el.as_expression().is_some_and(|e| match e.get_inner_expression() {
+                        Expression::StringLiteral(s) => {
+                            s.value.as_str().is_some_and(|v| !v.bytes().any(|b| b".*+?^${}()|[]\\".contains(&b)))
+                        }
+                        _ => false,
+                    })
+                })
+            {
+                return true;
+            }
+            false
         }
         _ => false,
     }

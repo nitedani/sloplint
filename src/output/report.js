@@ -546,7 +546,7 @@ function copyButton(label, bytes, glyph = 'copy', textLabel = '') {
         feedback.textContent = '';
       },1800);
     } catch (error) {
-      const currentLabel = copy.getAttribute(ariaLabel) || label;
+      const currentLabel = copy.getAttribute(ariaLabel) ?? label;
       const field = el('textarea');
       field.readOnly = true;
       field.value = text;
@@ -584,103 +584,28 @@ const TYPE_CONTEXT_CHAR = /[:<|&]/;
 const TYPE_CONTEXT_WORD = new Set(['as','extends','is','type','interface','implements','keyof','readonly']);
 const HIGHLIGHT_LINE_LIMIT = 400;
 const TS_JS_FILE = /\.[cm]?[jt]sx?$/i;
+const TS_TOKEN_RE = /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|(0[xXbBoO][0-9a-fA-F_]+n?|\b\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?n?|\.\d[\d_]*)|([A-Za-z_$][\w$]*)|(\S)/g;
+const CALL_LOOKAHEAD = /^\s*\(/;
 
-function isIdentStart(code) {
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
-}
-function isIdentPart(code) {
-  return isIdentStart(code) || (code >= 48 && code <= 57);
-}
-function isDigit(code) {
-  return code >= 48 && code <= 57;
-}
-
+const TOKEN_GROUPS = ['', 'cmt', 'str', 'num'];
 function tokenizeTs(line) {
-  const n = line.length;
-  if (!n || n > HIGHLIGHT_LINE_LIMIT) return null;
+  if (!line.length || line.length > HIGHLIGHT_LINE_LIMIT) return null;
   const out = [];
-  let prevChar = '';
-  let prevWord = '';
-  for (let i = 0; i < n;) {
-    const ch = line[i];
-    const code = line.charCodeAt(i);
-    if (ch === ' ' || ch === '\t' || ch === '\r') {
-      i++;
-      continue;
-    }
-    if (ch === '/' && line[i + 1] === '/') {
-      out.push({start: i, end: n, kind: 'cmt'});
-      break;
-    }
-    if (ch === '/' && line[i + 1] === '*') {
-      const close = line.indexOf('*/', i + 2);
-      const end = close === -1 ? n : close + 2;
-      out.push({start: i, end, kind: 'cmt'});
-      i = end;
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      let j = i + 1;
-      while (j < n) {
-        if (line[j] === '\\') { j += 2; continue; }
-        if (line[j] === ch) { j++; break; }
-        j++;
-      }
-      out.push({start: i, end: Math.min(j, n), kind: 'str'});
-      prevChar = ch;
-      prevWord = '';
-      i = Math.min(j, n);
-      continue;
-    }
-    if (isDigit(code) || (ch === '.' && i + 1 < n && isDigit(line.charCodeAt(i + 1)))) {
-      let j = i + 1;
-      if (ch === '0' && j < n && (line[j] === 'x' || line[j] === 'X' || line[j] === 'b' || line[j] === 'B' || line[j] === 'o' || line[j] === 'O')) {
-        j++;
-        while (j < n && /[0-9a-fA-F_]/.test(line[j])) j++;
-      } else {
-        while (j < n && (isDigit(line.charCodeAt(j)) || line[j] === '_')) j++;
-        if (j < n && line[j] === '.' && isDigit(line.charCodeAt(j + 1))) {
-          j++;
-          while (j < n && (isDigit(line.charCodeAt(j)) || line[j] === '_')) j++;
-        }
-        if (j < n && (line[j] === 'e' || line[j] === 'E')) {
-          j++;
-          if (j < n && (line[j] === '+' || line[j] === '-')) j++;
-          while (j < n && (isDigit(line.charCodeAt(j)) || line[j] === '_')) j++;
-        }
-      }
-      if (j < n && line[j] === 'n') j++;
-      out.push({start: i, end: j, kind: 'num'});
-      prevChar = '0';
-      prevWord = '';
-      i = j;
-      continue;
-    }
-    if (isIdentStart(code)) {
-      let j = i + 1;
-      while (j < n && isIdentPart(line.charCodeAt(j))) j++;
-      const word = line.slice(i, j);
-      let kind = null;
-      if (TS_KEYWORDS.has(word)) {
-        kind = 'kw';
-      } else if (TS_PRIMITIVE_TYPES.has(word) && (TYPE_CONTEXT_CHAR.test(prevChar) || TYPE_CONTEXT_WORD.has(prevWord))) {
-        kind = 'type';
-      } else if (PASCAL_TYPE.test(word)) {
-        kind = 'type';
-      } else {
-        let k = j;
-        while (k < n && (line[k] === ' ' || line[k] === '\t')) k++;
-        if (line[k] === '(') kind = 'fn';
-      }
-      if (kind) out.push({start: i, end: j, kind});
-      prevChar = word[word.length - 1];
-      prevWord = word;
-      i = j;
-      continue;
-    }
-    prevChar = ch;
-    prevWord = '';
-    i++;
+  let prevCh = '', prevWord = '';
+  const identKind = (w, end) => {
+    if (TS_KEYWORDS.has(w)) return 'kw';
+    if (PASCAL_TYPE.test(w)) return 'type';
+    if (TS_PRIMITIVE_TYPES.has(w) && (TYPE_CONTEXT_CHAR.test(prevCh) || TYPE_CONTEXT_WORD.has(prevWord))) return 'type';
+    return CALL_LOOKAHEAD.test(line.slice(end)) ? 'fn' : null;
+  };
+  for (const m of line.matchAll(TS_TOKEN_RE)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    let kind = TOKEN_GROUPS.find((k, idx) => idx > 0 && m[idx]) ?? null;
+    if (!kind && m[4]) kind = identKind(m[4], end);
+    if (kind) out.push({start, end, kind});
+    prevCh = m[0][m[0].length - 1];
+    prevWord = m[4] ?? '';
   }
   return out.length ? out : null;
 }
@@ -692,8 +617,6 @@ function changedRanges(text, other) {
   if (!other || text === other) return [];
   const words = text.match(tokens) ?? [];
   const pair = other.match(tokens) ?? [];
-  // Align unique identifiers first, then include matching punctuation around them.
-  // This keeps an unchanged argument plain even when both surrounding calls change.
   const positions = seq => {
     const index = new Map();
     seq.forEach((value,i) => index.set(value,index.has(value) ? -1 : i));
@@ -728,12 +651,10 @@ function changedRanges(text, other) {
   return ranges;
 }
 
-function appendHighlighted(target, text, from, to, toks) {
+function appendHighlighted(target, slice) {
+  const {text, from, to, toks} = slice;
   if (from >= to) return;
-  if (!toks) {
-    target.append(text.slice(from, to));
-    return;
-  }
+  if (!toks) { target.append(text.slice(from, to)); return; }
   let pos = from;
   for (const tok of toks) {
     if (tok.end <= pos) continue;
@@ -754,13 +675,13 @@ function renderCodeLine(text, other, highlight) {
   const out = document.createDocumentFragment();
   let pos = 0;
   for (const [mStart, mEnd] of marks) {
-    if (mStart > pos) appendHighlighted(out, text, pos, mStart, toks);
+    if (mStart > pos) appendHighlighted(out, {text, from: pos, to: mStart, toks});
     const m = el('mark');
-    appendHighlighted(m, text, mStart, mEnd, toks);
+    appendHighlighted(m, {text, from: mStart, to: mEnd, toks});
     out.append(m);
     pos = mEnd;
   }
-  if (pos < text.length) appendHighlighted(out, text, pos, text.length, toks);
+  if (pos < text.length) appendHighlighted(out, {text, from: pos, to: text.length, toks});
   return out;
 }
 
@@ -1468,7 +1389,7 @@ function readFinding(index) {
   reader.listStart = Math.floor(index/pageSize)*pageSize;
   reader.returnTo = row.id;
   reader.current = row.id;
-  const back = button(el('span','',fields.some(field => field.value) || fixableOnly ? 'Results' : 'All findings'),showIndex);
+  const back = button(el('span','',fields.some(field => field.value) || reader.fixableOnly ? 'Results' : 'All findings'),showIndex);
   back.prepend(icon('list'));
   back.className = 'back';
   const bar = el('div','reader-bar',back);
@@ -1517,7 +1438,7 @@ document.addEventListener('keydown', event => {
   target.click();
 });
 
-let fixableOnly = false;
+reader.fixableOnly = false;
 const presentPriorities = new Set(reader.rows.flatMap(row => row.findings.map(f => f.priority)));
 function isFixable(f) {
   return (forFinding.get(f.key)?.length ?? 0) > 0;
@@ -1525,7 +1446,7 @@ function isFixable(f) {
 
 function matching(row, term) {
   if (term && !row.text.includes(term)) return false;
-  if (!priority.value && !rule.value && !lane.value && !fixableOnly) return true;
+  if (!priority.value && !rule.value && !lane.value && !reader.fixableOnly) return true;
   return row.findings.some(inScope);
 }
 
@@ -1533,7 +1454,7 @@ function inScope(f) {
   return (!priority.value || priority.value === f.priority) &&
     (!rule.value || rule.value === f.rule) &&
     (!lane.value || lane.value === f.lane) &&
-    (!fixableOnly || isFixable(f));
+    (!reader.fixableOnly || isFixable(f));
 }
 
 function filterStrip() {
@@ -1543,7 +1464,7 @@ function filterStrip() {
   const term = q.value.trim().toLowerCase();
   const baseRows = reader.rows.filter(row => {
     if (term && !row.text.includes(term)) return false;
-    return row.findings.some(f => (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane) && (!fixableOnly || isFixable(f)));
+    return row.findings.some(f => (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane) && (!reader.fixableOnly || isFixable(f)));
   });
   function addPill(label, value, n, extraClass = '') {
     const pill = button(el('span', '', label), () => {
@@ -1552,7 +1473,7 @@ function filterStrip() {
     });
     pill.type = 'button';
     pill.className = 'pill' + (extraClass ? ' ' + extraClass : '') + (n === 0 ? ' pill-empty' : '');
-    pill.dataset.priority = value || 'all';
+    pill.dataset.priority = value.length ? value : 'all';
     pill.append(el('span', 'pill-count', n));
     pressed(pill, priority.value === value);
     strip.append(pill);
@@ -1560,7 +1481,7 @@ function filterStrip() {
   addPill('All', '', baseRows.length);
   for (const p of ['P1', 'P2', 'P3', 'P4']) {
     if (!presentPriorities.has(p)) continue;
-    const n = baseRows.filter(row => row.findings.some(f => f.priority === p && (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane) && (!fixableOnly || isFixable(f)))).length;
+    const n = baseRows.filter(row => row.findings.some(f => f.priority === p && (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane) && (!reader.fixableOnly || isFixable(f)))).length;
     addPill(p, p, n, p);
   }
   if (forFinding.size > 0) {
@@ -1569,14 +1490,14 @@ function filterStrip() {
       return row.findings.some(f => (!priority.value || priority.value === f.priority) && (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane) && isFixable(f));
     }).length;
     const toggle = button(el('span', '', 'Fixable only'), () => {
-      fixableOnly = !fixableOnly;
+      reader.fixableOnly = !reader.fixableOnly;
       filter();
     });
     toggle.type = 'button';
     toggle.className = 'pill pill-fixable' + (fixableCount === 0 ? ' pill-empty' : '');
     toggle.dataset.filter = 'fixable';
     toggle.append(el('span', 'pill-count', fixableCount));
-    pressed(toggle, fixableOnly);
+    pressed(toggle, reader.fixableOnly);
     strip.append(toggle);
   }
   return strip;
@@ -1662,159 +1583,125 @@ const includedMoves = (() => {
   }
   return order;
 })();
-const selectedMoves = new Set(includedMoves);
+reader.selectedMoves = new Set(includedMoves);
 
 const fullHunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
-function parseHunk(text) {
-  const trimmed = text.endsWith('\n') ? text.slice(0, -1) : text;
-  const lines = trimmed.split('\n');
-  const match = lines[0]?.match(fullHunkHeader);
-  if (!match) return null;
-  const oldStart = Number(match[1]);
-  const oldCount = match[2] == null ? 1 : Number(match[2]);
-  const newStart = Number(match[3]);
-  const newCount = match[4] == null ? 1 : Number(match[4]);
-  const suffix = match[5] ?? '';
-  const orig = new Map();
-  const deleted = new Set();
-  const insertBefore = new Map();
-  const replaceAfter = new Map();
-  let oldLine = oldStart;
-  let lastDeleted = null;
-  let lastEntry = null;
-  for (let i = 1; i < lines.length; i++) {
-    const raw = lines[i];
-    if (raw.startsWith('\\')) {
-      if (lastEntry) lastEntry.noNl = raw;
-      continue;
-    }
-    const prefix = raw[0];
-    const body = raw.slice(1);
-    if (prefix === ' ') {
-      const entry = {text: body, noNl: ''};
-      orig.set(oldLine, entry);
-      lastEntry = entry;
-      lastDeleted = null;
-      oldLine++;
-    } else if (prefix === '-') {
-      const entry = {text: body, noNl: ''};
-      orig.set(oldLine, entry);
-      deleted.add(oldLine);
-      lastEntry = entry;
-      lastDeleted = oldLine;
-      oldLine++;
-    } else if (prefix === '+') {
-      const entry = {text: body, noNl: ''};
-      const target = lastDeleted != null ? replaceAfter : insertBefore;
-      const key = lastDeleted != null ? lastDeleted : oldLine;
-      if (!target.has(key)) target.set(key, []);
-      target.get(key).push(entry);
-      lastEntry = entry;
-    }
-  }
-  return {text, oldStart, oldCount, newStart, newCount, suffix, body: lines.slice(1).join('\n'), orig, deleted, insertBefore, replaceAfter};
-}
 
-function formatHunkRange(start, n) {
-  return n === 1 ? String(start) : start + ',' + n;
-}
-
-function mergeEntries(target, seenMap, key, entries) {
-  const sig = JSON.stringify(entries);
-  if (!seenMap.has(key)) seenMap.set(key, new Set());
-  if (seenMap.get(key).has(sig)) return;
-  seenMap.get(key).add(sig);
-  if (!target.has(key)) target.set(key, []);
-  target.get(key).push(...entries);
-}
-
-function mergeHunkCluster(cluster, delta) {
-  if (cluster.length === 1) {
-    const h = cluster[0];
-    const newStart = h.newCount === 0 ? Math.max(0, h.oldStart + delta - 1) : h.oldCount === 0 ? h.newStart + delta : h.oldStart + delta;
-    const header = '@@ -' + formatHunkRange(h.oldStart, h.oldCount) + ' +' + formatHunkRange(newStart, h.newCount) + ' @@' + h.suffix;
-    return {text: header + '\n' + h.body + '\n', delta: delta + (h.newCount - h.oldCount)};
-  }
-  let minOld = Infinity, maxOld = 0;
-  const orig = new Map();
-  const deleted = new Set();
-  const insertBefore = new Map();
-  const replaceAfter = new Map();
-  const seenIns = new Map();
-  const seenRep = new Map();
-  for (const h of cluster) {
-    if (h.oldCount > 0) {
-      minOld = Math.min(minOld, h.oldStart);
-      maxOld = Math.max(maxOld, h.oldStart + h.oldCount - 1);
-    }
-    for (const [k, v] of h.orig) if (!orig.has(k)) orig.set(k, v);
-    for (const k of h.deleted) deleted.add(k);
-    for (const [k, v] of h.insertBefore) mergeEntries(insertBefore, seenIns, k, v);
-    for (const [k, v] of h.replaceAfter) mergeEntries(replaceAfter, seenRep, k, v);
-  }
-  if (!Number.isFinite(minOld)) return {text: cluster[0].text, delta};
-  const out = [];
-  let oldCount = 0, newCount = 0;
-  const pushEntry = (sign, entry) => {
-    out.push(sign + entry.text);
-    if (entry.noNl) out.push(entry.noNl);
-  };
-  for (let line = minOld; line <= maxOld + 1; line++) {
-    for (const ins of insertBefore.get(line) ?? []) {
-      pushEntry('+', ins);
-      newCount++;
-    }
-    if (line > maxOld) break;
-    const base = orig.get(line);
-    if (!base) continue;
-    if (deleted.has(line)) {
-      pushEntry('-', base);
-      oldCount++;
-      for (const rep of replaceAfter.get(line) ?? []) {
-        pushEntry('+', rep);
-        newCount++;
+const hunkOps = {
+  range(start, n) {
+    return n === 1 ? String(start) : start + ',' + n;
+  },
+  append(map, key, items) {
+    const list = map.get(key) ?? [];
+    list.push(...items);
+    map.set(key, list);
+  },
+  parse(text) {
+    const lines = (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n');
+    const match = lines[0]?.match(fullHunkHeader);
+    if (!match) return null;
+    const oldStart = Number(match[1]);
+    const orig = new Map(), deleted = new Set(), insertBefore = new Map(), replaceAfter = new Map();
+    let oldLine = oldStart, lastDeleted = null, lastEntry = null;
+    for (const raw of lines.slice(1)) {
+      if (raw.startsWith('\\')) { if (lastEntry) lastEntry.noNl = raw; continue; }
+      const entry = {text: raw.slice(1), noNl: ''};
+      lastEntry = entry;
+      if (raw[0] === '+') {
+        hunkOps.append(lastDeleted == null ? insertBefore : replaceAfter, lastDeleted ?? oldLine, [entry]);
+        continue;
       }
-    } else {
-      pushEntry(' ', base);
-      oldCount++;
-      newCount++;
+      orig.set(oldLine, entry);
+      lastDeleted = raw[0] === '-' ? oldLine : null;
+      if (raw[0] === '-') deleted.add(oldLine);
+      oldLine++;
     }
-  }
-  const newStart = newCount === 0 ? Math.max(0, minOld + delta - 1) : minOld + delta;
-  const header = '@@ -' + formatHunkRange(minOld, oldCount) + ' +' + formatHunkRange(newStart, newCount) + ' @@';
-  return {text: header + '\n' + out.join('\n') + '\n', delta: delta + (newCount - oldCount)};
-}
+    return {
+      text, oldStart, oldCount: match[2] == null ? 1 : Number(match[2]),
+      newStart: Number(match[3]), newCount: match[4] == null ? 1 : Number(match[4]),
+      suffix: match[5] ?? '', body: lines.slice(1).join('\n'), orig, deleted, insertBefore, replaceAfter,
+    };
+  },
+  mergeInto(target, seenMap, entries) {
+    for (const [k, v] of entries) {
+      const sig = JSON.stringify(v);
+      const seen = seenMap.get(k) ?? new Set();
+      seenMap.set(k, seen);
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      hunkOps.append(target, k, v);
+    }
+  },
+  collect(cluster) {
+    const orig = new Map(), deleted = new Set(), insertBefore = new Map(), replaceAfter = new Map();
+    const seenIns = new Map(), seenRep = new Map();
+    let minOld = Infinity, maxOld = 0;
+    for (const h of cluster) {
+      if (h.oldCount > 0) { minOld = Math.min(minOld, h.oldStart); maxOld = Math.max(maxOld, h.oldStart + h.oldCount - 1); }
+      for (const [k, v] of h.orig) if (!orig.has(k)) orig.set(k, v);
+      for (const k of h.deleted) deleted.add(k);
+      hunkOps.mergeInto(insertBefore, seenIns, h.insertBefore);
+      hunkOps.mergeInto(replaceAfter, seenRep, h.replaceAfter);
+    }
+    return {minOld, maxOld, orig, deleted, insertBefore, replaceAfter};
+  },
+  emit(s, delta) {
+    const out = [];
+    let oldCount = 0, newCount = 0;
+    const push = (sign, entry) => { out.push(sign + entry.text); if (entry.noNl) out.push(entry.noNl); };
+    for (let line = s.minOld; line <= s.maxOld + 1; line++) {
+      for (const ins of s.insertBefore.get(line) ?? []) { push('+', ins); newCount++; }
+      const baseLine = line <= s.maxOld ? s.orig.get(line) : null;
+      if (!baseLine) continue;
+      oldCount++;
+      if (!s.deleted.has(line)) { push(' ', baseLine); newCount++; continue; }
+      push('-', baseLine);
+      for (const rep of s.replaceAfter.get(line) ?? []) { push('+', rep); newCount++; }
+    }
+    const newStart = newCount === 0 ? Math.max(0, s.minOld + delta - 1) : s.minOld + delta;
+    return {
+      text: '@@ -' + hunkOps.range(s.minOld, oldCount) + ' +' + hunkOps.range(newStart, newCount) + ' @@\n' + out.join('\n') + '\n',
+      delta: delta + (newCount - oldCount),
+    };
+  },
+  mergeCluster(cluster, delta) {
+    if (cluster.length === 1) {
+      const h = cluster[0];
+      const baseStart = h.oldCount === 0 ? h.newStart : h.oldStart;
+      const newStart = h.newCount === 0 ? Math.max(0, h.oldStart + delta - 1) : baseStart + delta;
+      return {
+        text: '@@ -' + hunkOps.range(h.oldStart, h.oldCount) + ' +' + hunkOps.range(newStart, h.newCount) + ' @@' + h.suffix + '\n' + h.body + '\n',
+        delta: delta + h.newCount - h.oldCount,
+      };
+    }
+    const s = hunkOps.collect(cluster);
+    return Number.isFinite(s.minOld) ? hunkOps.emit(s, delta) : {text: cluster[0].text, delta};
+  },
+};
 
 function mergeFileDiffs(fileEntries) {
   if (fileEntries.length === 1) return fileEntries[0];
   const base = fileEntries[0];
   if (!base.oldPath || !base.path || fileEntries.some(f => f.header !== base.header)) return base;
-  const seenHunk = new Set();
   const parsed = [];
-  for (const entry of fileEntries) {
-    for (const h of entry.hunks) {
-      if (seenHunk.has(h)) continue;
-      seenHunk.add(h);
-      const p = parseHunk(h);
-      if (p) parsed.push(p);
-    }
+  for (const h of new Set(fileEntries.flatMap(e => e.hunks))) {
+    const p = hunkOps.parse(h);
+    if (p) parsed.push(p);
   }
   if (!parsed.length) return base;
   parsed.sort((a, b) => a.oldStart - b.oldStart || a.oldCount - b.oldCount);
   const clusters = [];
   for (const h of parsed) {
     const prev = clusters.at(-1);
-    const prevEnd = prev ? Math.max(...prev.map(x => x.oldStart + Math.max(x.oldCount, 1))) : -1;
-    if (prev && h.oldStart < prevEnd) prev.push(h);
-    else clusters.push([h]);
+    const overlaps = prev && h.oldStart < Math.max(...prev.map(x => x.oldStart + Math.max(x.oldCount, 1)));
+    if (overlaps) prev.push(h); else clusters.push([h]);
   }
   let delta = 0;
-  const hunks = [];
-  for (const cluster of clusters) {
-    const merged = mergeHunkCluster(cluster, delta);
-    hunks.push(merged.text);
+  const hunks = clusters.map(cluster => {
+    const merged = hunkOps.mergeCluster(cluster, delta);
     delta = merged.delta;
-  }
+    return merged.text;
+  });
   return {...base, hunks};
 }
 
@@ -1826,8 +1713,9 @@ function composeSelectedFiles(selectedSet) {
     if (!selectedSet.has(id)) continue;
     for (const file of patches.get(moves[id]?.patchId) ?? []) {
       const key = fileName(file);
-      if (!byFile.has(key)) byFile.set(key, []);
-      byFile.get(key).push(file);
+      const list = byFile.get(key);
+      if (list) list.push(file);
+      else byFile.set(key, [file]);
     }
   }
   return [...byFile.values()].map(mergeFileDiffs);
@@ -1840,9 +1728,49 @@ function filesTotals(files) {
   }, {plus: 0, minus: 0});
 }
 
+function renderDiffSlots(shown, opts) {
+  const {list, indexSlot, patch, single, setAllSelected} = opts;
+  for (const slot of list.children) {
+    lazy.unobserve(slot);
+    pending.delete(slot);
+  }
+  list.replaceChildren();
+  indexSlot.replaceChildren();
+  if (!shown.length) {
+    if (includedMoves.length && reader.selectedMoves.size === 0) {
+      const reselect = button('Select all', () => setAllSelected(true));
+      reselect.type = 'button';
+      reselect.className = 'picker-action';
+      list.append(el('div', 'picker-empty', el('p', 'muted', 'No refactors selected.'), reselect));
+    } else {
+      list.append(el('p', 'muted', 'No matching file diffs.'));
+    }
+    return;
+  }
+  if (shown.length > 1) {
+    indexSlot.append(el('div', 'file-index', ...shown.map((file, idx) => fileIndexRow(file, idx, patch))));
+  }
+  for (const [idx, file] of shown.entries()) {
+    const slot = el('div', 'file');
+    slot.dataset.fileIndex = String(idx);
+    const drawFile = () => slot.append(diff(file, {
+      single,
+      original: file,
+      inline: false,
+      multiple: shown.length > 1,
+      collapsible: shown.length > 1,
+    }));
+    list.append(slot);
+    if (shown.length > 6) {
+      const lines = file.hunks.reduce((n, h) => n + (h.match(/\n/g)?.length ?? 0), 0);
+      defer(slot, 80 + lines * 23, drawFile);
+    } else drawFile();
+  }
+}
+
 function combinedReview(rows) {
   const box = el('div', 'combined');
-  const filtering = fields.some(field => field.value.trim()) || fixableOnly;
+  const filtering = fields.some(field => field.value.trim()) || reader.fixableOnly;
   const allowedNames = filtering ? new Set(rows.map(r => fileName(r.item))) : null;
   let single = true;
   let allCollapsed = false;
@@ -1891,9 +1819,9 @@ function combinedReview(rows) {
   const checkboxes = new Map();
 
   function setAllSelected(on) {
-    selectedMoves.clear();
-    if (on) for (const id of includedMoves) selectedMoves.add(id);
-    for (const [id, cb] of checkboxes) cb.checked = selectedMoves.has(id);
+    reader.selectedMoves.clear();
+    if (on) for (const id of includedMoves) reader.selectedMoves.add(id);
+    for (const [id, cb] of checkboxes) cb.checked = reader.selectedMoves.has(id);
     refreshDiffs();
     feedback.textContent = on ? 'All refactors selected' : 'No refactors selected';
   }
@@ -1904,11 +1832,11 @@ function combinedReview(rows) {
       const m = moves[id];
       const cb = document.createElement('input');
       cb.type = 'checkbox';
-      cb.checked = selectedMoves.has(id);
+      cb.checked = reader.selectedMoves.has(id);
       cb.dataset.move = String(id);
       cb.onchange = () => {
-        if (cb.checked) selectedMoves.add(id);
-        else selectedMoves.delete(id);
+        if (cb.checked) reader.selectedMoves.add(id);
+        else reader.selectedMoves.delete(id);
         refreshDiffs();
       };
       checkboxes.set(id, cb);
@@ -1951,8 +1879,8 @@ function combinedReview(rows) {
   }
 
   function refreshDiffs() {
-    const allSelected = !includedMoves.length || selectedMoves.size === includedMoves.length;
-    const baseFiles = includedMoves.length ? composeSelectedFiles(selectedMoves) : combined;
+    const allSelected = !includedMoves.length || reader.selectedMoves.size === includedMoves.length;
+    const baseFiles = includedMoves.length ? composeSelectedFiles(reader.selectedMoves) : combined;
     const shown = allowedNames ? baseFiles.filter(f => allowedNames.has(fileName(f))) : baseFiles;
     currentExport = allSelected ? combined : baseFiles;
 
@@ -1960,7 +1888,7 @@ function combinedReview(rows) {
     const statNode = el('span', 'stats', el('span', 'plus', '+' + totals.plus), el('span', 'minus', '−' + totals.minus));
     if (includedMoves.length) {
       summaryBadge.replaceChildren(
-        selectedMoves.size + ' / ' + includedMoves.length + ' refactors · ' + count(shown.length, 'file') + ' · ',
+        reader.selectedMoves.size + ' / ' + includedMoves.length + ' refactors · ' + count(shown.length, 'file') + ' · ',
         statNode,
       );
     }
@@ -1975,45 +1903,7 @@ function combinedReview(rows) {
     toggleAll.hidden = shown.length <= 1;
     allCollapsed = false;
     toggleAll.textContent = 'Collapse all';
-
-    for (const slot of list.children) {
-      lazy.unobserve(slot);
-      pending.delete(slot);
-    }
-    list.replaceChildren();
-    indexSlot.replaceChildren();
-
-    if (!shown.length) {
-      if (includedMoves.length && selectedMoves.size === 0) {
-        const reselect = button('Select all', () => setAllSelected(true));
-        reselect.type = 'button';
-        reselect.className = 'picker-action';
-        list.append(el('div', 'picker-empty', el('p', 'muted', 'No refactors selected.'), reselect));
-      } else {
-        list.append(el('p', 'muted', 'No matching file diffs.'));
-      }
-      return;
-    }
-
-    if (shown.length > 1) {
-      indexSlot.append(el('div', 'file-index', ...shown.map((file, idx) => fileIndexRow(file, idx, patch))));
-    }
-    for (const [idx, file] of shown.entries()) {
-      const slot = el('div', 'file');
-      slot.dataset.fileIndex = String(idx);
-      const drawFile = () => slot.append(diff(file, {
-        single,
-        original: file,
-        inline: false,
-        multiple: shown.length > 1,
-        collapsible: shown.length > 1,
-      }));
-      list.append(slot);
-      if (shown.length > 6) {
-        const lines = file.hunks.reduce((n, h) => n + (h.match(/\n/g)?.length ?? 0), 0);
-        defer(slot, 80 + lines * 23, drawFile);
-      } else drawFile();
-    }
+    renderDiffSlots(shown, {list, indexSlot, patch, single, setAllSelected});
   }
 
   if (!plan.endstate.zero_regressions) box.append(el('p', '', 'Regressions remain'));
@@ -2112,6 +2002,23 @@ function viewFor(id) {
   return routes.get(id)?.view ?? entries.get(id) ?? entries.get(mainSection);
 }
 
+function updateViewEntry(view, opts) {
+  const {host,section,rows,tab} = view;
+  const {filtering, term, active} = opts;
+  view.filtered = filtering ? rows.filter(row => matching(row,term)) : rows;
+  const total = view.filtered.reduce((sum,row) => sum + (Array.isArray(row.item) ? row.item.length : 1),0);
+  if (section === 'diffs' && includedMoves.length && reader.selectedMoves.size !== includedMoves.length) {
+    const selectedFiles = composeSelectedFiles(reader.selectedMoves);
+    const shownCount = filtering ? selectedFiles.filter(f => view.filtered.some(r => fileName(r.item) === fileName(f))).length : selectedFiles.length;
+    view.number.textContent = count(shownCount,'file');
+  } else {
+    view.number.textContent = section === 'diffs' ? count(total,'file') : total;
+  }
+  tab.setAttribute('aria-current',view === active ? 'page' : 'false');
+  host.hidden = view !== active;
+  host.replaceChildren();
+}
+
 function draw(id,saved) {
   reader.reading = -1;
   document.querySelector('.reader-bar')?.remove();
@@ -2124,25 +2031,11 @@ function draw(id,saved) {
   const term = q.value.trim().toLowerCase();
   const active = viewFor(id);
   document.body.dataset.view = active.section;
-  const filtering = fields.some(field => field.value.trim()) || fixableOnly;
+  const filtering = fields.some(field => field.value.trim()) || reader.fixableOnly;
   byId('reset').hidden = !filtering;
   searchToggle.classList.toggle('applied',filtering);
-  byId('options').classList.toggle('applied',fields.slice(1).some(field => field.value) || fixableOnly);
-  for (const view of entries.values()) {
-    const {host,section,rows,tab} = view;
-    view.filtered = filtering ? rows.filter(row => matching(row,term)) : rows;
-    const total = view.filtered.reduce((sum,row) => sum + (Array.isArray(row.item) ? row.item.length : 1),0);
-    if (section === 'diffs' && includedMoves.length && selectedMoves.size !== includedMoves.length) {
-      const selectedFiles = composeSelectedFiles(selectedMoves);
-      const shownCount = filtering ? selectedFiles.filter(f => view.filtered.some(r => fileName(r.item) === fileName(f))).length : selectedFiles.length;
-      view.number.textContent = count(shownCount,'file');
-    } else {
-      view.number.textContent = section === 'diffs' ? count(total,'file') : total;
-    }
-    tab.setAttribute('aria-current',view === active ? 'page' : 'false');
-    host.hidden = view !== active;
-    host.replaceChildren();
-  }
+  byId('options').classList.toggle('applied',fields.slice(1).some(field => field.value) || reader.fixableOnly);
+  for (const view of entries.values()) updateViewEntry(view, {filtering, term, active});
   if (extra.contains(active.tab)) {
     related.firstElementChild.replaceChildren(el('span','',active.title),icon('menu'));
   } else related.firstElementChild.replaceChildren(icon('menu'));
@@ -2172,7 +2065,7 @@ function reveal(id) {
 
 function state() {
   const {first,last} = viewFor(destination());
-  return {values:fields.map(field => field.value),fixableOnly,range:last == null ? null : [first,last],
+  return {values:fields.map(field => field.value),fixableOnly:reader.fixableOnly,range:last == null ? null : [first,last],
     scroll:window.scrollY,focus:document.activeElement?.closest('main [id], input, select')?.id,
     open:[...document.querySelectorAll('main details')].filter(n => n.open).map(n => n.id || n.closest('article')?.id).filter(Boolean)};
 }
@@ -2187,7 +2080,7 @@ function navigate(id) {
   const route = routes.get(id);
   if (route && !route.view.filtered.includes(route.row)) {
     for (const field of fields) field.value = '';
-    fixableOnly = false;
+    reader.fixableOnly = false;
     reader.listStart = 0;
   }
   draw(id);
@@ -2208,7 +2101,7 @@ function filter() {
 
 function reset() {
   for (const field of fields) field.value = '';
-  fixableOnly = false;
+  reader.fixableOnly = false;
   filter();
   if (!filters.hidden) q.focus();
 }
@@ -2217,7 +2110,7 @@ function restore() {
   const saved = embedded ? null : history.state;
   const id = destination();
   fields.forEach((field,i) => { field.value = saved?.values?.[i] ?? ''; });
-  fixableOnly = Boolean(saved?.fixableOnly);
+  reader.fixableOnly = Boolean(saved?.fixableOnly);
   draw(id,saved);
   const row = reveal(id);
   if (saved) {
