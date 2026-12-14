@@ -34,6 +34,8 @@ use std::time::{Duration, Instant};
 const RECIPES: &str = concat!(
     "  Scan a repository                     slopzero\n",
     "  Apply verified fixes and refactors    slopzero --fix\n",
+    "  Preview fixes without writing         slopzero --fix --dry-run\n",
+    "  Export fixes as a git patch           slopzero --patch fixes.patch\n",
     "  Check a branch or pull request        slopzero --diff origin/main\n",
     "  HTML report (required for AI agents)  slopzero --format html > report.html\n",
     "  CI and scripts                        slopzero --format json --budget 60s > report.json\n",
@@ -51,6 +53,8 @@ const AFTER_HELP: &str = concat!(
     "Which command to run\n",
     "  Scan a repository                     slopzero\n",
     "  Apply verified fixes and refactors    slopzero --fix\n",
+    "  Preview fixes without writing         slopzero --fix --dry-run\n",
+    "  Export fixes as a git patch           slopzero --patch fixes.patch\n",
     "  Check a branch or pull request        slopzero --diff origin/main\n",
     "  HTML report (human + agent JSON)      slopzero --format html > report.html\n",
     "  CI and scripts                        slopzero --format json --budget 60s > report.json\n",
@@ -105,6 +109,18 @@ struct Cli {
     /// Write every verified fix and refactor from the combined end-state directly to disk (like eslint --fix)
     #[arg(help_heading = "Report", long, conflicts_with_all = ["diff", "update_allow", "dump_flow"])]
     fix: bool,
+
+    /// Preview what --fix would change without modifying any files on disk
+    #[arg(help_heading = "Report", long, requires = "fix")]
+    dry_run: bool,
+
+    /// Write the composed verified fixes as a git-applyable unified diff without mutating the repository
+    #[arg(help_heading = "Report", value_name = "FILE", long, conflicts_with_all = ["update_allow", "dump_flow"])]
+    patch: Option<PathBuf>,
+
+    /// Limit --fix or --patch to moves addressing these comma-separated rule IDs
+    #[arg(help_heading = "Report", value_name = "RULES", long, value_delimiter = ',')]
+    fix_rules: Vec<String>,
 
     /// Exit 1 when a finding has this priority or higher: p1 (highest) to p4, or none [default: fail_on in .slopzero.toml, otherwise p1]
     #[arg(help_heading = "Rules and thresholds", value_name = "LEVEL", long, value_enum)]
@@ -219,6 +235,10 @@ pub fn run() -> ExitCode {
 }
 
 fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
+    if !cli.fix_rules.is_empty() && !cli.fix && cli.patch.is_none() {
+        return Err("--fix-rules requires --fix or --patch".to_string());
+    }
+    let fix_rules = parse_fix_rules(&cli.fix_rules)?;
     let mut profile = program::profile::Clock::default();
     let location = snapshot::locate(&cli.path)?;
     let root = &location.root;
@@ -375,22 +395,42 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     };
     profile.mark("render");
     let mut cured_indices: BTreeSet<usize> = BTreeSet::new();
-    if cli.fix {
-        let applied_files = apply_endstate_fixes(&location.root, &plan)?;
-        for &node in &plan.endstate.included {
-            if let Some(m) = plan.moves.get(plan.dag.nodes[node].move_index) {
-                cured_indices.extend(m.clears.iter().copied());
+    if cli.fix || cli.patch.is_some() {
+        let selected = select_fixes(&program, &plan, &reported, &fix_rules);
+        if !fix_rules.is_empty() && selected.nodes.is_empty() {
+            let requested: Vec<&str> = fix_rules.iter().map(|r| r.name()).collect();
+            eprintln!("slopzero: warning: --fix-rules matched 0 verified fix(es) (requested: {})", requested.join(", "));
+        }
+        if let Some(patch_path) = &cli.patch {
+            write_patch_file(patch_path, &selected.patch)?;
+            if !selected.patch.files.is_empty() {
+                eprintln!(
+                    "slopzero: wrote patch for {} verified fix(es) across {} file(s) to {}",
+                    selected.nodes.len(),
+                    selected.patch.files.len(),
+                    patch_path.display()
+                );
+            } else {
+                eprintln!("slopzero: no verified fixes; wrote empty patch to {}", patch_path.display());
             }
         }
-        if applied_files > 0 {
-            eprintln!(
-                "slopzero: applied {} verified fix(es) across {} file(s) ({} finding(s) cured)",
-                plan.endstate.included.len(),
-                applied_files,
-                cured_indices.len()
-            );
-        } else {
-            eprintln!("slopzero: no verified fixes to apply");
+        if cli.fix {
+            if cli.dry_run {
+                print_dry_run(&selected);
+            } else {
+                let applied_files = apply_patch(&location.root, &selected.patch)?;
+                if applied_files > 0 {
+                    cured_indices = selected.cured;
+                    eprintln!(
+                        "slopzero: applied {} verified fix(es) across {} file(s) ({} finding(s) cured)",
+                        selected.nodes.len(),
+                        applied_files,
+                        cured_indices.len()
+                    );
+                } else {
+                    eprintln!("slopzero: no verified fixes to apply");
+                }
+            }
         }
     }
     print!("{output}");
@@ -406,13 +446,284 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
-/// Writes the composed, zero-regression end-state patch to disk after confirming every file's
-/// preimage still matches what was analyzed, so concurrent edits are never overwritten.
-fn apply_endstate_fixes(root: &std::path::Path, plan: &plan::Plan) -> Result<usize, String> {
-    if !plan.endstate.verified_zero_regressions || plan.endstate.patch.files.is_empty() {
+struct SelectedFixes {
+    nodes: Vec<usize>,
+    patch: plan::patch::Patch,
+    cured: BTreeSet<usize>,
+    rules: BTreeSet<&'static str>,
+}
+
+fn parse_fix_rules(ids: &[String]) -> Result<BTreeSet<RuleId>, String> {
+    ids.iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(|id| RuleId::parse(id).ok_or_else(|| format!("--fix-rules: `{id}` is not a slopzero rule")))
+        .collect()
+}
+
+fn move_matches_rules(scored: &plan::Scored, reported: &[Reported], filter: &BTreeSet<RuleId>) -> bool {
+    scored.clears.iter().chain(&scored.mv.aims).any(|&idx| reported.get(idx).is_some_and(|r| filter.contains(&r.finding.rule)))
+}
+
+fn collect_prereqs(
+    node_id: usize,
+    dag: &plan::dag::RefactorDag,
+    moves: &[plan::Scored],
+    reported: &[Reported],
+    filter: &BTreeSet<RuleId>,
+    chosen: &[usize],
+    visiting: &mut BTreeSet<usize>,
+) -> Option<Vec<usize>> {
+    if chosen.contains(&node_id) {
+        return Some(Vec::new());
+    }
+    if !visiting.insert(node_id) {
+        return None;
+    }
+    let node = dag.nodes.get(node_id)?;
+    if node.conflicts.iter().any(|c| chosen.contains(c) || visiting.contains(c)) {
+        visiting.remove(&node_id);
+        return None;
+    }
+    let mut added = Vec::new();
+    if !node.requirements.is_empty() {
+        let mut satisfied = None;
+        for term in &node.requirements {
+            let mut term_added = Vec::new();
+            let mut ok = true;
+            for &dep in term {
+                if chosen.contains(&dep) || term_added.contains(&dep) {
+                    continue;
+                }
+                let dep_move = moves.get(dag.nodes[dep].move_index)?;
+                let clears_unrequested =
+                    dep_move.clears.iter().any(|&idx| reported.get(idx).is_some_and(|r| !filter.contains(&r.finding.rule)));
+                if clears_unrequested && !move_matches_rules(dep_move, reported, filter) {
+                    ok = false;
+                    break;
+                }
+                let mut sub_chosen = chosen.to_vec();
+                sub_chosen.extend_from_slice(&term_added);
+                let Some(sub) = collect_prereqs(dep, dag, moves, reported, filter, &sub_chosen, visiting) else {
+                    ok = false;
+                    break;
+                };
+                for s in sub {
+                    if !term_added.contains(&s) {
+                        term_added.push(s);
+                    }
+                }
+            }
+            if ok {
+                satisfied = Some(term_added);
+                break;
+            }
+        }
+        let Some(term_added) = satisfied else {
+            visiting.remove(&node_id);
+            return None;
+        };
+        added.extend(term_added);
+    }
+    visiting.remove(&node_id);
+    if !added.contains(&node_id) {
+        added.push(node_id);
+    }
+    Some(added)
+}
+
+fn compose_patches(base: &Snapshot, patches: &[plan::patch::Patch], ids: &[usize]) -> Result<plan::patch::Patch, plan::patch::Blocker> {
+    if ids.is_empty() {
+        return Ok(plan::patch::Patch::default());
+    }
+    let mut snapshot = base.clone();
+    let mut pending = ids.to_vec();
+    let mut first = true;
+    let mut patch = loop {
+        let (ready, later): (Vec<_>, Vec<_>) =
+            pending.into_iter().partition(|&id| patches[id].files.iter().all(|f| snapshot.text(&f.path) == f.before.as_ref()));
+        if ready.is_empty()
+            && let Some(file) = later.iter().flat_map(|&id| &patches[id].files).find(|f| snapshot.text(&f.path) != f.before.as_ref())
+        {
+            return Err(plan::patch::Blocker::Source(file.path.clone()));
+        }
+        let ops = ready.iter().flat_map(|&id| patches[id].ops.iter().cloned()).collect();
+        let delta = plan::patch::Patch::from_ops(&snapshot, ops)?;
+        if first && later.is_empty() {
+            break delta;
+        }
+        snapshot = delta.apply(&snapshot)?;
+        if later.is_empty() {
+            break plan::patch::Patch::between(base, &snapshot)?;
+        }
+        pending = later;
+        first = false;
+    };
+    for &id in ids {
+        patch.mapping.extend(patches[id].mapping.clone());
+    }
+    patch.ensure_unified();
+    Ok(patch)
+}
+
+fn select_fixes(program: &Program, plan: &plan::Plan, reported: &[Reported], filter: &BTreeSet<RuleId>) -> SelectedFixes {
+    if filter.is_empty() {
+        if !plan.endstate.verified_zero_regressions || plan.endstate.patch.files.is_empty() {
+            return SelectedFixes {
+                nodes: Vec::new(),
+                patch: plan::patch::Patch::default(),
+                cured: BTreeSet::new(),
+                rules: BTreeSet::new(),
+            };
+        }
+        let mut patch = plan.endstate.patch.clone();
+        patch.ensure_unified();
+        let (cured, rules) = collect_cured_and_rules(&plan.endstate.included, plan, reported);
+        return SelectedFixes { nodes: plan.endstate.included.clone(), patch, cured, rules };
+    }
+
+    let mut ordered_candidates = Vec::new();
+    let mut seen = BTreeSet::new();
+    if plan.endstate.verified_zero_regressions {
+        for &node in &plan.endstate.included {
+            if seen.insert(node) {
+                ordered_candidates.push(node);
+            }
+        }
+    }
+    for node in &plan.dag.nodes {
+        if seen.insert(node.id) {
+            ordered_candidates.push(node.id);
+        }
+    }
+
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut composed = plan::patch::Patch::default();
+    for node_id in ordered_candidates {
+        if chosen.contains(&node_id) {
+            continue;
+        }
+        let Some(node) = plan.dag.nodes.get(node_id) else { continue };
+        let Some(scored) = plan.moves.get(node.move_index) else { continue };
+        if !move_matches_rules(scored, reported, filter) {
+            continue;
+        }
+        let mut visiting = BTreeSet::new();
+        let Some(added) = collect_prereqs(node_id, &plan.dag, &plan.moves, reported, filter, &chosen, &mut visiting) else {
+            continue;
+        };
+        let mut trial = chosen.clone();
+        trial.extend(added);
+        let move_ids: Vec<usize> = trial.iter().map(|&n| plan.dag.nodes[n].move_index).collect();
+        if let Ok(patch) = compose_patches(&program.snapshot, &plan.patches, &move_ids) {
+            chosen = trial;
+            composed = patch;
+        }
+    }
+
+    let (cured, rules) = collect_cured_and_rules(&chosen, plan, reported);
+    SelectedFixes { nodes: chosen, patch: composed, cured, rules }
+}
+
+fn collect_cured_and_rules(nodes: &[usize], plan: &plan::Plan, reported: &[Reported]) -> (BTreeSet<usize>, BTreeSet<&'static str>) {
+    let mut cured = BTreeSet::new();
+    let mut rules = BTreeSet::new();
+    for &node in nodes {
+        if let Some(m) = plan.moves.get(plan.dag.nodes[node].move_index) {
+            for &idx in &m.clears {
+                cured.insert(idx);
+                if let Some(r) = reported.get(idx) {
+                    rules.insert(r.finding.rule.name());
+                }
+            }
+            for &idx in &m.mv.aims {
+                if let Some(r) = reported.get(idx) {
+                    rules.insert(r.finding.rule.name());
+                }
+            }
+        }
+    }
+    (cured, rules)
+}
+
+fn diff_line_stats(unified: &str) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in unified.lines() {
+        if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff --git ") || line.starts_with("@@") {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+fn print_dry_run(selected: &SelectedFixes) {
+    if selected.patch.files.is_empty() {
+        eprintln!("slopzero: dry-run: no verified fixes to apply");
+        return;
+    }
+    let rules_list: Vec<&str> = selected.rules.iter().copied().collect();
+    eprintln!(
+        "slopzero: dry-run: would apply {} verified fix(es) across {} file(s) ({} finding(s) cured; rules: {})",
+        selected.nodes.len(),
+        selected.patch.files.len(),
+        selected.cured.len(),
+        if rules_list.is_empty() { "none".to_string() } else { rules_list.join(", ") }
+    );
+    for file in &selected.patch.files {
+        let action = match (&file.before, &file.after) {
+            (None, Some(_)) => "create",
+            (Some(_), None) => "delete",
+            _ => "modify",
+        };
+        let (added, removed) = diff_line_stats(&file.unified);
+        eprintln!("  {action} {} (+{added} -{removed})", file.path);
+    }
+}
+
+/// Formats `patch` as a `git apply`-compatible unified diff covering modified, created and deleted files.
+fn format_git_patch(patch: &plan::patch::Patch) -> String {
+    let mut out = String::new();
+    for file in &patch.files {
+        let path = file.path.as_str();
+        if file.unified.starts_with("diff --git ") {
+            out.push_str(&file.unified);
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("diff --git a/{path} b/{path}\n"));
+            if file.before.is_none() {
+                out.push_str("new file mode 100644\n");
+            } else if file.after.is_none() {
+                out.push_str("deleted file mode 100644\n");
+            }
+            out.push_str(&file.unified);
+        }
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn write_patch_file(path: &std::path::Path, patch: &plan::patch::Patch) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create directory for {}: {e}", path.display()))?;
+    }
+    let text = format_git_patch(patch);
+    std::fs::write(path, text.as_bytes()).map_err(|e| format!("cannot write patch {}: {e}", path.display()))
+}
+
+/// Writes `patch` to disk after confirming every file's preimage still matches what was analyzed,
+/// so concurrent edits are never overwritten.
+fn apply_patch(root: &std::path::Path, patch: &plan::patch::Patch) -> Result<usize, String> {
+    if patch.files.is_empty() {
         return Ok(0);
     }
-    for change in &plan.endstate.patch.files {
+    for change in &patch.files {
         let full = root.join(change.path.as_str());
         match &change.before {
             Some(expected) => {
@@ -429,7 +740,7 @@ fn apply_endstate_fixes(root: &std::path::Path, plan: &plan::Plan) -> Result<usi
             }
         }
     }
-    for change in &plan.endstate.patch.files {
+    for change in &patch.files {
         let full = root.join(change.path.as_str());
         match &change.after {
             Some(text) => {
@@ -445,7 +756,7 @@ fn apply_endstate_fixes(root: &std::path::Path, plan: &plan::Plan) -> Result<usi
             }
         }
     }
-    Ok(plan.endstate.patch.files.len())
+    Ok(patch.files.len())
 }
 
 /// The commit `HEAD` names when the head is a git repository's worktree.

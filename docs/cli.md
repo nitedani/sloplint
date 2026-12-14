@@ -36,6 +36,9 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 |---|---|
 | `slopzero` | Terminal report with every finding and verified fixes (default `20s` budget) |
 | `slopzero --fix` | Apply every verified fix and refactor from the combined end-state directly to disk (like `eslint --fix`) |
+| `slopzero --fix --dry-run` | Preview affected files, rules and line stats without modifying any files on disk |
+| `slopzero --patch fixes.patch` | Write the composed verified fixes as a `git apply`-compatible unified diff without mutating the repository |
+| `slopzero --fix --fix-rules unused-binding,floating-promise` | Apply (or export with `--patch`) only verified moves targeting the named rules |
 | `slopzero --diff origin/main` | New and worsened findings since the merge base with `origin/main` |
 | `slopzero --format html > report.html` | Self-contained HTML report for user review that also embeds the exact `--format json` payload in `<script type="application/json" id="slopzero-data">` (required for AI agents presenting results to users) |
 | `slopzero --format json --budget 60s > report.json` | Headless JSON report for CI and scripts without a human viewer |
@@ -45,6 +48,8 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | `slopzero --budget none` | Check every candidate fix with no time limit |
 
 Every enabled rule always runs and every finding is always reported in full. `--budget` (`20s` default, `60s`, `1m`, `500ms`, or `none`) bounds how long slopzero spends checking candidate fixes; it never drops findings and never changes the exit code.
+
+Use `--fix --dry-run` to preview planned file modifications, additions, deletions and line counts without writing to disk. Use `--patch <FILE>` to export the composed diff for `git apply` without mutating the working tree. Add `--fix-rules <RULES>` (comma-separated or repeated) to restrict `--fix` or `--patch` to verified moves for those rules.
 
 The process exits with `0` below the threshold, `1` when a finding reaches it, or `2` for an input, configuration or Git error. The default threshold is `p1`. Use `--fail-on p2` for P1 and P2, `--fail-on none` to collect a report regardless of priority, or `--strict` to apply strict limits and exit `1` on any finding.
 
