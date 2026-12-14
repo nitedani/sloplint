@@ -32,6 +32,10 @@ pub use listener_dispatch::*;
 mod retry_protocol;
 pub use retry_protocol::*;
 
+#[path = "model/literal_catalog.rs"]
+mod literal_catalog;
+pub use literal_catalog::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -332,6 +336,8 @@ pub struct SourceFacts {
     pub listener_dispatch: ListenerDispatchFacts,
     /// Bounded multi-attempt async storage write-retry protocol loops.
     pub retry_protocol: RetryProtocolFacts,
+    /// Immutable string-literal tuple catalogs and string-literal union type aliases.
+    pub literal_catalog: LiteralCatalogFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

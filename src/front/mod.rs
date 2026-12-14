@@ -14,6 +14,7 @@ mod functions;
 mod index;
 pub mod library;
 mod listener_dispatch;
+mod literal_catalog;
 pub mod local;
 mod machines;
 mod names;
@@ -147,6 +148,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             transaction: Default::default(),
             listener_dispatch: Default::default(),
             retry_protocol: Default::default(),
+            literal_catalog: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -250,6 +252,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         transaction: transaction::extract(cx, &bindings),
         listener_dispatch: listener_dispatch::extract(cx, &bindings),
         retry_protocol: retry_protocol::extract(cx, &bindings),
+        literal_catalog: literal_catalog::extract(cx),
         decls,
         functions,
         statements,

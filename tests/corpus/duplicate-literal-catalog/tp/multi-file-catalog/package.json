@@ -1,0 +1,6 @@
+{
+  "name": "literal-catalog-tp1",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

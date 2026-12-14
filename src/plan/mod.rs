@@ -18,6 +18,7 @@ mod expr_prune_fix;
 pub mod intent;
 pub mod legality;
 mod listener_dispatch;
+mod literal_catalog;
 pub mod patch;
 mod recheck;
 pub mod registry_contract;
@@ -87,6 +88,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &registry_contract::RegistryContract,
     &listener_dispatch::ConsolidateListenerDispatch,
     &retry_protocol::ConsolidateRetryProtocol,
+    &literal_catalog::DeriveLiteralCatalog,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,

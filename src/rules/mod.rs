@@ -46,6 +46,7 @@ mod layer_inversion;
 mod leaky_seam;
 pub mod lexicon;
 pub(crate) mod listener_dispatch;
+pub(crate) mod literal_catalog;
 mod mined;
 mod misplaced_export;
 mod missing_abort_propagation;
@@ -394,6 +395,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::pack_bindings::DUPLICATE_ENUM_VALUE,
     &front::local::pack_react::DUPLICATE_JSX_PROP,
     &listener_dispatch::RULE,
+    &literal_catalog::RULE,
     &front::local::pack_bindings::DUPLICATE_OBJECT_OR_CLASS_MEMBER,
     &retry_protocol::RULE,
     &front::local::duplicate_settlement::RULE,

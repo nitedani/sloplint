@@ -11,6 +11,7 @@ pub mod batch_remove;
 pub mod delivery;
 pub mod expr_prune;
 pub mod listener_dispatch;
+pub mod literal_catalog;
 pub mod registry_contract;
 pub mod retry_protocol;
 pub mod safety;
