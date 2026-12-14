@@ -41,6 +41,8 @@ mod program;
 mod rules;
 #[path = "../src/snapshot.rs"]
 mod snapshot;
+#[path = "../src/study/mod.rs"]
+mod study;
 mod support;
 #[path = "../src/targets.rs"]
 mod targets;

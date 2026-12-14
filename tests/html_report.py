@@ -3,6 +3,7 @@
     python3 tests/html_report.py target/debug/slopzero
 """
 
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -1056,6 +1057,328 @@ def constant_sensitivity_dial(page, binary, root):
     assert not errors, errors
 
 
+def study_laboratory(page, binary, root):
+    errors = []
+    page.on("pageerror", lambda error: errors.append("pageerror: " + str(error)))
+    page.on("console", lambda msg: errors.append("console: " + msg.text) if msg.type == "error" else None)
+    page.on("request", lambda req: None if req.url.startswith(("file:", "blob:", "data:")) else errors.append("net: " + req.url))
+
+    (root / "package.json").write_text('{"name":"study-lab","private":true,"type":"module"}')
+    (root / "index.ts").write_text("export function ok(x: number) { return x + 1 }\n")
+
+    # 1. Verify real compact study HTML boots cleanly with 0 cases and 0 console errors.
+    compact_html = subprocess.check_output(
+        [binary, "--study", "all", "--format", "html", "--compact", "."],
+        cwd=root,
+    )
+    compact_path = root / "study-empty-compact.html"
+    compact_path.write_bytes(compact_html)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
+    page.goto(compact_path.as_uri())
+    page.locator("#results .study-lab").wait_for()
+    assert "0 cases" in page.locator("#results .study-header").inner_text()
+
+    # 2. Inject a synthetic StudyReport containing all 3 interactive kinds into the real HTML shell.
+    shell_html = subprocess.check_output(
+        [binary, "--study", "all", "--format", "html", "."],
+        cwd=root,
+    ).decode("utf-8")
+    synthetic_report = {
+        "version": 1,
+        "study": "all",
+        "repo": "study-lab",
+        "head": "a9a16dc0c",
+        "base": "c04c5e243",
+        "analysis_ms": 18,
+        "study_ms": 9,
+        "cases": [
+            {
+                "study": "consumers",
+                "id": "vike-render-overload",
+                "title": "Overload reorder breaks Parameters<typeof render>[0]",
+                "headline": "A two-line wrapper stops compiling even though base and head are mutually assignable.",
+                "status": "witness",
+                "scope": "source declarations",
+                "assumptions": ["strict compiler options"],
+                "source_digests": [["src/abort.ts", "sha256:1111"]],
+                "sites": [
+                    {
+                        "path": "src/abort.ts",
+                        "line": 87,
+                        "column": 1,
+                        "label": "reordered overload",
+                        "excerpt": "export function render(url: `/${string}`): AbortRender",
+                    }
+                ],
+                "summary_metrics": [
+                    ["Mutual assignability", "yes"],
+                    ["Direct calls unchanged", "8/8"],
+                    ["Broken wrapper", "TS2322"],
+                ],
+                "input": "Parameters<typeof render>[0] = 404",
+                "observations": [
+                    "TypeScript resolves Parameters<typeof fn> from the last overload signature.",
+                ],
+                "alternatives": [
+                    {
+                        "id": "alt-wrapper",
+                        "label": "Wrap this function",
+                        "summary": "Fails on head with TS2322",
+                        "outcome": ["base: OK", "head: TS2322"],
+                        "code": "import { render } from 'vite-plugin-ssr/abort'\nconst status: Parameters<typeof render>[0] = 404",
+                        "highlight": "TS2322 on 404",
+                        "breaks": True,
+                    },
+                    {
+                        "id": "alt-direct",
+                        "label": "Call directly",
+                        "summary": "Compiles cleanly on both base and head",
+                        "outcome": ["base: OK", "head: OK"],
+                        "code": "import { render } from 'vite-plugin-ssr/abort'\nrender(404)",
+                        "highlight": "All 8 direct calls stay green",
+                        "breaks": False,
+                    },
+                ],
+                "interactive": {
+                    "kind": "consumers",
+                    "base_label": "Base declaration",
+                    "head_label": "Head declaration",
+                    "base_code": "export function render(url: `/${string}`): Error\nexport function render(statusCode: 401 | 404): Error",
+                    "head_code": "export function render(statusCode: 401 | 404): Error\nexport function render(url: `/${string}`): Error",
+                    "scenarios": [
+                        {
+                            "id": "direct",
+                            "label": "Direct call",
+                            "consumer_code": "import { render } from 'vite-plugin-ssr/abort'\nrender(404)",
+                            "base_status": "OK",
+                            "head_status": "OK",
+                            "base_ok": True,
+                            "head_ok": True,
+                            "note": "Direct calls match all overloads.",
+                        },
+                        {
+                            "id": "wrapper",
+                            "label": "Wrapper",
+                            "default": True,
+                            "consumer_code": "import { render } from 'vite-plugin-ssr/abort'\nconst status: Parameters<typeof render>[0] = 404",
+                            "base_status": "OK",
+                            "head_status": "TS2322",
+                            "base_ok": True,
+                            "head_ok": False,
+                            "diagnostic": "Type '404' is not assignable to type '`/${string}`'.",
+                            "note": "Parameters<T> selects the last overload.",
+                        },
+                    ],
+                },
+                "coverage": "exhaustive up to depth 3",
+                "unknown_reason": None,
+            },
+            {
+                "study": "chunks",
+                "id": "jsonl-tailer-utf8",
+                "title": "Per-chunk UTF-8 decode corrupts JSON line",
+                "headline": "Your JSON parsed cleanly 256 times and silently changed what the user typed in 240 of them.",
+                "status": "witness",
+                "scope": "append-only · full reads",
+                "assumptions": ["Valid UTF-8 JSON line"],
+                "source_digests": [["src/jsonl-tail.ts", "sha256:2222"]],
+                "sites": [
+                    {
+                        "path": "src/jsonl-tail.ts",
+                        "line": 68,
+                        "column": 18,
+                        "label": "per-chunk decode",
+                        "excerpt": "buf.toString('utf8')",
+                    }
+                ],
+                "summary_metrics": [
+                    ["Partitions", "256"],
+                    ["Parsed JSON", "256"],
+                    ["Changed", "240"],
+                ],
+                "input": "\"é💡\"\n",
+                "observations": ["Cuts after bytes 2, 4, 5, 6 change the parsed string."],
+                "alternatives": [],
+                "interactive": {
+                    "kind": "chunks",
+                    "bytes": [34, 195, 169, 240, 159, 146, 161, 34, 10],
+                    "default_cuts": [2],
+                    "bad_cuts": [2, 4, 5, 6],
+                    "expect_json": True,
+                },
+                "coverage": "exhaustive over all 256 partitions",
+                "unknown_reason": None,
+            },
+            {
+                "study": "restart",
+                "id": "registry-direct-write",
+                "title": "Crash mid-save erases existing project on next Save",
+                "headline": "243 of 243 partial direct writes reopen [] and permanently lose /a after the next Save.",
+                "status": "exhaustive_within_scope",
+                "scope": "one writer · process exit",
+                "assumptions": ["Direct writeFile without temp+rename"],
+                "source_digests": [["src/registry.ts", "sha256:3333"]],
+                "sites": [
+                    {
+                        "path": "src/registry.ts",
+                        "line": 362,
+                        "column": 5,
+                        "label": "catch-to-empty reader",
+                        "excerpt": "catch { return { projects: [] } }",
+                    }
+                ],
+                "summary_metrics": [
+                    ["Payload bytes", "243"],
+                    ["Data-loss prefixes", "243 / 243"],
+                ],
+                "input": "addProject('/b') then addProject('/c')",
+                "observations": ["Atomic temp + rename preserves /a across all partial temp writes."],
+                "alternatives": [],
+                "interactive": {
+                    "kind": "restart",
+                    "total_bytes": 243,
+                    "modes": [
+                        {
+                            "id": "direct",
+                            "label": "Direct write",
+                            "default": True,
+                            "cuts": [
+                                {
+                                    "bytes": 0,
+                                    "label": "0 bytes (truncated)",
+                                    "disk": "",
+                                    "reopen": "[]",
+                                    "after_next_save": "[\"/c\"]",
+                                    "lost": ["/a"],
+                                    "status": "loss",
+                                },
+                                {
+                                    "bytes": 1,
+                                    "label": "1 byte (opening brace)",
+                                    "disk": "{",
+                                    "reopen": "[]",
+                                    "after_next_save": "[\"/c\"]",
+                                    "lost": ["/a"],
+                                    "status": "loss",
+                                },
+                                {
+                                    "bytes": 243,
+                                    "label": "243 bytes (complete)",
+                                    "disk": "{\"projects\":[\"/a\",\"/b\"]}",
+                                    "reopen": "[\"/a\",\"/b\"]",
+                                    "after_next_save": "[\"/a\",\"/b\",\"/c\"]",
+                                    "lost": [],
+                                    "status": "ok",
+                                },
+                            ],
+                        },
+                        {
+                            "id": "atomic",
+                            "label": "Atomic temp + rename",
+                            "cuts": [
+                                {
+                                    "bytes": 1,
+                                    "label": "1 temp byte (before rename)",
+                                    "disk": "{\"projects\":[\"/a\"]}",
+                                    "temp_disk": "{",
+                                    "reopen": "[\"/a\"]",
+                                    "after_next_save": "[\"/a\",\"/c\"]",
+                                    "lost": [],
+                                    "status": "preserved",
+                                },
+                                {
+                                    "bytes": 243,
+                                    "label": "After atomic rename",
+                                    "disk": "{\"projects\":[\"/a\",\"/b\"]}",
+                                    "reopen": "[\"/a\",\"/b\"]",
+                                    "after_next_save": "[\"/a\",\"/b\",\"/c\"]",
+                                    "lost": [],
+                                    "status": "ok",
+                                },
+                            ],
+                        },
+                    ],
+                },
+                "coverage": "all 244 byte prefixes",
+                "unknown_reason": None,
+            },
+        ],
+    }
+
+    marker = '<script type="application/json" id="slopzero-data">'
+    start = shell_html.index(marker) + len(marker)
+    end = shell_html.index("</script>", start)
+    encoded = json.dumps(synthetic_report).replace("<", "\\u003c")
+    synth_path = root / "study-synthetic.html"
+    synth_path.write_text(shell_html[:start] + encoded + shell_html[end:], encoding="utf-8")
+
+    page.goto(synth_path.as_uri())
+    page.locator("#results .study-card").first.wait_for()
+    assert page.locator("#results .study-card").count() == 3
+
+    # Consumers: verify syntax highlight + Direct call vs Wrapper toggle + alternatives switcher.
+    cons = page.locator('.study-card[data-study-kind="consumers"]')
+    assert cons.locator(".study-code .tok-kw").count() > 0
+    assert "TS2322" in cons.locator(".study-diag-head").inner_text()
+    cons.locator('.study-scenario-btn[data-scenario-id="direct"]').click()
+    assert "OK" in cons.locator(".study-diag-head").inner_text()
+    assert "render(404)" in cons.locator(".study-consumer-code").inner_text()
+    cons.locator('.study-scenario-btn[data-scenario-id="wrapper"]').click()
+    assert "TS2322" in cons.locator(".study-diag-head").inner_text()
+
+    cons.locator('.study-alt-btn[data-alt-id="alt-direct"]').click()
+    assert cons.locator('.study-alt-btn[data-alt-id="alt-direct"]').get_attribute("aria-pressed") == "true"
+    assert "Compiles cleanly" in cons.locator(".study-alt-panel").inner_text()
+
+    # Chunks: click byte gaps to toggle splits and verify live JSON valid + decoded vs single-read output.
+    chunks = page.locator('.study-card[data-study-kind="chunks"]')
+    gap2 = chunks.locator('.study-gap[data-cut="2"]')
+    gap4 = chunks.locator('.study-gap[data-cut="4"]')
+    assert gap2.get_attribute("aria-pressed") == "true"
+    assert chunks.locator(".study-chunk-json").get_attribute("data-json-valid") == "true"
+    assert chunks.locator(".study-chunk-diff").get_attribute("data-changed") == "true"
+    assert "\ufffd" in chunks.locator(".study-chunk-split-out").inner_text()
+
+    gap2.click()
+    assert gap2.get_attribute("aria-pressed") == "false"
+    assert chunks.locator(".study-chunk-diff").get_attribute("data-changed") == "false"
+    assert chunks.locator(".study-chunk-split-out").inner_text() == chunks.locator(".study-chunk-single-out").inner_text()
+
+    gap4.click()
+    assert gap4.get_attribute("aria-pressed") == "true"
+    assert chunks.locator(".study-chunk-json").get_attribute("data-json-valid") == "true"
+    assert chunks.locator(".study-chunk-diff").get_attribute("data-changed") == "true"
+    assert "\ufffd" in chunks.locator(".study-chunk-split-out").inner_text()
+
+    # Restart: drag/click crash cuts and toggle Direct Write vs Atomic Temp+Rename.
+    restart = page.locator('.study-card[data-study-kind="restart"]')
+    assert "/a" in restart.locator(".study-restart-lost").inner_text()
+    slider = restart.locator("input.study-restart-slider")
+    slider.fill("2")
+    slider.dispatch_event("input")
+    assert '["/a","/b"]' in restart.locator(".study-restart-reopen").inner_text()
+    assert "No records lost" in restart.locator(".study-restart-lost").inner_text()
+
+    restart.locator('.study-cut-btn[data-cut-index="1"]').click()
+    assert restart.locator(".study-restart-disk").inner_text().strip() == "{"
+    assert "[]" in restart.locator(".study-restart-reopen").inner_text()
+    assert "/a" in restart.locator(".study-restart-lost").inner_text()
+
+    restart.locator('.study-mode-btn[data-mode-id="atomic"]').click()
+    assert '["/a"]' in restart.locator(".study-restart-reopen").inner_text()
+    assert '["/a","/c"]' in restart.locator(".study-restart-next").inner_text()
+    assert "No records lost" in restart.locator(".study-restart-lost").inner_text()
+
+    # Zero horizontal overflow across light/dark and desktop/mobile.
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        for vp in ({"width": 1440, "height": 900}, {"width": 820, "height": 1080}, {"width": 390, "height": 844}, {"width": 320, "height": 568}):
+            page.set_viewport_size(vp)
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (scheme, vp)
+    assert not errors, errors
+
+
 if __name__ == "__main__":
     flags = Path("/etc/devnet/chrome-gpu-flags")
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
@@ -1078,6 +1401,8 @@ if __name__ == "__main__":
                 arch_map_and_simulator(page, Path(sys.argv[1]).resolve(), Path(arch_dir))
             with tempfile.TemporaryDirectory() as dial_dir:
                 constant_sensitivity_dial(page, Path(sys.argv[1]).resolve(), Path(dial_dir))
+            with tempfile.TemporaryDirectory() as study_dir:
+                study_laboratory(page, Path(sys.argv[1]).resolve(), Path(study_dir))
         finally:
             page.close()
             browser.close()

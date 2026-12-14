@@ -19,6 +19,7 @@ mod plan;
 mod program;
 mod rules;
 mod snapshot;
+mod study;
 mod targets;
 mod update;
 mod view;

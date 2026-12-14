@@ -1,0 +1,130 @@
+//! Deterministic offline verification and simulation studies (`--study`).
+
+pub mod chunks;
+pub mod consumer;
+pub mod restart;
+
+use crate::model::Program;
+use serde::Serialize;
+use std::time::Instant;
+
+pub const REPORT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudyKind {
+    Consumers,
+    Chunks,
+    Restart,
+    All,
+}
+
+impl StudyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Consumers => "consumers",
+            Self::Chunks => "chunks",
+            Self::Restart => "restart",
+            Self::All => "all",
+        }
+    }
+}
+
+#[allow(dead_code, reason = "constructed by Phase 1 study engines")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyStatus {
+    Witness,
+    ExhaustiveWithinScope,
+    Unknown,
+}
+
+impl StudyStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Witness => "witness",
+            Self::ExhaustiveWithinScope => "exhaustive within scope",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StudySite {
+    pub path: String,
+    pub line: u32,
+    pub column: u32,
+    pub label: String,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StudyAlternative {
+    pub id: String,
+    pub label: String,
+    pub summary: String,
+    pub outcome: Vec<String>,
+    pub code: Option<String>,
+    pub highlight: Option<String>,
+    pub breaks: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StudyCase {
+    pub study: String,
+    pub id: String,
+    pub title: String,
+    pub headline: String,
+    pub status: StudyStatus,
+    pub scope: String,
+    pub assumptions: Vec<String>,
+    pub source_digests: Vec<(String, String)>,
+    pub sites: Vec<StudySite>,
+    pub summary_metrics: Vec<(String, String)>,
+    pub input: String,
+    pub observations: Vec<String>,
+    pub alternatives: Vec<StudyAlternative>,
+    pub interactive: Option<serde_json::Value>,
+    pub coverage: String,
+    pub unknown_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StudyReport {
+    pub version: u32,
+    pub study: StudyKind,
+    pub repo: String,
+    pub head: Option<String>,
+    pub base: Option<String>,
+    pub analysis_ms: u64,
+    pub study_ms: u64,
+    pub cases: Vec<StudyCase>,
+}
+
+/// Runs the requested study engine(s) against `head` (and optional `base`), sorting cases
+/// deterministically by `(study, id)`.
+pub fn run(
+    kind: StudyKind,
+    head: &Program,
+    base: Option<&Program>,
+    repo: String,
+    head_rev: Option<String>,
+    base_rev: Option<String>,
+    analysis_ms: u64,
+) -> StudyReport {
+    let started = Instant::now();
+    let mut cases = match kind {
+        StudyKind::Consumers => consumer::run(head, base),
+        StudyKind::Chunks => chunks::run(head, base),
+        StudyKind::Restart => restart::run(head, base),
+        StudyKind::All => {
+            let mut all = consumer::run(head, base);
+            all.extend(chunks::run(head, base));
+            all.extend(restart::run(head, base));
+            all
+        }
+    };
+    cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
+    let study_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    StudyReport { version: REPORT_VERSION, study: kind, repo, head: head_rev, base: base_rev, analysis_ms, study_ms, cases }
+}

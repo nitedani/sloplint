@@ -227,18 +227,22 @@ fn render_page(report: &Report, compact: bool) -> String {
     out.push_str("</noscript></section><section id=\"clusters\"></section><section id=\"audit\"></section><section id=\"advice\"></section></main></div>");
     let data = json_report(report);
     let view = view_data(report, &data);
+    render_shell(&report.repo, &identity(report), &out, &data, &view, compact)
+}
+
+pub(super) fn render_shell(repo: &str, identity: &str, body: &str, data: &Value, view: &Value, compact: bool) -> String {
     let (data_slot, view_slot) =
-        if compact { (String::new(), String::new()) } else { (encode_script_json(&data), encode_script_json(&view)) };
+        if compact { (String::new(), String::new()) } else { (encode_script_json(data), encode_script_json(view)) };
     let mut page = format!(
         include_str!("index.html"),
-        repo = esc(&report.repo),
-        identity = esc(&identity(report)),
+        repo = esc(repo),
+        identity = esc(identity),
         style = include_str!("report.css"),
         // Fontsource variable 5.3.1, Latin subsets. Include the license in every offline copy.
         license = include_str!("../../assets/fonts/OFL.txt"),
         sans = STANDARD.encode(include_bytes!("../../assets/fonts/geist.woff2")),
         mono = STANDARD.encode(include_bytes!("../../assets/fonts/geist-mono.woff2")),
-        body = out,
+        body = body,
         data = data_slot,
         view = view_slot,
     );
@@ -246,13 +250,13 @@ fn render_page(report: &Report, compact: bool) -> String {
         const DATA_TAG: &str = r#"<script type="application/json" id="slopzero-data"></script>"#;
         const VIEW_TAG: &str = r#"<script type="application/json" id="slopzero-view"></script>"#;
         let data_at = page.rfind(DATA_TAG).expect("data script slot");
-        let data_gz = encode_gzip_base64(&data);
+        let data_gz = encode_gzip_base64(data);
         page.replace_range(
             data_at..data_at + DATA_TAG.len(),
             &format!(r#"<script type="application/gzip+base64" id="slopzero-data-gz">{data_gz}</script>"#),
         );
         let view_at = page.rfind(VIEW_TAG).expect("view script slot");
-        let view_gz = encode_gzip_base64(&view);
+        let view_gz = encode_gzip_base64(view);
         page.replace_range(
             view_at..view_at + VIEW_TAG.len(),
             &format!(r#"<script type="application/gzip+base64" id="slopzero-view-gz">{view_gz}</script>"#),

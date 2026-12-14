@@ -133,8 +133,18 @@ const compactOps = {
 const initialBody = compactOps.snapshotBody();
 const feedback = byId('feedback');
 const {data, view} = await compactOps.loadPayloads();
-const { findings, moves, plan } = data;
-const { paths } = view;
+const isStudyReport = Boolean(data && typeof data.study === 'string');
+const findings = data.findings ?? [];
+const moves = data.moves ?? [];
+const plan = data.plan ?? {
+  patches: [],
+  dag: {nodes: []},
+  constraints: [],
+  endstate: {included: [], patchId: null},
+  groups: [],
+  advice: [],
+};
+const paths = view?.paths ?? {};
 function planIndex(plan) {
   const patches = new Map(plan.patches.map(p => [p.id,p.files]));
   const nodes = new Map(plan.dag.nodes.map(n => [n.move,n.id]));
@@ -335,7 +345,7 @@ function unpack() {
     strings.push(value);
     return value;
   }
-  for (const [i, [line, mark, traceLines, traceMarks]] of view.rows.entries()) {
+  for (const [i, [line, mark, traceLines, traceMarks]] of (view?.rows ?? []).entries()) {
     const item = findings[i];
     const steps = (item.trace ?? []).concat(item.evidence?.safe?.trace ?? []);
     for (const [j, step] of steps.entries()) {
@@ -1565,7 +1575,7 @@ function advice(items) {
   },false));
 }
 
-const targets = data.targets;
+const targets = data.targets ?? [];
 const visible = findings;
 const PRIORITY_ORDER = {P1:0,P2:1,P3:2,P4:3};
 function compareReadings(a,b) {
@@ -1613,9 +1623,9 @@ const sections = [
   ['plan','Refactors',groups,groupView],
   ['diffs','All diffs',combined],
   ['targets','Affected code',targets,target],
-  ['clusters','Related findings',data.clusters,cluster],
+  ['clusters','Related findings',data.clusters ?? [],cluster],
   ['advice','Suggestions',[...goals.values()],advice],
-  ['audit','Closure audit',data.closures,c => el('article','',c.verdict,' ',pathLabel(c.path),el('code','',c.key))]
+  ['audit','Closure audit',data.closures ?? [],c => el('article','',c.verdict,' ',pathLabel(c.path),el('code','',c.key))]
 ];
 
 function indexFiles() {
@@ -2642,6 +2652,7 @@ function restore() {
 for (const field of fields) field.oninput = filter;
 byId('reset').onclick = reset;
 document.addEventListener('click',event => {
+  if (isStudyReport) return;
   const anchor = event.target instanceof Element && event.target.closest('a');
   const modified = event.ctrlKey || event.metaKey || event.shiftKey;
   if (anchor && anchor.hash && !modified) {
@@ -2652,7 +2663,7 @@ document.addEventListener('click',event => {
 window.addEventListener('beforeprint',() => {
   for (const slot of pending.keys()) mount(slot);
 });
-if (!embedded) {
+if (!embedded && !isStudyReport) {
   history.scrollRestoration = 'manual';
   window.addEventListener('popstate',restore);
 }
@@ -3324,5 +3335,497 @@ const archMapOps = {
   },
 };
 
-heroOps.mount();
-restore();
+const studyOps = {
+  STATUS_LABELS: {
+    witness: 'witness',
+    exhaustive_within_scope: 'exhaustive within scope',
+    unknown: 'unknown',
+  },
+  statusLabel(status) {
+    return studyOps.STATUS_LABELS[status] ?? String(status ?? 'unknown');
+  },
+  shortRev(rev) {
+    return typeof rev === 'string' ? rev.slice(0, 7) : '';
+  },
+  stripNl(text) {
+    return text.endsWith('\n') ? text.slice(0, -1) : text;
+  },
+  label(text) {
+    return el('span', 'study-label', text);
+  },
+  toneClass(ok) {
+    return ok ? 'study-pill-ok' : 'study-pill-bad';
+  },
+  diagLabel(prefix, status, ok) {
+    if (status) return prefix + ': ' + status;
+    return prefix + ': ' + (ok ? 'OK' : 'Error');
+  },
+  makeBtn(content, cls, onClick) {
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.className = cls;
+    node.onclick = onClick;
+    if (typeof content === 'string') node.textContent = content;
+    else node.append(content);
+    return node;
+  },
+  restartRow(title, body) {
+    return el('div', 'study-restart-row', studyOps.label(title), body);
+  },
+  renderCode(code) {
+    const box = el('div', 'study-code');
+    const rawLines = studyOps.stripNl(code).split('\n');
+    for (const [i, line] of rawLines.entries()) {
+      const content = line ? renderCodeLine(line, null, true) : ' ';
+      box.append(el('div', 'study-code-line', el('span', 'number', i + 1), el('code', '', content)));
+    }
+    return box;
+  },
+  hexByte(n) {
+    return (n & 0xff).toString(16).padStart(2, '0');
+  },
+  parseJsonStatus(text) {
+    try {
+      JSON.parse(text);
+      return {valid: true, error: ''};
+    } catch (error) {
+      return {valid: false, error: error instanceof Error ? error.message : String(error)};
+    }
+  },
+  sliceChunks(bytes, cuts) {
+    const sorted = [...cuts].filter(n => n > 0 && n < bytes.length).sort((a, b) => a - b);
+    const parts = [];
+    let start = 0;
+    for (const cut of sorted) {
+      parts.push(bytes.slice(start, cut));
+      start = cut;
+    }
+    parts.push(bytes.slice(start));
+    return {sorted, parts};
+  },
+  decodeChunks(bytes, cuts, keepDecoder, spec) {
+    const dec = new TextDecoder('utf-8');
+    const singleRaw = typeof spec.single_read === 'string'
+      ? spec.single_read
+      : dec.decode(new Uint8Array(bytes));
+    const {sorted, parts} = studyOps.sliceChunks(bytes, cuts);
+    const key = sorted.join(',');
+    const pre = !keepDecoder && spec.splits && Object.hasOwn(spec.splits, key) ? spec.splits[key] : null;
+    if (pre && typeof pre.decoded === 'string') {
+      return {
+        sorted,
+        single: studyOps.stripNl(singleRaw),
+        decoded: studyOps.stripNl(pre.decoded),
+        changed: Boolean(pre.changed ?? (pre.decoded !== singleRaw)),
+        json: spec.expect_json === false ? null : {valid: Boolean(pre.json_valid), error: pre.json_error ?? ''},
+      };
+    }
+    let decodedRaw = '';
+    if (keepDecoder) {
+      for (const part of parts) decodedRaw += dec.decode(new Uint8Array(part), {stream: true});
+      decodedRaw += dec.decode();
+    } else {
+      for (const part of parts) decodedRaw += dec.decode(new Uint8Array(part));
+    }
+    const json = spec.expect_json === false ? null : studyOps.parseJsonStatus(decodedRaw.trim());
+    return {
+      sorted,
+      single: studyOps.stripNl(singleRaw),
+      decoded: studyOps.stripNl(decodedRaw),
+      changed: decodedRaw !== singleRaw,
+      json,
+    };
+  },
+  buildChunksLab(spec) {
+    const bytes = Array.isArray(spec.bytes) ? spec.bytes : [];
+    const badSet = new Set(Array.isArray(spec.bad_cuts) ? spec.bad_cuts : []);
+    const initial = Array.isArray(spec.default_cuts)
+      ? spec.default_cuts
+      : (badSet.size ? [[...badSet][0]] : []);
+    const activeCuts = new Set(initial);
+    let keepDecoder = false;
+
+    const jsonBadge = el('span', 'study-pill study-chunk-json');
+    const diffBadge = el('span', 'study-pill study-chunk-diff');
+    const cutsNote = el('span', 'study-muted');
+    const singleOut = el('code', 'study-chunk-single-out');
+    const splitOut = el('code', 'study-chunk-split-out');
+    const gapButtons = new Map();
+
+    const streamBtn = studyOps.makeBtn('Keep decoder (stream: true)', 'study-toggle-btn study-chunks-stream', () => {
+      keepDecoder = !keepDecoder;
+      sync();
+    });
+    const clearBtn = studyOps.makeBtn('Clear cuts', 'study-toggle-btn', () => {
+      activeCuts.clear();
+      sync();
+    });
+
+    const byteBar = el('div', 'study-byte-bar');
+    byteBar.setAttribute('role', 'group');
+    byteBar.setAttribute(ariaLabel, 'Byte stream split points');
+    for (let i = 0; i < bytes.length; i++) {
+      const tok = el('span', 'study-byte', studyOps.hexByte(bytes[i]));
+      tok.dataset.byteIndex = String(i);
+      byteBar.append(tok);
+      if (i + 1 < bytes.length) {
+        const cut = i + 1;
+        const cls = 'study-gap' + (badSet.has(cut) ? ' study-gap-risk' : '');
+        const gap = studyOps.makeBtn('·', cls, () => {
+          if (activeCuts.has(cut)) activeCuts.delete(cut);
+          else activeCuts.add(cut);
+          sync();
+        });
+        gap.dataset.cut = String(cut);
+        gap.title = 'Split after byte ' + cut;
+        gap.setAttribute(ariaLabel, 'Split after byte ' + cut);
+        gapButtons.set(cut, gap);
+        byteBar.append(gap);
+      }
+    }
+
+    function sync() {
+      pressed(streamBtn, keepDecoder);
+      for (const [cut, gap] of gapButtons) {
+        const on = activeCuts.has(cut);
+        gap.textContent = on ? '|' : '·';
+        gap.classList.toggle('study-gap-active', on);
+        pressed(gap, on);
+      }
+      const res = studyOps.decodeChunks(bytes, activeCuts, keepDecoder, spec);
+      singleOut.textContent = res.single;
+      splitOut.textContent = res.decoded;
+      diffBadge.textContent = res.changed ? 'Output changed' : 'Identical';
+      diffBadge.dataset.changed = String(res.changed);
+      diffBadge.className = 'study-pill study-chunk-diff ' + studyOps.toneClass(!res.changed);
+      cutsNote.textContent = res.sorted.length ? 'Cuts after bytes: ' + res.sorted.join(', ') : 'Single read (no cuts)';
+      if (res.json) {
+        jsonBadge.hidden = false;
+        jsonBadge.textContent = res.json.valid ? 'JSON valid' : 'JSON invalid';
+        jsonBadge.dataset.jsonValid = String(res.json.valid);
+        jsonBadge.className = 'study-pill study-chunk-json ' + studyOps.toneClass(res.json.valid);
+        jsonBadge.title = res.json.error;
+      } else {
+        jsonBadge.hidden = true;
+      }
+    }
+
+    const head = el('div', 'study-widget-head',
+      el('span', 'study-widget-title', 'Split here'),
+      el('div', 'study-widget-actions', streamBtn, clearBtn),
+    );
+    const compare = el('div', 'study-chunk-compare',
+      el('div', 'study-chunk-box', studyOps.label('Single read'), singleOut),
+      el('div', 'study-chunk-box', studyOps.label('Split read'), splitOut),
+    );
+    const badges = el('div', 'study-badge-row', jsonBadge, diffBadge, cutsNote);
+    sync();
+    return el('div', 'study-widget study-chunks-lab', head, byteBar, badges, compare);
+  },
+  normalizeRestartModes(spec) {
+    if (Array.isArray(spec.modes) && spec.modes.length) return spec.modes;
+    const cuts = Array.isArray(spec.cuts) ? spec.cuts : [];
+    return [{id: 'direct', label: 'Direct write', default: true, cuts}];
+  },
+  buildRestartLab(spec) {
+    const modes = studyOps.normalizeRestartModes(spec);
+    let modeIdx = Math.max(0, modes.findIndex(m => m.default));
+    let cutIdx = 0;
+
+    const modeBar = el('div', 'study-switch-row');
+    modeBar.setAttribute('role', 'group');
+    modeBar.setAttribute(ariaLabel, 'Write strategy');
+    const modeBtns = modes.map((mode, idx) => {
+      const btn = studyOps.makeBtn(mode.label, 'study-toggle-btn study-mode-btn', () => selectMode(idx));
+      btn.dataset.modeId = mode.id;
+      modeBar.append(btn);
+      return btn;
+    });
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.className = 'study-restart-slider';
+    slider.min = '0';
+    slider.setAttribute(ariaLabel, 'Kill after byte K');
+    slider.oninput = () => {
+      cutIdx = Number(slider.value);
+      syncCut();
+    };
+
+    const cutLabel = el('span', 'study-restart-label');
+    const stepsRow = el('div', 'study-step-row');
+    const diskCode = el('code', 'study-restart-disk');
+    const tempCode = el('code', 'study-restart-temp');
+    const tempWrap = studyOps.restartRow('Temp file', tempCode);
+    const reopenCode = el('code', 'study-restart-reopen');
+    const nextCode = el('code', 'study-restart-next');
+    const lostBox = el('div', 'study-restart-lost');
+
+    function selectMode(idx) {
+      modeIdx = idx;
+      const cuts = modes[modeIdx]?.cuts ?? [];
+      const firstLoss = cuts.findIndex(c => Array.isArray(c.lost) && c.lost.length > 0);
+      cutIdx = firstLoss >= 0 ? firstLoss : 0;
+      for (const [i, btn] of modeBtns.entries()) pressed(btn, i === modeIdx);
+      slider.max = String(Math.max(0, cuts.length - 1));
+      stepsRow.replaceChildren(...cuts.map((cut, i) => {
+        const step = studyOps.makeBtn(cut.bytes + ' B', 'study-cut-btn', () => {
+          cutIdx = i;
+          syncCut();
+        });
+        step.dataset.cutIndex = String(i);
+        return step;
+      }));
+      syncCut();
+    }
+
+    function syncCut() {
+      const cuts = modes[modeIdx]?.cuts ?? [];
+      const cut = cuts[cutIdx];
+      if (!cut) return;
+      slider.value = String(cutIdx);
+      cutLabel.textContent = 'Kill after byte ' + cut.bytes + (cut.label ? ' · ' + cut.label : '');
+      for (const [i, btn] of [...stepsRow.children].entries()) pressed(btn, i === cutIdx);
+      diskCode.textContent = cut.disk === '' ? '(empty — 0 bytes)' : String(cut.disk ?? '');
+      tempWrap.hidden = cut.temp_disk == null;
+      if (cut.temp_disk != null) tempCode.textContent = cut.temp_disk === '' ? '(empty)' : String(cut.temp_disk);
+      reopenCode.textContent = String(cut.reopen ?? '');
+      nextCode.textContent = String(cut.after_next_save ?? '');
+      const lost = Array.isArray(cut.lost) ? cut.lost : [];
+      if (lost.length) {
+        lostBox.replaceChildren(...lost.map(item => el('span', 'study-pill ' + studyOps.toneClass(false) + ' study-lost-pill', 'Lost: ' + item)));
+      } else {
+        lostBox.replaceChildren(el('span', 'study-pill ' + studyOps.toneClass(true) + ' study-preserved-pill', 'No records lost'));
+      }
+    }
+
+    const head = el('div', 'study-widget-head',
+      el('span', 'study-widget-title', 'Kill after byte K'),
+      modeBar,
+    );
+    const grid = el('div', 'study-restart-grid',
+      studyOps.restartRow('Disk bytes', diskCode),
+      tempWrap,
+      studyOps.restartRow('Reopen', reopenCode),
+      studyOps.restartRow('After next Save', nextCode),
+      studyOps.restartRow('Permanently lost', lostBox),
+    );
+    selectMode(modeIdx);
+    return el('div', 'study-widget study-restart-lab', head, cutLabel, slider, stepsRow, grid);
+  },
+  buildConsumersLab(spec) {
+    const scenarios = Array.isArray(spec.scenarios) ? spec.scenarios : [];
+    let selected = Math.max(0, scenarios.findIndex(s => s.default));
+
+    const toggleRow = el('div', 'study-switch-row');
+    toggleRow.setAttribute('role', 'group');
+    toggleRow.setAttribute(ariaLabel, 'Consumer scenario');
+    const scenarioBtns = scenarios.map((sc, idx) => {
+      const btn = studyOps.makeBtn(sc.label, 'study-toggle-btn study-scenario-btn', () => pick(idx));
+      btn.dataset.scenarioId = sc.id;
+      toggleRow.append(btn);
+      return btn;
+    });
+
+    const baseBadge = el('span', 'study-pill study-diag-base');
+    const headBadge = el('span', 'study-pill study-diag-head');
+    const diagText = el('p', 'study-diag-msg');
+    const noteText = el('p', 'study-muted');
+    const consumerSlot = el('div', 'study-consumer-code');
+
+    function pick(idx) {
+      selected = idx;
+      const sc = scenarios[selected];
+      if (!sc) return;
+      for (const [i, btn] of scenarioBtns.entries()) pressed(btn, i === selected);
+      const baseOk = sc.base_ok !== false;
+      const headOk = sc.head_ok !== false;
+      baseBadge.textContent = studyOps.diagLabel('Base', sc.base_status, baseOk);
+      baseBadge.className = 'study-pill study-diag-base ' + studyOps.toneClass(baseOk);
+      headBadge.textContent = studyOps.diagLabel('Head', sc.head_status, headOk);
+      headBadge.className = 'study-pill study-diag-head ' + studyOps.toneClass(headOk);
+      diagText.textContent = sc.diagnostic ?? '';
+      diagText.hidden = !sc.diagnostic;
+      noteText.textContent = sc.note ?? '';
+      noteText.hidden = !sc.note;
+      consumerSlot.replaceChildren(studyOps.renderCode(String(sc.consumer_code ?? '')));
+    }
+
+    const head = el('div', 'study-widget-head',
+      el('span', 'study-widget-title', 'Consumer compatibility'),
+      toggleRow,
+    );
+    const decls = el('div', 'study-decl-grid');
+    if (spec.base_code) {
+      decls.append(el('div', 'study-decl-pane', studyOps.label(spec.base_label ?? 'Base'), studyOps.renderCode(spec.base_code)));
+    }
+    if (spec.head_code) {
+      decls.append(el('div', 'study-decl-pane', studyOps.label(spec.head_label ?? 'Head'), studyOps.renderCode(spec.head_code)));
+    }
+    const consumerBox = el('div', 'study-decl-pane',
+      studyOps.label('Generated consumer'),
+      el('div', 'study-badge-row', baseBadge, headBadge),
+      consumerSlot,
+      diagText,
+      noteText,
+    );
+    pick(selected);
+    return el('div', 'study-widget study-consumers-lab', head, decls, consumerBox);
+  },
+  buildInteractive(spec) {
+    if (!spec || typeof spec.kind !== 'string') return null;
+    if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
+    if (spec.kind === 'restart') return studyOps.buildRestartLab(spec);
+    if (spec.kind === 'consumers') return studyOps.buildConsumersLab(spec);
+    return null;
+  },
+  buildAlternatives(alts) {
+    if (!Array.isArray(alts) || !alts.length) return null;
+    const bar = el('div', 'study-switch-row');
+    bar.setAttribute('role', 'group');
+    bar.setAttribute(ariaLabel, 'Scenario alternatives');
+    const panel = el('div', 'study-alt-panel');
+    const buttons = alts.map((alt, idx) => {
+      const dot = el('span', 'study-alt-dot ' + (alt.breaks ? 'study-dot-bad' : 'study-dot-ok'));
+      const btn = studyOps.makeBtn(dot, 'study-toggle-btn study-alt-btn', () => select(idx));
+      btn.dataset.altId = alt.id;
+      btn.append(el('span', '', alt.label));
+      bar.append(btn);
+      return btn;
+    });
+
+    function select(idx) {
+      const alt = alts[idx];
+      if (!alt) return;
+      for (const [i, btn] of buttons.entries()) pressed(btn, i === idx);
+      const kids = [
+        el('div', 'study-alt-head',
+          el('span', 'study-pill ' + studyOps.toneClass(!alt.breaks), alt.breaks ? 'Breaks' : 'Safe'),
+          el('span', 'study-alt-summary', alt.summary),
+        ),
+      ];
+      if (alt.highlight) kids.push(el('p', 'study-highlight', alt.highlight));
+      if (Array.isArray(alt.outcome) && alt.outcome.length) {
+        const list = el('ul', 'study-list');
+        for (const line of alt.outcome) list.append(el('li', '', line));
+        kids.push(list);
+      }
+      if (alt.code) kids.push(studyOps.renderCode(alt.code));
+      panel.replaceChildren(...kids);
+    }
+
+    select(0);
+    return el('div', 'study-alts', studyOps.label('Scenarios'), bar, panel);
+  },
+  buildSites(sites) {
+    if (!Array.isArray(sites) || !sites.length) return null;
+    const box = el('div', 'study-sites', studyOps.label('Sites'));
+    for (const s of sites) {
+      const row = el('div', 'study-site',
+        el('code', 'study-site-loc', s.path + ':' + s.line + ':' + s.column),
+        el('span', 'study-site-label', s.label),
+      );
+      if (s.excerpt) row.append(studyOps.renderCode(s.excerpt));
+      box.append(row);
+    }
+    return box;
+  },
+  buildMetadata(item) {
+    const rows = [];
+    if (item.scope) rows.push(['Scope', item.scope]);
+    if (item.coverage) rows.push(['Coverage', item.coverage]);
+    if (Array.isArray(item.assumptions) && item.assumptions.length) {
+      rows.push(['Assumptions', item.assumptions.join('; ')]);
+    }
+    if (item.unknown_reason) rows.push(['Unknown reason', item.unknown_reason]);
+    if (!rows.length) return null;
+    const dl = el('dl', 'study-meta-dl');
+    for (const [k, v] of rows) dl.append(el('dt', '', k), el('dd', '', v));
+    return expand('Scope & assumptions', () => dl, false);
+  },
+  buildCard(item) {
+    const card = el('article', 'study-card');
+    card.dataset.studyId = item.id;
+    card.dataset.studyKind = item.study;
+    card.dataset.studyStatus = item.status;
+    const statusCls = item.status === 'witness' ? studyOps.toneClass(false)
+      : item.status === 'exhaustive_within_scope' ? studyOps.toneClass(true) : 'study-pill-neutral';
+    const top = el('div', 'study-card-head',
+      el('div', 'study-card-tags',
+        el('span', 'study-pill study-kind-pill', item.study),
+        el('span', 'study-pill ' + statusCls, studyOps.statusLabel(item.status)),
+      ),
+      el('h2', '', item.title),
+    );
+    card.append(top);
+    if (item.headline) card.append(el('p', 'study-headline', item.headline));
+    if (Array.isArray(item.summary_metrics) && item.summary_metrics.length) {
+      const strip = el('div', 'study-metrics');
+      for (const [label, value] of item.summary_metrics) {
+        strip.append(el('div', 'study-metric', el('span', 'study-metric-key', label), el('span', 'study-metric-val', value)));
+      }
+      card.append(strip);
+    }
+    const widget = studyOps.buildInteractive(item.interactive);
+    if (widget) card.append(widget);
+    const alts = studyOps.buildAlternatives(item.alternatives);
+    if (alts) card.append(alts);
+    if (item.input) {
+      card.append(el('div', 'study-input-row', studyOps.label('Input'), el('code', 'input', item.input)));
+    }
+    const sites = studyOps.buildSites(item.sites);
+    if (sites) card.append(sites);
+    if (Array.isArray(item.observations) && item.observations.length) {
+      const obsList = el('ul', 'study-list');
+      for (const line of item.observations) obsList.append(el('li', '', line));
+      card.append(el('div', 'study-observations', studyOps.label('Observations'), obsList));
+    }
+    const meta = studyOps.buildMetadata(item);
+    if (meta) card.append(meta);
+    return card;
+  },
+  buildHeader(cases) {
+    const timing = 'analysis ' + heroOps.formatDuration(data.analysis_ms ?? 0) +
+      ' · study ' + heroOps.formatDuration(data.study_ms ?? 0);
+    const rev = data.base && data.head
+      ? studyOps.shortRev(data.base) + ' → ' + studyOps.shortRev(data.head)
+      : studyOps.shortRev(data.head);
+    const pills = [
+      el('span', 'study-pill study-kind-pill', data.study),
+      el('span', 'study-pill study-pill-neutral', count(cases.length, 'case')),
+      el('span', 'study-muted', timing),
+    ];
+    if (rev) pills.push(el('code', 'study-rev', rev));
+    return el('section', 'study-header',
+      el('div', 'study-header-top',
+        el('h2', '', (data.repo ?? 'Repository') + ' · Study Laboratory'),
+        el('div', 'study-badge-row', ...pills),
+      ),
+    );
+  },
+  mount() {
+    const hero = document.getElementById('hero');
+    if (hero) hero.hidden = true;
+    aside.hidden = true;
+    document.body.classList.remove('focused');
+    document.body.classList.add('study-mode');
+    const cases = Array.isArray(data.cases) ? data.cases : [];
+    const lab = el('div', 'study-lab', studyOps.buildHeader(cases));
+    if (!cases.length) {
+      lab.append(el('div', 'study-empty',
+        el('h3', '', '0 cases found'),
+        el('p', 'study-muted', 'No witness or study case matched for --study ' + data.study + '.'),
+      ));
+    } else {
+      for (const item of cases) lab.append(studyOps.buildCard(item));
+    }
+    byId('results').replaceChildren(lab);
+  },
+};
+
+if (data && typeof data.study === 'string') {
+  studyOps.mount();
+} else {
+  heroOps.mount();
+  restore();
+}
