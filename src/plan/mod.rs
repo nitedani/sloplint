@@ -28,6 +28,7 @@ mod states;
 mod syntax;
 mod types_fix;
 mod verify;
+mod wire_identity;
 
 use crate::config::Policy;
 use crate::diff::Reported;
@@ -71,6 +72,7 @@ pub struct PlanCx<'a> {
 /// Every solver, ordered so high-value bug/architecture/type solvers run ahead of local cleanups.
 pub static GENERATORS: &[&dyn Generator] = &[
     &async_fix::RepairAsync,
+    &wire_identity::WireIdentityGuard,
     &safety_fix::RepairSafetyAndResource,
     &delivery::RepairDeliverySnapshot,
     &types_fix::TightenTypes,

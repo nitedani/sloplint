@@ -100,6 +100,7 @@ mod unresolved_import;
 mod unused_export;
 mod unused_file;
 mod unused_result;
+pub(crate) mod wire_identity;
 mod write_only_field;
 
 use crate::correspondence::Correspondence;
@@ -739,6 +740,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::weak_boundary_type::RULE,
     &flow_taint::WEAK_CRYPTO,
     &front::local::pillar2_bugs::WINDOWS_DRIVE_OR_SEP_SLICE,
+    &wire_identity::RULE,
     &front::local::workaround_without_link::RULE,
     &front::local::wrapper_registry::RULE,
     &write_only_field::RULE,

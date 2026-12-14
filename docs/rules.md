@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 441 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 442 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 142 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 143 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -214,6 +214,7 @@ What the linked program shows: the call graph, clone classes, tests and what the
 | `swapped-arguments` | P1 | local | correctness | A call passing two arguments named after each other's parameters: `area(height, width)` for `area(width, height)`; names under three characters aside |
 | `test-without-assertion` | P1 | local | tests | A test of three or more statements that asserts nothing, through its helpers, callbacks and page objects included |
 | `unit-mismatch` | P1 | local | correctness | An argument named in one unit passed where the parameter, or `setTimeout`/`setInterval`, takes another: `delaySeconds` for milliseconds, `sizeKb` for `maxBytes` |
+| `wire-identity-truncation-collision` | P1 | shape | correctness | An integer identifier admitted without an upper bound `< 2^w` before an 8-bit or 16-bit binary wire encoder, allowing distinct accepted IDs `(x, x + 2^w)` to collide to identical wire bytes |
 | `duplicate-code` | P2 | shape | duplication | The same statements, up to renamed locals and literal values: two whole function bodies, or a run of six or more three times; one finding per set of copies |
 | `inlined-slice-complexity` | P2 | shape | readability | A function whose one-use private helpers together reach twice the `cognitive-complexity` limit (40) while none reaches it alone, and two or more of them take three or more parameters or mutate one |
 | `mutating-query` | P2 | shape | contracts | A `get*`/`is*`/`has*`/`can*`/`should*`/`find*`/`compute*` function that writes state it does not own; `OrCreate`/`OrInit`/`ensure` names and lazy caches (`??=`, `if (!x) x = …`, `if (x) return x`) aside |

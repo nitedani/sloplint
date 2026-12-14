@@ -16,6 +16,10 @@ pub use flow::*;
 mod constant_dial;
 pub use constant_dial::*;
 
+#[path = "model/wire_identity.rs"]
+mod wire_identity;
+pub use wire_identity::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -308,6 +312,8 @@ pub struct SourceFacts {
     pub rewrites: BTreeMap<(u32, u32), ArrayPass>,
     /// Exported pure numeric-threshold functions and direct literal test assertions.
     pub constant_dial: ConstantDialFacts,
+    /// Wire-protocol binary encoders, admission guards, and identity flow links.
+    pub wire_identity: WireIdentityFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

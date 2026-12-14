@@ -135,6 +135,7 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<Module> {
         lines: (0, 0),
         rewrites: Default::default(),
         constant_dial: Default::default(),
+        wire_identity: Default::default(),
     });
     let mut top_level = BTreeMap::<_, Vec<_>>::new();
     let mut exported = BTreeMap::<_, Vec<_>>::new();

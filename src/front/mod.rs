@@ -29,6 +29,7 @@ pub mod study_restart;
 mod suppress;
 pub mod typecheck;
 mod unions;
+mod wire_identity;
 
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR};
@@ -129,6 +130,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             lines: (0, 0),
             rewrites: Default::default(),
             constant_dial: Default::default(),
+            wire_identity: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -228,6 +230,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         lines: if source { local::low_cohesion_module::lines(cx.semantic) } else { (0, 0) },
         rewrites: local::redundant_array_pass::candidates(cx),
         constant_dial: constant_dial::extract(cx, &bindings),
+        wire_identity: wire_identity::extract(cx, &bindings),
         decls,
         functions,
         statements,
