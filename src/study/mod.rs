@@ -4,8 +4,10 @@ pub mod bindings;
 pub mod buffers;
 pub mod chunks;
 pub mod ci;
+pub mod clocks;
 pub mod consumer;
 pub mod fields;
+pub mod leases;
 pub mod memo;
 pub mod parity;
 pub mod replay;
@@ -32,6 +34,7 @@ pub enum StudyKind {
     Replay,
     Buffers,
     Bindings,
+    Leases,
     All,
 }
 
@@ -49,6 +52,7 @@ impl StudyKind {
             Self::Replay => "replay",
             Self::Buffers => "buffers",
             Self::Bindings => "bindings",
+            Self::Leases => "leases",
             Self::All => "all",
         }
     }
@@ -149,6 +153,7 @@ pub fn run(
         StudyKind::Replay => replay::run(head, base),
         StudyKind::Buffers => buffers::run(head, base),
         StudyKind::Bindings => bindings::run(head, base),
+        StudyKind::Leases => leases::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -161,6 +166,7 @@ pub fn run(
             all.extend(replay::run(head, base));
             all.extend(buffers::run(head, base));
             all.extend(bindings::run(head, base));
+            all.extend(leases::run(head, base));
             all
         }
     };

@@ -4203,6 +4203,180 @@ const studyOps = {
     pick(defaultIdx);
     return el('div', 'study-widget study-bindings-lab', head, summarySlot, codeSlot, tableWrap);
   },
+  leaseFormatMs(ms) {
+    if (ms === null || ms === undefined) return '∞';
+    const n = Number(ms);
+    if (n >= 1000 && n % 1000 === 0) return String(n / 1000) + 's';
+    return n.toLocaleString('en-US') + 'ms';
+  },
+  leaseEvalState(spec, controls) {
+    const expireMs = Number(spec.expire_ms ?? 60000);
+    if (controls.stall) {
+      return {applyMs: null, expireMs, verdict: 'stall', gapMs: expireMs, marginMs: 0};
+    }
+    const renewMs = Number(spec.renew_ms ?? 20000);
+    const k = Number(controls.failedAttempts ?? 0);
+    const waits = k + 1;
+    const applyMs = spec.blocking_reply_wait
+      ? controls.replyMs + waits * renewMs + waits * controls.jitterMs + k * controls.failedMs + controls.outboundMs
+      : waits * renewMs + controls.jitterMs + controls.outboundMs;
+    let verdict = 'safe';
+    if (applyMs > expireMs) verdict = 'gap';
+    else if (applyMs === expireMs) verdict = 'tie';
+    return {
+      applyMs,
+      expireMs,
+      verdict,
+      gapMs: Math.max(0, applyMs - expireMs),
+      marginMs: Math.max(0, expireMs - applyMs),
+    };
+  },
+  leaseVerdictPill(state, tieOrder) {
+    if (state.verdict === 'stall') return studyOps.pill(studyOps.toneClass(false), 'Unanswered reply stall');
+    if (state.verdict === 'gap') return studyOps.pill(studyOps.toneClass(false), 'Gap +' + studyOps.leaseFormatMs(state.gapMs));
+    if (state.verdict === 'tie') {
+      const ok = tieOrder === 'apply';
+      return studyOps.pill(studyOps.toneClass(ok), ok ? 'Tie · Apply wins' : 'Tie · Expiry wins');
+    }
+    return studyOps.pill(studyOps.toneClass(true), 'Safe (−' + studyOps.leaseFormatMs(state.marginMs) + ')');
+  },
+  leaseTimelineBar(state, tieOrder) {
+    const scale = Math.max(state.expireMs, state.applyMs ?? state.expireMs, 1) * 1.08;
+    const expirePct = Math.min(100, Math.round((state.expireMs / scale) * 100));
+    const fillPct = state.applyMs === null ? 100 : Math.min(100, Math.round((state.applyMs / scale) * 100));
+    const ok = state.verdict === 'safe' || (state.verdict === 'tie' && tieOrder === 'apply');
+    const fill = el('div', 'study-lease-fill ' + (ok ? 'study-lease-ok' : 'study-lease-bad'));
+    fill.style.width = fillPct + '%';
+    const marker = el('div', 'study-lease-deadline');
+    marker.style.left = expirePct + '%';
+    marker.title = 'Server expiry: ' + studyOps.leaseFormatMs(state.expireMs);
+    return el('div', 'study-lease-track', fill, marker);
+  },
+  leaseSlider(opts) {
+    const valSpan = el('code', 'study-lease-val', studyOps.leaseFormatMs(opts.value));
+    const input = document.createElement('input');
+    input.type = 'range';
+    input.className = 'study-restart-slider';
+    input.min = String(opts.min);
+    input.max = String(opts.max);
+    input.step = String(opts.step);
+    input.value = String(opts.value);
+    input.setAttribute(ariaLabel, opts.label);
+    input.oninput = () => {
+      const next = Number(input.value);
+      valSpan.textContent = studyOps.leaseFormatMs(next);
+      opts.onChange(next);
+    };
+    const wrap = el('label', 'study-lease-slider',
+      el('span', 'study-lease-slider-head', studyOps.label(opts.label), valSpan),
+      input,
+    );
+    const set = (v) => {
+      input.value = String(v);
+      valSpan.textContent = studyOps.leaseFormatMs(v);
+    };
+    return {wrap, set};
+  },
+  leaseOutcomeText(state, tieOrder, sc, guarded) {
+    if (sc && !sc.custom) {
+      return tieOrder === 'apply' ? String(sc.apply_wins_outcome ?? sc.summary ?? '') : String(sc.expire_wins_outcome ?? sc.summary ?? '');
+    }
+    if (state.verdict === 'stall') return 'Renewal stalled (R = ∞); server expires ' + guarded + ' at ' + studyOps.leaseFormatMs(state.expireMs) + '.';
+    if (state.verdict === 'gap') {
+      return 'Server expires ' + guarded + ' at ' + studyOps.leaseFormatMs(state.expireMs) + ' before renewal applies at ' + studyOps.leaseFormatMs(state.applyMs) + '.';
+    }
+    if (state.verdict === 'tie') {
+      return tieOrder === 'apply'
+        ? 'At ' + studyOps.leaseFormatMs(state.expireMs) + ', apply cancels expiry timer and keeps ' + guarded + ' held.'
+        : 'At ' + studyOps.leaseFormatMs(state.expireMs) + ', expiry fires first and releases ' + guarded + '.';
+    }
+    return 'Renewal completes at ' + studyOps.leaseFormatMs(state.applyMs) + ' with ' + studyOps.leaseFormatMs(state.marginMs) + ' margin.';
+  },
+  buildLeaseLab(spec) {
+    const scenarios = Array.isArray(spec.scenarios) ? spec.scenarios : [];
+    if (!scenarios.length) return null;
+    const defaultIdx = Math.max(0, scenarios.findIndex(s => s.id === spec.default_scenario));
+    const guarded = String(spec.guarded_state ?? 'lease state');
+    const expireMax = Math.max(Number(spec.expire_ms ?? 60000), 10000);
+    let activeIdx = defaultIdx;
+    let tieOrder = 'expire';
+    let controls = {stall: false, replyMs: 5000, jitterMs: 2000, failedAttempts: 1, failedMs: 6000, outboundMs: 6000};
+
+    const scRow = studyOps.switchRow('Lease scenario');
+    const scBtns = scenarios.map((sc, idx) => studyOps.toggleBtn(sc.label ?? sc.id, () => loadScenario(idx)));
+    scRow.append(...scBtns);
+
+    const applyBtn = studyOps.toggleBtn('Apply wins', () => { tieOrder = 'apply'; render(); });
+    const expireBtn = studyOps.toggleBtn('Expiry wins', () => { tieOrder = 'expire'; render(); });
+    const tieRow = studyOps.switchRow('Tie-breaker order');
+    tieRow.append(applyBtn, expireBtn);
+
+    const onAdjust = () => {
+      activeIdx = -1;
+      controls.stall = false;
+      render();
+    };
+    const rSlider = studyOps.leaseSlider({label: 'Reply R', min: 0, max: expireMax, step: 500, value: 5000, onChange: v => { controls.replyMs = v; onAdjust(); }});
+    const jSlider = studyOps.leaseSlider({label: 'Wake jitter J', min: 0, max: 10000, step: 250, value: 2000, onChange: v => { controls.jitterMs = v; onAdjust(); }});
+    const fSlider = studyOps.leaseSlider({label: 'Failed attempt F', min: 0, max: 20000, step: 1, value: 6000, onChange: v => { controls.failedMs = v; onAdjust(); }});
+    const uSlider = studyOps.leaseSlider({label: 'Outbound U', min: 0, max: 20000, step: 500, value: 6000, onChange: v => { controls.outboundMs = v; onAdjust(); }});
+    const sliderGrid = el('div', 'study-restart-grid', rSlider.wrap, jSlider.wrap, fSlider.wrap, uSlider.wrap);
+
+    const badgeSlot = el('span', '');
+    const barSlot = el('div', 'study-lease-bar-wrap');
+    const applyOut = el('code', '');
+    const expireOut = el('code', '');
+    const detailSlot = studyOps.cmdBox();
+
+    function loadScenario(idx) {
+      const sc = scenarios[idx] ?? scenarios[0];
+      activeIdx = idx;
+      controls = {
+        stall: sc.stall === true,
+        replyMs: Number(sc.reply_ms ?? 0),
+        jitterMs: Number(sc.jitter_ms ?? 0),
+        failedAttempts: Number(sc.failed_attempts ?? 0),
+        failedMs: Number(sc.failed_ms ?? 0),
+        outboundMs: Number(sc.outbound_ms ?? 0),
+      };
+      rSlider.set(controls.replyMs);
+      jSlider.set(controls.jitterMs);
+      fSlider.set(controls.failedMs);
+      uSlider.set(controls.outboundMs);
+      render();
+    }
+
+    function render() {
+      scBtns.forEach((btn, i) => pressed(btn, i === activeIdx));
+      pressed(applyBtn, tieOrder === 'apply');
+      pressed(expireBtn, tieOrder === 'expire');
+      const sc = activeIdx >= 0 ? scenarios[activeIdx] : {custom: true};
+      const state = studyOps.leaseEvalState(spec, controls);
+      badgeSlot.replaceChildren(studyOps.leaseVerdictPill(state, tieOrder));
+      barSlot.replaceChildren(studyOps.leaseTimelineBar(state, tieOrder));
+      applyOut.textContent = studyOps.leaseFormatMs(state.applyMs) + ' (k = ' + String(controls.failedAttempts) + ')';
+      expireOut.textContent = studyOps.leaseFormatMs(state.expireMs);
+      const outcome = studyOps.leaseOutcomeText(state, tieOrder, sc, guarded);
+      const rows = [studyOps.note(outcome)];
+      const timeline = activeIdx >= 0 && Array.isArray(sc.timeline) ? sc.timeline : [];
+      for (const evt of timeline) {
+        rows.push(el('div', 'study-lease-event',
+          el('code', 'study-lease-val', studyOps.leaseFormatMs(evt.time_ms)),
+          studyOps.note(String(evt.label ?? '')),
+        ));
+      }
+      detailSlot.replaceChildren(...rows);
+    }
+
+    const title = 'Lease deadline race · ' + String(spec.renewer_name ?? 'renewer') + ' → ' + String(spec.holder_name ?? 'holder');
+    const head = studyOps.widgetHead(title, badgeSlot, scRow, tieRow);
+    const compare = studyOps.compareGrid(
+      studyOps.chunkBox('Renewal completion G', applyOut),
+      studyOps.chunkBox('Server expiry deadline', expireOut),
+    );
+    loadScenario(defaultIdx);
+    return el('div', 'study-widget study-leases-lab', head, barSlot, compare, sliderGrid, detailSlot);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -4216,6 +4390,7 @@ const studyOps = {
     if (spec.kind === 'replay') return studyOps.buildReplayLab(spec);
     if (spec.kind === 'buffers') return studyOps.buildBuffersLab(spec);
     if (spec.kind === 'bindings') return studyOps.buildBindingsLab(spec);
+    if (spec.kind === 'leases') return studyOps.buildLeaseLab(spec);
     return null;
   },
   buildAlternatives(alts) {

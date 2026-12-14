@@ -850,6 +850,16 @@ a.arch-overflow-chip:hover { border-color:var(--accent); color:var(--accent); ba
 .study-meta-dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:6px 14px; margin:8px 0 0; font-size:13px; line-height:19px }
 .study-meta-dl dt { color:var(--muted); font-weight:500 }
 .study-meta-dl dd { margin:0; color:var(--ink) }
+.study-lease-bar-wrap { display:grid; gap:6px }
+.study-lease-track { position:relative; height:14px; border-radius:999px; background:var(--paper); border:1px solid var(--line); overflow:hidden }
+.study-lease-fill { height:100%; transition:width .15s ease }
+.study-lease-ok { background:var(--success) }
+.study-lease-bad { background:var(--p1) }
+.study-lease-deadline { position:absolute; top:0; bottom:0; width:2px; background:var(--ink) }
+.study-lease-slider { display:grid; gap:4px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--paper) }
+.study-lease-slider-head { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.study-lease-event { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px }
+.study-lease-val { font:500 12px/18px var(--mono); color:var(--ink) }
 @media (max-width:480px) {
   .study-header,.study-card { padding:14px }
   .study-widget { padding:12px }
