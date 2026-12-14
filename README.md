@@ -33,4 +33,4 @@ Use slopzero to see which caller passed a missing value or which imports would c
 
 Run it locally or open `--format html > report.html` in a browser. Coding agents presenting results to a user should run `--format html > report.html` once, share the HTML report, and read its embedded `#slopzero-data` [JSON payload](docs/cli.md#output) directly. The scan requires no AI service.
 
-[Install and configure](docs/cli.md) · [420 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [422 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

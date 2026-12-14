@@ -177,9 +177,10 @@ impl<'a, 's> SafetyCx<'a, 's> {
             "inconsistent-return" => self.fix_inconsistent_return(target, &mut out),
             "prototype-pollution-key" => self.fix_prototype_pollution_key(target, &mut out),
             "url-authority-injection" => self.fix_url_authority_injection(target, &mut out),
-            "array-callback-extra-args" => self.fix_array_callback_extra_args(target, &mut out),
             "array-callback-return" => self.fix_array_callback_return(target, &mut out),
+            "falsy-cache-lookup" => self.fix_falsy_cache_lookup(target, &mut out),
             "mismatched-timer-cleanup" => self.fix_mismatched_timer_cleanup(target, &mut out),
+            "set-cookie-header-overwrite" => self.fix_set_cookie_header_overwrite(target, &mut out),
             "assignment-in-condition" => self.fix_assignment_in_condition(target, &mut out),
             "broken-comparison-chain-or-range" => self.fix_broken_comparison_chain(target, &mut out),
             "catch-falls-through" => self.fix_catch_falls_through(target, &mut out),
@@ -4488,23 +4489,37 @@ impl<'a, 's> SafetyCx<'a, 's> {
         );
     }
 
-    fn fix_array_callback_extra_args(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
+    fn fix_set_cookie_header_overwrite(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
         let Some(node) = self.find_exact(target.start, target.end, |k| matches!(k, AstKind::CallExpression(_))) else { return };
         let AstKind::CallExpression(call) = node.kind() else { return };
-        let Some(cb) = call.arguments.first().and_then(Argument::as_expression) else { return };
-        let cb_span = cb.span();
-        let cb_src = self.slice(cb_span).trim();
-        let replacement = if cb_src == "parseInt" || cb_src == "Number.parseInt" {
-            format!("(item) => {cb_src}(item, 10)")
-        } else {
-            format!("(item) => {cb_src}(item)")
-        };
+        let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return };
+        if m.property.name != "set" {
+            return;
+        }
         let line = target.line;
         self.push_candidate(
             out,
-            "wrap-array-callback",
-            format!("wrap `{cb_src}` in an arrow callback so the array index is not passed at {}:{}", self.cx.path, line),
-            vec![(cb_span.start, cb_span.end, replacement)],
+            "append-set-cookie",
+            format!("use `.append('set-cookie', …)` to preserve prior cookies at {}:{}", self.cx.path, line),
+            vec![(m.property.span.start, m.property.span.end, "append".to_string())],
+            false,
+        );
+    }
+
+    fn fix_falsy_cache_lookup(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
+        let Some(node) = self.find_exact(target.start, target.end, |k| matches!(k, AstKind::IfStatement(_))) else { return };
+        let AstKind::IfStatement(ifs) = node.kind() else { return };
+        let Expression::UnaryExpression(u) = ifs.test.get_inner_expression() else { return };
+        if u.operator != UnaryOperator::LogicalNot {
+            return;
+        }
+        let arg_src = self.slice(u.argument.span()).trim();
+        let line = target.line;
+        self.push_candidate(
+            out,
+            "strict-cache-undefined-check",
+            format!("check `{arg_src} === undefined` so cached falsy values stay cached at {}:{}", self.cx.path, line),
+            vec![(u.span.start, u.span.end, format!("{arg_src} === undefined"))],
             false,
         );
     }

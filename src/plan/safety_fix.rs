@@ -21,9 +21,10 @@ pub const SAFETY_RULES: &[&str] = &[
     "inconsistent-return",
     "prototype-pollution-key",
     "url-authority-injection",
-    "array-callback-extra-args",
     "array-callback-return",
+    "falsy-cache-lookup",
     "mismatched-timer-cleanup",
+    "set-cookie-header-overwrite",
     "assignment-in-condition",
     "broken-comparison-chain-or-range",
     "catch-falls-through",
@@ -273,29 +274,39 @@ mod tests {
 
     #[test]
     fn covers_all_62_stream_s2_rules() {
-        assert_eq!(SAFETY_RULES.len(), 45);
+        assert_eq!(SAFETY_RULES.len(), 46);
         assert_eq!(RESOURCE_RULES.len(), 20);
     }
 
     #[test]
-    fn mismatched_timer_and_array_callback_extra_args_auto_fix() {
+    fn mismatched_timer_and_cookie_falsy_cache_auto_fix() {
         let src = r#"
 export function stop() {
   const id = setTimeout(() => {}, 100)
   clearInterval(id)
 }
-function parseItem(raw: string, offset = 0) {
-  return `${raw}:${offset}`
+export function addCookie(res: Response, tok: string) {
+  res.headers.set('Set-Cookie', tok)
 }
-export function parseAll(items: string[]) {
-  return items.map(parseItem)
+export function perEnv<S>(init: (e: object) => S) {
+  const m = new WeakMap<object, S>()
+  return (e: object) => {
+    let s = m.get(e)
+    if (!s) {
+      s = init(e)
+      m.set(e, s)
+    }
+    return s
+  }
 }
 "#;
         let (rules, applied) = run_seeds(&[("src/a.ts", src)]);
         assert!(rules.contains(&"mismatched-timer-cleanup".to_string()), "{rules:?}");
-        assert!(rules.contains(&"array-callback-extra-args".to_string()), "{rules:?}");
+        assert!(rules.contains(&"set-cookie-header-overwrite".to_string()), "{rules:?}");
+        assert!(rules.contains(&"falsy-cache-lookup".to_string()), "{rules:?}");
         assert!(applied.iter().any(|(_, text, _)| text.contains("clearTimeout(id)")), "{applied:?}");
-        assert!(applied.iter().any(|(_, text, _)| text.contains("items.map((item) => parseItem(item))")), "{applied:?}");
+        assert!(applied.iter().any(|(_, text, _)| text.contains("res.headers.append('Set-Cookie', tok)")), "{applied:?}");
+        assert!(applied.iter().any(|(_, text, _)| text.contains("if (s === undefined)")), "{applied:?}");
     }
 
     #[test]

@@ -203,6 +203,36 @@ pub static MISMATCHED_TIMER_CLEANUP: Rule = Rule {
     rewitness: None,
 };
 
+pub static SET_COOKIE_HEADER_OVERWRITE: Rule = Rule {
+    id: "set-cookie-header-overwrite",
+    summary: "Calling `headers.set('set-cookie', ...)` overwrites all previously set `Set-Cookie` headers instead of appending",
+    help: "use `headers.append('set-cookie', ...)` so existing cookies (session, CSRF, auth) are preserved",
+    profile: None,
+    priority: Priority::P1,
+    category: Category::Correctness,
+    lane: Lane::Local,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check_set_cookie_header_overwrite),
+    rewitness: None,
+};
+
+pub static FALSY_CACHE_LOOKUP: Rule = Rule {
+    id: "falsy-cache-lookup",
+    summary: "Testing `const v = map.get(k); if (!v)` before `map.set(k, ...)` silently misses cached falsy values (`false`, `0`, `''`, `null`)",
+    help: "check `if (!map.has(k))` (or `if (v === undefined)`) instead of truthiness so falsy values remain cached",
+    profile: None,
+    priority: Priority::P2,
+    category: Category::Correctness,
+    lane: Lane::Local,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check_falsy_cache_lookup),
+    rewitness: None,
+};
+
 const CREDENTIAL_URL_NAMES: &[&str] = &[
     "redisurl",
     "databaseurl",
@@ -1658,6 +1688,273 @@ fn check_mismatched_timer_cleanup(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
+fn is_fresh_empty_headers_binding(cx: &Cx, expr: &Expression<'_>, func: oxc_semantic::NodeId) -> Option<oxc_semantic::SymbolId> {
+    let Expression::Identifier(id) = expr.get_inner_expression() else { return None };
+    let sym = id.reference_id.get().and_then(|r| cx.semantic.scoping().get_reference(r).symbol_id())?;
+    let decl = cx.semantic.scoping().symbol_declaration(sym);
+    if cx.enclosing_function(decl) != Some(func) {
+        return None;
+    }
+    let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(decl) else { return None };
+    let Some(Expression::NewExpression(ne)) = d.init.as_ref().map(Expression::get_inner_expression) else { return None };
+    if matches!(ne.callee.get_inner_expression(), Expression::Identifier(c) if c.name == "Headers") && ne.arguments.is_empty() {
+        Some(sym)
+    } else {
+        None
+    }
+}
+
+fn check_set_cookie_header_overwrite(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
+    let scoping = cx.semantic.scoping();
+    let mut set_cookie_calls: Vec<(oxc_semantic::NodeId, Option<oxc_semantic::SymbolId>, bool)> = Vec::new();
+    let mut count_by_sym: BTreeMap<oxc_semantic::SymbolId, usize> = BTreeMap::new();
+
+    for node in cx.nodes() {
+        let AstKind::CallExpression(call) = node.kind() else { continue };
+        if call.arguments.len() < 2 {
+            continue;
+        }
+        let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else { continue };
+        if member.property.name.as_str() != "set" {
+            continue;
+        }
+        let Some(first) = call.arguments[0].as_expression() else { continue };
+        let Expression::StringLiteral(s) = first.get_inner_expression() else { continue };
+        if !s.value.as_str().is_some_and(|v| v.eq_ignore_ascii_case("set-cookie")) {
+            continue;
+        }
+        let obj_text = member.object.span().source_text(cx.text()).to_ascii_lowercase();
+        if !obj_text.contains("header") {
+            continue;
+        }
+        let in_loop = cx.ancestors(node.id()).any(|(_, k)| {
+            matches!(
+                k,
+                AstKind::ForStatement(_)
+                    | AstKind::ForInStatement(_)
+                    | AstKind::ForOfStatement(_)
+                    | AstKind::WhileStatement(_)
+                    | AstKind::DoWhileStatement(_)
+            )
+        });
+        let fresh_sym = cx.enclosing_function(node.id()).and_then(|f| is_fresh_empty_headers_binding(cx, &member.object, f));
+        if let Some(sym) = fresh_sym {
+            *count_by_sym.entry(sym).or_default() += 1;
+            // Also count any `.append('set-cookie', ...)` on the same fresh Headers binding.
+            for r in scoping.get_resolved_references(sym) {
+                let mut anc = cx.ancestors(r.node_id());
+                if let Some((_, AstKind::StaticMemberExpression(m))) = anc.next()
+                    && m.property.name == "append"
+                {
+                    *count_by_sym.entry(sym).or_default() += 1;
+                }
+            }
+        }
+        set_cookie_calls.push((node.id(), fresh_sym, in_loop));
+    }
+
+    for (node_id, fresh_sym, in_loop) in set_cookie_calls {
+        if let Some(sym) = fresh_sym
+            && !in_loop
+            && count_by_sym.get(&sym).copied().unwrap_or(0) <= 1
+        {
+            continue;
+        }
+        out.push(cx.finding(
+            &SET_COOKIE_HEADER_OVERWRITE,
+            node_id,
+            "`headers.set('set-cookie', …)` overwrites any previously set `Set-Cookie` headers; use `.append('set-cookie', …)`".to_string(),
+        ));
+    }
+}
+
+fn expr_always_truthy(expr: &Expression<'_>) -> bool {
+    match expr.get_inner_expression() {
+        Expression::ObjectExpression(_)
+        | Expression::ArrayExpression(_)
+        | Expression::NewExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ClassExpression(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::JSXElement(_)
+        | Expression::JSXFragment(_) => true,
+        Expression::StringLiteral(s) => s.value.as_str().is_some_and(|v| !v.is_empty()),
+        Expression::BooleanLiteral(b) => b.value,
+        Expression::NumericLiteral(n) => n.value != 0.0 && !n.value.is_nan(),
+        Expression::CallExpression(c) => {
+            let chain = super::callee_chain(&c.callee);
+            matches!(chain.as_slice(), ["Object", "create" | "assign" | "fromEntries"] | ["Array", "from"] | ["Promise", _])
+        }
+        _ => false,
+    }
+}
+
+fn map_value_type_always_truthy(cx: &Cx, map_sym: oxc_semantic::SymbolId) -> bool {
+    let decl = cx.semantic.scoping().symbol_declaration(map_sym);
+    let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(decl) else { return false };
+    let val_ts_type = d
+        .init
+        .as_ref()
+        .and_then(|init| match init.get_inner_expression() {
+            Expression::NewExpression(ne) => ne.type_arguments.as_ref().and_then(|ta| ta.params.get(1)),
+            _ => None,
+        })
+        .or_else(|| {
+            d.type_annotation.as_ref().and_then(|ta| match &ta.type_annotation {
+                oxc_ast::ast::TSType::TSTypeReference(tr) => tr.type_arguments.as_ref().and_then(|a| a.params.get(1)),
+                _ => None,
+            })
+        });
+    let Some(ty) = val_ts_type else { return false };
+    match ty {
+        oxc_ast::ast::TSType::TSTypeLiteral(_)
+        | oxc_ast::ast::TSType::TSArrayType(_)
+        | oxc_ast::ast::TSType::TSTupleType(_)
+        | oxc_ast::ast::TSType::TSFunctionType(_) => true,
+        oxc_ast::ast::TSType::TSTypeReference(tr) => {
+            let name = tr.type_name.span().source_text(cx.text());
+            // Common always-truthy container/object types (exclude single-letter/generic type params like `State` or `V`).
+            matches!(
+                name,
+                "Map"
+                    | "WeakMap"
+                    | "Set"
+                    | "WeakSet"
+                    | "Array"
+                    | "ReadonlyArray"
+                    | "Promise"
+                    | "Record"
+                    | "Date"
+                    | "RegExp"
+                    | "Error"
+                    | "URL"
+                    | "Headers"
+                    | "AbortController"
+                    | "Uint8Array"
+                    | "Buffer"
+            ) || name.ends_with("Map")
+                || name.ends_with("Set")
+                || name.ends_with("Array")
+                || name.ends_with("Promise")
+                || name.ends_with("Client")
+                || name.ends_with("Server")
+                || name.ends_with("Instance")
+                || name.ends_with("Context")
+                || name.ends_with("Handler")
+                || name.ends_with("Controller")
+                || name.ends_with("Stream")
+                || name.ends_with("Socket")
+                || name.ends_with("Config")
+                || name.ends_with("Options")
+                || name.ends_with("Entry")
+                || name.ends_with("Node")
+                || name.ends_with("Info")
+                || name.ends_with("Record")
+        }
+        _ => false,
+    }
+}
+
+fn check_falsy_cache_lookup(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
+    let scoping = cx.semantic.scoping();
+    let sym_of = |e: &Expression<'_>| match e.get_inner_expression() {
+        Expression::Identifier(id) => id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()),
+        _ => None,
+    };
+
+    // Match `let v = cache.get(k); if (!v) { v = compute(...); cache.set(k, v); }`
+    // where `cache` is a Map/WeakMap whose value type is not provably always-truthy.
+    for node in cx.nodes() {
+        let AstKind::IfStatement(ifs) = node.kind() else { continue };
+        let Expression::UnaryExpression(u) = ifs.test.get_inner_expression() else { continue };
+        if u.operator != oxc_ast::ast::UnaryOperator::LogicalNot {
+            continue;
+        }
+        let Some(val_sym) = sym_of(&u.argument) else { continue };
+        let val_decl = scoping.symbol_declaration(val_sym);
+        let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(val_decl) else { continue };
+        let Some(Expression::CallExpression(get_call)) = d.init.as_ref().map(Expression::get_inner_expression) else { continue };
+        let Expression::StaticMemberExpression(get_mem) = get_call.callee.get_inner_expression() else { continue };
+        if get_mem.property.name.as_str() != "get" || get_call.arguments.len() != 1 {
+            continue;
+        }
+        let Some(map_sym) = sym_of(&get_mem.object) else { continue };
+        if map_value_type_always_truthy(cx, map_sym) {
+            continue;
+        }
+        // Verify `map_sym` is actually declared as `new Map(...)` or `new WeakMap(...)`.
+        let map_decl = scoping.symbol_declaration(map_sym);
+        let is_map_decl = match cx.semantic.nodes().kind(map_decl) {
+            AstKind::VariableDeclarator(md) => matches!(
+                md.init.as_ref().map(Expression::get_inner_expression),
+                Some(Expression::NewExpression(ne))
+                    if matches!(ne.callee.get_inner_expression(), Expression::Identifier(c) if matches!(c.name.as_str(), "Map" | "WeakMap"))
+            ),
+            _ => false,
+        };
+        if !is_map_decl {
+            continue;
+        }
+        let key_text = get_call.arguments[0].span().source_text(cx.text()).trim();
+        let cons_span = ifs.consequent.span();
+
+        // Check that the `if (!v)` consequent writes `v = <non-always-truthy>` and calls `map.set(key, v)`.
+        let mut found_set_same_key = false;
+        let mut set_always_truthy = false;
+        for inner in cx.nodes() {
+            let sp = inner.kind().span();
+            if !cons_span.contains_inclusive(sp) {
+                continue;
+            }
+            match inner.kind() {
+                AstKind::AssignmentExpression(a) => {
+                    if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+                        && id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) == Some(val_sym)
+                        && expr_always_truthy(&a.right)
+                    {
+                        set_always_truthy = true;
+                    }
+                }
+                AstKind::CallExpression(set_call) => {
+                    if let Expression::StaticMemberExpression(sm) = set_call.callee.get_inner_expression()
+                        && sm.property.name.as_str() == "set"
+                        && set_call.arguments.len() == 2
+                        && sym_of(&sm.object) == Some(map_sym)
+                        && set_call.arguments[0].span().source_text(cx.text()).trim() == key_text
+                    {
+                        found_set_same_key = true;
+                        if let Some(val_arg) = set_call.arguments[1].as_expression()
+                            && expr_always_truthy(val_arg)
+                        {
+                            set_always_truthy = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !found_set_same_key || set_always_truthy {
+            continue;
+        }
+        let val_name = u.argument.span().source_text(cx.text());
+        let map_name = get_mem.object.span().source_text(cx.text());
+        out.push(cx.finding(
+            &FALSY_CACHE_LOOKUP,
+            node.id(),
+            format!(
+                "`if (!{val_name})` after `{map_name}.get({key_text})` treats cached `false`, `0`, `''`, and `null` as cache misses; check `!{map_name}.has({key_text})` or `{val_name} === undefined`"
+            ),
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::config::{Filters, Policy};
@@ -1729,6 +2026,20 @@ export function badCallbacks(items: string[]) {
   items.forEach(genMap)
   return items.map(parseInt)
 }
+export function overwriteCookie(res: Response, cookie: string) {
+  res.headers.set('set-cookie', cookie)
+}
+export function perEnv<State>(initial: (env: object) => State) {
+  const stateMap = new WeakMap<object, State>()
+  return function (env: object) {
+    let state = stateMap.get(env)
+    if (!state) {
+      state = initial(env)
+      stateMap.set(env, state)
+    }
+    return state
+  }
+}
 "#;
         let found = rules_on(code);
         for expected in [
@@ -1744,6 +2055,8 @@ export function badCallbacks(items: string[]) {
             "http-header-case-or-media-type",
             "mismatched-timer-cleanup",
             "array-callback-extra-args",
+            "set-cookie-header-overwrite",
+            "falsy-cache-lookup",
         ] {
             assert!(found.iter().any(|r| r == expected), "expected {expected} in {found:?}");
         }
@@ -1813,6 +2126,27 @@ export function safeTimer() {
   const id = setTimeout(() => {}, 100)
   clearTimeout(id)
 }
+export function safeCookie(res: Response, cookie: string) {
+  res.headers.append('set-cookie', cookie)
+}
+export function safeCache<State>(initial: (env: object) => State) {
+  const stateMap = new WeakMap<object, State>()
+  return function (env: object) {
+    if (!stateMap.has(env)) {
+      stateMap.set(env, initial(env))
+    }
+    return stateMap.get(env)!
+  }
+}
+export function safeObjectCache(key: string) {
+  const cache = new Map<string, { items: string[] }>()
+  let bucket = cache.get(key)
+  if (!bucket) {
+    bucket = { items: [] }
+    cache.set(key, bucket)
+  }
+  return bucket
+}
 "#;
         let found = rules_on(code);
         assert!(!found.iter().any(|r| r == "url-credential-leak-in-log"), "{found:?}");
@@ -1824,6 +2158,8 @@ export function safeTimer() {
         assert!(!found.iter().any(|r| r == "hardcoded-posix-path-split"), "{found:?}");
         assert!(!found.iter().any(|r| r == "http-header-case-or-media-type"), "{found:?}");
         assert!(!found.iter().any(|r| r == "mismatched-timer-cleanup"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "set-cookie-header-overwrite"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "falsy-cache-lookup"), "{found:?}");
         assert!(!found.iter().any(|r| r == "repeated-branch-subexpression"), "{found:?}");
     }
 }

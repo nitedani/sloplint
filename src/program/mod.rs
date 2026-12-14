@@ -200,26 +200,30 @@ fn build_from(
     program.installed = installed;
     let checks = front::oracle::apply_enriched(&mut program, enriched?);
     profile.mark("libraries+checker");
-    let solution = semantics::solve(&program, prev);
+    let (solution, ((evolution, geometry), machines)) = rayon::join(
+        || semantics::solve(&program, prev),
+        || {
+            rayon::join(
+                || rayon::join(|| evolution::trace(&program, policy, prev), || geometry::measure(&program)),
+                || relations::MachineIndex::build_from(&program, prev),
+            )
+        },
+    );
     program.summaries = solution.summaries;
     program.calls.semantics = solution.semantics;
+    program.evolution = evolution;
+    program.geometry = geometry;
+    program.machines = machines;
     profile.mark("summaries");
-    program.flow = crate::flow::report::report(&program);
+    let (flow_res, typecheck_findings) = rayon::join(|| crate::flow::report::report(&program), || checks.finish(&program));
+    program.flow = flow_res;
     let linked = semantics::findings(&program, &mut findings);
     // Replace a local explanation once, before appending every distinct proven caller.
     let sites: BTreeSet<_> = linked.iter().map(|f| (f.kind, f.function, f.span)).collect();
     program.flow.findings.retain(|f| !sites.contains(&(f.kind, f.function, f.span)));
     program.flow.findings.extend(linked);
-    profile.mark("flow");
-    let ((evolution, geometry), (typecheck_findings, machines)) = rayon::join(
-        || rayon::join(|| evolution::trace(&program, policy, prev), || geometry::measure(&program)),
-        || rayon::join(|| checks.finish(&program), || relations::MachineIndex::build_from(&program, prev)),
-    );
-    program.evolution = evolution;
-    program.geometry = geometry;
     findings.extend(typecheck_findings?);
-    program.machines = machines;
-    profile.mark("post-flow");
+    profile.mark("flow");
     let rule_findings: Vec<Vec<Finding>> = RULES
         .par_iter()
         .filter_map(|rule| match rule.run {

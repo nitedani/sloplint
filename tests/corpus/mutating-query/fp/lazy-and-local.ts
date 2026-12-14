@@ -12,6 +12,7 @@ const failures = new Set<unknown>()
 export function getLength(key: string) {
   let length = lengths.get(key)
   if (!length) {
+    // ^ falsy-cache-lookup
     length = key.length
     lengths.set(key, length)
   }

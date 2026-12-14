@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 420 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 422 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 124 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 126 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -38,6 +38,7 @@ What one file's syntax, scopes and control flow show.
 | `http-header-case-or-media-type` | P2 | local | correctness | Case-sensitive or parameter-blind HTTP header / `Content-Type` handling (spreading unknown headers over a hardcoded header key, exact `=== 'application/json'` check, or uppercase `req.headers['Content-Type']`) |
 | `node-engine-unsupported-api` | P1 | local | correctness | A runtime API newer than the package's declared `engines.node` minimum version crashes on supported Node releases |
 | `repeated-branch-subexpression` | P4 | local | readability | The same non-trivial call expression repeated verbatim across every branch of an `if`/`else` |
+| `set-cookie-header-overwrite` | P1 | local | correctness | Calling `headers.set('set-cookie', ...)` overwrites all previously set `Set-Cookie` headers instead of appending |
 | `shallow-clone-nested-mutable` | P2 | local | correctness | A shallow clone (`{ ...orig }` or `Object.assign({}, orig)`) followed by mutating a nested property or collection in place, corrupting the original |
 | `spread-concat-then-iterate` | P3 | local | readability | `[...a, ...b].filter/some/find/every/forEach(...)` allocates a throwaway concatenated array copy just to iterate |
 | `unbounded-stream-buffer` | P1 | local | correctness | A stream reader loop or `'data'` handler accumulating chunks into memory without enforcing a byte or length cap |
@@ -372,6 +373,7 @@ What an abstract interpreter proves over each function's lowered body, on every 
 | `dropped-callback-promise` | P2 | local | async | An `async` function passed where the callee calls it and drops the result: its rejection is never handled |
 | `dropped-disposer` | P2 | local | lifecycle | `subscribe(listener)`, `store.watch(f)` or `on(event, f)` as a statement whose returned unsubscribe function is thrown away |
 | `error-enumeration-loss` | P2 | local | errors | `JSON.stringify(err)`, `{ ...err }` or `Object.assign({}, err)` on an `Error`: `message`, `stack` and `cause` are not enumerable and are lost |
+| `falsy-cache-lookup` | P2 | local | correctness | Testing `const v = map.get(k); if (!v)` before `map.set(k, ...)` silently misses cached falsy values (`false`, `0`, `''`, `null`) |
 | `falsy-caught-value` | P2 | local | errors | `catch (e) { … }` then `if (e)`, or `.catch((e) => e && …)`: a thrown `null`, `0` or `''` takes the branch meant for "nothing was thrown" |
 | `incomplete-url-host-check` | P2 | local | correctness | `url.includes('example.com')`, `startsWith('https://example.com')` without the trailing `/`, or `endsWith('example.com')` without the leading `.`, guarding a redirect or a fetch |
 | `lossy-json-stringify` | P2 | local | correctness | `JSON.stringify(value)` without a replacer on a value holding a `Map`, `Set` or `bigint`: maps and sets become `{}` and a `bigint` throws |
