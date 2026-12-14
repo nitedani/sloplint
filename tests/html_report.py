@@ -174,6 +174,8 @@ def embedded_review(page, binary, root):
     page.locator("iframe").evaluate("(frame, source) => frame.srcdoc = source", html)
     frame = page.frame_locator("iframe")
     frame.locator("html.embedded").wait_for()
+    assert not frame.locator("#hero").is_visible()
+    assert frame.locator(".compact-btn").count() == 0
     for width in (320, 360, 390, 728, 1440):
         page.set_viewport_size({"width":width, "height":680})
         fit_frame(page, frame)
@@ -473,6 +475,197 @@ def diff_studio(page, binary, root):
     assert not errors, errors
 
 
+def assert_hero_no_overlap(page, label):
+    ok = page.evaluate("""() => {
+        const hero = document.getElementById('hero');
+        if (!hero || hero.hidden) return {ok: false, reason: 'hero hidden'};
+        const hr = hero.getBoundingClientRect();
+        const header = document.querySelector('header')?.getBoundingClientRect();
+        if (header && header.bottom > hr.top + 0.5) return {ok: false, reason: 'header overlaps hero'};
+        const panels = [...hero.querySelectorAll('.hero-health, .hero-priorities, .hero-wins')].map(el => ({
+            cls: el.className, r: el.getBoundingClientRect()
+        }));
+        if (panels.length !== 3) return {ok: false, reason: 'missing hero panels', count: panels.length};
+        for (let i = 0; i < panels.length; i++) {
+            const a = panels[i].r;
+            if (a.width <= 0 || a.height <= 0) return {ok: false, reason: 'empty panel', panel: panels[i].cls};
+            for (let j = i + 1; j < panels.length; j++) {
+                const b = panels[j].r;
+                const xOverlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const yOverlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                if (xOverlap > 1 && yOverlap > 1) {
+                    return {ok: false, reason: 'panel overlap', a: panels[i].cls, b: panels[j].cls};
+                }
+            }
+        }
+        return {ok: document.documentElement.scrollWidth <= innerWidth, scrollWidth: document.documentElement.scrollWidth, innerWidth};
+    }""")
+    assert ok["ok"], (label, ok)
+
+
+def flagship_ux_and_compact(page, browser, binary, root):
+    errors = []
+    page.on("pageerror", lambda error: errors.append("pageerror: " + str(error)))
+    page.on("console", lambda msg: errors.append("console: " + msg.text) if msg.type == "error" else None)
+    page.on("request", lambda req: None if req.url.startswith(("file:", "blob:", "data:")) else errors.append("net: " + req.url))
+
+    (root / "package.json").write_text('{"name":"flagship","private":true,"main":"main.ts","type":"module"}')
+    (root / "get.ts").write_text("export function get(x: any) { return x.user }\n")
+    (root / "read.ts").write_text(
+        "import { get } from './get'\n"
+        "export function read(x: any) { return get(x)!.name }\n"
+    )
+    extra_exports = "\n".join(
+        f"export function unusedFn{i}(items: string[][], a: unknown, b: unknown) {{\n"
+        f"  if (a == b) return items.map(x => x).flat()\n"
+        f"  return items.map(x => x.join(',')).join('; {i}')\n"
+        f"}}"
+        for i in range(18)
+    )
+    (root / "helpers.ts").write_text(
+        "export function keepValue() { return 42 }\n" + extra_exports + "\n"
+    )
+    (root / "main.ts").write_text(
+        "import { read } from './read'\n"
+        "import { keepValue } from './helpers'\n"
+        "export function main() {\n"
+        "  read({ user: { name: 'Ada' } })\n"
+        "  try { read({}) } catch {}\n"
+        "  return keepValue()\n"
+        "}\n"
+    )
+
+    html = subprocess.check_output([binary, "--format", "html", "--fail-on", "none", "."], cwd=root)
+    report_path = root / "flagship.html"
+    report_path.write_bytes(html)
+    url = report_path.as_uri()
+    page.goto(url)
+
+    # 1. Executive Health Dashboard Hero across light/dark and desktop/tablet/phone viewports.
+    page.locator("#hero .hero-gauge svg circle.gauge-arc").wait_for()
+    data = page.evaluate("JSON.parse(document.getElementById('slopzero-data').textContent)")
+    expected_health = str(data["summary"]["health"])
+    assert page.locator("#hero .hero-score-num").inner_text().strip() == expected_health
+    assert page.locator("#hero").get_attribute("data-health-band") in ("good", "warn", "bad")
+    assert page.locator("#hero .hero-bar .hero-seg").count() >= 1
+
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        for vp in ({"width": 1440, "height": 900}, {"width": 820, "height": 1080}, {"width": 390, "height": 844}, {"width": 320, "height": 568}):
+            page.set_viewport_size(vp)
+            assert_hero_no_overlap(page, ("hero", scheme, vp))
+            assert_nav_no_overlap(page, ("hero-nav", scheme, vp))
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
+
+    # Clickable P1 chip in Hero filters Findings & syncs state.
+    p1_chip = page.locator('#hero .hero-chip[data-hero-priority="P1"]')
+    p1_chip.click()
+    assert p1_chip.get_attribute("aria-pressed") == "true"
+    p1_badges = page.locator("#problems article.finding .meta .badge").all_inner_texts()
+    assert p1_badges and all(b == "P1" for b in p1_badges), p1_badges
+
+    # 2. 1-Glance Horizontal Causal Trace Breadcrumb on cross-file P1 null-deref finding.
+    strip = page.locator("#problems .trace-strip").first
+    strip.wait_for()
+    crumbs = strip.locator(".trace-crumb")
+    crumb_count = crumbs.count()
+    assert crumb_count >= 3, crumb_count
+    assert strip.locator(".trace-arrow").count() == crumb_count - 1
+    strip_text = strip.inner_text()
+    assert "main.ts:" in strip_text and "get.ts:" in strip_text and "read.ts:" in strip_text, strip_text
+    assert crumbs.nth(crumb_count - 1).get_attribute("aria-current") == "step"
+    assert crumbs.first.evaluate("el => getComputedStyle(el).userSelect") == "text"
+
+    # Clicking step 0 jumps directly to Step 1 and moves active highlight.
+    crumbs.first.click()
+    assert crumbs.first.get_attribute("aria-current") == "step"
+    assert crumbs.nth(crumb_count - 1).get_attribute("aria-current") is None
+    trace_box = page.locator("#problems .trace").first
+    assert f"Step 1 of {crumb_count}" in trace_box.inner_text()
+    assert "main.ts" in trace_box.locator(".paired .location").first.inner_text()
+
+    # Keyboard ArrowRight advances step and moves breadcrumb highlight.
+    trace_box.focus()
+    page.keyboard.press("ArrowRight")
+    assert crumbs.nth(1).get_attribute("aria-current") == "step"
+    assert f"Step 2 of {crumb_count}" in trace_box.inner_text()
+
+    # Phone viewport stacks trace breadcrumb vertically with zero horizontal overflow.
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert strip.evaluate("el => getComputedStyle(el).flexDirection") == "column"
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    p1_chip.click()
+    assert p1_chip.get_attribute("aria-pressed") == "false"
+
+    # Hero 1-click jump to All diffs & sticky file headers.
+    page.locator("#hero .hero-cta").first.click()
+    page.locator("#diffs .file-head").first.wait_for()
+    assert page.locator("#diffs .file-head").first.evaluate("el => getComputedStyle(el).position") == "sticky"
+    diffs_files_orig = page.locator("#diffs .file").count()
+    assert diffs_files_orig >= 1
+
+    # Clicking P1 chip from All diffs switches back to Findings filtered to P1.
+    p1_chip.click()
+    page.locator("#problems .trace-strip").first.wait_for()
+    assert p1_chip.get_attribute("aria-pressed") == "true"
+    p1_chip.click()
+
+    # 3. Compact HTML Export & DecompressionStream('gzip') Round-Trip.
+    orig_findings_count = page.locator("#problems article.finding").count()
+    orig_raw_data = page.locator("#slopzero-data").text_content()
+    with page.expect_download() as dl_info:
+        page.locator('button[data-action="download-compact-html"]').click()
+    dl = dl_info.value
+    assert dl.suggested_filename == "slopzero-report-compact.html"
+    compact_path = root / "flagship-compact.html"
+    dl.save_as(str(compact_path))
+
+    compact_text = compact_path.read_text(encoding="utf-8")
+    assert 'type="application/gzip+base64" id="slopzero-data-gz"' in compact_text
+    assert 'type="application/gzip+base64" id="slopzero-view-gz"' in compact_text
+    assert 'id="slopzero-data"' not in compact_text
+    assert 'id="slopzero-view"' not in compact_text
+    assert len(compact_path.read_bytes()) < len(report_path.read_bytes()), (
+        len(compact_path.read_bytes()),
+        len(report_path.read_bytes()),
+    )
+    # Default report's #slopzero-data stays 1:1 untouched.
+    assert page.locator("#slopzero-data").text_content() == orig_raw_data
+
+    # Open compact HTML directly in Playwright Chrome and verify identical rendering with 0 errors.
+    page.goto(compact_path.as_uri())
+    page.locator("#hero .hero-score-num").wait_for()
+    assert page.locator("#hero .hero-score-num").inner_text().strip() == expected_health
+    assert page.locator("#problems article.finding").count() == orig_findings_count
+    assert page.locator("#problems .trace-strip .trace-crumb").count() == crumb_count
+    # Pristine snapshot ensures no duplicate icons on reboot.
+    assert page.locator("#search .icon").count() == 1
+    assert page.locator("#summary > details > summary .icon").count() == 1
+    page.locator('nav a[href="#diffs"]').click()
+    page.locator("#diffs .unified").first.wait_for()
+    assert page.locator("#diffs .file").count() == diffs_files_orig
+    assert page.locator("#diffs .unified .tok-kw").count() > 0
+    assert not errors, errors
+
+    # 4. Corrupt compact HTML shows clean fallback error banner.
+    bad_path = root / "corrupt-compact.html"
+    start = compact_text.index('id="slopzero-data-gz">') + len('id="slopzero-data-gz">')
+    end = compact_text.index("</script>", start)
+    bad_path.write_text(compact_text[:start] + "not-valid-base64!!!" + compact_text[end:], encoding="utf-8")
+    bad_page = browser.new_page(offline=True)
+    try:
+        bad_page.goto(bad_path.as_uri())
+        banner = bad_page.locator(".boot-error[role='alert']")
+        banner.wait_for()
+        assert "Could not decode compact report" in banner.inner_text()
+    finally:
+        bad_page.close()
+
+
 if __name__ == "__main__":
     flags = Path("/etc/devnet/chrome-gpu-flags")
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
@@ -487,6 +680,8 @@ if __name__ == "__main__":
                 shared_evidence(page, Path(sys.argv[1]).resolve(), Path(single))
             with tempfile.TemporaryDirectory() as studio:
                 diff_studio(page, Path(sys.argv[1]).resolve(), Path(studio))
+            with tempfile.TemporaryDirectory() as flagship:
+                flagship_ux_and_compact(page, browser, Path(sys.argv[1]).resolve(), Path(flagship))
         finally:
             page.close()
             browser.close()

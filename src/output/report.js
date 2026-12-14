@@ -5,9 +5,133 @@ function byId(id) {
   if (!node) throw new Error('Missing report element ' + id);
   return node;
 }
+const compactOps = {
+  snapshotBody() {
+    const parts = [];
+    for (const child of document.body.children) {
+      if (child.tagName !== 'SCRIPT') parts.push(child.outerHTML);
+    }
+    return parts.join('\n');
+  },
+  modScript: document.querySelector('script[type="module"]'),
+  bytesToBase64(bytes) {
+    const chunks = [];
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
+    }
+    return btoa(chunks.join(''));
+  },
+  base64ToBytes(b64) {
+    const bin = atob(b64.trim());
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  },
+  async gzipBase64(text) {
+    if (typeof CompressionStream !== 'function') {
+      throw new Error('CompressionStream is unavailable in this browser');
+    }
+    const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
+    return compactOps.bytesToBase64(new Uint8Array(await new Response(stream).arrayBuffer()));
+  },
+  async gunzipBase64(b64) {
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('DecompressionStream("gzip") is unavailable in this browser');
+    }
+    const bytes = compactOps.base64ToBytes(b64);
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Response(stream).text();
+  },
+  showBootError(message) {
+    const main = document.getElementById('results') ?? document.body;
+    const banner = document.createElement('div');
+    banner.className = 'boot-error';
+    banner.setAttribute('role', 'alert');
+    const heading = document.createElement('h2');
+    heading.textContent = 'Could not decode compact report';
+    const detail = document.createElement('p');
+    detail.textContent = message + ' Open the full HTML report or use a modern browser with DecompressionStream support.';
+    banner.append(heading, detail);
+    main.prepend(banner);
+  },
+  async readScriptJson(id) {
+    const plain = document.getElementById(id);
+    if (plain) return JSON.parse(plain.textContent);
+    const gz = document.getElementById(id + '-gz');
+    if (gz) return JSON.parse(await compactOps.gunzipBase64(gz.textContent));
+    throw new Error('Missing report element ' + id);
+  },
+  async loadPayloads() {
+    try {
+      const [loadedData, loadedView] = await Promise.all([
+        compactOps.readScriptJson('slopzero-data'),
+        compactOps.readScriptJson('slopzero-view'),
+      ]);
+      return {data: loadedData, view: loadedView};
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      compactOps.showBootError(msg);
+      throw error;
+    }
+  },
+  async encodedBlock(id) {
+    const gz = document.getElementById(id + '-gz');
+    if (gz) return gz.textContent.trim();
+    return compactOps.gzipBase64(byId(id).textContent);
+  },
+  async buildHtml() {
+    const [dataGz, viewGz] = await Promise.all([
+      compactOps.encodedBlock('slopzero-data'),
+      compactOps.encodedBlock('slopzero-view'),
+    ]);
+    const closeScript = '<' + '/script>';
+    const closeDoc = '<' + '/body>\n<' + '/html>';
+    const scriptTag = compactOps.modScript ? compactOps.modScript.outerHTML : '';
+    return [
+      '<!doctype html>',
+      '<html lang="en">',
+      document.head.outerHTML,
+      '<body>',
+      initialBody,
+      '<script type="application/gzip+base64" id="slopzero-data-gz">' + dataGz + closeScript,
+      '<script type="application/gzip+base64" id="slopzero-view-gz">' + viewGz + closeScript,
+      scriptTag,
+      closeDoc,
+    ].join('\n');
+  },
+  mountButton() {
+    if (embedded || typeof CompressionStream !== 'function') return;
+    const label = el('span', 'btn-label', 'Download compact HTML');
+    const btn = button(icon('download'), async () => {
+      btn.disabled = true;
+      label.textContent = 'Compressing…';
+      try {
+        const html = await compactOps.buildHtml();
+        const save = document.createElement('a');
+        save.download = 'slopzero-report-compact.html';
+        save.href = URL.createObjectURL(new Blob([html], {type: 'text/html;charset=utf-8'}));
+        save.click();
+        setTimeout(() => URL.revokeObjectURL(save.href), 1000);
+        feedback.textContent = 'Downloaded compact HTML';
+      } catch (error) {
+        console.error(error);
+        feedback.textContent = error instanceof Error ? error.message : String(error);
+      } finally {
+        label.textContent = 'Download compact HTML';
+        btn.disabled = false;
+      }
+    });
+    btn.type = 'button';
+    btn.className = 'compact-btn';
+    btn.dataset.action = 'download-compact-html';
+    btn.append(label);
+    named(btn, 'Download compact HTML');
+    byId('utilities').prepend(btn);
+  },
+};
+const initialBody = compactOps.snapshotBody();
 const feedback = byId('feedback');
-const data = JSON.parse(byId('slopzero-data').textContent);
-const view = JSON.parse(byId('slopzero-view').textContent);
+const {data, view} = await compactOps.loadPayloads();
 const { findings, moves, plan } = data;
 const { paths } = view;
 function planIndex(plan) {
@@ -108,6 +232,7 @@ byId('search').prepend(icon('search'));
 byId('options').firstElementChild.append(icon('filter'));
 byId('summary').querySelector('summary').append(icon(embedded ? 'menu' : 'info'));
 byId('utilities').prepend(byId('summary'));
+compactOps.mountButton();
 
 function closeMenu(menu) {
   menu.open = false;
@@ -295,10 +420,60 @@ function observation(step, name, input, shared) {
   return box;
 }
 
+const traceOps = {
+  cleanLabel(text, limit) {
+    return clipped(text.replaceAll('`', ''), limit);
+  },
+  stepSummary(step, index, length, item) {
+    const token = step.source ? step.source.slice(...step.mark).trim() : '';
+    if (index === 0 && item.traceInput) return traceOps.cleanLabel(item.traceInput, 36);
+    if (step.note && step.note !== 'read through here') return traceOps.cleanLabel(step.note, 44);
+    if (index === length - 1 && token && step.changes?.receiver != null) {
+      return traceOps.cleanLabel(token + ' (' + step.changes.receiver + ')', 44);
+    }
+    if (token) return traceOps.cleanLabel(token, 40);
+    if (step.note) return traceOps.cleanLabel(step.note, 40);
+    return 'step ' + (index + 1);
+  },
+  buildStrip(length, getStep, item, onSelect) {
+    const strip = el('div', 'trace-strip');
+    strip.setAttribute('role', 'group');
+    strip.setAttribute(ariaLabel, 'Causal trace steps');
+    const crumbs = [];
+    for (let i = 0; i < length; i++) {
+      const t = getStep(i);
+      if (!t) continue;
+      if (crumbs.length) {
+        const arrow = el('span', 'trace-arrow', '→');
+        arrow.setAttribute('aria-hidden', 'true');
+        strip.append(arrow);
+      }
+      const loc = el('span', 'trace-crumb-loc', el('bdi', '', shortPath(t.path)), ':' + t.span.line);
+      const summaryText = traceOps.stepSummary(t, i, length, item);
+      const crumb = button(loc, () => onSelect(i));
+      crumb.type = 'button';
+      crumb.className = 'trace-crumb';
+      crumb.dataset.step = String(i);
+      crumb.append(el('code', 'trace-crumb-detail', summaryText));
+      crumb.title = t.path + ':' + t.span.line + ' — ' + t.note;
+      strip.append(crumb);
+      crumbs.push({index: i, node: crumb});
+    }
+    return {strip, crumbs};
+  },
+  syncStrip(crumbs, activeIndex) {
+    for (const c of crumbs) {
+      if (c.index === activeIndex) c.node.setAttribute('aria-current', 'step');
+      else c.node.removeAttribute('aria-current');
+    }
+  },
+};
+
 function trace(item) {
   const safe = item.evidence?.safe;
   const length = Math.max(item.trace.length, safe?.trace.length ?? 0);
   let index = length - 1;
+  let crumbs = [];
   const step = el('div','paired');
   step.setAttribute('aria-live', 'polite');
   const ordinal = el('span');
@@ -319,6 +494,7 @@ function trace(item) {
     ordinal.textContent = 'Step ' + (index + 1) + ' of ' + length;
     prev.disabled = index === 0;
     next.disabled = index === length - 1;
+    traceOps.syncStrip(crumbs, index);
     const pair = safe && index >= safe.commonPrefix;
     const a = at(item.trace,index);
     const b = pair && at(safe.trace,index);
@@ -335,6 +511,9 @@ function trace(item) {
     if (event.key === 'ArrowRight') next.click();
   };
   if (length > 1) {
+    const built = traceOps.buildStrip(length, i => at(item.trace, i) ?? at(safe.trace, i), item, i => show(i));
+    crumbs = built.crumbs;
+    header.after(built.strip);
     header.prepend(expand('All steps', () => {
       const list = el('ol');
       for (let i = 0; i < length; i++) {
@@ -791,7 +970,7 @@ function stats(file) {
 }
 
 function diff(file, {single, original, inline, multiple, collapsible = false}) {
-  const title = el('figcaption','tools',icon('file'),pathLabel(fileName(file)));
+  const title = el('figcaption','tools file-head',icon('file'),pathLabel(fileName(file)));
   const renamed = file.path && file.path !== file.oldPath;
   const from = file.renamedFrom ?? (renamed && file.oldPath);
   if (from) title.append('From ',pathLabel(from));
@@ -2039,6 +2218,7 @@ function draw(id,saved) {
   if (extra.contains(active.tab)) {
     related.firstElementChild.replaceChildren(el('span','',active.title),icon('menu'));
   } else related.firstElementChild.replaceChildren(icon('menu'));
+  heroOps.syncActive();
   render(active,id,saved?.range);
 }
 
@@ -2137,4 +2317,159 @@ if (!embedded) {
   history.scrollRestoration = 'manual';
   window.addEventListener('popstate',restore);
 }
+const heroOps = {
+  svgNS: byId('symbol').namespaceURI,
+  circumference: 2 * Math.PI * 36,
+  priorityCounts() {
+    const counts = {P1: 0, P2: 0, P3: 0, P4: 0};
+    for (const row of reader.rows) {
+      const seen = new Set();
+      for (const f of row.findings) {
+        if (Object.hasOwn(counts, f.priority) && !seen.has(f.priority)) {
+          seen.add(f.priority);
+          counts[f.priority]++;
+        }
+      }
+    }
+    return counts;
+  },
+  formatDuration(ms) {
+    if (ms < 1000) return Math.round(ms) + ' ms';
+    return (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + ' s';
+  },
+  svgCircle(cls, offset) {
+    const circle = document.createElementNS(heroOps.svgNS, 'circle');
+    circle.setAttribute('class', cls);
+    circle.setAttribute('cx', '44');
+    circle.setAttribute('cy', '44');
+    circle.setAttribute('r', '36');
+    if (offset != null) {
+      circle.setAttribute('stroke-dasharray', heroOps.circumference.toFixed(2));
+      circle.setAttribute('stroke-dashoffset', offset.toFixed(2));
+      circle.setAttribute('transform', 'rotate(-90 44 44)');
+    }
+    return circle;
+  },
+  buildHealth(score, band) {
+    const svg = document.createElementNS(heroOps.svgNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 88 88');
+    svg.setAttribute('width', '76');
+    svg.setAttribute('height', '76');
+    svg.setAttribute('aria-hidden', 'true');
+    const clamped = score == null ? 0 : Math.max(0, Math.min(100, score));
+    const offset = heroOps.circumference * (1 - clamped / 100);
+    svg.append(heroOps.svgCircle('gauge-track', null), heroOps.svgCircle('gauge-arc', offset));
+    const center = el('div', 'hero-gauge-center',
+      el('span', 'hero-score-num', score == null ? '—' : String(score)),
+      el('span', 'hero-score-cap', 'Health'),
+    );
+    const gauge = el('div', 'hero-gauge', svg, center);
+    gauge.setAttribute('role', 'img');
+    gauge.setAttribute(ariaLabel, score == null ? 'Health score unavailable' : 'Health score ' + score + ' out of 100');
+    const statusText = band === 'na' ? 'Incomplete scan' : band === 'good' ? 'Healthy' : band === 'warn' ? 'Needs attention' : 'At risk';
+    const subText = problems.length ? count(problems.length, 'finding') : 'Clean codebase';
+    const meta = el('div', 'hero-health-meta',
+      el('span', 'hero-eyebrow', 'Codebase health'),
+      el('span', 'hero-health-status', statusText),
+      el('span', 'hero-health-sub', subText),
+    );
+    return el('div', 'hero-health', gauge, meta);
+  },
+  buildPriorities(counts) {
+    const bar = el('div', 'hero-bar');
+    bar.setAttribute('role', 'img');
+    const total = counts.P1 + counts.P2 + counts.P3 + counts.P4;
+    bar.setAttribute(ariaLabel, 'Findings by priority: P1 ' + counts.P1 + ', P2 ' + counts.P2 + ', P3 ' + counts.P3 + ', P4 ' + counts.P4);
+    if (total === 0) {
+      const clean = el('span', 'hero-seg hero-seg-clean');
+      clean.style.flexGrow = '1';
+      bar.append(clean);
+    } else {
+      for (const p of ['P1', 'P2', 'P3', 'P4']) {
+        if (!counts[p]) continue;
+        const seg = el('span', 'hero-seg hero-seg-' + p.toLowerCase());
+        seg.style.flexGrow = String(counts[p]);
+        bar.append(seg);
+      }
+    }
+    const chips = el('div', 'hero-chips');
+    chips.setAttribute('role', 'group');
+    chips.setAttribute(ariaLabel, 'Filter findings by priority');
+    reader.heroChips = new Map();
+    for (const p of ['P1', 'P2', 'P3', 'P4']) {
+      const n = counts[p];
+      const chip = button(el('span', 'hero-chip-dot'), () => {
+        priority.value = priority.value === p ? '' : p;
+        if (viewFor(destination()) !== reader) history.pushState(null, '', '#' + mainSection);
+        filter();
+      });
+      chip.type = 'button';
+      chip.className = 'hero-chip ' + p + (n === 0 ? ' hero-chip-zero' : '');
+      chip.dataset.heroPriority = p;
+      chip.disabled = n === 0;
+      chip.append(el('span', 'hero-chip-label', p), el('span', 'hero-chip-count', String(n)));
+      pressed(chip, priority.value === p);
+      chips.append(chip);
+      reader.heroChips.set(p, chip);
+    }
+    return el('div', 'hero-priorities', el('span', 'hero-eyebrow', 'Priority breakdown'), bar, chips);
+  },
+  buildWins() {
+    const fixableCount = reader.rows.filter(row => row.findings.some(isFixable)).length;
+    const refactorCount = includedMoves.length;
+    const headlineText = refactorCount > 0
+      ? count(refactorCount, 'refactor') + ' · ' + fixableCount + ' auto-fixable'
+      : problems.length === 0 ? 'Zero fixes needed' : 'Manual review';
+    const budget = plan.budget;
+    const totalMs = (budget?.analysis_ms ?? 0) + (budget?.planning_ms ?? 0);
+    const metaParts = [count(data.files?.analyzed ?? 0, 'file'), heroOps.formatDuration(totalMs)];
+    if (budget && !budget.complete) metaParts.push('partial budget');
+    const box = el('div', 'hero-wins',
+      el('span', 'hero-eyebrow', 'Verified refactors'),
+      el('span', 'hero-wins-headline', headlineText),
+      el('span', 'hero-wins-meta', metaParts.join(' · ')),
+    );
+    const actions = el('div', 'hero-wins-actions');
+    if (refactorCount > 0) {
+      if (solo) {
+        const jumpSolo = link('m-' + onlyMove, 'Review change');
+        jumpSolo.className = 'hero-cta';
+        actions.append(jumpSolo);
+      } else {
+        if (combined.length > 0) {
+          const jumpDiffs = link('diffs', icon('diffs'), 'All diffs');
+          jumpDiffs.className = 'hero-cta';
+          actions.append(jumpDiffs);
+        }
+        if (groups.length > 0) {
+          const jumpPlan = link('plan', 'Refactors');
+          jumpPlan.className = 'hero-cta-secondary';
+          actions.append(jumpPlan);
+        }
+      }
+    }
+    if (actions.childElementCount) box.append(actions);
+    return box;
+  },
+  mount() {
+    if (embedded) return;
+    const host = document.getElementById('hero');
+    if (!host) return;
+    const score = data.summary?.health;
+    const band = score == null ? 'na' : score >= 80 ? 'good' : score >= 50 ? 'warn' : 'bad';
+    host.dataset.healthBand = band;
+    host.replaceChildren(
+      heroOps.buildHealth(score, band),
+      heroOps.buildPriorities(heroOps.priorityCounts()),
+      heroOps.buildWins(),
+    );
+    host.hidden = false;
+  },
+  syncActive() {
+    if (!reader.heroChips) return;
+    for (const [p, chip] of reader.heroChips) pressed(chip, priority.value === p);
+  },
+};
+
+heroOps.mount();
 restore();
