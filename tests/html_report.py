@@ -178,9 +178,11 @@ def embedded_review(page, binary, root):
         page.set_viewport_size({"width":width, "height":680})
         fit_frame(page, frame)
         assert frame.locator("#sections").evaluate("""nav => {
-            for (const a of nav.querySelectorAll('a')) {
+            const links = [...nav.querySelectorAll('a')];
+            if (!links.length) return false;
+            for (const a of links) {
                 const kids = [...a.children].map(c => c.getBoundingClientRect());
-                if (kids.length === 2 && kids[1].width > 0 && kids[0].right > kids[1].left + 0.5) return false;
+                if (kids.length !== 2 || kids[1].width <= 0 || kids[0].right > kids[1].left - 0.5) return false;
             }
             return true;
         }"""), f"embedded nav tab label overlaps count at width {width}"
@@ -267,6 +269,210 @@ def embedded_review(page, binary, root):
     assert page.url == "about:blank" and not errors, errors
 
 
+def assert_nav_no_overlap(page, label):
+    ok = page.locator("#sections").evaluate("""nav => {
+        const links = [...nav.querySelectorAll(':scope > a')].filter(a => a.offsetParent !== null);
+        if (links.length < 2) return {ok: false, reason: 'expected >= 2 visible nav tabs', count: links.length};
+        for (const a of links) {
+            const kids = [...a.children].map(c => c.getBoundingClientRect());
+            if (kids.length !== 2) return {ok: false, reason: 'missing count badge', text: a.innerText};
+            if (kids[1].width <= 0) return {ok: false, reason: 'hidden count badge', text: a.innerText};
+            if (kids[0].right > kids[1].left - 0.5) {
+                return {ok: false, reason: 'overlap', text: a.innerText, labelRight: kids[0].right, countLeft: kids[1].left};
+            }
+        }
+        return {ok: document.documentElement.scrollWidth <= innerWidth, scrollWidth: document.documentElement.scrollWidth, innerWidth};
+    }""")
+    assert ok["ok"], (label, ok)
+
+
+def diff_studio(page, binary, root):
+    errors = []
+    page.on("pageerror", lambda error: errors.append("pageerror: " + str(error)))
+    page.on("console", lambda msg: errors.append("console: " + msg.text) if msg.type == "error" else None)
+    page.on("request", lambda req: None if req.url.startswith(("file:", "blob:", "data:")) else errors.append("net: " + req.url))
+
+    (root / "package.json").write_text('{"name":"studio","private":true,"main":"main.ts","type":"module"}')
+    long_line = "export const veryLongMinified = '" + ("a" * 420) + "'\n"
+    (root / "main.ts").write_text(
+        "import { used } from './other'\n"
+        "import { keep } from './extra'\n"
+        "function dispatch(job: () => void) { job() }\n"
+        "async function save() { await fetch('/save') }\n"
+        "export function main(groups: string[][], a: unknown, b: unknown) {\n"
+        "  dispatch(save)\n"
+        "  if (a == b) return groups.map(g => g).flat()\n"
+        "  return [used(), keep()]\n"
+        "}\n"
+    )
+    (root / "other.ts").write_text(
+        "// Leading comment\n"
+        "export interface UserRecord { id: number; tag: string }\n"
+        "export function used(): string { return '</script><img src=x>' }\n"
+        "export function unusedAlpha(x: number): UserRecord { return { id: x + 1, tag: 'ok' } }\n"
+        "export const unusedBeta = 42\n"
+        + long_line
+    )
+    (root / "extra.ts").write_text(
+        "export function keep(): number { return 7 }\n"
+        "export function deadHelper(items: Array<string>) { return items.length + 99 }\n"
+    )
+    subprocess.check_call(["git", "init", "-q"], cwd=root)
+    subprocess.check_call(["git", "add", "."], cwd=root)
+    subprocess.check_call(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"],
+        cwd=root,
+    )
+
+    html = subprocess.check_output([binary, "--format", "html", "--fail-on", "none", "."], cwd=root)
+    report_path = root / "studio.html"
+    report_path.write_bytes(html)
+    url = report_path.as_uri()
+    page.goto(url)
+
+    raw_before = page.locator("#slopzero-data").text_content()
+    data = page.evaluate("JSON.parse(document.getElementById('slopzero-data').textContent)")
+    included_count = len(data["plan"]["endstate"]["included"])
+    assert included_count >= 3, f"expected >= 3 included refactors, got {included_count}"
+
+    # 1. Navbar tab counter overlap across desktop, tablet, phone, and 5-digit counts in light & dark mode.
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        for vp in ({"width": 1440, "height": 900}, {"width": 820, "height": 1080}, {"width": 390, "height": 844}, {"width": 320, "height": 568}):
+            page.set_viewport_size(vp)
+            assert_nav_no_overlap(page, (scheme, vp, "real"))
+    page.evaluate("""() => {
+        const totals = [...document.querySelectorAll('#sections > a .total')];
+        const fake = ['18030', '2200', '180 files'];
+        totals.forEach((n, i) => { n.textContent = fake[i] ?? '99999'; });
+    }""")
+    for vp in ({"width": 1440, "height": 900}, {"width": 820, "height": 1080}, {"width": 390, "height": 844}):
+        page.set_viewport_size(vp)
+        assert_nav_no_overlap(page, ("5-digit", vp))
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
+    page.goto(url)
+
+    # 2. Executive priority & fixable filter strip in Findings.
+    strip = page.locator("#problems .filter-strip")
+    strip.wait_for()
+    all_cards = page.locator("#problems article.finding").count()
+    assert all_cards >= 4, all_cards
+    priorities_present = page.evaluate("""() =>
+        [...document.querySelectorAll('#problems .filter-strip .pill[data-priority]')].map(b => b.dataset.priority)
+    """)
+    assert "all" in priorities_present and "P1" in priorities_present and "P2" in priorities_present, priorities_present
+
+    strip.locator('.pill[data-priority="P1"]').click()
+    assert strip.locator('.pill[data-priority="P1"]').get_attribute("aria-pressed") == "true"
+    p1_badges = page.locator("#problems article.finding .meta .badge").all_inner_texts()
+    assert p1_badges and all(b == "P1" for b in p1_badges), p1_badges
+
+    strip.locator('.pill[data-priority="P2"]').click()
+    assert strip.locator('.pill[data-priority="P2"]').get_attribute("aria-pressed") == "true"
+    p2_badges = page.locator("#problems article.finding .meta .badge").all_inner_texts()
+    assert p2_badges and all(b == "P2" for b in p2_badges), p2_badges
+
+    strip.locator('.pill[data-priority="all"]').click()
+    assert page.locator("#problems article.finding").count() == all_cards
+
+    fixable_pill = strip.locator('.pill[data-filter="fixable"]')
+    fixable_pill.click()
+    assert fixable_pill.get_attribute("aria-pressed") == "true"
+    fixable_cards = page.locator("#problems article.finding").count()
+    assert 0 < fixable_cards < all_cards, (fixable_cards, all_cards)
+    fixable_pill.click()
+    assert page.locator("#problems article.finding").count() == all_cards
+
+    # 3. Syntax highlighting in Refactors (Unified + Split) and All diffs (Unified + Split).
+    page.locator('nav a[href="#plan"]').click()
+    page.locator("#plan details > summary").first.click()
+    page.locator("#plan .unified").first.wait_for()
+    assert page.locator("#plan .unified .tok-kw").count() > 0
+    page.locator("#plan").get_by_role("button", name="Before / After").first.click()
+    page.locator("#plan .split").first.wait_for()
+    assert page.locator("#plan .split .tok-kw").count() > 0
+
+    page.locator('nav a[href="#diffs"]').click()
+    page.locator("#diffs .unified").first.wait_for()
+    for cls in (".tok-kw", ".tok-str", ".tok-num", ".tok-type", ".tok-fn", ".tok-cmt"):
+        assert page.locator("#diffs .unified " + cls).count() > 0, f"missing {cls} in unified diff"
+    # Long >400-char line skips tokenizing gracefully; XSS payload never executes or injects DOM.
+    assert page.evaluate("""() => {
+        const codes = [...document.querySelectorAll('#diffs .unified code')];
+        const longCode = codes.find(c => c.textContent.includes('veryLongMinified'));
+        return Boolean(longCode && longCode.querySelectorAll('span[class^="tok-"]').length === 0);
+    }"""), "long minified line should skip syntax highlighting"
+    assert page.locator('img[src="x"]').count() == 0
+
+    page.locator("#diffs").get_by_role("button", name="Before / After").click()
+    page.locator("#diffs .split").first.wait_for()
+    assert page.locator("#diffs .split .tok-kw").count() > 0
+    assert page.locator("#diffs .split .tok-fn").count() > 0
+    page.locator("#diffs").get_by_role("button", name="Unified").click()
+    page.locator("#diffs .unified").first.wait_for()
+
+    # 4. Interactive Per-Refactor Patch Picker + Copy .patch + Download .patch.
+    summary = page.locator("#diffs .patch-summary")
+    assert f"{included_count} / {included_count} refactors" in summary.inner_text()
+    checkboxes = page.locator('#diffs .patch-picker input[type="checkbox"]')
+    assert checkboxes.count() == included_count
+
+    checkboxes.first.uncheck()
+    assert f"{included_count - 1} / {included_count} refactors" in summary.inner_text()
+
+    page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: {writeText: async text => { window.selectedPatch = text; }}
+    })""")
+    copy_btn = page.locator('#diffs button[data-action="copy-patch"]')
+    copy_btn.click()
+    page.wait_for_function("() => typeof window.selectedPatch === 'string' && window.selectedPatch.length > 0")
+    assert "Copied!" in copy_btn.inner_text()
+    selected_patch = page.evaluate("window.selectedPatch")
+    assert selected_patch.startswith("--- a/") and "\n+++ b/" in selected_patch, selected_patch[:200]
+
+    # Verify the subset unified patch applies cleanly with `git apply --check`.
+    subset_file = root / "subset.patch"
+    subset_file.write_text(selected_patch)
+    subprocess.check_call(["git", "apply", "--check", str(subset_file)], cwd=root)
+
+    # Verify Download .patch produces a valid Blob download named slopzero-fixes.patch.
+    with page.expect_download() as dl_info:
+        page.locator('#diffs button[data-action="download-patch"]').click()
+    download = dl_info.value
+    assert download.suggested_filename == "slopzero-fixes.patch"
+    dl_path = root / "downloaded.patch"
+    download.save_as(str(dl_path))
+    assert dl_path.read_text() == selected_patch
+
+    # Toggle None -> empty state + disabled export buttons -> toggle All -> restored.
+    page.locator("#diffs").get_by_role("button", name="Deselect all refactors").click()
+    assert f"0 / {included_count} refactors" in summary.inner_text()
+    assert "No refactors selected." in page.locator("#diffs").inner_text()
+    assert copy_btn.is_disabled()
+    assert page.locator('#diffs button[data-action="download-patch"]').is_disabled()
+
+    page.locator("#diffs").get_by_role("button", name="Select all refactors", exact=True).click()
+    assert f"{included_count} / {included_count} refactors" in summary.inner_text()
+    assert not copy_btn.is_disabled()
+
+    # #slopzero-data stays 1:1 untouched.
+    assert page.locator("#slopzero-data").text_content() == raw_before
+
+    # Clean empty state when a repo has 0 refactors.
+    empty_dir = root / "zero_refactors"
+    empty_dir.mkdir()
+    (empty_dir / "package.json").write_text('{"name":"empty","private":true,"main":"index.ts","type":"module"}')
+    (empty_dir / "index.ts").write_text("export function ok(x: number) { return x + 1 }\n")
+    empty_html = subprocess.check_output([binary, "--format", "html", "--fail-on", "none", "."], cwd=empty_dir)
+    empty_path = empty_dir / "report.html"
+    empty_path.write_bytes(empty_html)
+    page.goto(empty_path.as_uri() + "#diffs")
+    assert page.locator("#diffs .patch-picker").count() == 0
+    assert not errors, errors
+
+
 if __name__ == "__main__":
     flags = Path("/etc/devnet/chrome-gpu-flags")
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
@@ -279,6 +485,8 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory() as single:
                 single_change(page, Path(sys.argv[1]).resolve(), Path(single))
                 shared_evidence(page, Path(sys.argv[1]).resolve(), Path(single))
+            with tempfile.TemporaryDirectory() as studio:
+                diff_studio(page, Path(sys.argv[1]).resolve(), Path(studio))
         finally:
             page.close()
             browser.close()

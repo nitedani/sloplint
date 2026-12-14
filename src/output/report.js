@@ -85,6 +85,7 @@ const strokes = {
   unified: 'M4 3h16v18H4zM8 9h8m-8 6h8m-4-3v6',
   context: 'M4 12h16M8 7l4-4 4 4M8 17l4 4 4-4',
   file: 'M14 2H5v20h14V7l-5-5v5h5M9 12h6m-6 4h6',
+  download: 'M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
 };
 function icon(name) {
   const svg = byId('symbol').cloneNode(false);
@@ -225,8 +226,8 @@ function count(n, noun) {
   return n + ' ' + noun + (n === 1 ? '' : 's');
 }
 
-function link(id, label) {
-  const anchor = el('a', '', label);
+function link(id, ...children) {
+  const anchor = el('a', '', ...children);
   anchor.href = '#' + id;
   return anchor;
 }
@@ -520,35 +521,39 @@ function target(t) {
   return el('article','',expand(heading, body, t.priority <= 'P2'));
 }
 
-function savePatch(bytes) {
+function savePatch(bytes, name = 'slopzero-fixes.patch') {
   const save = document.createElement('a');
-  save.download = 'slopzero.patch';
-  save.href = URL.createObjectURL(new Blob([bytes]));
+  save.download = name;
+  save.href = URL.createObjectURL(new Blob([bytes], {type: 'text/x-diff;charset=utf-8'}));
   save.click();
   setTimeout(() => URL.revokeObjectURL(save.href),1000);
 }
 
-function copyButton(label, bytes, glyph = 'copy') {
+function copyButton(label, bytes, glyph = 'copy', textLabel = '') {
+  const textNode = textLabel ? el('span', 'btn-label', textLabel) : null;
   const copy = iconButton(glyph,label,async () => {
     const text = typeof bytes === 'function' ? bytes() : bytes;
     try {
       await navigator.clipboard.writeText(text);
       copy.firstChild.replaceWith(icon('check'));
+      if (textNode) textNode.textContent = 'Copied!';
       copy.classList.add('copied');
       feedback.textContent = 'Copied';
       setTimeout(() => {
         copy.firstChild.replaceWith(icon(glyph));
+        if (textNode) textNode.textContent = textLabel;
         copy.classList.remove('copied');
         feedback.textContent = '';
       },1800);
     } catch (error) {
+      const currentLabel = copy.getAttribute(ariaLabel) || label;
       const field = el('textarea');
       field.readOnly = true;
       field.value = text;
-      field.setAttribute(ariaLabel, label);
-      const title = error.name === 'NotAllowedError' ? 'Clipboard permission denied' : label;
+      field.setAttribute(ariaLabel, currentLabel);
+      const title = error.name === 'NotAllowedError' ? 'Clipboard permission denied' : currentLabel;
       const dialog = el('dialog','',el('h3','',title),el('p','','Press Ctrl+C or ⌘C, or choose Copy.'),field);
-      dialog.setAttribute(ariaLabel,label);
+      dialog.setAttribute(ariaLabel,currentLabel);
       if (field.value !== text) {
         dialog.append(button('Save patch with original line endings', () => savePatch(text)));
       }
@@ -560,15 +565,131 @@ function copyButton(label, bytes, glyph = 'copy') {
       field.select();
     }
   });
+  if (textNode) copy.append(textNode);
   copy.className = 'quiet';
   return copy;
+}
+
+const TS_KEYWORDS = new Set([
+  'const','let','var','function','async','await','return','if','else','for','while','do',
+  'switch','case','break','continue','try','catch','finally','throw','new','class','extends',
+  'implements','interface','type','enum','import','export','from','as','default','typeof',
+  'keyof','readonly','private','public','protected','void','null','undefined','true','false',
+  'in','of','instanceof','this','super','static','yield','delete','satisfies','declare',
+  'abstract','override','namespace','infer','is','asserts'
+]);
+const TS_PRIMITIVE_TYPES = new Set(['string','number','boolean','bigint','symbol','unknown','never','any','object']);
+const PASCAL_TYPE = /^[A-Z][A-Za-z0-9_$]*[a-z][A-Za-z0-9_$]*$/;
+const TYPE_CONTEXT_CHAR = /[:<|&]/;
+const TYPE_CONTEXT_WORD = new Set(['as','extends','is','type','interface','implements','keyof','readonly']);
+const HIGHLIGHT_LINE_LIMIT = 400;
+const TS_JS_FILE = /\.[cm]?[jt]sx?$/i;
+
+function isIdentStart(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
+}
+function isIdentPart(code) {
+  return isIdentStart(code) || (code >= 48 && code <= 57);
+}
+function isDigit(code) {
+  return code >= 48 && code <= 57;
+}
+
+function tokenizeTs(line) {
+  const n = line.length;
+  if (!n || n > HIGHLIGHT_LINE_LIMIT) return null;
+  const out = [];
+  let prevChar = '';
+  let prevWord = '';
+  for (let i = 0; i < n;) {
+    const ch = line[i];
+    const code = line.charCodeAt(i);
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') {
+      out.push({start: i, end: n, kind: 'cmt'});
+      break;
+    }
+    if (ch === '/' && line[i + 1] === '*') {
+      const close = line.indexOf('*/', i + 2);
+      const end = close === -1 ? n : close + 2;
+      out.push({start: i, end, kind: 'cmt'});
+      i = end;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      let j = i + 1;
+      while (j < n) {
+        if (line[j] === '\\') { j += 2; continue; }
+        if (line[j] === ch) { j++; break; }
+        j++;
+      }
+      out.push({start: i, end: Math.min(j, n), kind: 'str'});
+      prevChar = ch;
+      prevWord = '';
+      i = Math.min(j, n);
+      continue;
+    }
+    if (isDigit(code) || (ch === '.' && i + 1 < n && isDigit(line.charCodeAt(i + 1)))) {
+      let j = i + 1;
+      if (ch === '0' && j < n && (line[j] === 'x' || line[j] === 'X' || line[j] === 'b' || line[j] === 'B' || line[j] === 'o' || line[j] === 'O')) {
+        j++;
+        while (j < n && /[0-9a-fA-F_]/.test(line[j])) j++;
+      } else {
+        while (j < n && (isDigit(line.charCodeAt(j)) || line[j] === '_')) j++;
+        if (j < n && line[j] === '.' && isDigit(line.charCodeAt(j + 1))) {
+          j++;
+          while (j < n && (isDigit(line.charCodeAt(j)) || line[j] === '_')) j++;
+        }
+        if (j < n && (line[j] === 'e' || line[j] === 'E')) {
+          j++;
+          if (j < n && (line[j] === '+' || line[j] === '-')) j++;
+          while (j < n && (isDigit(line.charCodeAt(j)) || line[j] === '_')) j++;
+        }
+      }
+      if (j < n && line[j] === 'n') j++;
+      out.push({start: i, end: j, kind: 'num'});
+      prevChar = '0';
+      prevWord = '';
+      i = j;
+      continue;
+    }
+    if (isIdentStart(code)) {
+      let j = i + 1;
+      while (j < n && isIdentPart(line.charCodeAt(j))) j++;
+      const word = line.slice(i, j);
+      let kind = null;
+      if (TS_KEYWORDS.has(word)) {
+        kind = 'kw';
+      } else if (TS_PRIMITIVE_TYPES.has(word) && (TYPE_CONTEXT_CHAR.test(prevChar) || TYPE_CONTEXT_WORD.has(prevWord))) {
+        kind = 'type';
+      } else if (PASCAL_TYPE.test(word)) {
+        kind = 'type';
+      } else {
+        let k = j;
+        while (k < n && (line[k] === ' ' || line[k] === '\t')) k++;
+        if (line[k] === '(') kind = 'fn';
+      }
+      if (kind) out.push({start: i, end: j, kind});
+      prevChar = word[word.length - 1];
+      prevWord = word;
+      i = j;
+      continue;
+    }
+    prevChar = ch;
+    prevWord = '';
+    i++;
+  }
+  return out.length ? out : null;
 }
 
 const tokens = /[\p{L}\p{M}\p{N}_$]+|\s+|./gu;
 const hunkAddress = /^@@ -(\d+)(?:,\d+)? \+(\d+)/;
 const identifierPart = /[\p{L}\p{N}_$]/u;
-function changed(text, other) {
-  if (!other || text === other) return text;
+function changedRanges(text, other) {
+  if (!other || text === other) return [];
   const words = text.match(tokens) ?? [];
   const pair = other.match(tokens) ?? [];
   // Align unique identifiers first, then include matching punctuation around them.
@@ -579,24 +700,67 @@ function changed(text, other) {
     return index;
   };
   const here = positions(words), there = positions(pair);
-  const out = document.createDocumentFragment();
-  let start = 0, offset = 0;
+  const ranges = [];
+  let start = 0, offset = 0, pos = 0;
+  function advance(from, to) {
+    for (let k = from; k < to; k++) pos += words[k].length;
+  }
   function segment(end, limit) {
     let a = start, b = offset;
     while (a < end && b < limit && words[a] === pair[b]) { a++; b++; }
     let right = end, tail = limit;
     while (a < right && b < tail && words[right-1] === pair[tail-1]) { right--; tail--; }
-    out.append(words.slice(start,a).join(''));
-    if (right > a) out.append(el('mark','',words.slice(a,right).join('')));
-    out.append(words.slice(right,end+1).join(''));
-    start = end+1;
-    offset = limit+1;
+    advance(start, a);
+    if (right > a) {
+      const mStart = pos;
+      advance(a, right);
+      ranges.push([mStart, pos]);
+    }
+    advance(right, Math.min(end + 1, words.length));
+    start = end + 1;
+    offset = limit + 1;
   }
   for (const [word,i] of here) {
     const j = there.get(word);
     if (i >= start && j >= offset && identifierPart.test(word)) segment(i,j);
   }
   segment(words.length,pair.length);
+  return ranges;
+}
+
+function appendHighlighted(target, text, from, to, toks) {
+  if (from >= to) return;
+  if (!toks) {
+    target.append(text.slice(from, to));
+    return;
+  }
+  let pos = from;
+  for (const tok of toks) {
+    if (tok.end <= pos) continue;
+    if (tok.start >= to) break;
+    const s = Math.max(pos, tok.start);
+    const e = Math.min(to, tok.end);
+    if (s > pos) target.append(text.slice(pos, s));
+    target.append(el('span', 'tok-' + tok.kind, text.slice(s, e)));
+    pos = e;
+  }
+  if (pos < to) target.append(text.slice(pos, to));
+}
+
+function renderCodeLine(text, other, highlight) {
+  const marks = changedRanges(text, other);
+  const toks = highlight ? tokenizeTs(text) : null;
+  if (!marks.length && !toks) return text;
+  const out = document.createDocumentFragment();
+  let pos = 0;
+  for (const [mStart, mEnd] of marks) {
+    if (mStart > pos) appendHighlighted(out, text, pos, mStart, toks);
+    const m = el('mark');
+    appendHighlighted(m, text, mStart, mEnd, toks);
+    out.append(m);
+    pos = mEnd;
+  }
+  if (pos < text.length) appendHighlighted(out, text, pos, text.length, toks);
   return out;
 }
 
@@ -629,7 +793,7 @@ function dedent(lines) {
   return lines.map(line => line.startsWith('\\') ? line : line.slice(0,1)+line.slice(indent+1));
 }
 
-function hunk(text, unified) {
+function hunk(text, unified, highlight = false) {
   const [header, ...raw] = (text.endsWith('\n') ? text.slice(0,-1) : text).split('\n');
   const address = header.match(hunkAddress);
   if (!address) return el('pre', 'excerpt', text);
@@ -640,9 +804,11 @@ function hunk(text, unified) {
   for (let i = 0; i < lines.length;) {
     const line = lines[i];
     if (line.startsWith(' ')) {
-      view.append(diffLine(a++, 'same', line.slice(1)));
+      const content = renderCodeLine(line.slice(1), null, highlight);
+      const copy = !unified && content instanceof Node ? content.cloneNode(true) : content;
+      view.append(diffLine(a++, 'same', content));
       if (!unified) {
-        const duplicate = diffLine(b, 'same', line.slice(1));
+        const duplicate = diffLine(b, 'same', copy);
         duplicate.setAttribute('aria-hidden','true');
         view.append(duplicate);
       }
@@ -663,8 +829,8 @@ function hunk(text, unified) {
       view.append(el('div', 'marker', lines[i++]));
       continue;
     }
-    const removed = minus.map((s,j) => diffLine(a++, 'removed', changed(s,plus[j])));
-    const added = plus.map((s,j) => diffLine(b++, 'added', changed(s,minus[j])));
+    const removed = minus.map((s,j) => diffLine(a++, 'removed', renderCodeLine(s, plus[j], highlight)));
+    const added = plus.map((s,j) => diffLine(b++, 'added', renderCodeLine(s, minus[j], highlight)));
     appendChange(view, unified, removed, added);
   }
   return view;
@@ -714,11 +880,12 @@ function diff(file, {single, original, inline, multiple, collapsible = false}) {
   if (multiple) title.append(copyButton('Copy file',() => filePatch(original)));
   const body = el('div','changes');
   if (!single) body.append(el('div','split labels',el('b','','Before'),el('b','','After')));
+  const highlight = TS_JS_FILE.test(fileName(file));
   for (const text of file.hunks) {
     if (file.hunks.length > 1) {
       body.append(el('div','tools hunk',el('code','',text.split('\n',1)[0]),copyButton('Copy hunk',() => file.header+text)));
     }
-    body.append(hunk(text,single));
+    body.append(hunk(text,single,highlight));
   }
   if (inline) return body;
   if (collapsible) {
@@ -1260,14 +1427,14 @@ function overview(start) {
   const end = reader.all ? filtered.length : Math.min(start+pageSize,filtered.length);
   const list = el('div',reader.all ? 'overview expanded' : 'overview');
   for (const group of overviewGroups(filtered.slice(first,end))) list.append(overviewGroup(group));
-  host.replaceChildren(list);
+  host.replaceChildren(filterStrip(), list);
   if (filtered.length <= pageSize) return;
   const toggle = button(reader.all ? 'Use pages' : 'Show all',() => {
     reader.all = !reader.all;
     changePage(start);
   });
   const tools = el('div','browse',toggle);
-  if (reader.all) host.prepend(tools);
+  if (reader.all) list.before(tools);
   else {
     tools.append(pager((start+1)+'–'+end+' / '+filtered.length,
       start ? () => changePage(start-pageSize) : null,
@@ -1301,7 +1468,7 @@ function readFinding(index) {
   reader.listStart = Math.floor(index/pageSize)*pageSize;
   reader.returnTo = row.id;
   reader.current = row.id;
-  const back = button(el('span','',fields.some(field => field.value) ? 'Results' : 'All findings'),showIndex);
+  const back = button(el('span','',fields.some(field => field.value) || fixableOnly ? 'Results' : 'All findings'),showIndex);
   back.prepend(icon('list'));
   back.className = 'back';
   const bar = el('div','reader-bar',back);
@@ -1350,15 +1517,69 @@ document.addEventListener('keydown', event => {
   target.click();
 });
 
+let fixableOnly = false;
+const presentPriorities = new Set(reader.rows.flatMap(row => row.findings.map(f => f.priority)));
+function isFixable(f) {
+  return (forFinding.get(f.key)?.length ?? 0) > 0;
+}
+
 function matching(row, term) {
   if (term && !row.text.includes(term)) return false;
-  if (!priority.value && !rule.value && !lane.value) return true;
+  if (!priority.value && !rule.value && !lane.value && !fixableOnly) return true;
   return row.findings.some(inScope);
 }
 
 function inScope(f) {
   return (!priority.value || priority.value === f.priority) &&
-    (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane);
+    (!rule.value || rule.value === f.rule) &&
+    (!lane.value || lane.value === f.lane) &&
+    (!fixableOnly || isFixable(f));
+}
+
+function filterStrip() {
+  const strip = el('div', 'filter-strip');
+  strip.setAttribute('role', 'group');
+  strip.setAttribute(ariaLabel, 'Filter findings by priority');
+  const term = q.value.trim().toLowerCase();
+  const baseRows = reader.rows.filter(row => {
+    if (term && !row.text.includes(term)) return false;
+    return row.findings.some(f => (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane) && (!fixableOnly || isFixable(f)));
+  });
+  function addPill(label, value, n, extraClass = '') {
+    const pill = button(el('span', '', label), () => {
+      priority.value = value && priority.value === value ? '' : value;
+      filter();
+    });
+    pill.type = 'button';
+    pill.className = 'pill' + (extraClass ? ' ' + extraClass : '') + (n === 0 ? ' pill-empty' : '');
+    pill.dataset.priority = value || 'all';
+    pill.append(el('span', 'pill-count', n));
+    pressed(pill, priority.value === value);
+    strip.append(pill);
+  }
+  addPill('All', '', baseRows.length);
+  for (const p of ['P1', 'P2', 'P3', 'P4']) {
+    if (!presentPriorities.has(p)) continue;
+    const n = baseRows.filter(row => row.findings.some(f => f.priority === p && (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane) && (!fixableOnly || isFixable(f)))).length;
+    addPill(p, p, n, p);
+  }
+  if (forFinding.size > 0) {
+    const fixableCount = reader.rows.filter(row => {
+      if (term && !row.text.includes(term)) return false;
+      return row.findings.some(f => (!priority.value || priority.value === f.priority) && (!rule.value || rule.value === f.rule) && (!lane.value || lane.value === f.lane) && isFixable(f));
+    }).length;
+    const toggle = button(el('span', '', 'Fixable only'), () => {
+      fixableOnly = !fixableOnly;
+      filter();
+    });
+    toggle.type = 'button';
+    toggle.className = 'pill pill-fixable' + (fixableCount === 0 ? ' pill-empty' : '');
+    toggle.dataset.filter = 'fixable';
+    toggle.append(el('span', 'pill-count', fixableCount));
+    pressed(toggle, fixableOnly);
+    strip.append(toggle);
+  }
+  return strip;
 }
 
 function selectedReading(row) {
@@ -1425,42 +1646,379 @@ function fileIndexRow(file, idx, patch) {
   return jump;
 }
 
-function combinedReview(rows) {
-  const files = rows.map(r => r.item);
-  const box = el('div','combined');
-  const patch = patchView(files,{original:combined,collapsible:files.length > 1});
-  const totals = files.reduce((acc,f) => {
-    const c = hunkCounts(f);
-    return {plus:acc.plus + c.plus, minus:acc.minus + c.minus};
-  },{plus:0,minus:0});
-  const label = files.length === combined.length ? count(files.length,'file') : files.length+' of '+count(combined.length,'file');
-  const reviewBar = patch.querySelector('.review');
-  const totalBadge = el('span','stats',el('span','plus','+'+totals.plus),el('span','minus','−'+totals.minus));
-  reviewBar.prepend(el('strong','',label),totalBadge);
-  if (files.length > 1) {
-    let allCollapsed = false;
-    const toggleAll = button('Collapse all',() => {
-      allCollapsed = !allCollapsed;
-      toggleAll.textContent = allCollapsed ? 'Expand all' : 'Collapse all';
-      for (const slot of patch.querySelectorAll('.file')) {
-        if (!allCollapsed) mount(slot);
-        const body = slot.querySelector('.changes');
-        const fold = slot.querySelector('.file-fold');
-        if (body && fold) {
-          body.hidden = allCollapsed;
-          fold.textContent = allCollapsed ? 'Expand' : 'Collapse';
-          fold.setAttribute(expanded,String(!allCollapsed));
-        }
+const includedMoves = (() => {
+  const order = [];
+  const seen = new Set();
+  for (const group of groups) {
+    for (const e of group) {
+      if (included.has(e.move) && !seen.has(e.move)) {
+        seen.add(e.move);
+        order.push(e.move);
       }
-    });
-    toggleAll.className = 'quiet';
-    reviewBar.querySelector('.copy').before(toggleAll);
-    const index = el('div','file-index', ...files.map((file,idx) => fileIndexRow(file,idx,patch)));
-    reviewBar.after(index);
+    }
   }
-  if (files.length !== combined.length) patch.querySelector('.copy').lastChild.textContent = 'Copy full patch';
-  if (!plan.endstate.zero_regressions) box.append(el('p','','Regressions remain'));
+  for (const id of included) {
+    if (!seen.has(id)) order.push(id);
+  }
+  return order;
+})();
+const selectedMoves = new Set(includedMoves);
+
+const fullHunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+function parseHunk(text) {
+  const trimmed = text.endsWith('\n') ? text.slice(0, -1) : text;
+  const lines = trimmed.split('\n');
+  const match = lines[0]?.match(fullHunkHeader);
+  if (!match) return null;
+  const oldStart = Number(match[1]);
+  const oldCount = match[2] == null ? 1 : Number(match[2]);
+  const newStart = Number(match[3]);
+  const newCount = match[4] == null ? 1 : Number(match[4]);
+  const suffix = match[5] ?? '';
+  const orig = new Map();
+  const deleted = new Set();
+  const insertBefore = new Map();
+  const replaceAfter = new Map();
+  let oldLine = oldStart;
+  let lastDeleted = null;
+  let lastEntry = null;
+  for (let i = 1; i < lines.length; i++) {
+    const raw = lines[i];
+    if (raw.startsWith('\\')) {
+      if (lastEntry) lastEntry.noNl = raw;
+      continue;
+    }
+    const prefix = raw[0];
+    const body = raw.slice(1);
+    if (prefix === ' ') {
+      const entry = {text: body, noNl: ''};
+      orig.set(oldLine, entry);
+      lastEntry = entry;
+      lastDeleted = null;
+      oldLine++;
+    } else if (prefix === '-') {
+      const entry = {text: body, noNl: ''};
+      orig.set(oldLine, entry);
+      deleted.add(oldLine);
+      lastEntry = entry;
+      lastDeleted = oldLine;
+      oldLine++;
+    } else if (prefix === '+') {
+      const entry = {text: body, noNl: ''};
+      const target = lastDeleted != null ? replaceAfter : insertBefore;
+      const key = lastDeleted != null ? lastDeleted : oldLine;
+      if (!target.has(key)) target.set(key, []);
+      target.get(key).push(entry);
+      lastEntry = entry;
+    }
+  }
+  return {text, oldStart, oldCount, newStart, newCount, suffix, body: lines.slice(1).join('\n'), orig, deleted, insertBefore, replaceAfter};
+}
+
+function formatHunkRange(start, n) {
+  return n === 1 ? String(start) : start + ',' + n;
+}
+
+function mergeEntries(target, seenMap, key, entries) {
+  const sig = JSON.stringify(entries);
+  if (!seenMap.has(key)) seenMap.set(key, new Set());
+  if (seenMap.get(key).has(sig)) return;
+  seenMap.get(key).add(sig);
+  if (!target.has(key)) target.set(key, []);
+  target.get(key).push(...entries);
+}
+
+function mergeHunkCluster(cluster, delta) {
+  if (cluster.length === 1) {
+    const h = cluster[0];
+    const newStart = h.newCount === 0 ? Math.max(0, h.oldStart + delta - 1) : h.oldCount === 0 ? h.newStart + delta : h.oldStart + delta;
+    const header = '@@ -' + formatHunkRange(h.oldStart, h.oldCount) + ' +' + formatHunkRange(newStart, h.newCount) + ' @@' + h.suffix;
+    return {text: header + '\n' + h.body + '\n', delta: delta + (h.newCount - h.oldCount)};
+  }
+  let minOld = Infinity, maxOld = 0;
+  const orig = new Map();
+  const deleted = new Set();
+  const insertBefore = new Map();
+  const replaceAfter = new Map();
+  const seenIns = new Map();
+  const seenRep = new Map();
+  for (const h of cluster) {
+    if (h.oldCount > 0) {
+      minOld = Math.min(minOld, h.oldStart);
+      maxOld = Math.max(maxOld, h.oldStart + h.oldCount - 1);
+    }
+    for (const [k, v] of h.orig) if (!orig.has(k)) orig.set(k, v);
+    for (const k of h.deleted) deleted.add(k);
+    for (const [k, v] of h.insertBefore) mergeEntries(insertBefore, seenIns, k, v);
+    for (const [k, v] of h.replaceAfter) mergeEntries(replaceAfter, seenRep, k, v);
+  }
+  if (!Number.isFinite(minOld)) return {text: cluster[0].text, delta};
+  const out = [];
+  let oldCount = 0, newCount = 0;
+  const pushEntry = (sign, entry) => {
+    out.push(sign + entry.text);
+    if (entry.noNl) out.push(entry.noNl);
+  };
+  for (let line = minOld; line <= maxOld + 1; line++) {
+    for (const ins of insertBefore.get(line) ?? []) {
+      pushEntry('+', ins);
+      newCount++;
+    }
+    if (line > maxOld) break;
+    const base = orig.get(line);
+    if (!base) continue;
+    if (deleted.has(line)) {
+      pushEntry('-', base);
+      oldCount++;
+      for (const rep of replaceAfter.get(line) ?? []) {
+        pushEntry('+', rep);
+        newCount++;
+      }
+    } else {
+      pushEntry(' ', base);
+      oldCount++;
+      newCount++;
+    }
+  }
+  const newStart = newCount === 0 ? Math.max(0, minOld + delta - 1) : minOld + delta;
+  const header = '@@ -' + formatHunkRange(minOld, oldCount) + ' +' + formatHunkRange(newStart, newCount) + ' @@';
+  return {text: header + '\n' + out.join('\n') + '\n', delta: delta + (newCount - oldCount)};
+}
+
+function mergeFileDiffs(fileEntries) {
+  if (fileEntries.length === 1) return fileEntries[0];
+  const base = fileEntries[0];
+  if (!base.oldPath || !base.path || fileEntries.some(f => f.header !== base.header)) return base;
+  const seenHunk = new Set();
+  const parsed = [];
+  for (const entry of fileEntries) {
+    for (const h of entry.hunks) {
+      if (seenHunk.has(h)) continue;
+      seenHunk.add(h);
+      const p = parseHunk(h);
+      if (p) parsed.push(p);
+    }
+  }
+  if (!parsed.length) return base;
+  parsed.sort((a, b) => a.oldStart - b.oldStart || a.oldCount - b.oldCount);
+  const clusters = [];
+  for (const h of parsed) {
+    const prev = clusters.at(-1);
+    const prevEnd = prev ? Math.max(...prev.map(x => x.oldStart + Math.max(x.oldCount, 1))) : -1;
+    if (prev && h.oldStart < prevEnd) prev.push(h);
+    else clusters.push([h]);
+  }
+  let delta = 0;
+  const hunks = [];
+  for (const cluster of clusters) {
+    const merged = mergeHunkCluster(cluster, delta);
+    hunks.push(merged.text);
+    delta = merged.delta;
+  }
+  return {...base, hunks};
+}
+
+function composeSelectedFiles(selectedSet) {
+  if (!includedMoves.length || selectedSet.size === includedMoves.length) return combined;
+  if (!selectedSet.size) return [];
+  const byFile = new Map();
+  for (const id of includedMoves) {
+    if (!selectedSet.has(id)) continue;
+    for (const file of patches.get(moves[id]?.patchId) ?? []) {
+      const key = fileName(file);
+      if (!byFile.has(key)) byFile.set(key, []);
+      byFile.get(key).push(file);
+    }
+  }
+  return [...byFile.values()].map(mergeFileDiffs);
+}
+
+function filesTotals(files) {
+  return files.reduce((acc, f) => {
+    const c = hunkCounts(f);
+    return {plus: acc.plus + c.plus, minus: acc.minus + c.minus};
+  }, {plus: 0, minus: 0});
+}
+
+function combinedReview(rows) {
+  const box = el('div', 'combined');
+  const filtering = fields.some(field => field.value.trim()) || fixableOnly;
+  const allowedNames = filtering ? new Set(rows.map(r => fileName(r.item))) : null;
+  let single = true;
+  let allCollapsed = false;
+  let currentExport = [];
+
+  const patchBytes = () => currentExport.map(filePatch).join('');
+  const list = el('div', 'files');
+  const indexSlot = el('div', 'file-index-slot');
+  const split = iconButton('diffs', 'Before / After', () => { single = false; refreshDiffs(); });
+  const unified = iconButton('unified', 'Unified', () => { single = true; refreshDiffs(); });
+  const modes = el('div', 'switch', unified, split);
+  modes.setAttribute('role', 'group');
+  modes.setAttribute(ariaLabel, 'Diff layout');
+
+  const toggleAll = button('Collapse all', () => {
+    allCollapsed = !allCollapsed;
+    toggleAll.textContent = allCollapsed ? 'Expand all' : 'Collapse all';
+    for (const slot of patch.querySelectorAll('.file')) {
+      if (!allCollapsed) mount(slot);
+      const body = slot.querySelector('.changes');
+      const fold = slot.querySelector('.file-fold');
+      if (body && fold) {
+        body.hidden = allCollapsed;
+        fold.textContent = allCollapsed ? 'Expand' : 'Collapse';
+        fold.setAttribute(expanded, String(!allCollapsed));
+      }
+    }
+  });
+  toggleAll.className = 'quiet';
+
+  const copy = copyButton('Copy full patch', patchBytes, 'copy', 'Copy .patch');
+  copy.className = 'copy';
+  copy.dataset.action = 'copy-patch';
+
+  const download = button(icon('download'), () => savePatch(patchBytes(), 'slopzero-fixes.patch'));
+  download.append(el('span', 'btn-label', 'Download .patch'));
+  named(download, 'Download .patch');
+  download.className = 'copy';
+  download.dataset.action = 'download-patch';
+
+  const exportActions = el('div', 'export-actions', copy, download);
+  const reviewBar = el('div', 'tools review', modes, toggleAll, exportActions);
+  const patch = el('div', 'patch', reviewBar, indexSlot, list);
+
+  const summaryBadge = el('span', 'patch-summary');
+  const checkboxes = new Map();
+
+  function setAllSelected(on) {
+    selectedMoves.clear();
+    if (on) for (const id of includedMoves) selectedMoves.add(id);
+    for (const [id, cb] of checkboxes) cb.checked = selectedMoves.has(id);
+    refreshDiffs();
+    feedback.textContent = on ? 'All refactors selected' : 'No refactors selected';
+  }
+
+  if (includedMoves.length > 0) {
+    const pickerList = el('div', 'patch-picker-list');
+    for (const id of includedMoves) {
+      const m = moves[id];
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = selectedMoves.has(id);
+      cb.dataset.move = String(id);
+      cb.onchange = () => {
+        if (cb.checked) selectedMoves.add(id);
+        else selectedMoves.delete(id);
+        refreshDiffs();
+      };
+      checkboxes.set(id, cb);
+      const moveFiles = patches.get(m.patchId) ?? [];
+      const t = filesTotals(moveFiles);
+      const item = el(
+        'label',
+        'picker-item',
+        cb,
+        el('span', 'picker-title', prose(clipped(moveTitle(m), 64))),
+        el('bdi', 'picker-path', shortPath(m.path)),
+        el('span', 'stats', el('span', 'plus', '+' + t.plus), el('span', 'minus', '−' + t.minus)),
+      );
+      pickerList.append(item);
+    }
+    const selectAllBtn = button('All', () => setAllSelected(true));
+    selectAllBtn.type = 'button';
+    selectAllBtn.className = 'picker-action';
+    named(selectAllBtn, 'Select all refactors');
+    const selectNoneBtn = button('None', () => setAllSelected(false));
+    selectNoneBtn.type = 'button';
+    selectNoneBtn.className = 'picker-action';
+    named(selectNoneBtn, 'Deselect all refactors');
+    const pickerActions = el('div', 'picker-actions', selectAllBtn, selectNoneBtn);
+    const picker = el('div', 'patch-picker');
+    if (includedMoves.length > 6) {
+      const collapsePicker = button('Hide list', () => {
+        const hidden = pickerList.hidden = !pickerList.hidden;
+        picker.classList.toggle('collapsed', hidden);
+        collapsePicker.textContent = hidden ? 'Show list' : 'Hide list';
+        collapsePicker.setAttribute(expanded, String(!hidden));
+      });
+      collapsePicker.type = 'button';
+      collapsePicker.className = 'picker-action';
+      collapsePicker.setAttribute(expanded, 'true');
+      pickerActions.append(collapsePicker);
+    }
+    picker.append(el('div', 'patch-picker-header', summaryBadge, pickerActions), pickerList);
+    box.append(picker);
+  }
+
+  function refreshDiffs() {
+    const allSelected = !includedMoves.length || selectedMoves.size === includedMoves.length;
+    const baseFiles = includedMoves.length ? composeSelectedFiles(selectedMoves) : combined;
+    const shown = allowedNames ? baseFiles.filter(f => allowedNames.has(fileName(f))) : baseFiles;
+    currentExport = allSelected ? combined : baseFiles;
+
+    const totals = filesTotals(shown);
+    const statNode = el('span', 'stats', el('span', 'plus', '+' + totals.plus), el('span', 'minus', '−' + totals.minus));
+    if (includedMoves.length) {
+      summaryBadge.replaceChildren(
+        selectedMoves.size + ' / ' + includedMoves.length + ' refactors · ' + count(shown.length, 'file') + ' · ',
+        statNode,
+      );
+    }
+    const diffsEntry = entries.get('diffs');
+    if (diffsEntry) diffsEntry.number.textContent = count(shown.length, 'file');
+
+    pressed(split, !single);
+    pressed(unified, single);
+    named(copy, allSelected ? 'Copy full patch' : 'Copy selected patch');
+    copy.disabled = currentExport.length === 0;
+    download.disabled = currentExport.length === 0;
+    toggleAll.hidden = shown.length <= 1;
+    allCollapsed = false;
+    toggleAll.textContent = 'Collapse all';
+
+    for (const slot of list.children) {
+      lazy.unobserve(slot);
+      pending.delete(slot);
+    }
+    list.replaceChildren();
+    indexSlot.replaceChildren();
+
+    if (!shown.length) {
+      if (includedMoves.length && selectedMoves.size === 0) {
+        const reselect = button('Select all', () => setAllSelected(true));
+        reselect.type = 'button';
+        reselect.className = 'picker-action';
+        list.append(el('div', 'picker-empty', el('p', 'muted', 'No refactors selected.'), reselect));
+      } else {
+        list.append(el('p', 'muted', 'No matching file diffs.'));
+      }
+      return;
+    }
+
+    if (shown.length > 1) {
+      indexSlot.append(el('div', 'file-index', ...shown.map((file, idx) => fileIndexRow(file, idx, patch))));
+    }
+    for (const [idx, file] of shown.entries()) {
+      const slot = el('div', 'file');
+      slot.dataset.fileIndex = String(idx);
+      const drawFile = () => slot.append(diff(file, {
+        single,
+        original: file,
+        inline: false,
+        multiple: shown.length > 1,
+        collapsible: shown.length > 1,
+      }));
+      list.append(slot);
+      if (shown.length > 6) {
+        const lines = file.hunks.reduce((n, h) => n + (h.match(/\n/g)?.length ?? 0), 0);
+        defer(slot, 80 + lines * 23, drawFile);
+      } else drawFile();
+    }
+  }
+
+  if (!plan.endstate.zero_regressions) box.append(el('p', '', 'Regressions remain'));
   box.append(patch);
+  refreshDiffs();
   return box;
 }
 
@@ -1521,8 +2079,12 @@ function page(view,first,last,id) {
 function render(view,id,range) {
   const {section,filtered,host} = view;
   host.replaceChildren();
+  const showStrip = view === reader && problems.length > 1;
   if (!view.rows.length) host.append(emptyState());
-  else if (!filtered.length) host.append(el('p','muted','No matches.'),button('Clear filters',reset));
+  else if (!filtered.length) {
+    if (showStrip) host.append(filterStrip());
+    host.append(el('p','muted','No matches.'),button('Clear filters',reset));
+  }
   else if (embedded && view === reader && problems.length > 1) {
     const index = filtered.indexOf(routes.get(id)?.row);
     if (index >= 0) readFinding(index);
@@ -1530,6 +2092,7 @@ function render(view,id,range) {
   }
   else if (section === 'diffs') host.append(combinedReview(filtered));
   else {
+    if (showStrip) host.append(filterStrip());
     const index = filtered.indexOf(routes.get(id)?.row);
     const start = range?.[0] ?? Math.floor(Math.max(0,index)/pageSize)*pageSize;
     view.list = el('div','rows');
@@ -1561,15 +2124,21 @@ function draw(id,saved) {
   const term = q.value.trim().toLowerCase();
   const active = viewFor(id);
   document.body.dataset.view = active.section;
-  const filtering = fields.some(field => field.value.trim());
+  const filtering = fields.some(field => field.value.trim()) || fixableOnly;
   byId('reset').hidden = !filtering;
   searchToggle.classList.toggle('applied',filtering);
-  byId('options').classList.toggle('applied',fields.slice(1).some(field => field.value));
+  byId('options').classList.toggle('applied',fields.slice(1).some(field => field.value) || fixableOnly);
   for (const view of entries.values()) {
     const {host,section,rows,tab} = view;
     view.filtered = filtering ? rows.filter(row => matching(row,term)) : rows;
     const total = view.filtered.reduce((sum,row) => sum + (Array.isArray(row.item) ? row.item.length : 1),0);
-    view.number.textContent = section === 'diffs' ? count(total,'file') : total;
+    if (section === 'diffs' && includedMoves.length && selectedMoves.size !== includedMoves.length) {
+      const selectedFiles = composeSelectedFiles(selectedMoves);
+      const shownCount = filtering ? selectedFiles.filter(f => view.filtered.some(r => fileName(r.item) === fileName(f))).length : selectedFiles.length;
+      view.number.textContent = count(shownCount,'file');
+    } else {
+      view.number.textContent = section === 'diffs' ? count(total,'file') : total;
+    }
     tab.setAttribute('aria-current',view === active ? 'page' : 'false');
     host.hidden = view !== active;
     host.replaceChildren();
@@ -1603,7 +2172,7 @@ function reveal(id) {
 
 function state() {
   const {first,last} = viewFor(destination());
-  return {values:fields.map(field => field.value),range:last == null ? null : [first,last],
+  return {values:fields.map(field => field.value),fixableOnly,range:last == null ? null : [first,last],
     scroll:window.scrollY,focus:document.activeElement?.closest('main [id], input, select')?.id,
     open:[...document.querySelectorAll('main details')].filter(n => n.open).map(n => n.id || n.closest('article')?.id).filter(Boolean)};
 }
@@ -1618,6 +2187,7 @@ function navigate(id) {
   const route = routes.get(id);
   if (route && !route.view.filtered.includes(route.row)) {
     for (const field of fields) field.value = '';
+    fixableOnly = false;
     reader.listStart = 0;
   }
   draw(id);
@@ -1638,14 +2208,16 @@ function filter() {
 
 function reset() {
   for (const field of fields) field.value = '';
+  fixableOnly = false;
   filter();
-  q.focus();
+  if (!filters.hidden) q.focus();
 }
 
 function restore() {
   const saved = embedded ? null : history.state;
   const id = destination();
   fields.forEach((field,i) => { field.value = saved?.values?.[i] ?? ''; });
+  fixableOnly = Boolean(saved?.fixableOnly);
   draw(id,saved);
   const row = reveal(id);
   if (saved) {
