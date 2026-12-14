@@ -490,6 +490,7 @@ struct PoolState {
     dispatched: usize,
     in_flight: usize,
     full_in_flight: usize,
+    deferred_not_reached: Vec<usize>,
     stopped: bool,
 }
 
@@ -733,10 +734,8 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         worker_ceiling
     } else if cx.budget.left().is_some_and(|l| l < Duration::from_millis(500)) {
         2
-    } else if cx.budget.left().is_some_and(|l| l < Duration::from_secs(6)) {
-        worker_ceiling.min(8)
     } else {
-        worker_ceiling
+        worker_ceiling.min(6)
     }
     .min(standalone_queue.len().max(1));
     let tight_budget = cx.budget.left().is_some_and(|l| l < Duration::from_secs(6));
@@ -753,6 +752,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         dispatched: 0,
         in_flight: 0,
         full_in_flight: 0,
+        deferred_not_reached: Vec::new(),
         stopped: false,
     });
     let pool_cvar = Condvar::new();
@@ -760,8 +760,8 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let base_cycles = trials.cycles;
     let dag_ref = &plan.dag;
     let pool_view = PoolView { cx, proposals: &proposals, patches: &patches, metas: &metas };
-    let max_full_judges = cores.div_ceil(8).clamp(2, 4);
-    let run_judge = |ids: &[usize], patch: &Patch| {
+    let max_full_judges = if cx.budget.is_limited() { 2 } else { cores.div_ceil(8).clamp(2, 4) };
+    let run_judge = |ids: &[usize], patch: &Patch, allow_full: bool| {
         let started = Instant::now();
         let mut reg_paths = BTreeSet::new();
         let mut partial_obs = None;
@@ -791,6 +791,8 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 }
                 Ok(obs)
             })
+        } else if !allow_full {
+            return None;
         } else {
             used_full_rebuild = true;
             judge_ref.judge(patch).and_then(|checked| {
@@ -818,10 +820,13 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             res.as_ref().err().map(Blocker::reason).unwrap_or_default()
         );
         let _ = ids;
-        (elapsed, res, reg_paths, partial_obs, used_full_rebuild)
+        Some((elapsed, res, reg_paths, partial_obs, used_full_rebuild))
     };
 
-    let PoolState { remaining, bisect_queue, seen, mut verified, mut failed, verified_batches, escrow, .. } = if !cx.budget.is_limited() {
+    let PoolState { remaining, bisect_queue, seen, mut verified, mut failed, verified_batches, escrow, deferred_not_reached, .. } = if !cx
+        .budget
+        .is_limited()
+    {
         // Unlimited mode runs deterministic parallel waves: batches are packed and committed
         // in canonical order so output (including `judge_runs`) is bit-for-bit reproducible.
         let mut st = pool_state.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -878,7 +883,8 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             let outcomes: Vec<_> = wave
                 .into_par_iter()
                 .map(|(ids, rev, patch)| {
-                    let (elapsed, res, reg_paths, partial_obs, used_full_rebuild) = run_judge(&ids, &patch);
+                    let (elapsed, res, reg_paths, partial_obs, used_full_rebuild) =
+                        run_judge(&ids, &patch, true).expect("unlimited mode allows full rebuild");
                     (ids, rev, elapsed, res, reg_paths, partial_obs, used_full_rebuild)
                 })
                 .collect();
@@ -986,15 +992,19 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 break (ids, rev, patch, is_full);
                             }
                         };
-                        let (elapsed, res, reg_paths, partial_obs, used_full_rebuild) = run_judge(&ids, &patch);
+                        let outcome = run_judge(&ids, &patch, is_full);
                         let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
                         st.in_flight -= 1;
                         if is_full {
                             st.full_in_flight -= 1;
                         }
-                        st.escrow.record_judge_kind(elapsed, used_full_rebuild);
-                        st.seen.insert(rev, res.clone());
-                        st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
+                        if let Some((elapsed, res, reg_paths, partial_obs, used_full_rebuild)) = outcome {
+                            st.escrow.record_judge_kind(elapsed, used_full_rebuild);
+                            st.seen.insert(rev, res.clone());
+                            st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
+                        } else {
+                            st.deferred_not_reached.extend(ids);
+                        }
                         pool_cvar.notify_all();
                     }
                 });
@@ -1007,6 +1017,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let mut not_reached: BTreeSet<usize> = BTreeSet::new();
     not_reached.extend(bisect_queue.into_iter().flatten());
     not_reached.extend(remaining);
+    not_reached.extend(deferred_not_reached);
 
     // Phase 2: Dependent moves proved with bounded `dag::prove_terms_bounded` in remaining budget.
     let mut cache = BTreeMap::from([(Vec::new(), Ok(Observation::default()))]);
