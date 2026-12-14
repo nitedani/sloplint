@@ -1390,8 +1390,9 @@ fn check_selection(
     Ok((checked, patch, evidence))
 }
 
-/// Greedily merges all file-disjoint, signature-stable verified batches and certifies the union
-/// via `try_judge_fast` so budget expiry in Phase 3 never discards dozens of verified leaf fixes.
+/// Greedily merges file-disjoint, signature-stable verified moves across all verified batches
+/// and certifies the union via `try_judge_fast` so budget expiry in Phase 3 never discards
+/// dozens of verified leaf fixes.
 fn compose_disjoint_fast_batches(
     plan: &mut Plan,
     cx: &PlanCx,
@@ -1402,16 +1403,15 @@ fn compose_disjoint_fast_batches(
     if verified_batches.len() <= 1 {
         return None;
     }
-    let mut selected = Vec::new();
-    let mut used_files: BTreeSet<RepoPath> = BTreeSet::new();
-    let mut used_aims: BTreeSet<usize> = BTreeSet::new();
-    for batch in verified_batches {
-        if batch.is_empty() {
-            continue;
-        }
-        let all_fast = batch.iter().all(|&id| {
+    let mut candidates: Vec<usize> = verified_batches
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&id| {
             let mv = &plan.moves[id];
-            mv.payoff.cyclic_files == 0
+            let node = &plan.dag.nodes[id];
+            node.requirements.is_empty()
+                && mv.payoff.cyclic_files == 0
                 && plan.patches[id].mapping.is_empty()
                 && !mv.mv.aims.is_empty()
                 && mv.mv.aims.iter().all(|&a| {
@@ -1419,50 +1419,80 @@ fn compose_disjoint_fast_batches(
                         .get(a)
                         .is_some_and(|r| matches!(r.finding.rule.rule().run, crate::rules::Run::Local(_) | crate::rules::Run::TypeAware(_)))
                 })
-        });
-        if !all_fast {
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates.sort_by(|&a, &b| {
+        plan.moves[b]
+            .payoff
+            .cleared
+            .cmp(&plan.moves[a].payoff.cleared)
+            .then_with(|| plan.moves[b].clears.len().cmp(&plan.moves[a].clears.len()))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut selected: Vec<usize> = Vec::new();
+    let mut selected_set: BTreeSet<usize> = BTreeSet::new();
+    let mut used_files: BTreeSet<RepoPath> = BTreeSet::new();
+    let mut used_aims: BTreeSet<usize> = BTreeSet::new();
+    for id in candidates {
+        let node = &plan.dag.nodes[id];
+        if node.conflicts.iter().any(|c| selected_set.contains(c)) || selected.iter().any(|&s| plan.dag.nodes[s].conflicts.contains(&id)) {
             continue;
         }
-        let files: BTreeSet<RepoPath> = batch.iter().flat_map(|&id| plan.patches[id].files.iter().map(|f| f.path.clone())).collect();
-        let aims: BTreeSet<usize> = batch.iter().flat_map(|&id| plan.moves[id].clears.iter().copied()).collect();
+        let files: BTreeSet<RepoPath> = plan.patches[id].files.iter().map(|f| f.path.clone()).collect();
+        let aims: BTreeSet<usize> = plan.moves[id].clears.iter().copied().collect();
         if !files.is_disjoint(&used_files) || !aims.is_disjoint(&used_aims) {
             continue;
         }
         used_files.extend(files);
         used_aims.extend(aims);
-        selected.extend(batch.iter().copied());
+        selected_set.insert(id);
+        selected.push(id);
     }
-    if selected.len() <= verified_batches.iter().map(Vec::len).max().unwrap_or(0) {
+    let best_single = verified_batches.iter().map(Vec::len).max().unwrap_or(0);
+    if selected.len() <= best_single {
         return None;
     }
-    let waves = plan.dag.layers(&selected);
-    if waves.is_empty() {
-        return None;
+    for _attempt in 0..2 {
+        let waves = plan.dag.layers(&selected);
+        if waves.is_empty() {
+            return None;
+        }
+        let ordered = waves.concat();
+        let Ok(patch) = together(cx.program, &plan.patches, &ordered) else {
+            return None;
+        };
+        if trials.review && endstate::review::exceeds_limits(&patch, cx) {
+            return None;
+        }
+        let selected_moves: Vec<&Scored> = ordered.iter().map(|&id| &plan.moves[id]).collect();
+        let checked = trials.judge.try_judge_fast(&patch, &selected_moves, cx.reported)?.ok()?;
+        if checked.regressions.is_empty() {
+            let findings_cured: usize = checked.closed.values().sum();
+            let states_cut = ordered.iter().map(|&id| plan.moves[id].payoff.states_cut.clone()).sum();
+            plan.dag.waves = waves;
+            return Some(endstate::EndState {
+                included: ordered,
+                patch,
+                findings_cured,
+                cyclic_files_before: start.cyclic_files() as usize,
+                cyclic_files_after: start.cyclic_files() as usize,
+                states_cut,
+                verified_zero_regressions: true,
+                greedy_fallback: true,
+                ..Default::default()
+            });
+        }
+        let bad_paths: BTreeSet<&RepoPath> = checked.regressions.iter().map(|(p, _)| p).collect();
+        let before = selected.len();
+        selected.retain(|&id| !plan.patches[id].files.iter().any(|f| bad_paths.contains(&f.path)));
+        if selected.len() == before || selected.len() <= best_single {
+            return None;
+        }
     }
-    let ordered = waves.concat();
-    let patch = together(cx.program, &plan.patches, &ordered).ok()?;
-    if trials.review && endstate::review::exceeds_limits(&patch, cx) {
-        return None;
-    }
-    let selected_moves: Vec<&Scored> = ordered.iter().map(|&id| &plan.moves[id]).collect();
-    let checked = trials.judge.try_judge_fast(&patch, &selected_moves, cx.reported)?.ok()?;
-    if !checked.regressions.is_empty() {
-        return None;
-    }
-    let findings_cured: usize = checked.closed.values().sum();
-    let states_cut = ordered.iter().map(|&id| plan.moves[id].payoff.states_cut.clone()).sum();
-    plan.dag.waves = waves;
-    Some(endstate::EndState {
-        included: ordered,
-        patch,
-        findings_cured,
-        cyclic_files_before: start.cyclic_files() as usize,
-        cyclic_files_after: start.cyclic_files() as usize,
-        states_cut,
-        verified_zero_regressions: true,
-        greedy_fallback: true,
-        ..Default::default()
-    })
+    None
 }
 
 fn best_cached_verified_batch(

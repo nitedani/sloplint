@@ -155,7 +155,7 @@ pub struct Export {
 }
 
 /// Where an import leads.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Resolution {
     /// A TypeScript or JavaScript file in the snapshot.
     File(RepoPath),
@@ -1307,6 +1307,14 @@ impl Effects {
     /// The bits of `self` that `mask` names.
     pub const fn only(self, mask: Effects) -> Effects {
         Effects(self.0 & mask.0)
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u32) -> Effects {
+        Effects(bits)
     }
 
     /// Changes nothing the caller can see: no write outside its own objects, no I/O, no suspension,

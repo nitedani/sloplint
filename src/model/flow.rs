@@ -1,7 +1,7 @@
 //! The lowered form of function bodies and what the flow engines compute from it: per-function
 //! summaries, library summaries and flow findings. Names no parser type.
 
-use super::{Callee, Effects, FileFacts, FileId, FunctionId};
+use super::{Callee, Effects, FileId, FunctionId};
 use crate::finding::{Changes, Evidence, Finding, SafeCase, Span, TraceStep};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -834,11 +834,29 @@ impl Trace {
     }
 }
 
+/// Minimal per-function metadata kept for a demand-loaded `node_modules` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryFunction {
+    pub name: Option<String>,
+    pub label: String,
+    pub span: Span,
+    pub is_async: bool,
+    pub has_flow: bool,
+    pub returns_value: bool,
+}
+
+/// Minimal per-file metadata kept for a demand-loaded `node_modules` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryFile {
+    pub path: super::RepoPath,
+    pub functions: Vec<LibraryFunction>,
+}
+
 /// The `node_modules` files the program's calls reach, lowered and summarized. Never linted.
 #[derive(Default)]
 pub struct LibrarySummaries {
-    /// Each loaded file, with `flows` for the functions a demanded export reaches.
-    pub files: Vec<FileFacts>,
+    /// Each loaded file's compact metadata (without pinning full AST/flow IR in RAM).
+    pub files: Vec<LibraryFile>,
     /// `(index into files, index into its functions)`.
     pub functions: Vec<(usize, usize)>,
     /// Per entry of `functions`.

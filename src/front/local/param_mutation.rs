@@ -187,6 +187,6 @@ fn library_trace(program: &Program, file: FileId, function: &Function, span: Spa
         .unwrap_or(lib_fn.span);
     vec![
         TraceStep { path: program.files[file].path.clone(), span, note: "passed to the library call here".to_string() },
-        TraceStep { path: lib_facts.path.clone(), span: lib_span, note: format!("`{}` changes it here", lib_fn.label()) },
+        TraceStep { path: lib_facts.path.clone(), span: lib_span, note: format!("`{}` changes it here", lib_fn.label) },
     ]
 }

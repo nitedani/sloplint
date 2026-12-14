@@ -53,7 +53,7 @@ fn library(out: &mut String, program: &Program, path: &str) {
     let first = |lib: usize| library.functions.partition_point(|(f, _)| *f < lib);
     for (lib, facts) in library.files.iter().enumerate().filter(|(_, f)| !path.is_empty() && f.path.as_str().ends_with(path)) {
         let _ = writeln!(out, "== lib {}", facts.path);
-        for (index, function) in facts.functions.iter().enumerate().filter(|(i, _)| facts.flows[*i].is_some()) {
+        for (index, function) in facts.functions.iter().enumerate().filter(|(_, f)| f.has_flow) {
             let summary = &library.summaries[first(lib) + index];
             let params: Vec<String> = summary.params.iter().map(|p| format!("{:?}", p.mutates.kind).to_lowercase()).collect();
             let _ = writeln!(

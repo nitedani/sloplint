@@ -8,6 +8,7 @@ mod demand;
 mod dependencies;
 mod evolution;
 pub(crate) mod externals;
+mod externals_cache;
 mod frontier;
 mod geometry;
 mod link;

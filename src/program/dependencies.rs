@@ -214,10 +214,7 @@ impl Dependencies {
                 .texts()
                 .filter(|(p, _)| program.file(p).is_none() && !is_non_code(p))
                 .ne(old.snapshot.texts().filter(|(p, _)| old.file(p).is_none() && !is_non_code(p)))
-            || (!program.installed.reused_from_prev
-                && (program.installed.library.entries != old.installed.library.entries
-                    || program.installed.library.functions != old.installed.library.functions
-                    || program.installed.library.summaries != old.installed.library.summaries))
+            || (!program.installed.reused_from_prev && !same_library_summaries(program, old))
         {
             return None;
         }
@@ -516,6 +513,61 @@ impl Dependencies {
             }
         }
     }
+}
+
+fn same_library_summaries(program: &Program, old: &Program) -> bool {
+    let a = &program.installed.library;
+    let b = &old.installed.library;
+    if a.functions != b.functions || a.summaries.len() != b.summaries.len() || a.entries.len() != b.entries.len() {
+        return false;
+    }
+    let a_files = program.files.len();
+    let b_files = old.files.len();
+    let a_fns = program.calls.functions.len();
+    let b_fns = old.calls.functions.len();
+    let same_entries = a.entries.iter().all(|(&(nf, imp), names)| {
+        let Some(of) = old.file(&program.files[nf].path) else { return false };
+        b.entries.get(&(of, imp)) == Some(names)
+    });
+    if !same_entries {
+        return false;
+    }
+    a.summaries.iter().zip(&b.summaries).all(|(sa, sb)| {
+        if sa.effects != sb.effects
+            || sa.params != sb.params
+            || sa.this != sb.this
+            || sa.ret != sb.ret
+            || sa.throws != sb.throws
+            || sa.trust != sb.trust
+            || sa.outer.len() != sb.outer.len()
+        {
+            return false;
+        }
+        let same_fwd = match (sa.forwards_to, sb.forwards_to) {
+            (None, None) => true,
+            (Some(fa), Some(fb)) if fa >= a_fns && fb >= b_fns => fa - a_fns == fb - b_fns,
+            (Some(fa), Some(fb)) if fa < a_fns && fb < b_fns => a_fns == b_fns && fa == fb,
+            _ => false,
+        };
+        if !same_fwd {
+            return false;
+        }
+        sa.outer.iter().zip(&sb.outer).all(|(oa, ob)| {
+            let same_file = if oa.file >= a_files && ob.file >= b_files {
+                oa.file - a_files == ob.file - b_files
+            } else if oa.file < a_files && ob.file < b_files {
+                program.files[oa.file].path == old.files[ob.file].path
+            } else {
+                false
+            };
+            same_file
+                && oa.slot == ob.slot
+                && oa.access == ob.access
+                && oa.from_param == ob.from_param
+                && oa.tick == ob.tick
+                && oa.restored == ob.restored
+        })
+    })
 }
 
 fn same_file_pair<T: PartialEq>(new: Option<(FileId, T)>, old: Option<(FileId, T)>, map: &IdMap) -> bool {

@@ -8,7 +8,7 @@ use crate::flow::{
     observation,
     platform::{Of, Returns},
 };
-use crate::model::{Const, FileFacts, Function, FunctionId, Op, Program, PromiseFact, Term, Test, Trust, TyTag};
+use crate::model::{Const, FileFacts, FunctionId, Op, Program, PromiseFact, Term, Test, Trust, TyTag};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 
 pub static RULE: Rule = Rule {
@@ -57,11 +57,11 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
                     let promise = summary.ret.promise != PromiseFact::NotAPromise
                         || summary.ret.tag == TyTag::Promise
                         || cx.facts.oracle_types.get(&(span.start, span.end)).is_some_and(|t| t.tag == TyTag::Promise);
-                    let Some((func, has_value)) = callee_info(program, target) else { continue };
-                    if changes || promise || func.is_async || !has_value {
+                    let Some((label, is_async, has_value)) = callee_info(program, target) else { continue };
+                    if changes || promise || is_async || !has_value {
                         continue;
                     }
-                    format!("`{}(…)` only computes a value and changes nothing; this statement throws the result away", func.label())
+                    format!("`{label}(…)` only computes a value and changes nothing; this statement throws the result away")
                 }
                 _ => {
                     let Some(row) = observation::intrinsic(&cx, at as u32) else {
@@ -84,16 +84,17 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     }
 }
 
-/// The callee's function metadata and whether some `return` gives a value other than `undefined`,
+/// The callee's label, async flag, and whether some `return` gives a value other than `undefined`,
 /// supporting both program functions and demand-loaded library functions.
-fn callee_info(program: &Program, id: FunctionId) -> Option<(&Function, bool)> {
-    let (files, (file, index)) = if let Some(&loc) = program.calls.functions.get(id) {
-        (program.files.as_slice(), loc)
+fn callee_info(program: &Program, id: FunctionId) -> Option<(String, bool, bool)> {
+    if let Some(&(file, index)) = program.calls.functions.get(id) {
+        let func = &program.files[file].functions[index];
+        Some((func.label().to_owned(), func.is_async, returns_value(&program.files[file], index)))
     } else {
-        let &loc = program.installed.library.functions.get(id.checked_sub(program.calls.functions.len())?)?;
-        (program.installed.library.files.as_slice(), loc)
-    };
-    Some((&files[file].functions[index], returns_value(&files[file], index)))
+        let &(lib_file, lib_index) = program.installed.library.functions.get(id.checked_sub(program.calls.functions.len())?)?;
+        let func = &program.installed.library.files[lib_file].functions[lib_index];
+        Some((func.label.clone(), func.is_async, func.returns_value))
+    }
 }
 
 /// Whether some `return` of function `index` in `facts` gives a value other than `undefined`.

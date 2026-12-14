@@ -1,13 +1,14 @@
 //! Follow runtime edges from user observations. Only the summary graph sees installed bodies.
 //! The two hosts share parsing, but never a resolution or module instance.
 
-use super::{boundaries, calls, link, summaries};
+use super::{boundaries, calls, externals_cache, link, summaries};
 use crate::config::Policy;
 use crate::flow::platform;
 use crate::front::library::{self, Disk, Edge, Module, Runtime};
 use crate::model::{
-    ArgShape, Callee, Demand, Effects, Evolution, ExportSource, FileId, FlowResults, Frontier, Geometry, LibrarySummaries, Liveness,
-    MutationKind, Op, Origin, Program, RepoPath, Resolution, Slot, Summary, SymbolGraph, Trust, Uses,
+    ArgShape, Callee, Const, Demand, Effects, Evolution, ExportSource, FileFacts, FileId, FlowResults, Frontier, Geometry, LibraryFile,
+    LibraryFunction, LibrarySummaries, Liveness, MutationKind, Op, Origin, Program, RepoPath, Resolution, Slot, Summary, SymbolGraph, Term,
+    Trust, Uses,
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,34 +68,34 @@ impl Completeness {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct DemandSig {
-    importer: RepoPath,
-    specifier: String,
-    edge_kind: Edge,
-    conditions: Runtime,
-    export_path: Vec<String>,
-    operation: Operation,
-    argument_shape: Vec<String>,
-    capture_class: Vec<(RepoPath, String)>,
-    imports: Vec<(usize, Resolution)>,
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct DemandSig {
+    pub importer: RepoPath,
+    pub specifier: String,
+    pub edge_kind: Edge,
+    pub conditions: Runtime,
+    pub export_path: Vec<String>,
+    pub resolution: Resolution,
 }
 
+pub(super) type EntryPath = (RepoPath, String, Edge, String, usize);
+pub(super) type DemandedImports = BTreeMap<(RepoPath, String, Edge, String), Vec<(FileId, usize)>>;
+
 #[derive(Clone)]
-struct ReuseKey {
-    root: Option<PathBuf>,
-    rev: Option<String>,
-    demands: Vec<DemandSig>,
-    manifests: Vec<(RepoPath, u64)>,
+pub(super) struct ReuseKey {
+    pub root: Option<PathBuf>,
+    pub rev: Option<String>,
+    pub demands: Vec<DemandSig>,
+    pub manifests: Vec<(RepoPath, u64)>,
     /// `(path, byte_len, mtime_nanos)` metadata stamp for fast unchanged-install verification.
-    disk_files: Vec<(PathBuf, u64, u128)>,
-    unresolved: Vec<(RepoPath, String, Runtime, Edge)>,
-    lib_touches_user: bool,
-    user_deps: BTreeSet<RepoPath>,
-    user_file_count: usize,
-    user_fn_count: usize,
-    entry_paths: Vec<(RepoPath, usize, String, usize)>,
-    has_user_refs: bool,
+    pub disk_files: Vec<(PathBuf, u64, u128)>,
+    pub unresolved: Vec<(RepoPath, String, Runtime, Edge)>,
+    pub lib_touches_user: bool,
+    pub user_deps: BTreeSet<RepoPath>,
+    pub user_file_count: usize,
+    pub user_fn_count: usize,
+    pub entry_paths: Vec<EntryPath>,
+    pub has_user_refs: bool,
 }
 
 fn disk_stamp(path: &Path) -> Option<(u64, u128)> {
@@ -116,25 +117,27 @@ pub struct Report {
 
 type Entry = (FileId, usize, String);
 
-fn demand_sigs(program: &Program, demands: &BTreeMap<DemandKey, Vec<(FileId, usize)>>) -> Vec<DemandSig> {
-    demands
-        .iter()
-        .map(|(k, indices)| DemandSig {
-            importer: k.importer.clone(),
-            specifier: k.specifier.clone(),
-            edge_kind: k.edge_kind,
-            conditions: k.conditions,
-            export_path: k.export_path.clone(),
-            operation: k.operation.clone(),
-            argument_shape: k.argument_shape.clone(),
-            capture_class: k
-                .capture_class
-                .iter()
-                .map(|&(f, i)| (program.files[f].path.clone(), program.files[f].functions[i].anchor.clone()))
-                .collect(),
-            imports: indices.iter().map(|&(f, i)| (i, program.resolutions[f][i].clone())).collect(),
-        })
-        .collect()
+fn demand_sigs(program: &Program, demands: &BTreeMap<DemandKey, Vec<(FileId, usize)>>) -> (Vec<DemandSig>, DemandedImports) {
+    let mut sigs = BTreeSet::new();
+    let mut demanded_imports = DemandedImports::new();
+    for (k, indices) in demands {
+        let name = k.export_path.join(".");
+        let locs = demanded_imports.entry((k.importer.clone(), k.specifier.clone(), k.edge_kind, name)).or_default();
+        for &(f, i) in indices {
+            if !locs.contains(&(f, i)) {
+                locs.push((f, i));
+            }
+            sigs.insert(DemandSig {
+                importer: k.importer.clone(),
+                specifier: k.specifier.clone(),
+                edge_kind: k.edge_kind,
+                conditions: k.conditions,
+                export_path: k.export_path.clone(),
+                resolution: program.resolutions[f][i].clone(),
+            });
+        }
+    }
+    (sigs.into_iter().collect(), demanded_imports)
 }
 
 fn snapshot_manifests(program: &Program) -> Vec<(RepoPath, u64)> {
@@ -146,14 +149,27 @@ fn snapshot_manifests(program: &Program) -> Vec<(RepoPath, u64)> {
         .collect()
 }
 
-fn try_reuse(program: &Program, prev: &Program, sigs: &[DemandSig], manifests: &[(RepoPath, u64)]) -> Option<Report> {
+fn try_reuse(
+    program: &Program,
+    prev: &Program,
+    sigs: &[DemandSig],
+    manifests: &[(RepoPath, u64)],
+    demanded_imports: &DemandedImports,
+) -> Option<Report> {
     let key = prev.installed.reuse.as_ref()?;
-    if program.snapshot.root != key.root
-        || program.snapshot.rev != key.rev
-        || sigs != key.demands.as_slice()
-        || manifests != key.manifests.as_slice()
-    {
+    if program.snapshot.root != key.root || program.snapshot.rev != key.rev || manifests != key.manifests.as_slice() {
         return None;
+    }
+    let exact_demands = sigs == key.demands.as_slice();
+    if !exact_demands {
+        if key.lib_touches_user || key.has_user_refs || sigs.len() > key.demands.len() {
+            return None;
+        }
+        // Subset reuse: deleting/simplifying imports in a refactor leaves every remaining
+        // library summary valid when libraries never reference user code.
+        if !sigs.iter().all(|s| key.demands.binary_search(s).is_ok()) {
+            return None;
+        }
     }
     let same_counts = program.files.len() == key.user_file_count && program.calls.functions.len() == key.user_fn_count;
     if key.has_user_refs && !same_counts {
@@ -189,9 +205,16 @@ fn try_reuse(program: &Program, prev: &Program, sigs: &[DemandSig], manifests: &
     }
     let prev_lib = &prev.installed.library;
     let mut entries: BTreeMap<(FileId, usize), BTreeMap<String, usize>> = BTreeMap::new();
-    for (path, import_idx, name, target_idx) in &key.entry_paths {
-        let new_file = program.file(path)?;
-        entries.entry((new_file, *import_idx)).or_default().insert(name.clone(), *target_idx);
+    for (path, specifier, edge_kind, name, target_idx) in &key.entry_paths {
+        let Some(locs) = demanded_imports.get(&(path.clone(), specifier.clone(), *edge_kind, name.clone())) else {
+            if exact_demands {
+                return None;
+            }
+            continue;
+        };
+        for &(new_file, import_idx) in locs {
+            entries.entry((new_file, import_idx)).or_default().insert(name.clone(), *target_idx);
+        }
     }
     let mut summaries = prev_lib.summaries.clone();
     if !same_counts {
@@ -231,12 +254,23 @@ fn try_reuse(program: &Program, prev: &Program, sigs: &[DemandSig], manifests: &
 /// report when external demands, manifests, and resolved on-disk library files are unchanged.
 pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> Report {
     let demands = demand(program);
-    let sigs = demand_sigs(program, &demands);
+    let (sigs, demanded_imports) = demand_sigs(program, &demands);
     let manifests = snapshot_manifests(program);
     if let Some(prev) = previous
-        && let Some(reused) = try_reuse(program, prev, &sigs, &manifests)
+        && let Some(reused) = try_reuse(program, prev, &sigs, &manifests, &demanded_imports)
     {
         return reused;
+    }
+    if previous.is_none()
+        && let Some(cached) = externals_cache::load(program, &sigs, &manifests, &demanded_imports)
+    {
+        return Report {
+            blobs: Default::default(),
+            stats: cached.stats,
+            library: cached.library,
+            reuse: Some(cached.reuse),
+            reused_from_prev: false,
+        };
     }
     let mut report = Report::default();
     let mut disk = Disk::new(&program.snapshot);
@@ -580,24 +614,32 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> R
             }
             report.library.summaries.push(summary);
         }
-        for (file, mut facts) in joined.files.into_iter().enumerate() {
+        for (file, facts) in joined.files.into_iter().enumerate() {
             if files.contains_key(&file) {
-                // Only entry functions' `FlowBody`s are ever inspected later (`ignored_pure_return`);
-                // drop non-entry internal `FlowBody`s so gigabytes of transitive `node_modules` IR aren't pinned in RAM.
                 let keep = kept_entry_fns.get(&file);
-                if facts.flows.iter().enumerate().any(|(i, f)| f.is_some() && !keep.is_some_and(|s| s.contains(&i))) {
-                    for (i, flow) in facts.flows.iter_mut().enumerate() {
-                        if !keep.is_some_and(|s| s.contains(&i)) {
-                            *flow = None;
+                let functions = facts
+                    .functions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        let kept = keep.is_some_and(|s| s.contains(&i));
+                        let has_flow = kept && facts.flows.get(i).and_then(Option::as_ref).is_some();
+                        let returns_value = has_flow && flow_returns_value(&facts, i);
+                        LibraryFunction {
+                            name: f.name.clone(),
+                            label: f.label().to_owned(),
+                            span: f.span,
+                            is_async: f.is_async,
+                            has_flow,
+                            returns_value,
                         }
-                    }
-                    facts.initializer = None;
-                }
-                report.library.files.push(facts);
+                    })
+                    .collect();
+                report.library.files.push(LibraryFile { path: facts.path.clone(), functions });
             }
         }
     }
-    let mut entry_paths = Vec::new();
+    let mut entry_paths: Vec<EntryPath> = Vec::new();
     let lib = &mut report.library;
     for ((file, import, name), targets) in entries {
         let mut targets = targets.into_iter();
@@ -605,7 +647,10 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> R
         let same = targets.all(|i| same_summary(program, lib, first, i));
         // The unqualified projection is safe only when every applicable host proved it.
         if same && observed[&(file, import, name.clone())].len() == Runtime::of(program.files[file].path.as_str()).len() {
-            entry_paths.push((program.files[file].path.clone(), import, name.clone(), first));
+            let imp = &program.files[file].imports[import];
+            if let Some(edge_kind) = Edge::of(imp) {
+                entry_paths.push((program.files[file].path.clone(), imp.specifier.clone(), edge_kind, name.clone(), first));
+            }
             lib.entries.entry((file, import)).or_default().insert(name, first);
         }
     }
@@ -629,7 +674,7 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> R
         })
         .collect();
     report.blobs = cache.blobs;
-    report.reuse = Some(ReuseKey {
+    let reuse = ReuseKey {
         root: program.snapshot.root.clone(),
         rev: program.snapshot.rev.clone(),
         demands: sigs,
@@ -642,8 +687,21 @@ pub fn load(program: &Program, policy: &Policy, previous: Option<&Program>) -> R
         user_fn_count: program.calls.functions.len(),
         entry_paths,
         has_user_refs,
-    });
+    };
+    if previous.is_none() {
+        externals_cache::store(program, &report.stats, &report.library, &reuse);
+    }
+    report.reuse = Some(reuse);
     report
+}
+
+fn flow_returns_value(facts: &FileFacts, index: usize) -> bool {
+    let Some(Some(body)) = facts.flows.get(index) else { return false };
+    let undefined = |local: u32| {
+        let defs = body.ops.iter().filter(|op| op.defines() == Some(local));
+        defs.clone().count() == 1 && defs.into_iter().all(|op| matches!(op, Op::Const { value: Const::Undefined, .. }))
+    };
+    body.order.iter().any(|(b, _)| matches!(body.blocks[*b as usize].term, Term::Return(Some(v)) if !undefined(v)))
 }
 /// Each host has its own file and function indices. Compare references by declaration
 /// identity without merging either host's state or allocating a common module instance.
