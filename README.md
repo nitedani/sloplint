@@ -17,7 +17,7 @@ pnpm dlx slopzero --format html --compact > report.html
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/report-dark.png">
-  <img alt="slopzero HTML report showing the codebase health gauge, priority breakdown, and a cross-file P1 null dereference trace from checkout.ts calling country({}) to customer.ts reading user.billing!.code" src="assets/report-light.png">
+  <img alt="slopzero HTML report showing priority filters, a P1 floating-promise finding on checkout.ts with an inline verified diff, and Evidence disclosure" src="assets/report-light.png">
 </picture>
 
 ## Cross-file bug proofs
@@ -35,11 +35,11 @@ Every proposed edit is re-checked in memory with the type checker and full rule 
 
 Structural moves include `BreakCycle` (extracting shared declarations into a new module and rewiring imports), `SplitModule`, `SynthesizeUnion`, and AST clone extraction alongside local async, safety, and type fixes. Apply them directly with `slopzero --fix`, preview touched files with `slopzero --fix --dry-run`, export a `git apply` diff with `slopzero --patch fixes.patch`, or restrict changes by rule with `--fix-rules`.
 
-The standalone HTML report includes an offline **All diffs** studio with a per-refactor checkbox picker, `Copy .patch` and `Download .patch` export, and TypeScript/JavaScript syntax-highlighted side-by-side diffs.
+The standalone HTML report includes an offline **Patch** view with a cycle-break preview, collapsible refactor picker, `Download patch` and `Copy patch` export, and syntax-highlighted diffs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diff-studio-dark.png">
-  <img alt="slopzero All diffs studio showing the per-refactor checkbox picker, Copy .patch and Download .patch controls, file jump list, and a syntax-highlighted Before and After split diff" src="assets/diff-studio-light.png">
+  <img alt="slopzero Patch view showing five edited files, cycle resolution from 2 to 0, health rising from 55 to 97, Download patch and Copy patch controls, and syntax-highlighted diffs" src="assets/diff-studio-light.png">
 </picture>
 
 ## How slopzero compares
