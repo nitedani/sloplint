@@ -11,6 +11,7 @@ pub mod fields;
 pub mod leases;
 pub mod memo;
 pub mod parity;
+pub mod redaction;
 pub mod replay;
 pub mod restart;
 pub mod wake;
@@ -37,6 +38,7 @@ pub enum StudyKind {
     Bindings,
     Leases,
     Bodies,
+    Redaction,
     All,
 }
 
@@ -56,6 +58,7 @@ impl StudyKind {
             Self::Bindings => "bindings",
             Self::Leases => "leases",
             Self::Bodies => "bodies",
+            Self::Redaction => "redaction",
             Self::All => "all",
         }
     }
@@ -158,6 +161,7 @@ pub fn run(
         StudyKind::Bindings => bindings::run(head, base),
         StudyKind::Leases => leases::run(head, base),
         StudyKind::Bodies => bodies::run(head, base),
+        StudyKind::Redaction => redaction::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -172,6 +176,7 @@ pub fn run(
             all.extend(bindings::run(head, base));
             all.extend(leases::run(head, base));
             all.extend(bodies::run(head, base));
+            all.extend(redaction::run(head, base));
             all
         }
     };

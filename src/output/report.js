@@ -4455,6 +4455,42 @@ const studyOps = {
     render();
     return el('div', 'study-widget study-bodies-lab', head, listWrap);
   },
+  redactionPairRows(a, b) {
+    return studyOps.cmdBox(
+      studyOps.restartRow('MARK_A', el('code', '', String(a ?? ''))),
+      studyOps.restartRow('MARK_B', el('code', '', String(b ?? ''))),
+    );
+  },
+  buildRedactionLab(spec) {
+    const paths = Array.isArray(spec.paths) ? spec.paths : [];
+    if (!paths.length) return null;
+    const defaultIdx = Math.max(0, paths.findIndex(p => p.id === spec.default_path));
+    const row = studyOps.switchRow('Property path');
+    const badgeSlot = el('span', '');
+    const inspectSlot = el('div', '');
+    const jsonSlot = el('div', '');
+    const detailSlot = studyOps.cmdBox();
+    const buttons = paths.map((p, idx) => studyOps.toggleBtn(p.label ?? p.id, () => pick(idx)));
+    row.append(...buttons);
+
+    function pick(idx) {
+      const p = paths[idx] ?? paths[0];
+      buttons.forEach((btn, i) => pressed(btn, i === idx));
+      const sinkExposed = p.inspect_exposed === true && spec.sink_prints_symbols !== false;
+      badgeSlot.replaceChildren(studyOps.pill(studyOps.toneClass(!sinkExposed), sinkExposed ? 'Exposed' : 'Masked'));
+      inspectSlot.replaceChildren(studyOps.redactionPairRows(p.inspect_a, p.inspect_b));
+      jsonSlot.replaceChildren(studyOps.redactionPairRows(p.json_a, p.json_b));
+      detailSlot.replaceChildren(studyOps.note(String(p.summary ?? '')));
+    }
+
+    const head = studyOps.widgetHead('Log redaction traversal · ' + String(spec.redactor_name ?? 'redactor'), badgeSlot, row);
+    const compare = studyOps.compareGrid(
+      studyOps.chunkBox('util.inspect / console.log', inspectSlot),
+      studyOps.chunkBox('JSON.stringify', jsonSlot),
+    );
+    pick(defaultIdx);
+    return el('div', 'study-widget study-redaction-lab', head, compare, detailSlot);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -4470,6 +4506,7 @@ const studyOps = {
     if (spec.kind === 'bindings') return studyOps.buildBindingsLab(spec);
     if (spec.kind === 'leases') return studyOps.buildLeaseLab(spec);
     if (spec.kind === 'bodies') return studyOps.buildBodiesLab(spec);
+    if (spec.kind === 'redaction') return studyOps.buildRedactionLab(spec);
     return null;
   },
   buildAlternatives(alts) {
