@@ -627,6 +627,8 @@ function detail(f) {
   if (f.trace?.length) box.append(trace(f));
   else if (!inline) box.append(sourceBlock(f));
   if (!f.trace?.length && f.traceInput != null) box.append(el('code','input','Input  ' + clipped(f.traceInput)));
+  const cycleMap = archMapOps.buildFindingCycle(f);
+  if (cycleMap) box.append(cycleMap);
   const repro = reproOps.build(f);
   if (repro) box.append(repro);
   if (edits.length) {
@@ -2214,6 +2216,8 @@ function combinedReview(rows) {
   const patch = el('div', 'patch', reviewBar, indexSlot, list);
 
   const summaryBadge = el('span', 'patch-summary');
+  const simSlot = el('div', 'sim-bar');
+  const cycleSlot = el('div', 'diffs-cycle-slot');
   const checkboxes = new Map();
 
   function setAllSelected(on) {
@@ -2272,8 +2276,8 @@ function combinedReview(rows) {
       collapsePicker.setAttribute(expanded, 'true');
       pickerActions.append(collapsePicker);
     }
-    picker.append(el('div', 'patch-picker-header', summaryBadge, pickerActions), pickerList);
-    box.append(picker);
+    picker.append(el('div', 'patch-picker-header', summaryBadge, pickerActions), simSlot, pickerList);
+    box.append(picker, cycleSlot);
   }
 
   function refreshDiffs() {
@@ -2289,6 +2293,7 @@ function combinedReview(rows) {
         reader.selectedMoves.size + ' / ' + includedMoves.length + ' refactors · ' + count(shown.length, 'file') + ' · ',
         statNode,
       );
+      archMapOps.syncDiffsSimulation(simSlot, cycleSlot, reader.selectedMoves);
     }
     const diffsEntry = entries.get('diffs');
     if (diffsEntry) diffsEntry.number.textContent = count(shown.length, 'file');
@@ -2381,6 +2386,8 @@ function render(view,id,range) {
   else if (section === 'diffs') host.append(combinedReview(filtered));
   else {
     if (showStrip) host.append(filterStrip());
+    const archPanel = archMapOps.buildSectionPanel(section);
+    if (archPanel) host.append(archPanel);
     const index = filtered.indexOf(routes.get(id)?.row);
     const start = range?.[0] ?? Math.floor(Math.max(0,index)/pageSize)*pageSize;
     view.list = el('div','rows');
@@ -2687,6 +2694,520 @@ const heroOps = {
   syncActive() {
     if (!reader.heroChips) return;
     for (const [p, chip] of reader.heroChips) pressed(chip, priority.value === p);
+  },
+};
+
+const archMapOps = {
+  CYCLE_RULES: new Set(['module-cycle', 'circular-dependency']),
+  HOTSPOT_RULES: new Set(['god-module', 'hub-module', 'low-cohesion-module', 'layer-inversion', 'tangle']),
+  ROLE_RANK: {cycle: 4, hotspot: 3, cluster: 2, target: 1, more: 0},
+  ROLE_LABELS: {cycle: 'Cycle', hotspot: 'Hotspot', cluster: 'Cluster', target: 'Target'},
+  IMPORT_NOTE: /(?:^|:\s*)imports\s+(\S+)$/,
+  BYPASS_NOTE: /\bto `([^`]+)`/,
+  MAX_NODES: 16,
+  NODE_H: 30,
+  svgEl(tag, attrs) {
+    const node = document.createElementNS(heroOps.svgNS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  },
+  nodeLabel(path) {
+    const label = shortPath(path);
+    return label.length <= 20 ? label : label.slice(0, 8) + '…' + label.slice(-11);
+  },
+  nodeWidth(label) {
+    return Math.max(84, Math.min(188, Math.round(label.length * 7.6 + 24)));
+  },
+  routeForPath(path, excludeId) {
+    const own = problems.find(f => f.path === path && routes.has('f-' + f.index) && 'f-' + f.index !== excludeId);
+    if (own) return 'f-' + own.index;
+    const anyFinding = problems.find(f => f.path === path && routes.has('f-' + f.index));
+    if (anyFinding) return 'f-' + anyFinding.index;
+    const targetRow = entries.get('targets')?.rows.find(row => row.item.path === path);
+    if (targetRow && routes.has(targetRow.id)) return targetRow.id;
+    return excludeId && routes.has(excludeId) ? excludeId : null;
+  },
+  witnessEdges(f) {
+    const edges = [];
+    for (const w of f.witness ?? []) {
+      const m = w.note?.match(archMapOps.IMPORT_NOTE);
+      if (!w.path || !m) continue;
+      edges.push({
+        from: w.path,
+        to: m[1],
+        kind: 'cycle',
+        label: shortPath(w.path) + ':' + w.span.line + ' → ' + shortPath(m[1]),
+      });
+    }
+    return edges;
+  },
+  cyclePathsFromMessage(f) {
+    if (!archMapOps.CYCLE_RULES.has(f.rule)) return [];
+    const sep = f.message.indexOf(': ');
+    if (sep < 0) return [];
+    return f.message.slice(sep + 2).split(', ').map(s => s.trim()).filter(Boolean);
+  },
+  capNodes(rawNodes, rawEdges) {
+    if (rawNodes.length <= archMapOps.MAX_NODES) {
+      return {nodes: rawNodes, edges: rawEdges, overflow: []};
+    }
+    const kept = rawNodes.slice(0, archMapOps.MAX_NODES - 1);
+    const overflow = rawNodes.slice(archMapOps.MAX_NODES - 1);
+    const keptIds = new Set(kept.map(n => n.id));
+    kept.push({
+      id: '__more__',
+      label: '+' + overflow.length + ' more',
+      role: 'more',
+      routeId: null,
+      fullTitle: overflow.map(n => n.id).join(', '),
+    });
+    const edges = rawEdges.filter(e => keptIds.has(e.from) && keptIds.has(e.to));
+    return {nodes: kept, edges, overflow};
+  },
+  parseCycleFinding(f) {
+    const isCycle = archMapOps.CYCLE_RULES.has(f.rule) || f.rule === 'tangle';
+    if (!isCycle) return null;
+    const edges = archMapOps.witnessEdges(f);
+    const seen = new Set();
+    const order = [];
+    const push = p => { if (p && !seen.has(p)) { seen.add(p); order.push(p); } };
+    for (const e of edges) { push(e.from); push(e.to); }
+    for (const p of archMapOps.cyclePathsFromMessage(f)) push(p);
+    push(f.path);
+    if (order.length < 2 && !edges.some(e => e.from === e.to)) return null;
+    const excludeId = 'f-' + f.index;
+    const rawNodes = order.map(path => ({
+      id: path,
+      label: archMapOps.nodeLabel(path),
+      role: 'cycle',
+      routeId: archMapOps.routeForPath(path, excludeId),
+      fullTitle: path,
+    }));
+    const capped = archMapOps.capNodes(rawNodes, edges);
+    return {...capped, totalModules: order.length};
+  },
+  recordRoleNode(map, path, role) {
+    if (!path) return;
+    const prev = map.get(path);
+    if (prev) {
+      if (archMapOps.ROLE_RANK[role] > archMapOps.ROLE_RANK[prev.role]) prev.role = role;
+      return;
+    }
+    map.set(path, {
+      id: path,
+      label: archMapOps.nodeLabel(path),
+      role,
+      routeId: archMapOps.routeForPath(path, null),
+      fullTitle: path,
+    });
+  },
+  recordUniqueEdge(edges, edgeKeys, edge) {
+    const key = edge.from + '\0' + edge.to + '\0' + edge.kind;
+    if (edgeKeys.has(key)) return;
+    edgeKeys.add(key);
+    edges.push(edge);
+  },
+  collectFindingIntoMap(f, nodeMap, edges, edgeKeys) {
+    if (archMapOps.CYCLE_RULES.has(f.rule) || f.rule === 'tangle') {
+      for (const e of archMapOps.witnessEdges(f)) {
+        archMapOps.recordRoleNode(nodeMap, e.from, 'cycle');
+        archMapOps.recordRoleNode(nodeMap, e.to, 'cycle');
+        archMapOps.recordUniqueEdge(edges, edgeKeys, e);
+      }
+      for (const p of archMapOps.cyclePathsFromMessage(f)) archMapOps.recordRoleNode(nodeMap, p, 'cycle');
+      archMapOps.recordRoleNode(nodeMap, f.path, 'cycle');
+      return;
+    }
+    if (!archMapOps.HOTSPOT_RULES.has(f.rule)) return;
+    archMapOps.recordRoleNode(nodeMap, f.path, 'hotspot');
+    const target = f.message.match(archMapOps.BYPASS_NOTE)?.[1];
+    if (!target) return;
+    archMapOps.recordRoleNode(nodeMap, target, 'target');
+    archMapOps.recordUniqueEdge(edges, edgeKeys, {
+      from: f.path, to: target, kind: 'inversion',
+      label: shortPath(f.path) + ' → ' + shortPath(target),
+    });
+  },
+  collectOverviewData() {
+    const nodeMap = new Map();
+    const edges = [];
+    const edgeKeys = new Set();
+    for (const f of visible) archMapOps.collectFindingIntoMap(f, nodeMap, edges, edgeKeys);
+    for (const c of data.clusters ?? []) {
+      const rootPath = c.root?.path;
+      if (!rootPath) continue;
+      archMapOps.recordRoleNode(nodeMap, rootPath, 'cluster');
+      for (const idx of c.indices ?? []) {
+        const member = byIndex.get(idx);
+        if (!member || member.path === rootPath) continue;
+        archMapOps.recordRoleNode(nodeMap, member.path, 'target');
+        archMapOps.recordUniqueEdge(edges, edgeKeys, {
+          from: rootPath, to: member.path, kind: 'cluster',
+          label: shortPath(rootPath) + ' → ' + shortPath(member.path),
+        });
+      }
+    }
+    for (const t of targets) archMapOps.recordRoleNode(nodeMap, t.path, 'target');
+    const ranked = [...nodeMap.values()].sort((a, b) => archMapOps.ROLE_RANK[b.role] - archMapOps.ROLE_RANK[a.role]);
+    const capped = archMapOps.capNodes(ranked, edges);
+    return {...capped, totalModules: ranked.length};
+  },
+  hasMapData() {
+    if ((data.clusters ?? []).length > 0) return true;
+    return visible.some(f => archMapOps.CYCLE_RULES.has(f.rule) || archMapOps.HOTSPOT_RULES.has(f.rule));
+  },
+  hasOverlap(nodes) {
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i];
+      for (let j = i + 1; j < nodes.length; j++) {
+        const b = nodes[j];
+        if (Math.abs(a.x - b.x) < (a.w + b.w) / 2 + 8 && Math.abs(a.y - b.y) < (a.h + b.h) / 2 + 8) return true;
+      }
+    }
+    return false;
+  },
+  placeEllipse(nodes, geom) {
+    const {rx, ry, cx, cy} = geom;
+    const step = (2 * Math.PI) / nodes.length;
+    for (const [i, node] of nodes.entries()) {
+      const angle = -Math.PI / 2 + i * step;
+      node.x = cx + rx * Math.cos(angle);
+      node.y = cy + ry * Math.sin(angle);
+    }
+  },
+  layoutGraph(nodes) {
+    const nodeH = archMapOps.NODE_H;
+    for (const node of nodes) {
+      node.w = archMapOps.nodeWidth(node.label);
+      node.h = nodeH;
+    }
+    const maxW = Math.max(...nodes.map(n => n.w), 96);
+    if (nodes.length === 1) {
+      nodes[0].x = Math.round(maxW / 2 + 44);
+      nodes[0].y = 76;
+      return {width: Math.round(maxW + 88), height: 120};
+    }
+    if (nodes.length === 2) {
+      const dx = Math.max(116, Math.round(maxW * 0.62 + 44));
+      const width = Math.round(2 * dx + maxW + 48);
+      nodes[0].x = width / 2 - dx;
+      nodes[1].x = width / 2 + dx;
+      nodes[0].y = 62;
+      nodes[1].y = 62;
+      return {width, height: 124};
+    }
+    const sinStep = Math.max(0.25, Math.sin((2 * Math.PI) / nodes.length));
+    let rx = Math.max(150, Math.ceil((maxW + 20) / sinStep));
+    let ry = Math.max(76, Math.ceil((archMapOps.NODE_H + 16) / sinStep));
+    archMapOps.placeEllipse(nodes, {rx, ry, cx: 0, cy: 0});
+    for (let k = 0; k < 6 && archMapOps.hasOverlap(nodes); k++) {
+      rx = Math.ceil(rx * 1.12);
+      ry = Math.ceil(ry * 1.12);
+      archMapOps.placeEllipse(nodes, {rx, ry, cx: 0, cy: 0});
+    }
+    const width = Math.ceil(2 * rx + maxW + 48);
+    const height = Math.ceil(2 * ry + archMapOps.NODE_H + 52);
+    archMapOps.placeEllipse(nodes, {rx, ry, cx: width / 2, cy: height / 2});
+    return {width, height};
+  },
+  borderPoint(node, dx, dy, pad) {
+    const hw = node.w / 2 + pad;
+    const hh = node.h / 2 + pad;
+    const tx = Math.abs(dx) > 1e-4 ? hw / Math.abs(dx) : Infinity;
+    const ty = Math.abs(dy) > 1e-4 ? hh / Math.abs(dy) : Infinity;
+    const t = Math.min(tx, ty);
+    return {x: node.x + dx * t, y: node.y + dy * t};
+  },
+  arrowPath(ex, ey, ang) {
+    const len = 8;
+    const spread = 0.42;
+    const x1 = ex - len * Math.cos(ang - spread);
+    const y1 = ey - len * Math.sin(ang - spread);
+    const x2 = ex - len * Math.cos(ang + spread);
+    const y2 = ey - len * Math.sin(ang + spread);
+    return 'M ' + ex.toFixed(1) + ' ' + ey.toFixed(1) +
+      ' L ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
+      ' L ' + x2.toFixed(1) + ' ' + y2.toFixed(1) + ' Z';
+  },
+  edgeGeometry(a, b, hasPair) {
+    if (a === b) {
+      const topY = a.y - a.h / 2 - 4;
+      const sx = a.x - 12, ex = a.x + 12;
+      const lineD = 'M ' + sx.toFixed(1) + ' ' + topY.toFixed(1) +
+        ' C ' + (a.x - 28).toFixed(1) + ' ' + (topY - 34).toFixed(1) +
+        ' ' + (a.x + 28).toFixed(1) + ' ' + (topY - 34).toFixed(1) +
+        ' ' + ex.toFixed(1) + ' ' + (topY - 2).toFixed(1);
+      return {lineD, headD: archMapOps.arrowPath(ex, topY, Math.PI * 0.62)};
+    }
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const curve = hasPair ? Math.min(44, Math.max(26, dist * 0.18)) : Math.min(22, dist * 0.08);
+    const qx = (a.x + b.x) / 2 + (-dy / dist) * curve;
+    const qy = (a.y + b.y) / 2 + (dx / dist) * curve;
+    const start = archMapOps.borderPoint(a, qx - a.x, qy - a.y, 4);
+    const end = archMapOps.borderPoint(b, qx - b.x, qy - b.y, 5);
+    const ang = Math.atan2(end.y - qy, end.x - qx);
+    const lx = end.x - 3 * Math.cos(ang);
+    const ly = end.y - 3 * Math.sin(ang);
+    const lineD = 'M ' + start.x.toFixed(1) + ' ' + start.y.toFixed(1) +
+      ' Q ' + qx.toFixed(1) + ' ' + qy.toFixed(1) +
+      ' ' + lx.toFixed(1) + ' ' + ly.toFixed(1);
+    return {lineD, headD: archMapOps.arrowPath(end.x, end.y, ang)};
+  },
+  highlight(svg, activeId) {
+    svg.classList.toggle('arch-map-hovering', Boolean(activeId));
+    const neighbors = new Set(activeId ? [activeId] : []);
+    for (const edgeEl of svg.querySelectorAll('.arch-edge')) {
+      const hit = Boolean(activeId) && (edgeEl.dataset.from === activeId || edgeEl.dataset.to === activeId);
+      edgeEl.classList.toggle('arch-active', hit);
+      if (hit) { neighbors.add(edgeEl.dataset.from); neighbors.add(edgeEl.dataset.to); }
+    }
+    for (const nodeEl of svg.querySelectorAll('.arch-node')) {
+      nodeEl.classList.toggle('arch-active', neighbors.has(nodeEl.dataset.nodeId));
+    }
+  },
+  renderEdgeGroup(edge, nodeById, pairSet) {
+    const a = nodeById.get(edge.from), b = nodeById.get(edge.to);
+    if (!a || !b) return null;
+    const hasPair = edge.from !== edge.to && pairSet.has(edge.to + '\0' + edge.from);
+    const {lineD, headD} = archMapOps.edgeGeometry(a, b, hasPair);
+    const g = archMapOps.svgEl('g', {class: 'arch-edge arch-edge-' + edge.kind});
+    g.dataset.from = edge.from;
+    g.dataset.to = edge.to;
+    const title = archMapOps.svgEl('title', {});
+    title.textContent = edge.label;
+    g.append(
+      title,
+      archMapOps.svgEl('path', {class: 'arch-edge-line', d: lineD}),
+      archMapOps.svgEl('path', {class: 'arch-edge-head', d: headD}),
+    );
+    return g;
+  },
+  renderNodeGroup(node, svg, onMore) {
+    const g = archMapOps.svgEl('g', {
+      class: 'arch-node arch-node-' + node.role,
+      tabindex: '0',
+      role: 'button',
+      'aria-label': node.role === 'more' ? 'Show ' + node.label + ' modules' : 'Jump to ' + node.fullTitle,
+    });
+    g.dataset.nodeId = node.id;
+    if (node.role === 'more') g.setAttribute(expanded, 'false');
+    const title = archMapOps.svgEl('title', {});
+    title.textContent = node.fullTitle;
+    const rect = archMapOps.svgEl('rect', {
+      class: 'arch-node-box',
+      x: (node.x - node.w / 2).toFixed(1),
+      y: (node.y - node.h / 2).toFixed(1),
+      width: node.w,
+      height: node.h,
+      rx: 8,
+      ry: 8,
+    });
+    const label = archMapOps.svgEl('text', {
+      class: 'arch-node-label',
+      x: node.x.toFixed(1),
+      y: node.y.toFixed(1),
+      'text-anchor': 'middle',
+      'dominant-baseline': 'central',
+    });
+    label.textContent = node.label;
+    g.append(title, rect, label);
+    g.addEventListener('mouseenter', () => archMapOps.highlight(svg, node.id));
+    g.addEventListener('mouseleave', () => archMapOps.highlight(svg, null));
+    g.addEventListener('focus', () => archMapOps.highlight(svg, node.id));
+    g.addEventListener('blur', () => archMapOps.highlight(svg, null));
+    const activate = () => {
+      if (node.role === 'more' && onMore) g.setAttribute(expanded, String(onMore()));
+      else if (node.routeId) navigate(node.routeId);
+    };
+    g.addEventListener('click', activate);
+    g.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); activate(); }
+    });
+    return g;
+  },
+  buildOverflowDrawer(overflow) {
+    const drawer = document.createElement('div');
+    drawer.className = 'arch-overflow';
+    drawer.hidden = true;
+    for (const node of overflow) {
+      const label = shortPath(node.id);
+      if (node.routeId) {
+        const chip = el('a', 'arch-overflow-chip', label);
+        chip.href = '#' + node.routeId;
+        drawer.append(chip);
+      } else {
+        drawer.append(el('span', 'arch-overflow-chip', label));
+      }
+    }
+    return drawer;
+  },
+  renderSvg(graph, label) {
+    const nodes = graph.nodes.map(n => ({...n}));
+    const {width, height} = archMapOps.layoutGraph(nodes);
+    const svg = archMapOps.svgEl('svg', {
+      class: 'arch-map-svg',
+      viewBox: '0 0 ' + width + ' ' + height,
+      role: 'img',
+      'aria-label': label,
+    });
+    svg.style.maxWidth = Math.max(width, 460) + 'px';
+    const edgeLayer = archMapOps.svgEl('g', {class: 'arch-edges'});
+    const nodeLayer = archMapOps.svgEl('g', {class: 'arch-nodes'});
+    const nodeById = new Map(nodes.map(n => [n.id, n]));
+    const pairSet = new Set(graph.edges.map(e => e.from + '\0' + e.to));
+    for (const edge of graph.edges) {
+      const g = archMapOps.renderEdgeGroup(edge, nodeById, pairSet);
+      if (g) edgeLayer.append(g);
+    }
+    const drawer = graph.overflow.length ? archMapOps.buildOverflowDrawer(graph.overflow) : null;
+    const toggleMore = drawer ? () => !(drawer.hidden = !drawer.hidden) : null;
+    for (const node of nodes) nodeLayer.append(archMapOps.renderNodeGroup(node, svg, toggleMore));
+    svg.append(edgeLayer, nodeLayer);
+    const wrap = el('div', 'arch-map-canvas', svg);
+    if (drawer) wrap.append(drawer);
+    return wrap;
+  },
+  buildLegend(nodes) {
+    const present = new Set(nodes.map(n => n.role));
+    const legend = el('div', 'arch-legend');
+    for (const role of ['cycle', 'hotspot', 'cluster', 'target']) {
+      if (!present.has(role)) continue;
+      legend.append(el('span', 'arch-legend-item arch-legend-' + role, el('span', 'arch-legend-dot'), archMapOps.ROLE_LABELS[role]));
+    }
+    return legend;
+  },
+  buildFindingCycle(f) {
+    const graph = archMapOps.parseCycleFinding(f);
+    if (!graph) return null;
+    const label = 'Import cycle map for ' + count(graph.totalModules, 'module');
+    const head = el('div', 'arch-map-head',
+      el('span', 'arch-map-title', 'Cycle map · ' + count(graph.totalModules, 'module')),
+      el('span', 'arch-map-hint', 'Click a module to inspect'),
+    );
+    const card = el('div', 'arch-map arch-map-compact', head, archMapOps.renderSvg(graph, label));
+    card.dataset.cycleKey = f.key;
+    return card;
+  },
+  buildSectionPanel(section) {
+    if (section !== 'targets' && section !== 'clusters') return null;
+    if (!archMapOps.hasMapData()) return null;
+    const graph = archMapOps.collectOverviewData();
+    if (!graph.nodes.length) return null;
+    const label = 'Cycle and architecture map with ' + count(graph.totalModules, 'module');
+    const meta = count(graph.totalModules, 'module') + (graph.edges.length ? ' · ' + count(graph.edges.length, 'edge') : '');
+    const head = el('div', 'arch-map-head',
+      el('div', 'arch-map-heading', el('span', 'arch-map-title', 'Cycle & Architecture Map'), el('span', 'arch-map-meta', meta)),
+      archMapOps.buildLegend(graph.nodes),
+    );
+    return el('div', 'arch-map arch-map-overview', head, archMapOps.renderSvg(graph, label));
+  },
+  targetLineTotals(clearedKeys) {
+    const byFile = new Map();
+    for (const t of targets) {
+      const list = byFile.get(t.path) ?? [];
+      list.push(t);
+      byFile.set(t.path, list);
+    }
+    let total = 0, remaining = 0;
+    const fileLines = list => {
+      const mod = list.find(t => t.subject === '<module>');
+      return mod ? mod.lines : list.reduce((sum, t) => sum + t.lines, 0);
+    };
+    for (const list of byFile.values()) {
+      total += fileLines(list);
+      const left = list.filter(t => !(t.causes?.length && t.causes.every(k => clearedKeys.has(k))));
+      remaining += fileLines(left);
+    }
+    return {total, remaining};
+  },
+  projectedCycles(selectedSet, cyclesBefore) {
+    if (cyclesBefore <= 0) return 0;
+    if (includedMoves.length > 0 && selectedSet.size === includedMoves.length) {
+      return plan.endstate?.cyclic_files_after ?? cyclesBefore;
+    }
+    let delta = 0;
+    for (const id of selectedSet) delta += moves[id]?.payoff?.cyclic_files ?? 0;
+    return Math.max(0, cyclesBefore + delta);
+  },
+  simulate(selectedSet) {
+    const clearedKeys = new Set();
+    for (const id of selectedSet) {
+      for (const k of moves[id]?.clears ?? []) clearedKeys.add(k);
+    }
+    const byPriority = {P1: 0, P2: 0, P3: 0, P4: 0};
+    for (const k of clearedKeys) {
+      const p = byKey.get(k)?.priority;
+      if (p && Object.hasOwn(byPriority, p)) byPriority[p]++;
+    }
+    const cyclesBefore = plan.endstate?.cyclic_files_before ?? 0;
+    const cyclesAfter = archMapOps.projectedCycles(selectedSet, cyclesBefore);
+    const origHealth = data.summary?.health ?? null;
+    const {total, remaining} = archMapOps.targetLineTotals(clearedKeys);
+    let projectedHealth = origHealth;
+    if (origHealth != null && origHealth < 100 && total > 0) {
+      projectedHealth = Math.min(100, Math.max(origHealth, Math.round(100 - (100 - origHealth) * (remaining / total))));
+    }
+    const brokenCycleKeys = new Set();
+    for (const f of visible) {
+      if (archMapOps.CYCLE_RULES.has(f.rule) && clearedKeys.has(f.key)) brokenCycleKeys.add(f.key);
+    }
+    return {clearedCount: clearedKeys.size, byPriority, cyclesBefore, cyclesAfter, origHealth, projectedHealth, brokenCycleKeys};
+  },
+  formatClearedSummary(sim) {
+    if (!sim.clearedCount) return '0 findings cleared';
+    const base = '−' + count(sim.clearedCount, 'finding');
+    const parts = [];
+    if (sim.byPriority.P1) parts.push('P1: −' + sim.byPriority.P1);
+    if (sim.byPriority.P2) parts.push('P2: −' + sim.byPriority.P2);
+    return parts.length ? base + ' (' + parts.join(', ') + ')' : base;
+  },
+  syncDiffsSimulation(simSlot, cycleSlot, selectedSet) {
+    const sim = archMapOps.simulate(selectedSet);
+    simSlot.setAttribute('role', 'status');
+    simSlot.setAttribute('aria-live', 'polite');
+    simSlot.dataset.simFindings = String(sim.clearedCount);
+    simSlot.dataset.simCyclesBefore = String(sim.cyclesBefore);
+    simSlot.dataset.simCyclesAfter = String(sim.cyclesAfter);
+    if (sim.projectedHealth != null) simSlot.dataset.simHealth = String(sim.projectedHealth);
+    const items = [
+      el('span', 'sim-label', 'After selected'),
+      el('span', 'sim-pill sim-findings ' + (sim.clearedCount ? 'sim-good' : 'sim-neutral'), archMapOps.formatClearedSummary(sim)),
+    ];
+    if (sim.cyclesBefore > 0) {
+      const cut = sim.cyclesAfter < sim.cyclesBefore;
+      items.push(el('span', 'sim-pill sim-cycles ' + (cut ? 'sim-good' : 'sim-warn'), 'cycles: ' + sim.cyclesBefore + ' → ' + sim.cyclesAfter));
+    }
+    if (sim.origHealth != null) {
+      const gained = sim.projectedHealth > sim.origHealth;
+      const healthText = gained
+        ? 'Health ' + sim.origHealth + ' → ' + sim.projectedHealth + ' (+' + (sim.projectedHealth - sim.origHealth) + ')'
+        : 'Health ' + sim.projectedHealth;
+      items.push(el('span', 'sim-pill sim-health ' + (gained ? 'sim-good' : 'sim-neutral'), healthText));
+    }
+    simSlot.replaceChildren(...items);
+    const cycleFindings = visible.filter(f => archMapOps.CYCLE_RULES.has(f.rule));
+    if (!cycleFindings.length) {
+      cycleSlot.hidden = true;
+      cycleSlot.replaceChildren();
+      return;
+    }
+    cycleSlot.hidden = false;
+    const previews = [];
+    for (const f of cycleFindings) {
+      const graph = archMapOps.parseCycleFinding(f);
+      if (!graph) continue;
+      const broken = sim.brokenCycleKeys.has(f.key);
+      const stateBadge = el('span', 'sim-pill ' + (broken ? 'sim-good' : 'sim-warn'), broken ? 'Cycle broken' : 'Cycle active');
+      const head = el('div', 'arch-map-head',
+        el('span', 'arch-map-title', 'Cycle preview · ' + count(graph.totalModules, 'module')),
+        stateBadge,
+      );
+      const card = el('div', 'arch-map arch-map-compact', head, archMapOps.renderSvg(graph, 'Live cycle preview for ' + count(graph.totalModules, 'module')));
+      card.dataset.cycleState = broken ? 'broken' : 'active';
+      previews.push(card);
+    }
+    cycleSlot.replaceChildren(...previews);
   },
 };
 

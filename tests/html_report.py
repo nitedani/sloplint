@@ -775,6 +775,189 @@ def regression_test_generator(page, binary, root):
     assert not errors, errors
 
 
+def assert_arch_svg_no_overlap(svg, label):
+    ok = svg.evaluate("""el => {
+        const boxes = [...el.querySelectorAll('.arch-node .arch-node-box')].map(n => ({
+            id: n.parentElement?.dataset.nodeId ?? '',
+            r: n.getBoundingClientRect(),
+        }));
+        if (boxes.length < 2) return {ok: false, reason: 'expected >= 2 nodes', count: boxes.length};
+        for (let i = 0; i < boxes.length; i++) {
+            const a = boxes[i].r;
+            if (a.width <= 0 || a.height <= 0) return {ok: false, reason: 'empty node box', id: boxes[i].id};
+            for (let j = i + 1; j < boxes.length; j++) {
+                const b = boxes[j].r;
+                const xOverlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const yOverlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                if (xOverlap > 0.5 && yOverlap > 0.5) {
+                    return {ok: false, reason: 'node overlap', a: boxes[i].id, b: boxes[j].id, xOverlap, yOverlap};
+                }
+            }
+        }
+        const edges = el.querySelectorAll('.arch-edge .arch-edge-line').length;
+        const heads = el.querySelectorAll('.arch-edge .arch-edge-head').length;
+        if (edges < 2 || heads !== edges) return {ok: false, reason: 'missing directed edges', edges, heads};
+        return {
+            ok: document.documentElement.scrollWidth <= innerWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth,
+            nodes: boxes.length,
+            edges,
+        };
+    }""")
+    assert ok["ok"], (label, ok)
+
+
+def arch_map_and_simulator(page, binary, root):
+    errors = []
+    page.on("pageerror", lambda error: errors.append("pageerror: " + str(error)))
+    page.on("console", lambda msg: errors.append("console: " + msg.text) if msg.type == "error" else None)
+    page.on("request", lambda req: None if req.url.startswith(("file:", "blob:", "data:")) else errors.append("net: " + req.url))
+
+    (root / "package.json").write_text('{"name":"cycle-sim","private":true,"main":"main.ts","type":"module"}')
+    (root / "orders.ts").write_text(
+        "import { taxRate } from './pricing'\n"
+        "export const CURRENCY = 'USD'\n"
+        "export function orderTotal(price: number) { return price * (1 + taxRate()) }\n"
+        "export const deadOrderHelper = 99\n"
+    )
+    (root / "pricing.ts").write_text(
+        "import { CURRENCY } from './orders'\n"
+        "export function taxRate() { return CURRENCY === 'USD' ? 0.08 : 0.2 }\n"
+        "export function formatList(xs: string[][]) { return xs.map(x => x).flat() }\n"
+    )
+    (root / "main.ts").write_text(
+        "import { orderTotal } from './orders'\n"
+        "import { formatList } from './pricing'\n"
+        "export function run(xs: string[][]) { return [orderTotal(10), formatList(xs)] }\n"
+    )
+
+    html = subprocess.check_output([binary, "--format", "html", "--fail-on", "none", "."], cwd=root)
+    report_path = root / "cycle-map.html"
+    report_path.write_bytes(html)
+    url = report_path.as_uri()
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
+    page.goto(url)
+
+    raw_before = page.locator("#slopzero-data").text_content()
+    data = page.evaluate("JSON.parse(document.getElementById('slopzero-data').textContent)")
+    break_cycle_idx = next(i for i, m in enumerate(data["moves"]) if m["kind"] == "break-cycle")
+    orig_health = data["summary"]["health"]
+    assert orig_health is not None and orig_health < 100, orig_health
+
+    # 1. Compact cycle-ring SVG renders directly on the module-cycle finding card.
+    cycle_card = page.locator("#problems article.finding").filter(has_text="module-cycle").first
+    finding_svg = cycle_card.locator(".arch-map-svg")
+    finding_svg.wait_for()
+    assert finding_svg.locator(".arch-node").count() == 2
+    assert finding_svg.locator(".arch-edge").count() == 2
+
+    # Hovering a node highlights connected edges; mouseleave clears it.
+    first_node = finding_svg.locator(".arch-node").first
+    first_node.dispatch_event("mouseenter")
+    assert finding_svg.evaluate("el => el.classList.contains('arch-map-hovering')")
+    assert finding_svg.locator(".arch-edge.arch-active").count() == 2
+    first_node.dispatch_event("mouseleave")
+    assert not finding_svg.evaluate("el => el.classList.contains('arch-map-hovering')")
+
+    # Zero overlapping node bounding boxes & zero overflow across light/dark and desktop/mobile.
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        for vp in ({"width": 1440, "height": 900}, {"width": 820, "height": 1080}, {"width": 390, "height": 844}, {"width": 320, "height": 568}):
+            page.set_viewport_size(vp)
+            assert_arch_svg_no_overlap(finding_svg, ("finding-cycle", scheme, vp))
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
+
+    # 2. Clicking an SVG node navigates cleanly without JS errors.
+    pricing_node = finding_svg.locator('.arch-node[data-node-id="pricing.ts"]')
+    pricing_node.click()
+    page.wait_for_function("() => location.hash.startsWith('#f-')")
+    assert page.locator(page.evaluate("location.hash")).inner_text().find("pricing.ts") >= 0
+
+    # 3. Full Cycle & Architecture Map panel in Targets view.
+    page.goto(url + "#targets")
+    overview_svg = page.locator("#targets .arch-map-overview .arch-map-svg")
+    overview_svg.wait_for()
+    assert_arch_svg_no_overlap(overview_svg, "targets-overview")
+    overview_svg.locator('.arch-node[data-node-id="orders.ts"]').click()
+    page.wait_for_function("() => location.hash.startsWith('#f-')")
+
+    # 4. Live "After Selected Refactors" Health & Cycle Simulator in All diffs.
+    page.locator('nav a[href="#diffs"]').click()
+    sim_bar = page.locator("#diffs .sim-bar")
+    sim_bar.wait_for()
+    sim_all = sim_bar.inner_text()
+    assert "cycles: 2 → 0" in sim_all, sim_all
+    assert f"Health {orig_health} → 100" in sim_all, sim_all
+    assert "findings" in sim_all and "P2:" in sim_all, sim_all
+    assert sim_bar.get_attribute("data-sim-cycles-after") == "0"
+    assert sim_bar.get_attribute("data-sim-health") == "100"
+
+    preview_card = page.locator("#diffs .diffs-cycle-slot .arch-map").first
+    preview_card.wait_for()
+    assert preview_card.get_attribute("data-cycle-state") == "broken"
+    assert "Cycle broken" in preview_card.inner_text()
+    assert_arch_svg_no_overlap(preview_card.locator(".arch-map-svg"), "diffs-cycle-broken")
+
+    # Uncheck the break-cycle refactor: cycles delta drops back to 2 -> 2 and health drops back!
+    break_cb = page.locator(f'#diffs .patch-picker input[type="checkbox"][data-move="{break_cycle_idx}"]')
+    break_cb.uncheck()
+    sim_unchecked = sim_bar.inner_text()
+    assert "cycles: 2 → 2" in sim_unchecked, sim_unchecked
+    assert sim_bar.get_attribute("data-sim-cycles-after") == "2"
+    assert sim_bar.get_attribute("data-sim-health") == str(orig_health)
+    assert preview_card.get_attribute("data-cycle-state") == "active"
+    assert "Cycle active" in preview_card.inner_text()
+
+    # Re-check the break-cycle refactor: cycles returns to 2 -> 0 and health returns to 100!
+    break_cb.check()
+    assert "cycles: 2 → 0" in sim_bar.inner_text()
+    assert sim_bar.get_attribute("data-sim-cycles-after") == "0"
+    assert sim_bar.get_attribute("data-sim-health") == "100"
+    assert preview_card.get_attribute("data-cycle-state") == "broken"
+
+    # Mobile check on All diffs simulator & cycle preview.
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        for vp in ({"width": 1440, "height": 900}, {"width": 390, "height": 844}, {"width": 320, "height": 568}):
+            page.set_viewport_size(vp)
+            assert_arch_svg_no_overlap(preview_card.locator(".arch-map-svg"), ("diffs-sim", scheme, vp))
+
+    # #slopzero-data stays 1:1 untouched.
+    assert page.locator("#slopzero-data").text_content() == raw_before
+
+    # 5. Giant 20-module SCC caps displayed SVG nodes cleanly at 16 with a +5 more pill and 0 overlaps.
+    big_dir = root / "giant_scc"
+    big_dir.mkdir()
+    (big_dir / "package.json").write_text('{"name":"giant-scc","private":true,"main":"m00.ts","type":"module"}')
+    for i in range(20):
+        nxt = (i + 1) % 20
+        (big_dir / f"m{i:02d}.ts").write_text(
+            f"import {{ fn{nxt:02d} }} from './m{nxt:02d}'\n"
+            f"export function fn{i:02d}(n: number): number {{ return n > 0 ? fn{nxt:02d}(n - 1) + 1 : 0 }}\n"
+        )
+    big_html = subprocess.check_output([binary, "--format", "html", "--only", "module-cycle", "--fail-on", "none", "."], cwd=big_dir)
+    big_path = big_dir / "giant.html"
+    big_path.write_bytes(big_html)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
+    page.goto(big_path.as_uri())
+    giant_svg = page.locator("#problems .arch-map-svg").first
+    giant_svg.wait_for()
+    assert giant_svg.locator(".arch-node").count() == 16
+    more_pill = giant_svg.locator('.arch-node[data-node-id="__more__"]')
+    assert more_pill.locator(".arch-node-label").text_content().strip() == "+5 more"
+    assert_arch_svg_no_overlap(giant_svg, "giant-20-scc-desktop")
+    more_pill.click()
+    assert page.locator("#problems .arch-overflow .arch-overflow-chip").count() == 5
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert_arch_svg_no_overlap(giant_svg, "giant-20-scc-mobile")
+    assert not errors, errors
+
+
 if __name__ == "__main__":
     flags = Path("/etc/devnet/chrome-gpu-flags")
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
@@ -793,6 +976,8 @@ if __name__ == "__main__":
                 flagship_ux_and_compact(page, browser, Path(sys.argv[1]).resolve(), Path(flagship))
             with tempfile.TemporaryDirectory() as repro_dir:
                 regression_test_generator(page, Path(sys.argv[1]).resolve(), Path(repro_dir))
+            with tempfile.TemporaryDirectory() as arch_dir:
+                arch_map_and_simulator(page, Path(sys.argv[1]).resolve(), Path(arch_dir))
         finally:
             page.close()
             browser.close()
