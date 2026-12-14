@@ -13,6 +13,7 @@ pnpm dlx slopzero --diff main
 pnpm dlx slopzero --fix
 pnpm dlx slopzero --patch fixes.patch
 pnpm dlx slopzero --format html --compact > report.html
+pnpm dlx slopzero --study all --format html > study.html
 ```
 
 <picture>
@@ -41,6 +42,21 @@ The standalone HTML report includes an offline **Patch** view with a cycle-break
   <source media="(prefers-color-scheme: dark)" srcset="assets/diff-studio-dark.png">
   <img alt="slopzero Patch view showing five edited files, cycle resolution from 2 to 0, health rising from 55 to 97, Download patch and Copy patch controls, and syntax-highlighted diffs" src="assets/diff-studio-light.png">
 </picture>
+
+## Offline verification studies
+
+Run `slopzero --study <name>` (or `--study all --format html`) to run deterministic whole-program proof engines offline without executing repository code:
+
+| Study | What it proves offline |
+|---|---|
+| `consumers` | Synthesizes absent TypeScript callers on native TS 7.1 to expose breaking signature changes even when old and new functions look mutually assignable |
+| `chunks` | Exhausts multi-byte UTF-8 chunk boundaries to catch streaming decoders that silently corrupt characters |
+| `restart` | Simulates mid-write crashes across byte prefixes to prove non-atomic state persistence loses data |
+| `ci` | Evaluates every `tsconfig` selected by CI scripts, injects semantic type mutants, and computes the minimal cover for blind files |
+| `parity` | Runs product-automaton BFS over shared stdout/stderr transcripts to prove whether an in-process fast path disagrees with its subprocess baseline |
+| `wake` | Solves closed-wait Horn clauses on async-generator streams to catch cancellation deadlocks before `finally` releases pending holds |
+| `memo` | Proves when a memoized function omits an output-affecting option from its cache key or collapses keys on `NaN` |
+| `fields` | Exhausts all 341 finite multi-value `FormData`/`URLSearchParams` sequences to expose repeated-key `getAll` data loss |
 
 ## How slopzero compares
 
