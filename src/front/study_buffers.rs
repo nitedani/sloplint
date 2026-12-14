@@ -14,6 +14,7 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 const BUFFER_KEYWORDS: &[&str] = &[
@@ -170,23 +171,30 @@ struct ProgramIndex {
 pub fn extract_program(program: &Program) -> Vec<BufferRetentionIr> {
     let mut index = ProgramIndex::default();
 
-    // Pass 1: gather helper summaries and Map-held stream classes across source files.
-    for file in &program.files {
-        if file.kind != FileKind::Source {
-            continue;
+    // Pass 1: gather helper summaries (multi-hop fixed point, up to 3 rounds) and Map-held stream classes across source files.
+    for round in 0..3 {
+        let before_helpers = index.helpers_by_name.len();
+        let known_helpers: Vec<String> = index.helpers_by_name.keys().cloned().collect();
+        for file in &program.files {
+            if file.kind != FileKind::Source {
+                continue;
+            }
+            let Some(text) = program.snapshot.text(&file.path) else { continue };
+            if !might_reference_buffers(text) && (round == 0 || !known_helpers.iter().any(|h| text.contains(h.as_str()))) {
+                continue;
+            }
+            let allocator = Allocator::default();
+            let source_type = SourceType::from_path(file.path.as_str()).unwrap_or_default();
+            let parsed = Parser::new(&allocator, text, source_type).parse();
+            if !parsed.diagnostics.is_empty() {
+                continue;
+            }
+            let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+            collect_program_index(&semantic, &mut index);
         }
-        let Some(text) = program.snapshot.text(&file.path) else { continue };
-        if !might_reference_buffers(text) {
-            continue;
+        if index.helpers_by_name.len() == before_helpers {
+            break;
         }
-        let allocator = Allocator::default();
-        let source_type = SourceType::from_path(file.path.as_str()).unwrap_or_default();
-        let parsed = Parser::new(&allocator, text, source_type).parse();
-        if !parsed.diagnostics.is_empty() {
-            continue;
-        }
-        let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
-        collect_program_index(&semantic, &mut index);
     }
 
     // Pass 2: analyze every function/method in candidate files.
@@ -237,15 +245,15 @@ fn collect_program_index(semantic: &Semantic<'_>, index: &mut ProgramIndex) {
             AstKind::Function(f) => {
                 let Some(body) = &f.body else { continue };
                 let Some(name) = direct_function_name(semantic, node.id()) else { continue };
-                if let Some(summary) = summarize_helper_block(semantic, &f.params, &body.statements) {
+                if let Some(summary) = summarize_helper_block(semantic, &f.params, &body.statements, index) {
                     index.helpers_by_name.entry(name).or_insert(summary);
                 }
             }
             AstKind::ArrowFunctionExpression(f) => {
                 let Some(name) = direct_function_name(semantic, node.id()) else { continue };
                 let summary = match &f.body {
-                    ArrowFunctionBody::FunctionBody(b) => summarize_helper_block(semantic, &f.params, &b.statements),
-                    other => other.as_expression().and_then(|e| summarize_helper_expr(semantic, &f.params, e)),
+                    ArrowFunctionBody::FunctionBody(b) => summarize_helper_block(semantic, &f.params, &b.statements, index),
+                    other => other.as_expression().and_then(|e| summarize_helper_expr(semantic, &f.params, e, index)),
                 };
                 if let Some(summary) = summary {
                     index.helpers_by_name.entry(name).or_insert(summary);
@@ -313,8 +321,12 @@ fn collect_named_type_refs(ty: &TSType<'_>, out: &mut BTreeSet<String>) {
     }
 }
 
-fn summarize_helper_block(semantic: &Semantic<'_>, params: &FormalParameters<'_>, statements: &[Statement<'_>]) -> Option<HelperSummary> {
-    let empty_index = ProgramIndex::default();
+fn summarize_helper_block(
+    semantic: &Semantic<'_>,
+    params: &FormalParameters<'_>,
+    statements: &[Statement<'_>],
+    index: &ProgramIndex,
+) -> Option<HelperSummary> {
     let mut env = LocalEnv::default();
     let mut param_syms = BTreeSet::new();
     for param in &params.items {
@@ -333,7 +345,7 @@ fn summarize_helper_block(semantic: &Semantic<'_>, params: &FormalParameters<'_>
             semantic,
             stmt,
             &mut env,
-            &empty_index,
+            index,
             &param_syms,
             false,
             &mut returned_copies,
@@ -347,8 +359,12 @@ fn summarize_helper_block(semantic: &Semantic<'_>, params: &FormalParameters<'_>
     finalize_helper_summary(returned_copies, returned_views, returned_fields, returned_tuple, returned_unguarded_param)
 }
 
-fn summarize_helper_expr(semantic: &Semantic<'_>, params: &FormalParameters<'_>, expr: &Expression<'_>) -> Option<HelperSummary> {
-    let empty_index = ProgramIndex::default();
+fn summarize_helper_expr(
+    semantic: &Semantic<'_>,
+    params: &FormalParameters<'_>,
+    expr: &Expression<'_>,
+    index: &ProgramIndex,
+) -> Option<HelperSummary> {
     let mut env = LocalEnv::default();
     let mut param_syms = BTreeSet::new();
     for param in &params.items {
@@ -366,7 +382,7 @@ fn summarize_helper_expr(semantic: &Semantic<'_>, params: &FormalParameters<'_>,
         semantic,
         expr,
         &env,
-        &empty_index,
+        index,
         &param_syms,
         false,
         &mut returned_copies,
@@ -532,6 +548,16 @@ fn record_helper_return_expr(
         return;
     }
     if let Some(val) = eval_expr(semantic, inner, env, index, None) {
+        for (k, fv) in &val.compound_fields {
+            if let Some(EnqueueOwnership::ZeroCopyView(op)) = fv.ownership {
+                returned_fields.insert(k.clone(), (op, fv.buffer_type));
+            }
+        }
+        for (&idx, tv) in &val.compound_tuple {
+            if let Some(EnqueueOwnership::ZeroCopyView(op)) = tv.ownership {
+                returned_tuple.insert(idx, (op, tv.buffer_type));
+            }
+        }
         match val.ownership {
             Some(EnqueueOwnership::ZeroCopyView(op)) => returned_views.push((op, val.buffer_type)),
             Some(EnqueueOwnership::OwnedCopy(op)) => returned_copies.push((op, val.buffer_type)),
@@ -685,6 +711,8 @@ struct ClassInfo {
     is_map_held: bool,
 }
 
+type CallArgViews = BTreeMap<(Option<String>, String, usize), ValInfo>;
+
 struct ExtractCtx<'a> {
     path: &'a str,
     text: &'a str,
@@ -695,6 +723,7 @@ struct ExtractCtx<'a> {
     fn_span: Span,
     function_name: String,
     class_info: Option<ClassInfo>,
+    call_args: &'a RefCell<CallArgViews>,
 }
 
 enum FnBodyRef<'a> {
@@ -706,59 +735,89 @@ fn extract_file(path: &str, text: &str, semantic: &Semantic<'_>, index: &Program
     let lines = LineIndex::new(text);
     let source_digest = format!("xxh3:{:032x}", xxhash_rust::xxh3::xxh3_128(text.as_bytes()));
     let nodes = semantic.nodes();
+    let call_args: RefCell<CallArgViews> = RefCell::new(BTreeMap::new());
 
-    for node in nodes.iter() {
-        let (fn_span, params, body_ref) = match node.kind() {
-            AstKind::Function(f) => {
-                let Some(body) = &f.body else { continue };
-                (f.span, &f.params, FnBodyRef::Stmts(&body.statements))
-            }
-            AstKind::ArrowFunctionExpression(f) => match &f.body {
-                ArrowFunctionBody::FunctionBody(b) => (f.span, &f.params, FnBodyRef::Stmts(&b.statements)),
-                other => {
-                    let Some(e) = other.as_expression() else { continue };
-                    (f.span, &f.params, FnBodyRef::Expr(e))
+    // Pass 0 records intra-file / intra-class call-argument view provenance (e.g. `this.dispatch(f.index, f.payload)`),
+    // and Pass 1 seeds callee parameters with those argument views before collecting final retention sites.
+    for pass in 0..2 {
+        let seeded_args = if pass == 1 { call_args.borrow().clone() } else { BTreeMap::new() };
+        for node in nodes.iter() {
+            let (fn_span, params, body_ref) = match node.kind() {
+                AstKind::Function(f) => {
+                    let Some(body) = &f.body else { continue };
+                    (f.span, &f.params, FnBodyRef::Stmts(&body.statements))
                 }
-            },
-            _ => continue,
-        };
+                AstKind::ArrowFunctionExpression(f) => match &f.body {
+                    ArrowFunctionBody::FunctionBody(b) => (f.span, &f.params, FnBodyRef::Stmts(&b.statements)),
+                    other => {
+                        let Some(e) = other.as_expression() else { continue };
+                        (f.span, &f.params, FnBodyRef::Expr(e))
+                    }
+                },
+                _ => continue,
+            };
 
-        let class_info = enclosing_class(semantic, node.id()).and_then(|cid| {
-            let AstKind::Class(c) = nodes.kind(cid) else { return None };
-            Some(inspect_class(c, index))
-        });
+            let class_info = enclosing_class(semantic, node.id()).and_then(|cid| {
+                let AstKind::Class(c) = nodes.kind(cid) else { return None };
+                Some(inspect_class(c, index))
+            });
+            let direct_name = direct_function_name(semantic, node.id());
+            let class_key = class_info.as_ref().and_then(|c| c.name.clone());
 
-        let function_name = format_function_name(semantic, node.id(), Some(node.id()));
-        let ctx =
-            ExtractCtx { path, text, lines: &lines, source_digest: &source_digest, semantic, index, fn_span, function_name, class_info };
+            let function_name = format_function_name(semantic, node.id(), Some(node.id()));
+            let ctx = ExtractCtx {
+                path,
+                text,
+                lines: &lines,
+                source_digest: &source_digest,
+                semantic,
+                index,
+                fn_span,
+                function_name,
+                class_info,
+                call_args: &call_args,
+            };
 
-        let mut env = LocalEnv::default();
-        for param in &params.items {
-            bind_param_types(param, &mut env);
-            bind_param_queues(param, &mut env);
-        }
-
-        let mut fn_records = Vec::new();
-        match body_ref {
-            FnBodyRef::Stmts(stmts) => analyze_statements(&ctx, stmts, &mut env, &mut fn_records),
-            FnBodyRef::Expr(expr) => analyze_expr_for_effects(&ctx, expr, &mut env, &mut fn_records),
-        }
-
-        // If this function writes buffer slices to 2+ distinct persistent queues, promote to MultiQueueDemux.
-        let distinct_queues: BTreeSet<&str> = fn_records.iter().map(|r| r.queue_name.as_str()).collect();
-        if distinct_queues.len() >= 2 {
-            for rec in &mut fn_records {
-                rec.topology = QueueTopology::MultiQueueDemux;
+            let mut env = LocalEnv::default();
+            for (idx, param) in params.items.iter().enumerate() {
+                bind_param_types(param, &mut env);
+                bind_param_queues(param, &mut env);
+                if pass == 1
+                    && let Some(ref callee_name) = direct_name
+                    && let BindingPattern::BindingIdentifier(id) = &param.pattern
+                    && let Some(sym) = id.symbol_id.get()
+                    && let Some(arg_val) = seeded_args.get(&(class_key.clone(), callee_name.clone(), idx))
+                {
+                    env.vals.insert(sym, arg_val.clone());
+                }
             }
-        }
-        // If this method lives in a class held inside a Map<K, StreamClass>, promote to MultiQueueDemux.
-        if ctx.class_info.as_ref().is_some_and(|c| c.is_map_held) {
-            for rec in &mut fn_records {
-                rec.topology = QueueTopology::MultiQueueDemux;
-            }
-        }
 
-        out.extend(fn_records);
+            let mut fn_records = Vec::new();
+            match body_ref {
+                FnBodyRef::Stmts(stmts) => analyze_statements(&ctx, stmts, &mut env, &mut fn_records),
+                FnBodyRef::Expr(expr) => analyze_expr_for_effects(&ctx, expr, &mut env, &mut fn_records),
+            }
+
+            if pass == 0 {
+                continue;
+            }
+
+            // If this function writes buffer slices to 2+ distinct persistent queues, promote to MultiQueueDemux.
+            let distinct_queues: BTreeSet<&str> = fn_records.iter().map(|r| r.queue_name.as_str()).collect();
+            if distinct_queues.len() >= 2 {
+                for rec in &mut fn_records {
+                    rec.topology = QueueTopology::MultiQueueDemux;
+                }
+            }
+            // If this method lives in a class held inside a Map<K, StreamClass>, promote to MultiQueueDemux.
+            if ctx.class_info.as_ref().is_some_and(|c| c.is_map_held) {
+                for rec in &mut fn_records {
+                    rec.topology = QueueTopology::MultiQueueDemux;
+                }
+            }
+
+            out.extend(fn_records);
+        }
     }
 }
 
@@ -1016,6 +1075,32 @@ fn analyze_expr_for_effects(ctx: &ExtractCtx<'_>, expr: &Expression<'_>, env: &m
 }
 
 fn handle_call_effect(ctx: &ExtractCtx<'_>, call: &CallExpression<'_>, env: &mut LocalEnv, out: &mut Vec<BufferRetentionIr>) {
+    // 0. Record intra-class (`this.method(...)`) and same-file (`helper(...)`) call-argument view provenance.
+    let call_target: Option<(Option<String>, String)> = if let Some((recv, m)) = member_call_parts(&call.callee) {
+        if matches!(unwrap_expr(recv), Expression::ThisExpression(_)) {
+            Some((ctx.class_info.as_ref().and_then(|c| c.name.clone()), m.to_string()))
+        } else {
+            None
+        }
+    } else {
+        expr_ident_name(&call.callee).map(|name| (None, name.to_string()))
+    };
+    if let Some((class_key, callee_name)) = call_target {
+        for (idx, arg) in call.arguments.iter().enumerate() {
+            let Some(arg_expr) = arg.as_expression() else { continue };
+            if let Some(val) = extract_retained_value(ctx.semantic, arg_expr, env, ctx.index, ctx.class_info.as_ref()) {
+                let mut map = ctx.call_args.borrow_mut();
+                let key = (class_key.clone(), callee_name.clone(), idx);
+                match map.get(&key) {
+                    Some(cur) if matches!(cur.ownership, Some(EnqueueOwnership::ZeroCopyView(_))) => {}
+                    _ => {
+                        map.insert(key, val);
+                    }
+                }
+            }
+        }
+    }
+
     let Some((receiver, method)) = member_call_parts(&call.callee) else { return };
 
     // 1. Detect `dst.set(src)` where `dst` is a freshly allocated TypedArray/Buffer -> upgrades `dst` to OwnedCopy.

@@ -479,3 +479,68 @@ fn json_html_and_compact_html_round_trip_and_study_all() {
         "expected buffers witness in --study all: {all_val}"
     );
 }
+
+#[test]
+fn multi_hop_reader_to_dispatch_proves_telefunc_demux_retention() {
+    let td = TempDir::new().unwrap();
+    write(td.path(), "package.json", r#"{"name":"buffers-multihop","private":true,"type":"module"}"#);
+    write(
+        td.path(),
+        "src/envelope.ts",
+        r#"
+export function decodeIndexedFrame(frameBody: Uint8Array): { index: number; payload: Uint8Array } {
+  return { index: frameBody[0]!, payload: frameBody.subarray(1) };
+}
+"#,
+    );
+    write(
+        td.path(),
+        "src/reader.ts",
+        r#"
+import { decodeIndexedFrame } from './envelope';
+export abstract class BaseReader {
+  abstract readExact(n: number): Promise<Uint8Array>;
+  async readNextFrame(): Promise<{ index: number; payload: Uint8Array } | null> {
+    const frameData = await this.readExact(16);
+    return decodeIndexedFrame(frameData);
+  }
+}
+"#,
+    );
+    write(
+        td.path(),
+        "src/demux.ts",
+        r#"
+import type { BaseReader } from './reader';
+class Fifo<T> {
+  private items: T[] = [];
+  push(item: T): void { this.items.push(item); }
+}
+export class FrameDemuxer {
+  private pendingFrames = new Map<number, Fifo<Uint8Array>>();
+  constructor(private streamReader: BaseReader) {}
+  async ensureReading(): Promise<void> {
+    const frame = await this.streamReader.readNextFrame();
+    if (frame === null) return;
+    this.dispatch(frame.index, frame.payload);
+  }
+  private dispatch(index: number, payload: Uint8Array): void {
+    let pending = this.pendingFrames.get(index);
+    if (!pending) this.pendingFrames.set(index, (pending = new Fifo()));
+    pending.push(payload);
+  }
+}
+"#,
+    );
+
+    let out = slopzero(td.path(), &["--study", "buffers", "--format", "json"]);
+    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 1, "expected 1 multi-hop witness: {report}");
+    assert_eq!(cases[0]["status"], "witness");
+    assert_eq!(metric(&cases[0], "Queued payload"), "256 B");
+    assert_eq!(metric(&cases[0], "Reachable backing bytes"), "8,388,608 B (32,768x)");
+    assert_eq!(metric(&cases[0], "Copy queue 0 only"), "8,388,736 B (+128 B, dominated)");
+    assert_eq!(metric(&cases[0], "Copy both at enqueue"), "256 B (-8,388,352 B)");
+}
