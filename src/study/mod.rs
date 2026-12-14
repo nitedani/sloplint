@@ -19,6 +19,7 @@ pub mod publication;
 pub mod redaction;
 pub mod replay;
 pub mod restart;
+pub mod route_match;
 pub mod schema;
 pub mod scopes;
 pub mod sourcemaps;
@@ -57,6 +58,9 @@ pub enum StudyKind {
     Hydration,
     Upsert,
     Sourcemaps,
+    #[serde(rename = "route-match")]
+    #[value(name = "route-match")]
+    RouteMatch,
     All,
 }
 
@@ -86,6 +90,7 @@ impl StudyKind {
             Self::Hydration => "hydration",
             Self::Upsert => "upsert",
             Self::Sourcemaps => "sourcemaps",
+            Self::RouteMatch => "route-match",
             Self::All => "all",
         }
     }
@@ -198,6 +203,7 @@ pub fn run(
         StudyKind::Hydration => hydration::run(head, base),
         StudyKind::Upsert => upsert::run(head, base),
         StudyKind::Sourcemaps => sourcemaps::run(head, base),
+        StudyKind::RouteMatch => route_match::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -222,6 +228,7 @@ pub fn run(
             all.extend(hydration::run(head, base));
             all.extend(upsert::run(head, base));
             all.extend(sourcemaps::run(head, base));
+            all.extend(route_match::run(head, base));
             all
         }
     };
