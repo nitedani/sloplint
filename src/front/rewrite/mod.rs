@@ -7,6 +7,7 @@
 
 pub mod arch;
 pub mod async_ops;
+pub mod batch_remove;
 pub mod expr_prune;
 pub mod safety;
 pub mod sig_flow;

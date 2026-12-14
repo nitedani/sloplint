@@ -3,6 +3,7 @@
 
 mod arch_fix;
 mod async_fix;
+pub(crate) mod batch_remove;
 pub mod blunder;
 mod board;
 pub mod budget;
@@ -71,6 +72,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &safety_fix::RepairSafetyAndResource,
     &types_fix::TightenTypes,
     &arch_fix::CleanArchitecture,
+    &batch_remove::BatchRemove,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,

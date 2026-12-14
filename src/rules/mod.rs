@@ -566,6 +566,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::mined_rules::REPEATED_BRANCH_SUBEXPRESSION,
     &front::local::repeated_condition::RULE,
     &repeated_dispatch::RULE,
+    &crate::plan::batch_remove::RULE,
     &front::local::repeated_literal::RULE,
     &flow_taint::REQUEST_FORGERY,
     &reset_effect::RULE,

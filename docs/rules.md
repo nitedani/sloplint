@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 438 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 439 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 140 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 141 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -252,6 +252,7 @@ What the program shows about declarations whose every use slopzero sees: what ea
 | `duplicate-union` | P3 | shape | duplication | A string-literal union of three or more members declared again with the same members in another file; a re-export and generated files aside |
 | `phantom-option-member` | P3 | shape | contracts | A member of a destructured options parameter, or a `p.m ?? e` read, that no call passes; or an optional member of a type that code reads and nothing sets |
 | `repeated-dispatch` | P3 | shape | architecture | A string-literal union of three or more members that four or more functions in three or more files each test member by member: every new member must be added in each; `max` sets the number of functions |
+| `repeated-immutable-map-rebuild` | P3 | shape | correctness | An immutable record-deletion helper invoked repeatedly inside `.reduce()` or a loop, copying object maps on every iteration instead of batching deletions in one reference-identity-preserving pass |
 | `unpassed-prop` | P3 | shape | contracts | A destructured prop of a component with two or more JSX sites, none spreading props, that no site passes |
 | `write-only-field` | P3 | shape | contracts | A type member that code writes and nothing reads, by name or as a string key; types with an index signature and values passed to `JSON.stringify` or `postMessage` aside |
 | `dead-default` | P4 | local | contracts | A parameter default that never applies: each call passes a literal, an object, or a value that cannot be `undefined` |
