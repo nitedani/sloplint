@@ -47,7 +47,13 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             if !declared_empty || t.span.contains_inclusive(nodes.kind(declaration).span()) || written(cx, symbol, handler.span) {
                 continue;
             }
-            if let Some(read) = unchecked_read_after(cx, symbol, t.span).filter(|read| reached_directly(cx, node.id(), *read)) {
+            let has_type_annotation = matches!(
+                nodes.kind(declaration),
+                AstKind::VariableDeclarator(d) if d.type_annotation.is_some()
+            );
+            if let Some(read) =
+                unchecked_read_after(cx, symbol, t.span, has_type_annotation).filter(|read| reached_directly(cx, node.id(), *read))
+            {
                 let line = cx.span(read.start, read.end).line;
                 let message = format!("`{}` is read on line {line}, but this `catch` neither leaves nor sets it", id.name);
                 out.push(cx.text_finding(&RULE, handler.span.start, handler.span.end, &id.name, message));
@@ -103,7 +109,7 @@ fn written(cx: &Cx, symbol: SymbolId, within: Span) -> bool {
 }
 
 /// The first read of `symbol` after `after`, unless a write or a check of it comes first.
-fn unchecked_read_after(cx: &Cx, symbol: SymbolId, after: Span) -> Option<Span> {
+fn unchecked_read_after(cx: &Cx, symbol: SymbolId, after: Span, has_type_annotation: bool) -> Option<Span> {
     let nodes = cx.semantic.nodes();
     let first = cx
         .semantic
@@ -113,6 +119,16 @@ fn unchecked_read_after(cx: &Cx, symbol: SymbolId, after: Span) -> Option<Span> 
         .min_by_key(|r| nodes.kind(r.node_id()).span().start)?;
     let span = nodes.kind(first.node_id()).span();
     if first.is_write() {
+        return None;
+    }
+    // `let x; try { x = probe() } catch {} return x` with no non-nullable type annotation intentionally
+    // returns `T | undefined` rather than dereferencing `x`.
+    if !has_type_annotation
+        && matches!(
+            nodes.parent_kind(first.node_id()),
+            AstKind::ReturnStatement(r) if r.argument.as_ref().is_some_and(|a| a.span() == span)
+        )
+    {
         return None;
     }
     let statement = |k: &AstKind| {

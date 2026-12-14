@@ -631,7 +631,7 @@ fn is_escaped_regex_expr(cx: &Cx, expr: &Expression, depth: u8) -> bool {
 }
 
 fn is_const_literal_or_regex_binding(cx: &Cx, expr: &Expression, depth: u8) -> bool {
-    if depth > 2 {
+    if depth > 6 {
         return false;
     }
     let inner = expr.get_inner_expression();
@@ -641,6 +641,11 @@ fn is_const_literal_or_regex_binding(cx: &Cx, expr: &Expression, depth: u8) -> b
         | Expression::BooleanLiteral(_)
         | Expression::BigIntLiteral(_)
         | Expression::RegExpLiteral(_) => true,
+        Expression::ConditionalExpression(c) => {
+            is_const_literal_or_regex_binding(cx, &c.consequent, depth + 1)
+                && is_const_literal_or_regex_binding(cx, &c.alternate, depth + 1)
+        }
+        Expression::TemplateLiteral(t) => t.expressions.iter().all(|e| is_const_literal_or_regex_binding(cx, e, depth + 1)),
         Expression::NewExpression(n) => super::callee_name(&n.callee) == Some("RegExp"),
         Expression::StaticMemberExpression(m) => m.property.name == "source",
         Expression::Identifier(_) => {
