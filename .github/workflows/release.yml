@@ -3,6 +3,10 @@ name: Release
 on:
   push:
     tags: ['v*']
+    branches: [main]
+    paths:
+      - 'CHANGELOG.md'
+      - '**/CHANGELOG.md'
   workflow_dispatch:
 
 permissions:
@@ -10,7 +14,27 @@ permissions:
   id-token: write
 
 jobs:
+  sync-github-releases:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sync-github-releases
+      cancel-in-progress: false
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - run: pnpm install --ignore-scripts
+      - run: pnpm exec release-me generate-github-releases
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
   build:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     strategy:
       matrix:
         include:
@@ -40,13 +64,18 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: pnpm/action-setup@v6
+      - run: pnpm install --ignore-scripts
       - run: node scripts/prepare-npm.mjs --check-sync
       # Each target's binary lands in binaries/<target>/.
       - uses: actions/download-artifact@v8
@@ -66,10 +95,24 @@ jobs:
           done
           (cd release && sha256sum * > SHA256SUMS)
       - run: node scripts/prepare-npm.mjs --binaries binaries --out npm-dist
-      # Publishes the 5 platform binary packages; `release-npm.yml` (@brillout/release-me) publishes `slopzero` itself.
-      # The first release needs an NPM_TOKEN secret: npm trusts a publisher only for a package that exists.
-      # Once each package trusts this workflow, delete the secret and releases publish through OIDC.
-      - name: Publish platform packages to npm
+      - name: Sync GitHub Release and upload binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            tag="v$(node -p "require('./npm/slopzero/package.json').version")"
+          fi
+          pnpm exec release-me generate-github-releases || true
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber
+          else
+            gh release create "$tag" release/* --title "$tag" --generate-notes
+          fi
+      # Publishes all 5 platform binary packages first, then `slopzero` itself via OIDC
+      # trusted publishing (all 6 packages trust `release.yml`; optional NPM_TOKEN fallback).
+      - name: Publish packages to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -85,24 +128,9 @@ jobs:
               npm publish "$package" --provenance --access public
             fi
           done
-          if [ -n "$NODE_AUTH_TOKEN" ]; then
-            ver=$(node -p "require('./npm-dist/slopzero/package.json').version")
-            if ! npm view "slopzero@${ver}" version >/dev/null 2>&1; then
-              npm publish ./npm-dist/slopzero --provenance --access public
-            fi
-          fi
-      # `release-github.yml` (@brillout/release-me) manages the GitHub Release body from CHANGELOG.md.
-      # Upload the binary archives to it if it already exists, otherwise create it first.
-      - name: Upload release binaries
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            tag="v$(node -p "require('./npm/slopzero/package.json').version")"
-          fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" release/* --clobber
+          ver=$(node -p "require('./npm-dist/slopzero/package.json').version")
+          if npm view "slopzero@${ver}" version >/dev/null 2>&1; then
+            echo "skipping slopzero@${ver} (already published)"
           else
-            gh release create "$tag" release/* --title "$tag" --generate-notes
+            npm publish ./npm-dist/slopzero --provenance --access public
           fi
