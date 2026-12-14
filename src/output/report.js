@@ -4056,6 +4056,64 @@ const studyOps = {
     render();
     return el('div', 'study-widget study-memo-lab', head, callsGrid, compare, fixSlot);
   },
+  replayFindEntry(entries, base, isRelative) {
+    return entries.find(e => e.base === base && e.relative === isRelative) ?? entries[0];
+  },
+  replayMount2Source(entry, m1, withFix, isRelative) {
+    if (withFix) return 'render snapshot (' + entry.base + ')';
+    if (isRelative) return 'mutated location (' + m1 + ')';
+    return 'absolute path';
+  },
+  replayOutcomeBox(title, path, sourceText, suffix) {
+    return studyOps.chunkBox(title, el('code', '', path), studyOps.note('Resolved from ' + sourceText + suffix));
+  },
+  buildReplayLab(spec) {
+    const entries = Array.isArray(spec.entries) ? spec.entries : [];
+    if (!entries.length) return null;
+    const bases = Array.isArray(spec.bases) && spec.bases.length ? spec.bases : ['/a'];
+    let activeBase = bases.includes('/a') ? '/a' : bases[0];
+    let isRelative = true;
+    let withFix = false;
+
+    const baseRow = studyOps.switchRow('Base prefix');
+    const baseBtns = bases.map(b => {
+      const btn = studyOps.toggleBtn(b, () => { activeBase = b; render(); });
+      baseRow.append(btn);
+      return [b, btn];
+    });
+    const relBtn = studyOps.toggleBtn('Relative', () => { isRelative = true; render(); });
+    const absBtn = studyOps.toggleBtn('Absolute', () => { isRelative = false; render(); });
+    const fixBtn = studyOps.toggleBtn('Render-time resolve', () => { withFix = !withFix; render(); });
+    const modeRow = studyOps.switchRow('Target', relBtn, absBtn);
+    if (spec.repair_code) modeRow.append(fixBtn);
+
+    const badgeSlot = el('span', '');
+    const compare = studyOps.compareGrid();
+    const fixSlot = studyOps.cmdBox();
+
+    function render() {
+      baseBtns.forEach(([b, btn]) => pressed(btn, b === activeBase));
+      pressed(relBtn, isRelative);
+      pressed(absBtn, !isRelative);
+      pressed(fixBtn, withFix);
+      const entry = studyOps.replayFindEntry(entries, activeBase, isRelative);
+      const m1 = withFix ? (entry.mount1_fixed ?? entry.mount1) : entry.mount1;
+      const m2 = withFix ? (entry.mount2_fixed ?? entry.mount2) : entry.mount2;
+      const drifted = m1 !== m2;
+      badgeSlot.replaceChildren(studyOps.pill(studyOps.toneClass(!drifted), drifted ? 'Strict Mode drift' : 'Destination stable'));
+      const m2Src = studyOps.replayMount2Source(entry, m1, withFix, isRelative);
+      compare.replaceChildren(
+        studyOps.replayOutcomeBox('Mount 1 (setup)', m1, entry.base, ' · target ' + entry.target),
+        studyOps.replayOutcomeBox('Mount 2 (Strict Mode replay)', m2, m2Src, drifted ? ' · drifted' : ' · unchanged'),
+      );
+      const extras = withFix && spec.repair_code ? [studyOps.renderCode(spec.repair_code)] : [];
+      fixSlot.replaceChildren(...extras);
+    }
+
+    const head = studyOps.widgetHead('Strict Mode replay · ' + (spec.component ?? 'component'), badgeSlot, baseRow, modeRow);
+    render();
+    return el('div', 'study-widget study-replay-lab', head, compare, fixSlot);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -4066,6 +4124,7 @@ const studyOps = {
     if (spec.kind === 'wake') return studyOps.buildWakeLab(spec);
     if (spec.kind === 'memo') return studyOps.buildMemoLab(spec);
     if (spec.kind === 'fields') return studyOps.buildFieldsLab(spec);
+    if (spec.kind === 'replay') return studyOps.buildReplayLab(spec);
     return null;
   },
   buildAlternatives(alts) {
