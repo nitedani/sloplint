@@ -377,32 +377,42 @@ fn blast_radius(m: &CandidateMeta) -> usize {
     m.writes.len() + m.reads.len() + if m.changes_cycles { 50 } else { 0 }
 }
 
+#[derive(Clone, Copy)]
+struct PackPolicy {
+    quick_only: bool,
+    prefer_structural: bool,
+    lane_cap: usize,
+}
+
 fn pack_next_batch(
     remaining: &mut Vec<usize>,
     proposals: &[Scored],
     metas: &[CandidateMeta],
     dag: &dag::RefactorDag,
     patches: &[Patch],
-    quick_only: bool,
-    lane_cap: usize,
+    policy: PackPolicy,
 ) -> Vec<usize> {
+    let PackPolicy { quick_only, prefer_structural, lane_cap } = policy;
     if remaining.is_empty() {
         return Vec::new();
     }
-    let ordered: Vec<usize> = if quick_only {
-        // Prioritize quick moves (`Fast` and `ScopedCone`) ahead of `Full`, giving high-impact
-        // structural refactors early slots instead of starving them behind low-priority leaves.
-        let mut by_cost: Vec<(bool, std::cmp::Reverse<u64>, bool, usize, usize)> = remaining
+    let ordered: Vec<usize> = if quick_only || prefer_structural {
+        // Prioritize quick moves (`Fast` and `ScopedCone`) ahead of `Full`, and when
+        // `prefer_structural` is set give multi-file architectural refactors first-class slots
+        // instead of starving them behind hundreds of local leaf edits.
+        let mut by_cost: Vec<(bool, bool, std::cmp::Reverse<u64>, bool, usize, usize)> = remaining
             .iter()
             .enumerate()
             .map(|(pos, &id)| {
                 let m = &metas[id];
                 let band = search::score(&proposals[id].payoff).band.max(if m.is_structural { 25 } else { 0 });
-                (m.needs_full_rebuild(), std::cmp::Reverse(band), !m.is_structural, blast_radius(m), pos)
+                let full_pen = quick_only && m.needs_full_rebuild();
+                let struct_pen = prefer_structural && !m.is_structural;
+                (full_pen, struct_pen, std::cmp::Reverse(band), !m.is_structural, blast_radius(m), pos)
             })
             .collect();
         by_cost.sort_unstable();
-        by_cost.into_iter().map(|(_, _, _, _, pos)| remaining[pos]).collect()
+        by_cost.into_iter().map(|(_, _, _, _, _, pos)| remaining[pos]).collect()
     } else {
         std::mem::take(remaining)
     };
@@ -442,7 +452,7 @@ fn pack_next_batch(
             batch.push(id);
         } else if independent {
             deferred.push(id);
-        } else if !quick_only {
+        } else if !quick_only && !prefer_structural {
             next_remaining.push(id);
         }
     }
@@ -451,7 +461,7 @@ fn pack_next_batch(
     let file_limit = max_files_for(batch_lane.unwrap_or(JudgeLane::Fast));
     for id in deferred {
         if !spill_allowed {
-            if !quick_only {
+            if !quick_only && !prefer_structural {
                 next_remaining.push(id);
             }
             continue;
@@ -466,11 +476,11 @@ fn pack_next_batch(
             batch_lines += metas[id].line_est;
             taken.insert(id);
             batch.push(id);
-        } else if !quick_only {
+        } else if !quick_only && !prefer_structural {
             next_remaining.push(id);
         }
     }
-    if quick_only {
+    if quick_only || prefer_structural {
         remaining.retain(|id| !taken.contains(id));
     } else {
         *remaining = next_remaining;
@@ -661,7 +671,18 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     } else {
         usize::MAX
     };
-    let tail_raw = if indexed_raw.len() > mat_cap { indexed_raw.split_off(mat_cap) } else { Vec::new() };
+    let tail_raw = if indexed_raw.len() > mat_cap {
+        // Never evict intricate multi-file structural refactors behind hundreds of leaf fixes.
+        let (mut structural, mut local): (Vec<_>, Vec<_>) =
+            indexed_raw.into_iter().partition(|(_, m)| endstate::is_structural_move(m.mv.kind));
+        let local_keep = mat_cap.saturating_sub(structural.len());
+        let tail = if local.len() > local_keep { local.split_off(local_keep) } else { Vec::new() };
+        structural.extend(local);
+        indexed_raw = structural;
+        tail
+    } else {
+        Vec::new()
+    };
     for (_, m) in tail_raw {
         let mut advice = search::advice(&m.mv, Unproven::NoGain);
         advice.classification = "not_reached";
@@ -838,7 +859,14 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                     half
                 } else if !st.remaining.is_empty() {
                     let want_quick = full_in_wave >= max_full_judges;
-                    let batch = pack_next_batch(&mut st.remaining, &proposals, &metas, dag_ref, &patches, want_quick, st.target_batch);
+                    let batch = pack_next_batch(
+                        &mut st.remaining,
+                        &proposals,
+                        &metas,
+                        dag_ref,
+                        &patches,
+                        PackPolicy { quick_only: want_quick, prefer_structural: false, lane_cap: st.target_batch },
+                    );
                     if want_quick && batch.iter().any(|&id| metas[id].needs_full_rebuild()) {
                         st.bisect_queue.push_front(batch);
                         break;
@@ -938,20 +966,35 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                             pool_cvar.notify_all();
                                             return;
                                         }
-                                        st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                                        st = pool_cvar.wait_timeout(st, Duration::from_millis(150)).unwrap_or_else(|e| e.into_inner()).0;
                                         continue;
                                     }
-                                    let quick_lane = must_quick || (tight_budget && has_quick) || (st.dispatched % 2 == 1);
-                                    let lane_cap = if tight_budget {
+                                    let has_structural = st
+                                        .remaining
+                                        .iter()
+                                        .any(|&id| metas_ref[id].is_structural && (!must_quick || !metas_ref[id].needs_full_rebuild()));
+                                    let prefer_structural = has_structural && st.dispatched.is_multiple_of(3);
+                                    let quick_lane =
+                                        must_quick || (!prefer_structural && ((tight_budget && has_quick) || (st.dispatched % 2 == 1)));
+                                    let lane_cap = if prefer_structural {
+                                        2
+                                    } else if tight_budget {
                                         st.target_batch.min(4)
                                     } else if quick_lane && cx.budget.left().is_some_and(|l| l < Duration::from_secs(12)) {
                                         st.target_batch.min(3)
                                     } else {
                                         st.target_batch
                                     };
-                                    pack_next_batch(&mut st.remaining, proposals_ref, metas_ref, dag_ref, patches_ref, quick_lane, lane_cap)
+                                    pack_next_batch(
+                                        &mut st.remaining,
+                                        proposals_ref,
+                                        metas_ref,
+                                        dag_ref,
+                                        patches_ref,
+                                        PackPolicy { quick_only: quick_lane, prefer_structural, lane_cap },
+                                    )
                                 } else if st.in_flight > 0 {
-                                    st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                                    st = pool_cvar.wait_timeout(st, Duration::from_millis(150)).unwrap_or_else(|e| e.into_inner()).0;
                                     continue;
                                 } else {
                                     st.stopped = true;
@@ -1313,7 +1356,9 @@ fn choose(
     verified_batches: &[Vec<usize>],
 ) -> Option<Checked> {
     let mut exclusions = std::mem::take(&mut plan.endstate.excluded_for_regression);
+    let mut choose_attempts = 0usize;
     let checked = loop {
+        choose_attempts += 1;
         let mut greedy_fallback = false;
         let select = |dag: &dag::RefactorDag| {
             if trials.review {
@@ -1368,10 +1413,9 @@ fn choose(
                 .collect();
             structural_files.len() > recheck::SCOPED_CONE_MAX_TOUCHED
         };
-        if cx.budget.is_limited()
-            && !need_program
-            && !trials.escrow.admits_refinement(plan.moves.len(), true)
-            && selection_needs_full
+        let budget_tight = cx.budget.is_limited() && (cx.budget.expired() || !trials.escrow.admits_refinement(plan.moves.len(), true));
+        if budget_tight
+            && (selection_needs_full || choose_attempts > 6)
             && let Some(fallback) = compose_mixed_endstate(plan, cx, trials, start, verified_batches)
                 .or_else(|| best_cached_verified_batch(plan, cx, trials, start, verified_batches))
         {
@@ -1383,7 +1427,8 @@ fn choose(
             plan.endstate = fallback;
             break None;
         }
-        match check_selection(plan, cx, trials, ids, need_program) {
+        let run_need_program = need_program && !budget_tight;
+        match check_selection(plan, cx, trials, ids, run_need_program) {
             Ok((checked, patch, evidence)) => {
                 end.findings_cured = evidence.closed.values().sum();
                 end.cyclic_files_after = (end.cyclic_files_before as i32 + evidence.cycles) as usize;
@@ -1408,7 +1453,9 @@ fn choose(
                     plan.dag.forbidden.push(exact);
                     continue;
                 }
-                if cx.budget.is_limited() && !trials.escrow.admits_refinement(plan.moves.len(), true) {
+                if cx.budget.is_limited()
+                    && (choose_attempts >= 8 || cx.budget.expired() || !trials.escrow.admits_refinement(plan.moves.len(), true))
+                {
                     // Budget expired during multi-batch conflict recovery: compose verified
                     // structural + disjoint fast moves cleanly, else pick the best cached batch.
                     let fallback = compose_mixed_endstate(plan, cx, trials, start, verified_batches)
@@ -1428,8 +1475,12 @@ fn choose(
                     }
                     break None;
                 }
-                let failing =
-                    dag::isolate(ids.clone(), |trial| check_selection(plan, cx, trials, trial, false).is_err_and(|e| e == failure));
+                let failing = dag::isolate(ids.clone(), |trial| {
+                    if cx.budget.is_limited() && cx.budget.expired() {
+                        return false;
+                    }
+                    check_selection(plan, cx, trials, trial, false).is_err_and(|e| e == failure)
+                });
                 for &id in &failing {
                     exclusions.push((id, why.clone()));
                 }
