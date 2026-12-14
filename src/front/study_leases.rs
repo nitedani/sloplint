@@ -650,6 +650,7 @@ struct AsyncMethodFacts {
 #[derive(Debug, Default)]
 struct ScopeFacts {
     local_consts: BTreeMap<String, u64>,
+    sleep_helpers: BTreeMap<String, (DurationValue, Span)>,
     timer_arms: Vec<TimerArmSite>,
     clear_timers: Vec<ClearTimerSite>,
     deadlines: Vec<DeadlineSite>,
@@ -861,6 +862,14 @@ fn analyze_class(
                     collect_constructor_field_defaults(&body.statements, env, &mut facts.local_consts);
                 }
             }
+            ClassElement::MethodDefinition(m) => {
+                if let Some(mname) = key_name(&m.key)
+                    && let Some(body) = &m.value.body
+                    && let Some(sleep_dur) = extract_sleep_helper_duration(&body.statements, text, env, &facts.local_consts)
+                {
+                    facts.sleep_helpers.insert(mname.to_string(), sleep_dur);
+                }
+            }
             _ => {}
         }
     }
@@ -964,7 +973,7 @@ fn analyze_factory_body(
 
     // Also inspect top-level body itself as a method if it has an async loop or direct setInterval/setTimeout.
     let local_copy = facts.local_consts.clone();
-    let method_facts = extract_async_method_facts(name, false, stmts, text, env, &local_copy);
+    let method_facts = extract_async_method_facts(name, false, stmts, text, env, &local_copy, &facts.sleep_helpers);
     if method_facts.has_transport_call || method_facts.async_sleep_loop_duration.is_some() {
         facts.methods.push(method_facts);
     }
@@ -1148,7 +1157,7 @@ fn scan_method_body(
     scan_stmts_for_timers(stmts, text, env, &mlocal, facts);
     collect_protocol_tokens_from_stmts(stmts, &mut facts.protocol_tokens);
 
-    let mf = extract_async_method_facts(name, is_async, stmts, text, env, &mlocal);
+    let mf = extract_async_method_facts(name, is_async, stmts, text, env, &mlocal, &facts.sleep_helpers);
     if mf.has_transport_call || mf.async_sleep_loop_duration.is_some() || mf.rearms_after_await || mf.reply_timeout_ms.is_some() {
         facts.methods.push(mf);
     }
@@ -1309,9 +1318,10 @@ fn scan_expr_for_timers(
             {
                 facts.has_any_state_release = Some((obj, format!("{cname}()")));
             }
+            let passthrough = if call.arguments.len() == 1 { assigned_to } else { None };
             for arg in &call.arguments {
                 if let Some(e) = arg.as_expression() {
-                    scan_expr_for_timers(e, None, text, env, local, facts);
+                    scan_expr_for_timers(e, passthrough, text, env, local, facts);
                 }
             }
         }
@@ -1456,8 +1466,15 @@ fn inspect_callback_expr(
                         *mutated_state = Some((cname.to_string(), format!("{cname}()")));
                     }
                 }
-                // Also recognize explicit expiry/wake callbacks like `this.onExpire?.()` or `onResume()`.
-                if mutated_state.is_none() && looks_like_expiry_callback_name(cname) {
+                // Also recognize explicit expiry/wake callbacks like `this.onExpire?.()`, `onResume()`,
+                // or resetting state via an empty-collection call on `this` (`this.apply([], [])`).
+                if mutated_state.is_none()
+                    && (looks_like_expiry_callback_name(cname)
+                        || (matches!(call.callee.get_inner_expression(), Expression::StaticMemberExpression(m) if matches!(m.object.get_inner_expression(), Expression::ThisExpression(_)))
+                            && call.arguments.iter().any(|a| {
+                                matches!(a.as_expression().map(Expression::get_inner_expression), Some(Expression::ArrayExpression(arr)) if arr.elements.is_empty())
+                            })))
+                {
                     *mutated_state = Some((cname.to_string(), format!("invokes {cname}()")));
                 }
             }
@@ -1596,6 +1613,7 @@ fn extract_async_method_facts(
     text: &str,
     env: &BTreeMap<String, u64>,
     local: &BTreeMap<String, u64>,
+    sleep_helpers: &BTreeMap<String, (DurationValue, Span)>,
 ) -> AsyncMethodFacts {
     let mut facts = AsyncMethodFacts {
         name: name.to_string(),
@@ -1617,18 +1635,20 @@ fn extract_async_method_facts(
     let mut abort_timeout_ms: Option<u64> = None;
     let mut seen_await = false;
 
-    walk_async_stmts(stmts, text, env, local, &mut seen_await, &mut abort_timeout_ms, &mut facts);
+    walk_async_stmts(stmts, text, env, local, sleep_helpers, &mut seen_await, &mut abort_timeout_ms, &mut facts);
     if facts.reply_timeout_ms.is_none() {
         facts.reply_timeout_ms = abort_timeout_ms;
     }
     facts
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_async_stmts(
     stmts: &[Statement<'_>],
     text: &str,
     env: &BTreeMap<String, u64>,
     local: &BTreeMap<String, u64>,
+    sleep_helpers: &BTreeMap<String, (DurationValue, Span)>,
     seen_await: &mut bool,
     abort_timeout_ms: &mut Option<u64>,
     facts: &mut AsyncMethodFacts,
@@ -1639,24 +1659,24 @@ fn walk_async_stmts(
                 check_if_guards(i, text, facts);
                 walk_async_expr(&i.test, text, env, local, seen_await, abort_timeout_ms, facts);
                 let before = *seen_await;
-                walk_async_stmts(std::slice::from_ref(&i.consequent), text, env, local, seen_await, abort_timeout_ms, facts);
+                walk_async_stmts(std::slice::from_ref(&i.consequent), text, env, local, sleep_helpers, seen_await, abort_timeout_ms, facts);
                 let after_cons = *seen_await;
                 if let Some(alt) = &i.alternate {
                     let mut alt_seen = before;
-                    walk_async_stmts(std::slice::from_ref(alt), text, env, local, &mut alt_seen, abort_timeout_ms, facts);
+                    walk_async_stmts(std::slice::from_ref(alt), text, env, local, sleep_helpers, &mut alt_seen, abort_timeout_ms, facts);
                     *seen_await = after_cons || alt_seen;
                 }
             }
             Statement::TryStatement(t) => {
                 let mut try_seen = *seen_await;
-                walk_async_stmts(&t.block.body, text, env, local, &mut try_seen, abort_timeout_ms, facts);
+                walk_async_stmts(&t.block.body, text, env, local, sleep_helpers, &mut try_seen, abort_timeout_ms, facts);
                 *seen_await = try_seen;
 
                 let mut catch_stops = false;
                 if let Some(h) = &t.handler {
                     let mut catch_seen = try_seen;
                     let before_rearm = facts.rearm_targets.len();
-                    walk_async_stmts(&h.body.body, text, env, local, &mut catch_seen, abort_timeout_ms, facts);
+                    walk_async_stmts(&h.body.body, text, env, local, sleep_helpers, &mut catch_seen, abort_timeout_ms, facts);
                     if facts.rearm_targets.len() > before_rearm {
                         facts.retries_on_failure = true;
                     }
@@ -1666,7 +1686,7 @@ fn walk_async_stmts(
                 if let Some(f) = &t.finalizer {
                     let mut fin_seen = try_seen;
                     let before_rearm = facts.rearm_targets.len();
-                    walk_async_stmts(&f.body, text, env, local, &mut fin_seen, abort_timeout_ms, facts);
+                    walk_async_stmts(&f.body, text, env, local, sleep_helpers, &mut fin_seen, abort_timeout_ms, facts);
                     if facts.rearm_targets.len() > before_rearm {
                         facts.retries_on_failure = true;
                         if try_seen {
@@ -1685,8 +1705,8 @@ fn walk_async_stmts(
             }
             Statement::WhileStatement(w) => {
                 let mut loop_seen = *seen_await;
-                walk_async_stmts(std::slice::from_ref(&w.body), text, env, local, &mut loop_seen, abort_timeout_ms, facts);
-                if let Some(dur) = find_awaited_sleep_in_stmt(&w.body, text, env, local) {
+                walk_async_stmts(std::slice::from_ref(&w.body), text, env, local, sleep_helpers, &mut loop_seen, abort_timeout_ms, facts);
+                if let Some(dur) = find_awaited_sleep_in_stmt(&w.body, text, env, local, sleep_helpers) {
                     facts.async_sleep_loop_duration = Some(dur);
                     facts.rearms_after_await = true;
                     facts.retries_on_failure = true;
@@ -1694,7 +1714,7 @@ fn walk_async_stmts(
                 *seen_await = loop_seen;
             }
             Statement::BlockStatement(b) => {
-                walk_async_stmts(&b.body, text, env, local, seen_await, abort_timeout_ms, facts);
+                walk_async_stmts(&b.body, text, env, local, sleep_helpers, seen_await, abort_timeout_ms, facts);
             }
             Statement::ExpressionStatement(es) => {
                 walk_async_expr(&es.expression, text, env, local, seen_await, abort_timeout_ms, facts);
@@ -1814,7 +1834,8 @@ fn walk_async_expr(
         }
         Expression::ArrowFunctionExpression(a) => match &a.body {
             ArrowFunctionBody::FunctionBody(b) => {
-                walk_async_stmts(&b.statements, text, env, local, seen_await, abort_timeout_ms, facts);
+                let empty_helpers = BTreeMap::new();
+                walk_async_stmts(&b.statements, text, env, local, &empty_helpers, seen_await, abort_timeout_ms, facts);
             }
             _ => {
                 if let Some(e) = a.body.as_expression() {
@@ -1824,7 +1845,8 @@ fn walk_async_expr(
         },
         Expression::FunctionExpression(f) => {
             if let Some(b) = &f.body {
-                walk_async_stmts(&b.statements, text, env, local, seen_await, abort_timeout_ms, facts);
+                let empty_helpers = BTreeMap::new();
+                walk_async_stmts(&b.statements, text, env, local, &empty_helpers, seen_await, abort_timeout_ms, facts);
             }
         }
         Expression::AssignmentExpression(a) => {
@@ -1936,21 +1958,46 @@ fn expr_contains_rearm(expr: &Expression<'_>) -> bool {
     }
 }
 
+fn extract_sleep_helper_duration(
+    stmts: &[Statement<'_>],
+    text: &str,
+    env: &BTreeMap<String, u64>,
+    local: &BTreeMap<String, u64>,
+) -> Option<(DurationValue, Span)> {
+    for stmt in stmts {
+        if let Statement::ReturnStatement(r) = stmt
+            && let Some(arg) = &r.argument
+            && let Expression::NewExpression(ne) = arg.get_inner_expression()
+            && callee_name(&ne.callee) == Some("Promise")
+            && let Some(exec) = ne.arguments.first().and_then(|x| x.as_expression())
+            && let Some(call) = find_set_timeout_in_expr(exec)
+            && let Some(dur_arg) = call.arguments.get(1).and_then(|x| x.as_expression())
+        {
+            return Some((eval_duration(dur_arg, text, env, local), call.span));
+        }
+    }
+    None
+}
+
 fn find_awaited_sleep_in_stmt(
     stmt: &Statement<'_>,
     text: &str,
     env: &BTreeMap<String, u64>,
     local: &BTreeMap<String, u64>,
+    sleep_helpers: &BTreeMap<String, (DurationValue, Span)>,
 ) -> Option<(DurationValue, Span)> {
     match stmt {
-        Statement::BlockStatement(b) => b.body.iter().find_map(|s| find_awaited_sleep_in_stmt(s, text, env, local)),
-        Statement::ExpressionStatement(es) => find_awaited_sleep_in_expr(&es.expression, text, env, local),
-        Statement::TryStatement(t) => t
-            .block
-            .body
-            .iter()
-            .find_map(|s| find_awaited_sleep_in_stmt(s, text, env, local))
-            .or_else(|| t.finalizer.as_ref().and_then(|f| f.body.iter().find_map(|s| find_awaited_sleep_in_stmt(s, text, env, local)))),
+        Statement::BlockStatement(b) => b.body.iter().find_map(|s| find_awaited_sleep_in_stmt(s, text, env, local, sleep_helpers)),
+        Statement::ExpressionStatement(es) => find_awaited_sleep_in_expr(&es.expression, text, env, local, sleep_helpers),
+        Statement::IfStatement(i) => find_awaited_sleep_in_stmt(&i.consequent, text, env, local, sleep_helpers)
+            .or_else(|| i.alternate.as_ref().and_then(|a| find_awaited_sleep_in_stmt(a, text, env, local, sleep_helpers))),
+        Statement::TryStatement(t) => {
+            t.block.body.iter().find_map(|s| find_awaited_sleep_in_stmt(s, text, env, local, sleep_helpers)).or_else(|| {
+                t.finalizer
+                    .as_ref()
+                    .and_then(|f| f.body.iter().find_map(|s| find_awaited_sleep_in_stmt(s, text, env, local, sleep_helpers)))
+            })
+        }
         _ => None,
     }
 }
@@ -1960,10 +2007,16 @@ fn find_awaited_sleep_in_expr(
     text: &str,
     env: &BTreeMap<String, u64>,
     local: &BTreeMap<String, u64>,
+    sleep_helpers: &BTreeMap<String, (DurationValue, Span)>,
 ) -> Option<(DurationValue, Span)> {
     let Expression::AwaitExpression(a) = expr.get_inner_expression() else { return None };
     match a.argument.get_inner_expression() {
         Expression::CallExpression(c) => {
+            if let Some(raw_name) = callee_name(&c.callee)
+                && let Some(helper) = sleep_helpers.get(raw_name)
+            {
+                return Some(helper.clone());
+            }
             let n = callee_name(&c.callee).unwrap_or("").to_ascii_lowercase();
             if matches!(n.as_str(), "sleep" | "delay" | "wait" | "waitms")
                 && let Some(arg) = c.arguments.first().and_then(|x| x.as_expression())
@@ -1990,6 +2043,9 @@ fn find_set_timeout_in_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a oxc_ast:
             ArrowFunctionBody::FunctionBody(b) => b.statements.iter().find_map(|s| match s {
                 Statement::ExpressionStatement(es) => find_set_timeout_in_expr(&es.expression),
                 Statement::ReturnStatement(r) => r.argument.as_ref().and_then(find_set_timeout_in_expr),
+                Statement::VariableDeclaration(vd) => {
+                    vd.declarations.iter().filter_map(|d| d.init.as_ref()).find_map(find_set_timeout_in_expr)
+                }
                 _ => None,
             }),
             _ => a.body.as_expression().and_then(find_set_timeout_in_expr),
