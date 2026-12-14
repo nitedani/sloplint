@@ -11,6 +11,7 @@ mod causal;
 mod chunks;
 mod cycle;
 pub mod dag;
+mod delivery;
 mod demand;
 pub mod endstate;
 mod expr_prune_fix;
@@ -71,6 +72,7 @@ pub struct PlanCx<'a> {
 pub static GENERATORS: &[&dyn Generator] = &[
     &async_fix::RepairAsync,
     &safety_fix::RepairSafetyAndResource,
+    &delivery::RepairDeliverySnapshot,
     &types_fix::TightenTypes,
     &arch_fix::CleanArchitecture,
     &batch_remove::BatchRemove,

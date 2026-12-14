@@ -23,6 +23,7 @@ pub mod constant_binary_expression;
 pub mod control_flow_as_table;
 pub mod deep_nesting;
 pub mod defensive_fallback_chain;
+pub mod delivery;
 pub mod derived_state_effect;
 pub mod double_cast;
 pub mod dropped_error_cause;

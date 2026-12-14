@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 440 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 441 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 141 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 142 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -64,6 +64,7 @@ What one file's syntax, scopes and control flow show.
 | `parse-error` | P1 | local | integrity | A file or workspace manifest the parser rejects; it cannot be turned off |
 | `promise-constructor-antipattern` | P1 | local | async | A `new Promise` that only forwards another promise; an `async` executor is `async-promise-executor` |
 | `stale-check-after-await` | P1 | local | async | `if (!this.ready) { await init(); this.ready = true }`: shared state (`this.x`, `ref.current`, module state) checked before an `await` and relied on after it |
+| `stale-snapshot-before-mutation` | P1 | local | correctness | A container (`Headers`, `Map`, `Set`, array, or object) is copied into a fresh local snapshot before mutating the original container and returning the stale snapshot |
 | `stub-implementation` | P1 | local | correctness | A production function that only throws `not implemented`, or whose empty body or bare `return` carries a `TODO`, `stub` or `placeholder` comment |
 | `tautological-assertion` | P1 | local | tests | An assertion that cannot fail: `expect(x).toBe(x)`, `assert.equal(a, a)`, a literal against an equal literal (or an unequal one under `.not`), `expect(true).toBeTruthy()` |
 | `test-mode-branch` | P1 | local | integrity | Production code reading `NODE_ENV === 'test'`, `VITEST`, `JEST_WORKER_ID`, `PLAYWRIGHT`, `CYPRESS` or `IS_TEST` |

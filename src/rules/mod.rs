@@ -605,6 +605,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::stale_check_after_await::RULE,
     &stale_comment_reference::RULE,
     &front::local::stale_parameter_doc::RULE,
+    &front::local::delivery::RULE,
     &flow_react::STALE_STATE_IN_DEFERRED_CALLBACK,
     &front::local::pack_tests::STANDALONE_EXPECT_OUTSIDE_TEST,
     &state_accretion::RULE,
