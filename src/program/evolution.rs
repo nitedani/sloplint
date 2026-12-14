@@ -1,6 +1,9 @@
 //! The lineage of each head declaration through the history window: what each commit added to it
 //! and removed from it.
 
+#[path = "evolution_cache.rs"]
+mod evolution_cache;
+
 use crate::config::Policy;
 use crate::correspondence::{self, Identity};
 use crate::finding::Span;
@@ -11,6 +14,7 @@ use crate::snapshot;
 use crate::workspace::Workspace;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// A file joins the pass once this many commits of the window changed it.
 const MIN_TOUCHES: usize = 3;
@@ -18,6 +22,11 @@ const MIN_TOUCHES: usize = 3;
 const BULK: usize = 30;
 
 pub fn trace(program: &Program, policy: &Policy, previous: Option<&Program>) -> Evolution {
+    let cache_dir = program.snapshot.root.as_deref().and_then(evolution_cache::cache_dir);
+    trace_with_cache(program, policy, previous, cache_dir.as_deref())
+}
+
+fn trace_with_cache(program: &Program, policy: &Policy, previous: Option<&Program>, cache_dir: Option<&Path>) -> Evolution {
     let history = &program.snapshot.history;
     let Some(root) = program.snapshot.root.as_deref() else { return Evolution::default() };
     let by_path = index_history(history);
@@ -53,7 +62,7 @@ pub fn trace(program: &Program, policy: &Policy, previous: Option<&Program>) -> 
             }
         }
         if !dirty.is_empty() {
-            let (parsed, _) = read_and_parse(root, program, policy, &dirty);
+            let (parsed, _) = read_and_parse(root, program, policy, &dirty, cache_dir);
             let computed: Vec<(usize, Vec<Lineage>)> = dirty
                 .par_iter()
                 .map(|(file, revs)| {
@@ -68,7 +77,13 @@ pub fn trace(program: &Program, policy: &Policy, previous: Option<&Program>) -> 
         return Evolution { lineages, blobs_read: prev.evolution.blobs_read, blobs_skipped: prev.evolution.blobs_skipped };
     }
     revisions.sort_by_key(|(file, revs)| (std::cmp::Reverse(revs.len()), *file));
-    let (parsed, (blobs_read, blobs_skipped)) = read_and_parse(root, program, policy, &revisions);
+    let result_fp = cache_dir.and_then(|_| evolution_cache::result_fingerprint(program, &revisions));
+    if let (Some(dir), Some(fp)) = (cache_dir, result_fp)
+        && let Some(cached) = evolution_cache::load_result_from_dir(dir, root, program.snapshot.rev.as_deref(), fp, program.files.len())
+    {
+        return cached;
+    }
+    let (parsed, (blobs_read, blobs_skipped)) = read_and_parse(root, program, policy, &revisions, cache_dir);
     let mut lineages = vec![Vec::new(); program.files.len()];
     let computed: Vec<(usize, Vec<Lineage>)> = revisions
         .par_iter()
@@ -80,14 +95,19 @@ pub fn trace(program: &Program, policy: &Policy, previous: Option<&Program>) -> 
     for (file, items) in computed {
         lineages[file] = items;
     }
-    Evolution { lineages, blobs_read, blobs_skipped }
+    let evolution = Evolution { lineages, blobs_read, blobs_skipped };
+    if let (Some(dir), Some(fp)) = (cache_dir, result_fp) {
+        evolution_cache::store_result_to_dir(dir, root, program.snapshot.rev.as_deref(), fp, &evolution);
+    }
+    evolution
 }
 
 fn read_and_parse<'a>(
-    root: &std::path::Path,
+    root: &Path,
     program: &Program,
     policy: &Policy,
     revisions: &'a [(usize, Vec<Revision>)],
+    cache_dir: Option<&Path>,
 ) -> (BTreeMap<&'a str, Reduced>, (usize, usize)) {
     let mut wanted: Vec<(&'a str, &'a RepoPath)> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -96,19 +116,70 @@ fn read_and_parse<'a>(
             wanted.push((rev.blob.as_str(), &rev.path));
         }
     }
-    let objects: Vec<String> = wanted.iter().map(|(blob, _)| (*blob).to_string()).collect();
-    let texts = snapshot::read_blobs(root, &objects);
-    // Each revision is reduced to its declarations at once, so the pass never holds every revision's facts.
-    let parsed: BTreeMap<&'a str, Reduced> = wanted
-        .par_iter()
-        .filter_map(|(blob, path)| {
-            let text = texts.get(*blob)?;
-            let (jsx, released) = pkg_flags(&program.workspace, path);
-            let facts = front::facts(path, text, &FilePolicy { kind: FileKind::Source, jsx, released, bin: false, policy })?;
-            Some((*blob, Reduced::of(&facts)))
-        })
-        .collect();
-    (parsed, (texts.len(), wanted.len() - texts.len()))
+    if wanted.is_empty() {
+        return (BTreeMap::new(), (0, 0));
+    }
+    let mut blob_store = cache_dir.map(|dir| evolution_cache::load_blobs_from_dir(dir, root)).unwrap_or_default();
+    let mut active_keys = BTreeSet::new();
+    let mut hit_summaries: Vec<(&'a str, &evolution_cache::BlobSummary)> = Vec::new();
+    let mut misses: Vec<(&'a str, &'a RepoPath, JsxRuntime, bool, evolution_cache::BlobKey)> = Vec::new();
+    let mut blobs_read = 0usize;
+    let mut blobs_skipped = 0usize;
+
+    for &(blob, path) in &wanted {
+        let (jsx, released) = pkg_flags(&program.workspace, path);
+        let key = evolution_cache::BlobKey::new(blob, path, jsx, released);
+        if cache_dir.is_some() {
+            active_keys.insert(key.clone());
+        }
+        if let Some(entry) = blob_store.get(&key) {
+            blobs_read += 1;
+            if let Some(summary) = entry {
+                hit_summaries.push((blob, summary));
+            }
+        } else {
+            misses.push((blob, path, jsx, released, key));
+        }
+    }
+
+    let mut parsed: BTreeMap<&'a str, Reduced> = hit_summaries.par_iter().map(|&(blob, summary)| (blob, summary.to_reduced())).collect();
+
+    if !misses.is_empty() {
+        let objects: Vec<String> = misses.iter().map(|(blob, ..)| (*blob).to_string()).collect();
+        let texts = snapshot::read_blobs(root, &objects);
+        // Each revision is reduced to its declarations at once, so the pass never holds every revision's facts.
+        let newly_parsed: Vec<(&'a str, evolution_cache::BlobKey, Option<Option<evolution_cache::BlobSummary>>)> = misses
+            .par_iter()
+            .map(|(blob, path, jsx, released, key)| {
+                let Some(text) = texts.get(*blob) else {
+                    return (*blob, key.clone(), None);
+                };
+                let facts =
+                    front::facts(path, text, &FilePolicy { kind: FileKind::Source, jsx: *jsx, released: *released, bin: false, policy });
+                (*blob, key.clone(), Some(facts.as_ref().map(evolution_cache::BlobSummary::of)))
+            })
+            .collect();
+        let mut store_dirty = false;
+        for (blob, key, entry) in newly_parsed {
+            match entry {
+                None => blobs_skipped += 1,
+                Some(summary_opt) => {
+                    blobs_read += 1;
+                    if let Some(ref summary) = summary_opt {
+                        parsed.insert(blob, summary.to_reduced());
+                    }
+                    if cache_dir.is_some() {
+                        blob_store.insert(key, summary_opt);
+                        store_dirty = true;
+                    }
+                }
+            }
+        }
+        if store_dirty && let Some(dir) = cache_dir {
+            evolution_cache::store_blobs_to_dir(dir, root, &blob_store, &active_keys);
+        }
+    }
+    (parsed, (blobs_read, blobs_skipped))
 }
 
 fn pkg_flags(workspace: &Workspace, path: &RepoPath) -> (JsxRuntime, bool) {
@@ -206,7 +277,7 @@ fn revisions(by_path: &BTreeMap<&RepoPath, Vec<(usize, usize)>>, history: &Histo
 type Key = (u8, String);
 
 /// What one revision of a declaration holds, each list sorted; where it stands is no part of it.
-#[derive(PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct State {
     decisions: Vec<(DecisionKind, u64)>,
     cells: Vec<String>,

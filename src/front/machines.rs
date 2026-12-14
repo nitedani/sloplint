@@ -6,6 +6,9 @@
 //! `yield` and at a call that may run code reading the slots. Whatever the walk
 //! does not follow becomes one batch per write, which is still sound: more batches only add states.
 
+#[path = "machines_cache.rs"]
+mod machines_cache;
+
 use super::extract::{ImportBindings, is_value_read};
 use super::fingerprint;
 use super::flow::declared_tag;
@@ -1952,7 +1955,7 @@ mod participants {
         errors
     }
 
-    fn included(f: &crate::model::FileFacts) -> bool {
+    pub(super) fn included(f: &crate::model::FileFacts) -> bool {
         f.parsed && matches!(f.kind, FileKind::Source | FileKind::Test | FileKind::Story)
     }
 
@@ -2104,6 +2107,11 @@ mod participants {
         }
 
         pub fn build_from(program: &Program, previous: Option<&Program>) -> Self {
+            let cache_dir = program.snapshot.root.as_deref().and_then(super::machines_cache::cache_dir);
+            Self::build_from_with_cache(program, previous, cache_dir.as_deref())
+        }
+
+        pub(super) fn build_from_with_cache(program: &Program, previous: Option<&Program>, cache_dir: Option<&std::path::Path>) -> Self {
             let paths: BTreeMap<_, _> =
                 program.files.iter().enumerate().filter(|(_, f)| included(f)).map(|(i, f)| (format!("/{}", f.path), i)).collect();
             let triggers: Vec<FileId> = program.files.iter().enumerate().filter(|(_, f)| has_trigger(f)).map(|(i, _)| i).collect();
@@ -2119,6 +2127,11 @@ mod participants {
                 && let Some(reused) = remap_if_unchanged(program, prev, &relevant)
             {
                 return reused;
+            }
+            if let Some(dir) = cache_dir
+                && let Some(cached) = super::machines_cache::load_from_dir(dir, program, &relevant, &alias_map)
+            {
+                return cached;
             }
             let mut index = typecheck::on_checker_thread(|| {
                 let region = tsrs_core::arena::Region::new_scratch(1 << 20);
@@ -2176,6 +2189,11 @@ mod participants {
             index.relevant_paths = relevant;
             index.extra_paths = extra_paths;
             index.alias_map = alias_map;
+            if previous.is_none()
+                && let Some(dir) = cache_dir
+            {
+                super::machines_cache::store_to_dir(dir, program, &index);
+            }
             index
         }
 
