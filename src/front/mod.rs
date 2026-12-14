@@ -35,6 +35,7 @@ pub mod study_chunks;
 pub mod study_fields;
 pub mod study_leases;
 pub mod study_memo;
+pub mod study_negotiation;
 pub mod study_parity;
 pub mod study_redaction;
 pub mod study_replay;

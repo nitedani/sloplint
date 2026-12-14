@@ -4661,7 +4661,7 @@ const studyOps = {
     }
     return box;
   },
-  buildMetadata(item) {
+  buildMetadataList(item) {
     const rows = [];
     if (item.scope) rows.push(['Scope', item.scope]);
     if (item.coverage) rows.push(['Coverage', item.coverage]);
@@ -4672,7 +4672,37 @@ const studyOps = {
     if (!rows.length) return null;
     const dl = el('dl', 'study-meta-dl');
     for (const [k, v] of rows) dl.append(el('dt', '', k), el('dd', '', v));
-    return expand('Scope & assumptions', () => dl, false);
+    return dl;
+  },
+  buildMetadata(item) {
+    const dl = studyOps.buildMetadataList(item);
+    return dl ? expand('Scope & assumptions', () => dl, false) : null;
+  },
+  buildMetrics(item) {
+    if (!Array.isArray(item.summary_metrics) || !item.summary_metrics.length) return null;
+    const strip = el('div', 'study-metrics');
+    for (const [label, value] of item.summary_metrics) {
+      strip.append(el('div', 'study-metric', el('span', 'study-metric-key', label), el('span', 'study-metric-val', value)));
+    }
+    return strip;
+  },
+  buildCardBody(item, inlineMeta) {
+    const parts = [];
+    const alts = studyOps.buildAlternatives(item.alternatives);
+    if (alts) parts.push(alts);
+    if (item.input) {
+      parts.push(el('div', 'study-input-row', studyOps.label('Input'), el('code', 'input', item.input)));
+    }
+    const sites = studyOps.buildSites(item.sites);
+    if (sites) parts.push(sites);
+    if (Array.isArray(item.observations) && item.observations.length) {
+      const obsList = el('ul', 'study-list');
+      for (const line of item.observations) obsList.append(el('li', '', line));
+      parts.push(el('div', 'study-observations', studyOps.label('Observations'), obsList));
+    }
+    const meta = inlineMeta ? studyOps.buildMetadataList(item) : studyOps.buildMetadata(item);
+    if (meta) parts.push(meta);
+    return parts;
   },
   buildCard(item) {
     const card = el('article', 'study-card');
@@ -4690,29 +4720,18 @@ const studyOps = {
     );
     card.append(top);
     if (item.headline) card.append(el('p', 'study-headline', item.headline));
-    if (Array.isArray(item.summary_metrics) && item.summary_metrics.length) {
-      const strip = el('div', 'study-metrics');
-      for (const [label, value] of item.summary_metrics) {
-        strip.append(el('div', 'study-metric', el('span', 'study-metric-key', label), el('span', 'study-metric-val', value)));
-      }
-      card.append(strip);
-    }
+    const metrics = studyOps.buildMetrics(item);
     const widget = studyOps.buildInteractive(item.interactive);
-    if (widget) card.append(widget);
-    const alts = studyOps.buildAlternatives(item.alternatives);
-    if (alts) card.append(alts);
-    if (item.input) {
-      card.append(el('div', 'study-input-row', studyOps.label('Input'), el('code', 'input', item.input)));
+    if (widget) {
+      if (metrics) card.append(metrics);
+      card.append(widget, ...studyOps.buildCardBody(item, false));
+      return card;
     }
-    const sites = studyOps.buildSites(item.sites);
-    if (sites) card.append(sites);
-    if (Array.isArray(item.observations) && item.observations.length) {
-      const obsList = el('ul', 'study-list');
-      for (const line of item.observations) obsList.append(el('li', '', line));
-      card.append(el('div', 'study-observations', studyOps.label('Observations'), obsList));
+    const evidence = studyOps.buildCardBody(item, true);
+    if (metrics) evidence.unshift(metrics);
+    if (evidence.length) {
+      card.append(expand('Evidence', () => el('div', 'study-evidence', ...evidence), false));
     }
-    const meta = studyOps.buildMetadata(item);
-    if (meta) card.append(meta);
     return card;
   },
   formatDuration(ms) {
