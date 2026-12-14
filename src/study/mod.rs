@@ -14,6 +14,7 @@ pub mod parity;
 pub mod redaction;
 pub mod replay;
 pub mod restart;
+pub mod schema;
 pub mod wake;
 
 use crate::model::Program;
@@ -39,6 +40,7 @@ pub enum StudyKind {
     Leases,
     Bodies,
     Redaction,
+    Schema,
     All,
 }
 
@@ -59,6 +61,7 @@ impl StudyKind {
             Self::Leases => "leases",
             Self::Bodies => "bodies",
             Self::Redaction => "redaction",
+            Self::Schema => "schema",
             Self::All => "all",
         }
     }
@@ -162,6 +165,7 @@ pub fn run(
         StudyKind::Leases => leases::run(head, base),
         StudyKind::Bodies => bodies::run(head, base),
         StudyKind::Redaction => redaction::run(head, base),
+        StudyKind::Schema => schema::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -177,6 +181,7 @@ pub fn run(
             all.extend(leases::run(head, base));
             all.extend(bodies::run(head, base));
             all.extend(redaction::run(head, base));
+            all.extend(schema::run(head, base));
             all
         }
     };

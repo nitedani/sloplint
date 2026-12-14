@@ -4491,6 +4491,65 @@ const studyOps = {
     pick(defaultIdx);
     return el('div', 'study-widget study-redaction-lab', head, compare, detailSlot);
   },
+  schemaVerdictRow(label, accepted, expected) {
+    if (accepted === null || accepted === undefined) {
+      return studyOps.restartRow(label, studyOps.pill(studyOps.neutralClass(), 'n/a'));
+    }
+    const ok = expected === null ? accepted === true : accepted === expected;
+    return studyOps.restartRow(label, studyOps.pill(studyOps.toneClass(ok), accepted ? 'Accept' : 'Reject'));
+  },
+  buildSchemaLab(spec) {
+    const inputs = Array.isArray(spec.inputs) ? spec.inputs : [];
+    const orders = Array.isArray(spec.orders) ? spec.orders : [];
+    const cells = Array.isArray(spec.cells) ? spec.cells : [];
+    if (!inputs.length || !orders.length || !cells.length) return null;
+    let activeInput = spec.default_input ?? inputs[0].id;
+    let activeOrder = spec.default_order ?? orders[0].id;
+
+    const inputRow = studyOps.switchRow('Input object');
+    const inputBtns = inputs.map(inp => {
+      const btn = studyOps.toggleBtn(inp.label ?? inp.id, () => { activeInput = inp.id; render(); });
+      inputRow.append(btn);
+      return [inp.id, btn];
+    });
+    const orderRow = studyOps.switchRow('Operand order');
+    const orderBtns = orders.map(ord => {
+      const btn = studyOps.toggleBtn(ord.label ?? ord.id, () => { activeOrder = ord.id; render(); });
+      orderRow.append(btn);
+      return [ord.id, btn];
+    });
+
+    const badgeSlot = el('span', '');
+    const membersSlot = el('div', '');
+    const composeSlot = el('div', '');
+    const detailSlot = studyOps.cmdBox();
+
+    function render() {
+      inputBtns.forEach(([id, btn]) => pressed(btn, id === activeInput));
+      orderBtns.forEach(([id, btn]) => pressed(btn, id === activeOrder));
+      const ord = orders.find(o => o.id === activeOrder) ?? orders[0];
+      const cell = cells.find(c => c.input === activeInput && c.order === activeOrder) ?? cells[0];
+      const bad = cell.false_accept === true;
+      badgeSlot.replaceChildren(studyOps.pill(studyOps.toneClass(!bad), bad ? 'False accept' : 'Agrees'));
+      membersSlot.replaceChildren(studyOps.cmdBox(
+        studyOps.schemaVerdictRow('Member 1 · ' + String(ord.left_desc ?? 'left'), cell.member1, null),
+        studyOps.schemaVerdictRow('Member 2 · ' + String(ord.right_desc ?? 'right'), cell.member2, null),
+      ));
+      composeSlot.replaceChildren(studyOps.cmdBox(
+        studyOps.schemaVerdictRow('Conjunction (imported)', cell.conjunction, cell.expected),
+        studyOps.schemaVerdictRow('Exported schema', cell.exported, cell.expected),
+      ));
+      detailSlot.replaceChildren(studyOps.note(String(cell.summary ?? '')));
+    }
+
+    const head = studyOps.widgetHead('Schema composition boundary · ' + String(spec.importer_name ?? 'allOf'), badgeSlot, inputRow, orderRow);
+    const compare = studyOps.compareGrid(
+      studyOps.chunkBox('Isolated members', membersSlot),
+      studyOps.chunkBox('Composed & exported', composeSlot),
+    );
+    render();
+    return el('div', 'study-widget study-schema-lab', head, compare, detailSlot);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -4507,6 +4566,7 @@ const studyOps = {
     if (spec.kind === 'leases') return studyOps.buildLeaseLab(spec);
     if (spec.kind === 'bodies') return studyOps.buildBodiesLab(spec);
     if (spec.kind === 'redaction') return studyOps.buildRedactionLab(spec);
+    if (spec.kind === 'schema') return studyOps.buildSchemaLab(spec);
     return null;
   },
   buildAlternatives(alts) {
