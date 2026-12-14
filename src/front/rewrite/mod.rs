@@ -14,6 +14,7 @@ pub mod registry_contract;
 pub mod safety;
 pub mod sig_flow;
 pub mod stable_sort;
+pub mod transaction;
 pub mod types;
 pub mod wire_identity;
 

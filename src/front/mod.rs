@@ -31,6 +31,7 @@ pub mod study_parity;
 pub mod study_restart;
 pub mod study_wake;
 mod suppress;
+mod transaction;
 pub mod typecheck;
 mod unions;
 mod wire_identity;
@@ -135,6 +136,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             rewrites: Default::default(),
             constant_dial: Default::default(),
             wire_identity: Default::default(),
+            transaction: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -235,6 +237,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         rewrites: local::redundant_array_pass::candidates(cx),
         constant_dial: constant_dial::extract(cx, &bindings),
         wire_identity: wire_identity::extract(cx, &bindings),
+        transaction: transaction::extract(cx, &bindings),
         decls,
         functions,
         statements,

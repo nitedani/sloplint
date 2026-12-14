@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 443 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 444 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 144 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 145 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -213,6 +213,7 @@ What the linked program shows: the call graph, clone classes, tests and what the
 |---|---|---|---|---|
 | `swapped-arguments` | P1 | local | correctness | A call passing two arguments named after each other's parameters: `area(height, width)` for `area(width, height)`; names under three characters aside |
 | `test-without-assertion` | P1 | local | tests | A test of three or more statements that asserts nothing, through its helpers, callbacks and page objects included |
+| `transaction-id-lost` | P1 | shape | correctness | A transaction-scoped session method forwards a caller parameter into a prepared query or driver command without falling back to `this.<txField>`, so callers omitting it or passing `undefined` silently auto-commit outside the transaction |
 | `unit-mismatch` | P1 | local | correctness | An argument named in one unit passed where the parameter, or `setTimeout`/`setInterval`, takes another: `delaySeconds` for milliseconds, `sizeKb` for `maxBytes` |
 | `wire-identity-truncation-collision` | P1 | shape | correctness | An integer identifier admitted without an upper bound `< 2^w` before an 8-bit or 16-bit binary wire encoder, allowing distinct accepted IDs `(x, x + 2^w)` to collide to identical wire bytes |
 | `duplicate-code` | P2 | shape | duplication | The same statements, up to renamed locals and literal values: two whole function bodies, or a run of six or more three times; one finding per set of copies |

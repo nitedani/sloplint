@@ -27,6 +27,7 @@ mod split;
 pub(crate) mod stable_sort;
 mod states;
 mod syntax;
+mod transaction;
 mod types_fix;
 mod verify;
 mod wire_identity;
@@ -74,6 +75,7 @@ pub struct PlanCx<'a> {
 pub static GENERATORS: &[&dyn Generator] = &[
     &async_fix::RepairAsync,
     &wire_identity::WireIdentityGuard,
+    &transaction::RepairTransactionId,
     &safety_fix::RepairSafetyAndResource,
     &delivery::RepairDeliverySnapshot,
     &types_fix::TightenTypes,

@@ -90,6 +90,7 @@ mod test_double_in_prod_type;
 mod test_only_export;
 mod test_without_assertion;
 mod toctou_across_await;
+pub(crate) mod transaction;
 mod type_widening_regression;
 mod uncleaned_resource;
 pub mod uncleared_interval;
@@ -650,6 +651,7 @@ pub static RULES: &[&Rule] = &[
     &toctou_across_await::RULE,
     &front::local::todo_without_link::RULE,
     &front::local::too_many_positional::RULE,
+    &transaction::RULE,
     &front::local::trivial_test::RULE,
     &front::local::pack_text::TROJAN_BIDI_OR_INVISIBLE_CHAR,
     &front::local::try_named_throws::RULE,

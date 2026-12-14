@@ -20,6 +20,10 @@ pub use constant_dial::*;
 mod wire_identity;
 pub use wire_identity::*;
 
+#[path = "model/transaction.rs"]
+mod transaction;
+pub use transaction::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -314,6 +318,8 @@ pub struct SourceFacts {
     pub constant_dial: ConstantDialFacts,
     /// Wire-protocol binary encoders, admission guards, and identity flow links.
     pub wire_identity: WireIdentityFacts,
+    /// SQL transaction-token lifecycle, prepared-query sinks, and session call sites.
+    pub transaction: TransactionFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
