@@ -32,6 +32,7 @@ pub mod study_bindings;
 pub mod study_bodies;
 pub mod study_buffers;
 pub mod study_chunks;
+pub mod study_drain;
 pub mod study_fields;
 pub mod study_leases;
 pub mod study_limits;
