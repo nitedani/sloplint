@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 422 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 428 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 126 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 132 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -30,6 +30,7 @@ What one file's syntax, scopes and control flow show.
 | `array-callback-return` | P1 | local | correctness | A `.filter`, `.find`, `.some`, `.every`, `.reduce`, `.flatMap` or `.sort` callback with a block body where a path, or a bare `return`, gives no value; a callback with no `return` at all is `map-without-return` |
 | `async-promise-executor` | P1 | local | async | `new Promise(async (resolve) => …)`: a throw inside the executor becomes an unhandled rejection and the promise never settles |
 | `async-read-before-await` | P1 | local | async | A property of an object read into a local before an `await` that receives that same object, and only used after the `await` |
+| `date-month-zero-indexed-bug` | P2 | local | correctness | Off-by-one 0-indexed `Date` month bug: `setMonth(12)`/`setUTCMonth(12)` overflowing to next year, formatting `getMonth()`/`getUTCMonth()` without `+ 1`, or comparing `getMonth() === 12` |
 | `date-utc-two-digit-year` | P2 | local | correctness | `Date.UTC(year, ...)` with a non-constant or two-digit year silently maps years 0-99 into 1900-1999 |
 | `defensive-optional-chain-after-assert` | P3 | local | readability | Optional chaining `x?.` on a binding already narrowed non-null by `assert(x)` in the same block |
 | `edge-top-level-node-import` | P1 | local | architecture | A top-level static `node:*` builtin import in an edge/worker-targeted package crashes non-Node runtimes at module load |
@@ -37,12 +38,17 @@ What one file's syntax, scopes and control flow show.
 | `hardcoded-posix-path-split` | P2 | local | correctness | Calling `.split('/')`, `.startsWith('/')`, `.endsWith('/')`, or `.lastIndexOf('/')` directly on a raw OS filesystem path without separator normalization |
 | `http-header-case-or-media-type` | P2 | local | correctness | Case-sensitive or parameter-blind HTTP header / `Content-Type` handling (spreading unknown headers over a hardcoded header key, exact `=== 'application/json'` check, or uppercase `req.headers['Content-Type']`) |
 | `node-engine-unsupported-api` | P1 | local | correctness | A runtime API newer than the package's declared `engines.node` minimum version crashes on supported Node releases |
+| `object-assign-proto-hijack` | P1 | local | correctness | `Object.assign(target, src)` or `Object.defineProperties(target, src)` copying directly from `JSON.parse(...)` or an HTTP request body into a normal object without filtering `__proto__`/`constructor`/`prototype` or validating the schema |
+| `promise-all-partial-resource-leak` | P1 | local | correctness | `Promise.all(...)` allocating resources (files, connections, locks, temp dirs, browsers, servers) whose handles are only closed after `Promise.all` resolves: if any promise rejects, already-resolved resources leak |
+| `regexp-unescaped-dynamic-input` | P1 | local | correctness | `new RegExp(...)` interpolating a dynamic string (URL, path, prefix, host, name, key, word, delimiter) into a template or concatenation without escaping regex metacharacters |
 | `repeated-branch-subexpression` | P4 | local | readability | The same non-trivial call expression repeated verbatim across every branch of an `if`/`else` |
 | `set-cookie-header-overwrite` | P1 | local | correctness | Calling `headers.set('set-cookie', ...)` overwrites all previously set `Set-Cookie` headers instead of appending |
 | `shallow-clone-nested-mutable` | P2 | local | correctness | A shallow clone (`{ ...orig }` or `Object.assign({}, orig)`) followed by mutating a nested property or collection in place, corrupting the original |
 | `spread-concat-then-iterate` | P3 | local | readability | `[...a, ...b].filter/some/find/every/forEach(...)` allocates a throwaway concatenated array copy just to iterate |
+| `stale-async-state-overwrite` | P1 | local | correctness | Reading shared/outer/`this` state before an `await` and writing back a value derived from that pre-await snapshot after `await` without re-reading or synchronizing, losing concurrent updates |
 | `unbounded-stream-buffer` | P1 | local | correctness | A stream reader loop or `'data'` handler accumulating chunks into memory without enforcing a byte or length cap |
 | `url-credential-leak-in-log` | P1 | local | correctness | A connection URL or DSN interpolated directly into an Error message or log call without redacting credentials |
+| `windows-drive-or-sep-slice` | P2 | local | correctness | Cross-platform path slicing bug that breaks on Windows drive letters or `\` separators: manually stripping `file://` with `.replace`/`.slice`, using `new URL(..., import.meta.url).pathname` as a filesystem path, or `.split('/')` on an unnormalized OS path |
 | `catch-falls-through` | P1 | local | errors | `let x; try { x = f() } catch { log() }` then `x.y`: the `catch` neither leaves nor sets `x`, and the read after it does not check it |
 | `command-injection` | P1 | local | correctness | `exec` or `execSync` from `child_process` given a command built with a template or `+`, or `spawn` and `execFile` the same with `shell: true`; tests aside |
 | `constant-binary-expression` | P1 | local | correctness | `x === {}`, `!a === null`, `typeof x === 'strng'`, `a + b ?? 0`, `null ?? x`, `on \|\| true`, `x && false`: an outcome that never depends on the other operand |

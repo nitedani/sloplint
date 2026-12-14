@@ -79,6 +79,7 @@ pub mod pack_react;
 pub mod pack_tests;
 pub mod pack_text;
 pub mod param_mutation;
+pub mod pillar2_bugs;
 pub mod predicate_returns_non_boolean;
 pub mod promise_constructor_antipattern;
 pub mod prototype_pollution_key;
