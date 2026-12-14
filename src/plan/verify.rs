@@ -915,26 +915,12 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 let full_cost = st.escrow.ema_full_judge().max(Duration::from_millis(2500));
                                 let full_fits =
                                     st.dispatched == 0 || cx.budget.left().is_some_and(|left| left > reserve.saturating_add(full_cost));
-                                let ids = if let Some(half) = st.bisect_queue.pop_front() {
+                                let bisect_pos = st.bisect_queue.iter().position(|half| {
                                     let half_full = half.iter().any(|&id| metas_ref[id].needs_full_rebuild());
-                                    if half_full && (!full_fits || st.full_in_flight >= max_full_judges) {
-                                        if full_fits {
-                                            st.bisect_queue.push_back(half);
-                                        }
-                                        if st.remaining.iter().any(|&id| !metas_ref[id].needs_full_rebuild()) {
-                                            let cap = st.target_batch.min(4);
-                                            pack_next_batch(&mut st.remaining, proposals_ref, metas_ref, dag_ref, patches_ref, true, cap)
-                                        } else if !full_fits {
-                                            st.stopped = true;
-                                            pool_cvar.notify_all();
-                                            return;
-                                        } else {
-                                            st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
-                                            continue;
-                                        }
-                                    } else {
-                                        half
-                                    }
+                                    !half_full || (full_fits && st.full_in_flight < max_full_judges)
+                                });
+                                let ids = if let Some(pos) = bisect_pos {
+                                    st.bisect_queue.remove(pos).unwrap_or_default()
                                 } else if !st.remaining.is_empty() {
                                     // Schedule high-impact scoped-cone structural refactors and fast leaf batches
                                     // early; only true full-rebuild candidates are gated by `full_fits`.
