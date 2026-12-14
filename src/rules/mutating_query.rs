@@ -47,11 +47,21 @@ fn run(program: &Program, out: &mut Vec<Finding>) {
     }
 }
 
+/// Local cache / memoization containers and DFS recursion guards (`visited`, `seen`, `stack`)
+/// are intentional implementation mechanisms inside read-only queries, not state-mutating bugs.
+fn is_benign_query_write_target(text: &str) -> bool {
+    let base = text.split(['.', '[']).next().unwrap_or(text).trim();
+    let lower = base.to_ascii_lowercase();
+    lower.ends_with("cache")
+        || lower.ends_with("memo")
+        || matches!(lower.as_str(), "cache" | "memo" | "visited" | "seen" | "visiting" | "stack")
+}
+
 /// The first change the function makes to state it does not own, outside a lazy cache filling
 /// itself: its own writes, then what its summary proves it changes of its parameters and `this`
 /// through the functions it calls.
 fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
-    if let Some(own) = nonlocal_writes(&program.files, &program.calls, id).into_iter().next() {
+    if let Some(own) = nonlocal_writes(&program.files, &program.calls, id).into_iter().find(|w| !is_benign_query_write_target(&w.text)) {
         return Some((own.span, format!("`{}`", own.text)));
     }
     let summary = &program.summaries[id];
@@ -67,6 +77,9 @@ fn write(program: &Program, id: FunctionId) -> Option<(Span, String)> {
     for (i, param) in summary.params.iter().enumerate() {
         if let Some(span) = changed(&param.mutates) {
             let name = function.params.get(i).and_then(|p| p.name.as_deref()).unwrap_or("a parameter");
+            if is_benign_query_write_target(name) {
+                continue;
+            }
             found.push((span, format!("its parameter `{name}`")));
         }
     }
