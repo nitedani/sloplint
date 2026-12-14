@@ -24,6 +24,7 @@ mod resolve;
 pub mod rewrite;
 mod seams;
 mod state;
+pub mod study_chunks;
 mod suppress;
 pub mod typecheck;
 mod unions;
