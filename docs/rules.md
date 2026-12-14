@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 434 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 438 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 137 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 140 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -48,6 +48,7 @@ What one file's syntax, scopes and control flow show.
 | `spread-concat-then-iterate` | P3 | local | readability | `[...a, ...b].filter/some/find/every/forEach(...)` allocates a throwaway concatenated array copy just to iterate |
 | `stale-async-state-overwrite` | P1 | local | correctness | Reading shared/outer/`this` state before an `await` and writing back a value derived from that pre-await snapshot after `await` without re-reading or synchronizing, losing concurrent updates |
 | `unbounded-stream-buffer` | P1 | local | correctness | A stream reader loop or `'data'` handler accumulating chunks into memory without enforcing a byte or length cap |
+| `unquoted-json-template-interpolation` | P1 | local | correctness | Hand-assembled JSON object or array template literal interpolating an unescaped value inside double quotes (`"${expr}"`), which breaks JSON or allows injection when the value contains quotes, backslashes, or control characters |
 | `url-credential-leak-in-log` | P1 | local | correctness | A connection URL or DSN interpolated directly into an Error message or log call without redacting credentials |
 | `windows-drive-or-sep-slice` | P2 | local | correctness | Cross-platform path slicing bug that breaks on Windows drive letters or backslash separators: manually stripping `file://` with `.replace`/`.slice`, using `new URL(..., import.meta.url).pathname` as a filesystem path, or `.split('/')` on an unnormalized OS path |
 | `catch-falls-through` | P1 | local | errors | `let x; try { x = f() } catch { log() }` then `x.y`: the `catch` neither leaves nor sets `x`, and the read after it does not check it |
@@ -100,6 +101,7 @@ What one file's syntax, scopes and control flow show.
 | `redundant-state-flag` | P2 | local | correctness | `hasError` or `isItemsEmpty` kept beside the `error` or `items` it describes; set in a `catch` aside |
 | `repeated-condition` | P2 | local | correctness | The same test twice in one `if`/`else if` chain or one `&&`/`\|\|` chain |
 | `skipped-test` | P2 | local | tests | `it.skip`, `describe.skip`, `xit`, `xdescribe`, `xtest`, `test.fixme` |
+| `socket-once-listener-leak` | P2 | local | correctness | Attaching `socket.once` for `'close'`, `'error'`, `'end'`, or `'finish'` on a keep-alive socket inside a handler or Promise without removing it via `off`, `removeListener`, or `removeAllListeners` on completion |
 | `speculative-option` | P2 | shape | contracts | An option of a function that no call passes: a choice nobody makes |
 | `ssr-nondeterministic-render` | P2 | local | correctness | `Math.random()`, `crypto.randomUUID()`, `Date.now()`, or zero-argument `new Date()` formatting called during React component render and flowing into JSX output or `useState`, causing SSR hydration mismatches |
 | `stuck-inflight-flag` | P2 | local | async | `busy = true; await …; busy = false` with the reset outside `finally` |
@@ -117,6 +119,7 @@ What one file's syntax, scopes and control flow show.
 | `unstable-store-args` | P2 | local | lifecycle | Inline or ternary-picked functions passed to `useSyncExternalStore` |
 | `unvalidated-parse` | P2 | local | types | `JSON.parse(text) as T`, `(await res.json()) as T`: parsed input given a type nothing checked |
 | `url-dot-segment-route-collapse` | P2 | local | correctness | Interpolating an unencoded dynamic path segment directly after `/` into navigation, `new URL(...)`, or `fetch(...)` without `encodeURIComponent(...)` or `..`/`.` validation, letting WHATWG URL normalization collapse the route |
+| `url-extension-check-with-query` | P2 | local | correctness | Checking a file extension (`.endsWith('.js')` or `extname(...)`) directly on an unstripped URL or request path (`req.url`, `originalUrl`, `href`) without stripping query strings or hashes first |
 | `weak-boundary-type` | P2 | shape | contracts | An exported signature that takes or returns `Function`, `Object`, `{}` or `Record<string, any>` |
 | `wrapper-registry` | P2 | shape | architecture | A public wrapper factory remembering what it wrapped in a module `WeakMap`/`WeakSet` |
 | `zombie-branch` | P2 | local | correctness | A branch that can never run: its condition is a private `const` set to `true` or `false`, or a parameter every caller passes the same literal |

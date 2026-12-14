@@ -140,6 +140,7 @@ pub mod unvalidated_parse;
 pub mod vague_error_message;
 pub mod variable_shadowing;
 pub mod wall_clock_assertion;
+pub mod wave3_bugs;
 pub mod weak_assertions;
 pub mod weak_boundary_type;
 pub mod workaround_without_link;
