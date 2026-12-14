@@ -685,6 +685,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::UNNECESSARY_TYPE_ARGUMENTS,
     &front::typecheck::UNNECESSARY_TYPE_ASSERTION,
     &front::typecheck::UNNECESSARY_TYPE_CONVERSION,
+    &crate::plan::registry_contract::RULE,
     &unpassed_prop::RULE,
     &front::local::wave3_bugs::UNQUOTED_JSON_TEMPLATE_INTERPOLATION,
     &front::local::unreachable_code::RULE,

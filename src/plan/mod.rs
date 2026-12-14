@@ -18,6 +18,7 @@ pub mod intent;
 pub mod legality;
 pub mod patch;
 mod recheck;
+pub mod registry_contract;
 mod safety_fix;
 pub mod search;
 mod sig_flow_fix;
@@ -73,6 +74,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &types_fix::TightenTypes,
     &arch_fix::CleanArchitecture,
     &batch_remove::BatchRemove,
+    &registry_contract::RegistryContract,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,
