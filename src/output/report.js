@@ -3432,6 +3432,15 @@ const studyOps = {
   label(text) {
     return el('span', 'study-label', text);
   },
+  note(text) {
+    return el('span', 'study-ci-note', text);
+  },
+  pillClass(tone) {
+    return tone ? ['study-pill', tone].join(' ') : 'study-pill';
+  },
+  pill(tone, text) {
+    return el('span', studyOps.pillClass(tone), text);
+  },
   toneClass(ok) {
     return ok ? 'study-pill-ok' : 'study-pill-bad';
   },
@@ -3773,7 +3782,7 @@ const studyOps = {
     const detail = prog.bypass_reason ?? (prog.included_count + ' file' + (prog.included_count === 1 ? '' : 's'));
     return el('div', 'study-ci-row',
       el('code', 'study-ci-path', prog.tsconfig),
-      el('span', ['study-pill', cls].join(' '), tag),
+      studyOps.pill(cls, tag),
       el('span', 'study-ci-note', detail),
     );
   },
@@ -3782,7 +3791,7 @@ const studyOps = {
     const tag = covered ? 'Covered' : file.regression ? 'Regression' : 'Blind';
     const row = el('div', 'study-ci-row',
       el('code', 'study-ci-path', file.path),
-      el('span', ['study-pill', studyOps.toneClass(covered)].join(' '), tag),
+      studyOps.pill(studyOps.toneClass(covered), tag),
     );
     if (!covered && file.mutant?.diagnostic) {
       row.append(el('span', 'study-diag-msg', file.mutant.diagnostic));
@@ -3846,7 +3855,7 @@ const studyOps = {
       return btn;
     });
 
-    const badge = el('span', 'study-pill');
+    const badge = studyOps.pill('', '');
     const txSlot = el('div', 'study-ci-cmd');
     const fbOut = el('code', '');
     const fastOut = el('code', '');
@@ -3863,7 +3872,7 @@ const studyOps = {
       const res = entry.results?.[String(activeCode)];
       const agrees = res?.agrees === true;
       badge.textContent = agrees ? 'Agrees' : 'Disagrees';
-      badge.className = ['study-pill', studyOps.toneClass(agrees)].join(' ');
+      badge.className = studyOps.pillClass(studyOps.toneClass(agrees));
       fbOut.textContent = String(res?.fallback ?? '');
       fastOut.textContent = String(res?.fast ?? '');
     }
@@ -3876,6 +3885,60 @@ const studyOps = {
     render();
     return el('div', 'study-widget study-parity-lab', head, txRow, txSlot, compare);
   },
+  wakeEventRow(ev) {
+    let tag = 'Idle';
+    let cls = 'study-pill-neutral';
+    if (ev.fired === true) {
+      tag = 'Fired';
+      cls = studyOps.toneClass(true);
+    } else if (ev.in_cycle === true) {
+      tag = 'Stalled';
+      cls = studyOps.toneClass(false);
+    }
+    return el('div', 'study-ci-row',
+      el('code', 'study-ci-path', ev.id),
+      studyOps.pill(cls, tag),
+      studyOps.note(ev.label ?? ''),
+    );
+  },
+  buildWakeLab(spec) {
+    const scenarios = Array.isArray(spec.scenarios) ? spec.scenarios : [];
+    if (!scenarios.length) return null;
+    const toggleRow = studyOps.switchRow('Cancellation scenario');
+    const summarySlot = el('div', 'study-ci-row');
+    const eventList = el('div', 'study-ci-list');
+    const detailSlot = el('div', 'study-ci-cmd');
+    const buttons = scenarios.map((sc, idx) =>
+      studyOps.toggleBtn(sc.label ?? sc.id, () => pick(idx)),
+    );
+    toggleRow.append(...buttons);
+
+    function pick(idx) {
+      const sc = scenarios[idx] ?? scenarios[0];
+      buttons.forEach((btn, i) => pressed(btn, i === idx));
+      const ok = sc.reaches_closed === true;
+      summarySlot.replaceChildren(
+        studyOps.pill(studyOps.toneClass(ok), ok ? 'Reaches closed' : 'Stalls before release'),
+        studyOps.note(sc.summary ?? ''),
+      );
+      const events = Array.isArray(sc.events) ? sc.events : [];
+      eventList.replaceChildren(...events.map(ev => studyOps.wakeEventRow(ev)));
+      const extras = [];
+      if (!ok && Array.isArray(spec.cycle) && spec.cycle.length) {
+        extras.push(el('div', 'study-diag-msg', 'Closed wait cycle: ' + spec.cycle.join(' <- ')));
+      }
+      if (sc.id === 'repaired' && spec.repair_code) {
+        extras.push(studyOps.renderCode(spec.repair_code));
+      }
+      detailSlot.replaceChildren(...extras);
+    }
+
+    const head = studyOps.widgetHead('Cancellation wake graph', toggleRow);
+    const note = studyOps.note(spec.assumption ?? '');
+    const pane = el('div', 'study-ci-pane', studyOps.label('Events'), eventList);
+    pick(0);
+    return el('div', 'study-widget study-wake-lab', head, note, summarySlot, pane, detailSlot);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -3883,6 +3946,7 @@ const studyOps = {
     if (spec.kind === 'consumers') return studyOps.buildConsumersLab(spec);
     if (spec.kind === 'ci') return studyOps.buildCiLab(spec);
     if (spec.kind === 'parity') return studyOps.buildParityLab(spec);
+    if (spec.kind === 'wake') return studyOps.buildWakeLab(spec);
     return null;
   },
   buildAlternatives(alts) {

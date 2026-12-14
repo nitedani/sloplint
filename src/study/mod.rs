@@ -5,6 +5,7 @@ pub mod ci;
 pub mod consumer;
 pub mod parity;
 pub mod restart;
+pub mod wake;
 
 use crate::model::Program;
 use serde::Serialize;
@@ -20,6 +21,7 @@ pub enum StudyKind {
     Restart,
     Ci,
     Parity,
+    Wake,
     All,
 }
 
@@ -31,6 +33,7 @@ impl StudyKind {
             Self::Restart => "restart",
             Self::Ci => "ci",
             Self::Parity => "parity",
+            Self::Wake => "wake",
             Self::All => "all",
         }
     }
@@ -125,12 +128,14 @@ pub fn run(
         StudyKind::Restart => restart::run(head, base),
         StudyKind::Ci => ci::run(head, base),
         StudyKind::Parity => parity::run(head, base),
+        StudyKind::Wake => wake::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
             all.extend(restart::run(head, base));
             all.extend(ci::run(head, base));
             all.extend(parity::run(head, base));
+            all.extend(wake::run(head, base));
             all
         }
     };
