@@ -27,6 +27,7 @@ pub mod rewrite;
 mod seams;
 mod state;
 pub mod study_bindings;
+pub mod study_bodies;
 pub mod study_buffers;
 pub mod study_chunks;
 pub mod study_fields;

@@ -3450,6 +3450,15 @@ const studyOps = {
   cmdBox(...kids) {
     return el('div', 'study-ci-cmd', ...kids);
   },
+  codePath(text) {
+    return el('code', 'study-ci-path', text);
+  },
+  listBox() {
+    return el('div', 'study-ci-list');
+  },
+  listPane(title, list) {
+    return el('div', 'study-ci-pane', studyOps.label(title), list);
+  },
   toneClass(ok) {
     return ok ? 'study-pill-ok' : 'study-pill-bad';
   },
@@ -3780,7 +3789,7 @@ const studyOps = {
       : prog.bypass_reason ? studyOps.toneClass(false) : studyOps.neutralClass();
     const detail = prog.bypass_reason ?? (prog.included_count + ' file' + (prog.included_count === 1 ? '' : 's'));
     return el('div', 'study-ci-row',
-      el('code', 'study-ci-path', prog.tsconfig),
+      studyOps.codePath(prog.tsconfig),
       studyOps.pill(cls, tag),
       el('span', 'study-ci-note', detail),
     );
@@ -3789,7 +3798,7 @@ const studyOps = {
     const covered = file.covered_by_ci === true || (withCover && file.covered_by_cover === true);
     const tag = covered ? 'Covered' : file.regression ? 'Regression' : 'Blind';
     const row = el('div', 'study-ci-row',
-      el('code', 'study-ci-path', file.path),
+      studyOps.codePath(file.path),
       studyOps.pill(studyOps.toneClass(covered), tag),
     );
     if (!covered && file.mutant?.diagnostic) {
@@ -3810,8 +3819,8 @@ const studyOps = {
     if (cover.length) toggleRow.append(covBtn);
 
     const cmdSlot = el('div', 'study-ci-cmd');
-    const progList = el('div', 'study-ci-list');
-    const fileList = el('div', 'study-ci-list');
+    const progList = studyOps.listBox();
+    const fileList = studyOps.listBox();
 
     function render(nextCover) {
       withCover = nextCover && cover.length > 0;
@@ -3825,8 +3834,8 @@ const studyOps = {
 
     const head = studyOps.widgetHead('CI tsconfig coverage', toggleRow);
     const grid = el('div', 'study-decl-grid',
-      el('div', 'study-ci-pane', studyOps.label('Projects'), progList),
-      el('div', 'study-ci-pane', studyOps.label('Files'), fileList),
+      studyOps.listPane('Projects', progList),
+      studyOps.listPane('Files', fileList),
     );
     render(false);
     return el('div', 'study-widget study-ci-lab', head, cmdSlot, grid);
@@ -3895,7 +3904,7 @@ const studyOps = {
       cls = studyOps.toneClass(false);
     }
     return el('div', 'study-ci-row',
-      el('code', 'study-ci-path', ev.id),
+      studyOps.codePath(ev.id),
       studyOps.pill(cls, tag),
       studyOps.note(ev.label ?? ''),
     );
@@ -3905,7 +3914,7 @@ const studyOps = {
     if (!scenarios.length) return null;
     const toggleRow = studyOps.switchRow('Cancellation scenario');
     const summarySlot = el('div', 'study-ci-row');
-    const eventList = el('div', 'study-ci-list');
+    const eventList = studyOps.listBox();
     const detailSlot = el('div', 'study-ci-cmd');
     const buttons = scenarios.map((sc, idx) =>
       studyOps.toggleBtn(sc.label ?? sc.id, () => pick(idx)),
@@ -3934,7 +3943,7 @@ const studyOps = {
 
     const head = studyOps.widgetHead('Cancellation wake graph', toggleRow);
     const note = studyOps.note(spec.assumption ?? '');
-    const pane = el('div', 'study-ci-pane', studyOps.label('Events'), eventList);
+    const pane = studyOps.listPane('Events', eventList);
     pick(0);
     return el('div', 'study-widget study-wake-lab', head, note, summarySlot, pane, detailSlot);
   },
@@ -4169,7 +4178,7 @@ const studyOps = {
     const tag = misbound ? 'Shifted' : ok ? 'Preserved' : String(row.status ?? 'removed');
     return el('div', 'study-ci-row study-bindings-row',
       studyOps.pill(cls, tag),
-      el('code', 'study-ci-path', String(row.name ?? '')),
+      studyOps.codePath(String(row.name ?? '')),
       studyOps.note(String(row.original ?? '') + ' → ' + String(row.after ?? '')),
     );
   },
@@ -4181,7 +4190,7 @@ const studyOps = {
     const badgeSlot = el('span', '');
     const summarySlot = studyOps.note('');
     const codeSlot = studyOps.cmdBox();
-    const tableSlot = el('div', 'study-ci-list');
+    const tableSlot = studyOps.listBox();
     const buttons = scenarios.map((sc, idx) =>
       studyOps.toggleBtn(sc.label ?? sc.id, () => pick(idx)),
     );
@@ -4199,7 +4208,7 @@ const studyOps = {
     }
 
     const head = studyOps.widgetHead('Array-destructuring elision · ' + (spec.function_name ?? 'transform'), badgeSlot, toggleRow);
-    const tableWrap = el('div', 'study-ci-pane', studyOps.label('Slot mapping'), tableSlot);
+    const tableWrap = studyOps.listPane('Slot mapping', tableSlot);
     pick(defaultIdx);
     return el('div', 'study-widget study-bindings-lab', head, summarySlot, codeSlot, tableWrap);
   },
@@ -4377,6 +4386,75 @@ const studyOps = {
     loadScenario(defaultIdx);
     return el('div', 'study-widget study-leases-lab', head, barSlot, compare, sliderGrid, detailSlot);
   },
+  bodiesRespRow(row) {
+    const abandoned = row.abandoned === true;
+    const rejected = row.state === 'cancel_rejected';
+    const cls = abandoned ? studyOps.toneClass(false) : rejected ? studyOps.neutralClass() : studyOps.toneClass(true);
+    const tag = abandoned ? 'Abandoned' : String(row.state ?? 'unknown');
+    const events = Array.isArray(row.events) ? row.events.join(' → ') : '';
+    const site = row.abandoned_site ? ' @ ' + String(row.abandoned_site) : '';
+    return el('div', 'study-ci-row study-bodies-row',
+      studyOps.pill(cls, tag),
+      studyOps.codePath(String(row.id ?? '')),
+      studyOps.note(events + site),
+    );
+  },
+  bodiesTraceBadge(tr) {
+    if (tr.abandoned_count > 0) return studyOps.pill(studyOps.toneClass(false), String(tr.abandoned_count) + ' abandoned');
+    if (tr.primary_error_masked === true) return studyOps.pill(studyOps.toneClass(false), 'Primary error masked');
+    if (tr.opaque) return studyOps.pill(studyOps.neutralClass(), 'Opaque');
+    return studyOps.pill(studyOps.toneClass(true), 'Clean');
+  },
+  buildBodiesLab(spec) {
+    const traces = Array.isArray(spec.traces) ? spec.traces : [];
+    if (!traces.length) return null;
+    const redirects = Array.isArray(spec.redirects) && spec.redirects.length ? spec.redirects : [0];
+    const endings = Array.isArray(spec.endings) && spec.endings.length ? spec.endings : [{id: 'drained_ok', label: '200 OK drained'}];
+    const outcomes = Array.isArray(spec.cancel_outcomes) && spec.cancel_outcomes.length
+      ? spec.cancel_outcomes
+      : [{id: 'cancel_succeeds', label: 'Cancel fulfills'}];
+    let activeRedir = spec.default_redirects ?? redirects[0];
+    let activeEnding = spec.default_ending ?? endings[0].id;
+    let activeOutcome = spec.default_cancel_outcome ?? outcomes[0].id;
+
+    const redirRow = studyOps.switchRow('Redirects');
+    const redirBtns = redirects.map(n => {
+      const btn = studyOps.toggleBtn(String(n), () => { activeRedir = n; render(); });
+      redirRow.append(btn);
+      return [n, btn];
+    });
+    const endRow = studyOps.switchRow('Final response');
+    const endBtns = endings.map(e => {
+      const btn = studyOps.toggleBtn(e.label, () => { activeEnding = e.id; render(); });
+      endRow.append(btn);
+      return [e.id, btn];
+    });
+    const outRow = studyOps.switchRow('Cancel outcome');
+    const outBtns = outcomes.map(o => {
+      const btn = studyOps.toggleBtn(o.label, () => { activeOutcome = o.id; render(); });
+      outRow.append(btn);
+      return [o.id, btn];
+    });
+
+    const badgeSlot = el('span', '');
+    const listSlot = studyOps.listBox();
+
+    function render() {
+      redirBtns.forEach(([n, btn]) => pressed(btn, n === activeRedir));
+      endBtns.forEach(([id, btn]) => pressed(btn, id === activeEnding));
+      outBtns.forEach(([id, btn]) => pressed(btn, id === activeOutcome));
+      const tr = traces.find(t => t.redirects === activeRedir && t.ending === activeEnding && t.cancel_outcome === activeOutcome) ?? traces[0];
+      badgeSlot.replaceChildren(studyOps.bodiesTraceBadge(tr));
+      const rows = Array.isArray(tr.responses) ? tr.responses : [];
+      listSlot.replaceChildren(...rows.map(r => studyOps.bodiesRespRow(r)));
+    }
+
+    const controls = redirects.length > 1 ? [redirRow, endRow, outRow] : [endRow, outRow];
+    const head = studyOps.widgetHead('Response-body ownership · ' + String(spec.entry_name ?? 'fetch'), badgeSlot, ...controls);
+    const listWrap = studyOps.listPane('Response identities', listSlot);
+    render();
+    return el('div', 'study-widget study-bodies-lab', head, listWrap);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -4391,6 +4469,7 @@ const studyOps = {
     if (spec.kind === 'buffers') return studyOps.buildBuffersLab(spec);
     if (spec.kind === 'bindings') return studyOps.buildBindingsLab(spec);
     if (spec.kind === 'leases') return studyOps.buildLeaseLab(spec);
+    if (spec.kind === 'bodies') return studyOps.buildBodiesLab(spec);
     return null;
   },
   buildAlternatives(alts) {

@@ -35,9 +35,22 @@ fn study_modes_render_text_json_html_and_compact_html_with_exit_0() {
     // Normal scan still fails with exit 1 on P1 findings.
     assert_eq!(code(&slopzero(td.path(), &[])), 1);
 
-    for kind in
-        ["consumers", "chunks", "restart", "ci", "parity", "wake", "memo", "fields", "replay", "buffers", "bindings", "leases", "all"]
-    {
+    for kind in [
+        "consumers",
+        "chunks",
+        "restart",
+        "ci",
+        "parity",
+        "wake",
+        "memo",
+        "fields",
+        "replay",
+        "buffers",
+        "bindings",
+        "leases",
+        "bodies",
+        "all",
+    ] {
         let text_out = slopzero(td.path(), &["--study", kind]);
         assert_eq!(code(&text_out), 0, "stderr: {}", String::from_utf8_lossy(&text_out.stderr));
         let text = String::from_utf8(text_out.stdout).unwrap();
