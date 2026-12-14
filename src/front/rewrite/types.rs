@@ -241,8 +241,16 @@ pub fn infer_closed_param_types_with_oracle(program: &Program, requests: &[Param
     }
     let snapshot_files = typecheck::sources(program);
     let empty_queries = BTreeMap::new();
-    let req =
-        Request { program, files: query_files, lint_only: false, checks: None, lint_files: None, queries: &empty_queries, snapshot_files };
+    let req = Request {
+        program,
+        files: query_files,
+        lint_only: false,
+        disk_cache: false,
+        checks: None,
+        lint_files: None,
+        queries: &empty_queries,
+        snapshot_files,
+    };
     let resolved: Mutex<BTreeMap<(FileId, u32, u32), Option<String>>> = Mutex::new(BTreeMap::new());
     let _ = with_projects(req, None, |tsrs, sources, _| {
         tsrs.bind_source_files();
@@ -3291,6 +3299,7 @@ fn run_tsrs_diagnostics(program: &Program, overrides: &BTreeMap<FileId, Arc<str>
         program,
         files: check_files.to_vec(),
         lint_only: false,
+        disk_cache: false,
         checks: None,
         lint_files: None,
         queries: &empty_queries,

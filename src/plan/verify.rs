@@ -442,6 +442,7 @@ struct PoolState {
     target_batch: usize,
     dispatched: usize,
     in_flight: usize,
+    full_in_flight: usize,
     stopped: bool,
 }
 
@@ -704,6 +705,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         target_batch: initial_batch,
         dispatched: 0,
         in_flight: 0,
+        full_in_flight: 0,
         stopped: false,
     });
     let pool_cvar = Condvar::new();
@@ -711,9 +713,6 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let base_cycles = trials.cycles;
     let dag_ref = &plan.dag;
     let pool_view = PoolView { cx, proposals: &proposals, patches: &patches, metas: &metas };
-    // Cap concurrent full whole-program `Judge::judge` rebuilds to 4 to keep peak RSS bounded,
-    // while `try_judge_fast` batches run up to 16-wide with <50 MB each.
-    let full_judge_permits = (Mutex::new(0usize), Condvar::new());
     let max_full_judges = cores.div_ceil(8).clamp(2, 4);
     let run_judge = |ids: &[usize], patch: &Patch| {
         let started = Instant::now();
@@ -735,14 +734,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 Ok(obs)
             })
         } else {
-            {
-                let mut active = full_judge_permits.0.lock().unwrap_or_else(|e| e.into_inner());
-                while *active >= max_full_judges {
-                    active = full_judge_permits.1.wait(active).unwrap_or_else(|e| e.into_inner());
-                }
-                *active += 1;
-            }
-            let out = judge_ref.judge(patch).and_then(|checked| {
+            judge_ref.judge(patch).and_then(|checked| {
                 let cycles = cyclic_files(&checked.program);
                 let obs = Observation { closed: checked.closed, cycles: cycles - base_cycles };
                 if let Some((_, why)) = checked.regressions.first() {
@@ -753,13 +745,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                     return Err(Blocker::Regression(why.clone()));
                 }
                 Ok(obs)
-            });
-            {
-                let mut active = full_judge_permits.0.lock().unwrap_or_else(|e| e.into_inner());
-                *active = active.saturating_sub(1);
-                full_judge_permits.1.notify_one();
-            }
-            out
+            })
         };
         let elapsed = started.elapsed();
         #[cfg(feature = "profiling")]
@@ -782,16 +768,28 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         let mut st = pool_state.into_inner().unwrap_or_else(|e| e.into_inner());
         loop {
             let mut wave: Vec<(Vec<usize>, Revision, Patch)> = Vec::with_capacity(max_workers);
+            let mut full_in_wave = 0usize;
             while wave.len() < max_workers {
                 let ids = if let Some(half) = st.bisect_queue.pop_front() {
                     half
                 } else if !st.remaining.is_empty() {
-                    pack_next_batch(&mut st.remaining, &proposals, &metas, dag_ref, &patches, false, st.target_batch)
+                    let want_fast = full_in_wave >= max_full_judges;
+                    let batch = pack_next_batch(&mut st.remaining, &proposals, &metas, dag_ref, &patches, want_fast, st.target_batch);
+                    if want_fast && batch.iter().any(|&id| !metas[id].fast_eligible) {
+                        st.bisect_queue.push_front(batch);
+                        break;
+                    }
+                    batch
                 } else {
                     break;
                 };
                 if ids.is_empty() {
                     continue;
+                }
+                let is_full = ids.iter().any(|&id| !metas[id].fast_eligible);
+                if is_full && full_in_wave >= max_full_judges && !wave.is_empty() {
+                    st.bisect_queue.push_front(ids);
+                    break;
                 }
                 let built = if let [id] = ids[..] { Ok(patches[id].clone()) } else { together(cx.program, &patches, &ids) };
                 let patch = match built {
@@ -810,6 +808,9 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                     continue;
                 }
                 st.dispatched += 1;
+                if is_full {
+                    full_in_wave += 1;
+                }
                 wave.push((ids, rev, patch));
             }
             if wave.is_empty() {
@@ -836,7 +837,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 scope.spawn(|| {
                     let PoolView { proposals: proposals_ref, patches: patches_ref, metas: metas_ref, .. } = pool_view;
                     loop {
-                        let (ids, rev, patch) = {
+                        let (ids, rev, patch, is_full) = {
                             let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 let reserve = st.escrow.endstate_escrow(st.verified.len(), !st.verified.is_empty());
@@ -853,11 +854,28 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                     return;
                                 }
                                 let ids = if let Some(half) = st.bisect_queue.pop_front() {
-                                    half
+                                    let half_full = half.iter().any(|&id| !metas_ref[id].fast_eligible);
+                                    if half_full && st.full_in_flight >= max_full_judges {
+                                        st.bisect_queue.push_back(half);
+                                        if st.remaining.iter().any(|&id| metas_ref[id].fast_eligible) {
+                                            let cap = st.target_batch.min(4);
+                                            pack_next_batch(&mut st.remaining, proposals_ref, metas_ref, dag_ref, patches_ref, true, cap)
+                                        } else {
+                                            st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                                            continue;
+                                        }
+                                    } else {
+                                        half
+                                    }
                                 } else if !st.remaining.is_empty() {
                                     // Interleave fast low-blast-radius leaf batches with high-impact core refactors
                                     // under limited budgets so quick wins commit continuously across workers.
-                                    let fast_lane = tight_budget || (st.dispatched % 2 == 1);
+                                    let must_fast = st.full_in_flight >= max_full_judges;
+                                    if must_fast && !st.remaining.iter().any(|&id| metas_ref[id].fast_eligible) {
+                                        st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                                        continue;
+                                    }
+                                    let fast_lane = must_fast || tight_budget || (st.dispatched % 2 == 1);
                                     let lane_cap = if tight_budget {
                                         st.target_batch.min(4)
                                     } else if fast_lane && cx.budget.left().is_some_and(|l| l < Duration::from_secs(12)) {
@@ -877,6 +895,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 if ids.is_empty() {
                                     continue;
                                 }
+                                let is_full = ids.iter().any(|&id| !metas_ref[id].fast_eligible);
                                 let built =
                                     if let [id] = ids[..] { Ok(patches_ref[id].clone()) } else { together(cx.program, patches_ref, &ids) };
                                 let patch = match built {
@@ -901,12 +920,18 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 }
                                 st.dispatched += 1;
                                 st.in_flight += 1;
-                                break (ids, rev, patch);
+                                if is_full {
+                                    st.full_in_flight += 1;
+                                }
+                                break (ids, rev, patch, is_full);
                             }
                         };
                         let (elapsed, res, reg_paths, partial_obs) = run_judge(&ids, &patch);
                         let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
                         st.in_flight -= 1;
+                        if is_full {
+                            st.full_in_flight -= 1;
+                        }
                         st.escrow.record_judge(elapsed);
                         st.seen.insert(rev, res.clone());
                         st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
@@ -1325,6 +1350,31 @@ fn check_selection(
     need_program: bool,
 ) -> Result<(Option<Checked>, Patch, Observation), Blocker> {
     let patch = together(cx.program, &plan.patches, ids)?;
+    if !need_program {
+        let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+        if !trials.seen.contains_key(&rev) {
+            let selected_moves: Vec<&Scored> = ids.iter().map(|&id| &plan.moves[id]).collect();
+            if let Some(fast_res) = trials.judge.try_judge_fast(&patch, &selected_moves, cx.reported) {
+                let obs_res = fast_res.and_then(|checked| {
+                    if let Some((_, why)) = checked.regressions.first() {
+                        return Err(Blocker::Regression(why.clone()));
+                    }
+                    Ok(Observation { closed: checked.closed, cycles: 0 })
+                });
+                trials.seen.insert(rev, obs_res.clone());
+                let evidence = obs_res?;
+                let claims: BTreeSet<_> = ids.iter().flat_map(|&id| plan.moves[id].clears.iter().copied()).collect();
+                let mut closed = evidence.closed.clone();
+                for i in claims {
+                    let Some(count) = closed.get_mut(&cx.reported[i].finding.key()).filter(|n| **n > 0) else {
+                        return Err(Blocker::NoBenefit);
+                    };
+                    *count -= 1;
+                }
+                return Ok((None, patch, evidence));
+            }
+        }
+    }
     let (evidence, checked) = trials.check(&patch, need_program)?;
     let claims: BTreeSet<_> = ids.iter().flat_map(|&id| plan.moves[id].clears.iter().copied()).collect();
     let mut closed = evidence.closed.clone();

@@ -34,20 +34,20 @@ pub(in crate::front) struct Batch {
 }
 
 pub(in crate::front) struct Saved {
-    key: Key,
-    inputs: reads::Inputs,
-    origin_files: Arc<[RepoPath]>,
+    pub(super) key: Key,
+    pub(super) inputs: reads::Inputs,
+    pub(super) origin_files: Arc<[RepoPath]>,
     pub(in crate::front) answers: Answers,
     pub(in crate::front) prepared: std::sync::OnceLock<typecheck::PreparedFrames>,
 }
 
 #[derive(PartialEq, Eq)]
-struct Key {
-    group: Vec<RepoPath>,
-    lint_files: Vec<RepoPath>,
-    queries: BTreeMap<RepoPath, Vec<(u32, u32)>>,
-    rules: Option<BTreeMap<RepoPath, Vec<String>>>,
-    aliases: Vec<(String, Option<Vec<String>>)>,
+pub(super) struct Key {
+    pub(super) group: Vec<RepoPath>,
+    pub(super) lint_files: Vec<RepoPath>,
+    pub(super) queries: BTreeMap<RepoPath, Vec<(u32, u32)>>,
+    pub(super) rules: Option<BTreeMap<RepoPath, Vec<String>>>,
+    pub(super) aliases: Vec<(String, Option<Vec<String>>)>,
 }
 
 #[derive(Default)]
@@ -63,6 +63,7 @@ pub(in crate::front) struct Request<'a> {
     pub program: &'a Program,
     pub files: Vec<FileId>,
     pub lint_only: bool,
+    pub disk_cache: bool,
     pub checks: Option<&'a typecheck::Checks>,
     pub lint_files: Option<&'a BTreeSet<FileId>>,
     pub queries: &'a Queries,
@@ -179,7 +180,7 @@ pub(in crate::front) fn with_projects(
 ) -> Result<Batch, String> {
     use rayon::prelude::*;
 
-    let Request { program, files: project_files, lint_only: lint, checks, lint_files, queries, snapshot_files } = request;
+    let Request { program, files: project_files, lint_only: lint, disk_cache, checks, lint_files, queries, snapshot_files } = request;
     let root = typecheck::root(program);
     let absolute = |file: FileId| format!("{root}/{}", program.files[file].path);
     let origin_files: Arc<[RepoPath]> = program.files.iter().map(|f| f.path.clone()).collect();
@@ -197,9 +198,11 @@ pub(in crate::front) fn with_projects(
     drop(configs);
     drop(discovery_host);
 
-    // Validate cached projects sequentially (takes ~1ms for dozens of projects) without entering
-    // the global Rayon pool, preventing work-stealing stalls against concurrent trials' solvers.
+    // Validate cached projects (in-memory previous first, then persistent on-disk cache on
+    // cold/diff runs when the repository lives on disk).
+    let use_disk_cache = disk_cache && previous.is_none() && program.snapshot.root.is_some();
     let mut batch = Batch::default();
+    let mut disk_candidates = Vec::new();
     let mut misses = Vec::new();
     for (path, group) in groups {
         let group_paths: Vec<RepoPath> = group.iter().map(|&f| program.files[f].path.clone()).collect();
@@ -226,8 +229,26 @@ pub(in crate::front) fn with_projects(
             && reads::matches_snapshot(&snapshot_fs, &saved.inputs)
         {
             batch.projects.insert(path, Arc::clone(saved));
+        } else if use_disk_cache {
+            disk_candidates.push((path, group, key));
         } else {
             misses.push((path, group, key));
+        }
+    }
+    if !disk_candidates.is_empty() {
+        let loaded: Vec<_> = disk_candidates
+            .into_par_iter()
+            .map(|(path, group, key)| {
+                let hit = super::disk_cache::load(&root, path.as_deref(), lint, &key, &snapshot_fs);
+                (path, group, key, hit)
+            })
+            .collect();
+        for (path, group, key, hit) in loaded {
+            if let Some(saved) = hit {
+                batch.projects.insert(path, saved);
+            } else {
+                misses.push((path, group, key));
+            }
         }
     }
     if misses.is_empty() {
@@ -315,6 +336,11 @@ pub(in crate::front) fn with_projects(
             })
             .collect::<Result<Vec<_>, String>>()
     })??;
+    if use_disk_cache {
+        compiled.par_iter().for_each(|(path, saved)| {
+            super::disk_cache::store(&root, path.as_deref(), lint, saved);
+        });
+    }
     for (path, saved) in compiled {
         batch.projects.insert(path, saved);
     }

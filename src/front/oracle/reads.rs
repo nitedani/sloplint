@@ -8,7 +8,7 @@ use tsrs_vfs::{Entries, FS, FileInfo};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
-enum Op {
+pub(super) enum Op {
     Source = 0,
     File = 1,
     Directory = 2,
@@ -20,7 +20,7 @@ enum Op {
 const OP_COUNT: usize = 6;
 
 #[derive(PartialEq, Eq)]
-enum Answer {
+pub(super) enum Answer {
     Source(SourceStamp),
     Exists(bool),
     Children(Entries),
@@ -28,14 +28,14 @@ enum Answer {
     Real(String),
 }
 
-struct Read {
-    path: String,
-    op: Op,
-    answer: Answer,
+pub(super) struct Read {
+    pub(super) path: String,
+    pub(super) op: Op,
+    pub(super) answer: Answer,
 }
 
 #[derive(Default)]
-pub(super) struct Inputs(Vec<Arc<Read>>);
+pub(super) struct Inputs(pub(super) Vec<Arc<Read>>);
 
 #[derive(Default)]
 struct Log {

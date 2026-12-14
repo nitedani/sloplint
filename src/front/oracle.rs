@@ -50,6 +50,7 @@ pub fn implementation(program: &Program, declaration: (FileId, u32)) -> Option<u
 /// The extensions the checker reads as code.
 const SCRIPTS: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 
+mod disk_cache;
 pub(super) mod projects;
 mod reads;
 pub(crate) use projects::Projects;
@@ -78,10 +79,10 @@ pub fn enrich_readonly(program: &Program, policy: &crate::config::Policy, previo
     let snapshot_files = typecheck::sources(program);
     let mut projects = Projects::default();
     if !separate_lint.is_empty() {
-        projects.lint = checks.separate_files(program, separate_lint, Arc::clone(&snapshot_files), old.map(|old| &old.lint))?;
+        projects.lint = checks.separate_files(program, separate_lint, Arc::clone(&snapshot_files), old.map(|old| &old.lint), true)?;
     }
     let shared = (!shared_lint.is_empty()).then_some((&mut checks, shared_lint));
-    let (answers, batch) = collect(program, &queries, shared, snapshot_files, old.map(|old| &old.oracle))?;
+    let (answers, batch) = collect(program, &queries, shared, snapshot_files, old.map(|old| &old.oracle), true)?;
     projects.oracle = batch;
     Ok(Enriched { checks, projects, types: answers })
 }
@@ -117,11 +118,11 @@ pub fn check_files_fast(
     let snapshot_files = typecheck::sources_from(snapshot);
     let mut projects = Projects::default();
     if !separate_lint.is_empty() {
-        projects.lint = checks.separate_files(base, separate_lint, Arc::clone(&snapshot_files), None)?;
+        projects.lint = checks.separate_files(base, separate_lint, Arc::clone(&snapshot_files), None, false)?;
     }
     if !shared_lint.is_empty() {
         let empty = Queries::new();
-        let (_, batch) = collect(base, &empty, Some((&mut checks, shared_lint)), snapshot_files, None)?;
+        let (_, batch) = collect(base, &empty, Some((&mut checks, shared_lint)), snapshot_files, None, false)?;
         projects.oracle = batch;
     }
     let findings = checks.finish_fast(base, snapshot, after_facts)?;
@@ -136,7 +137,7 @@ pub fn types(program: &Program, queries: &Queries) -> Result<Types, String> {
 #[cfg(test)]
 pub fn evidence(program: &Program, queries: &Queries) -> Result<Evidence, String> {
     let snapshot_files = typecheck::sources(program);
-    let (answers, _) = collect(program, queries, None, snapshot_files, None)?;
+    let (answers, _) = collect(program, queries, None, snapshot_files, None, false)?;
     Ok(answers.into_iter().map(|(f, types)| (f, Arc::unwrap_or_clone(types))).collect())
 }
 
@@ -146,6 +147,7 @@ fn collect(
     mut shared: Option<(&mut typecheck::Checks, Vec<FileId>)>,
     snapshot_files: Arc<BTreeMap<String, Arc<str>>>,
     previous: Option<&Batch>,
+    disk_cache: bool,
 ) -> Result<(SharedTypes, Batch), String> {
     let root = typecheck::root(program);
     let mut asked = queries.clone();
@@ -182,6 +184,7 @@ fn collect(
         program,
         files: files_to_check,
         lint_only: false,
+        disk_cache,
         checks: checks_ref,
         lint_files: lint_set.as_ref(),
         queries: &asked,

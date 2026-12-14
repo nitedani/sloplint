@@ -816,7 +816,7 @@ impl Checks {
     #[cfg(test)]
     pub(super) fn separate(&mut self, program: &Program, previous: Option<&Batch>) -> Result<Batch, String> {
         let snapshot_files = sources(program);
-        self.separate_files(program, self.files.clone(), snapshot_files, previous)
+        self.separate_files(program, self.files.clone(), snapshot_files, previous, true)
     }
 
     pub(super) fn separate_files(
@@ -825,6 +825,7 @@ impl Checks {
         files: Vec<FileId>,
         snapshot_files: Arc<BTreeMap<String, Arc<str>>>,
         previous: Option<&Batch>,
+        disk_cache: bool,
     ) -> Result<Batch, String> {
         if files.is_empty() {
             return Ok(Batch::default());
@@ -834,6 +835,7 @@ impl Checks {
             program,
             files,
             lint_only: true,
+            disk_cache,
             checks: Some(self),
             lint_files: Some(&lint_set),
             queries: &BTreeMap::new(),
