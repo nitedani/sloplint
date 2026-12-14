@@ -573,7 +573,7 @@ impl<'c, 's, 'a> LowerState<'c, 's, 'a> {
             Expression::NumericLiteral(n) => Some(LinearExpr::constant(f64_to_int(n.value)?)),
             Expression::Identifier(id) => env.get(&self.cx.index().symbol(id)?).copied(),
             Expression::UnaryExpression(u) => match u.operator {
-                UnaryOperator::UnaryNegation => self.lower_linear(&u.argument, env, depth + 1)?.neg(),
+                UnaryOperator::UnaryNegation => self.lower_linear(&u.argument, env, depth + 1)?.checked_neg(),
                 UnaryOperator::UnaryPlus => self.lower_linear(&u.argument, env, depth + 1),
                 _ => None,
             },
@@ -581,8 +581,8 @@ impl<'c, 's, 'a> LowerState<'c, 's, 'a> {
                 let lhs = self.lower_linear(&b.left, env, depth + 1)?;
                 let rhs = self.lower_linear(&b.right, env, depth + 1)?;
                 match b.operator {
-                    BinaryOperator::Addition => lhs.add(rhs),
-                    BinaryOperator::Subtraction => lhs.sub(rhs),
+                    BinaryOperator::Addition => lhs.checked_add(rhs),
+                    BinaryOperator::Subtraction => lhs.checked_sub(rhs),
                     BinaryOperator::Multiplication if lhs.is_pure_constant() => rhs.scale(lhs.offset),
                     BinaryOperator::Multiplication if rhs.is_pure_constant() => lhs.scale(rhs.offset),
                     _ => None,

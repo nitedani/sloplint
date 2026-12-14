@@ -121,7 +121,7 @@ impl Snapshot {
         }
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn from_texts(files: &[(&str, &str)]) -> Self {
         let mut snapshot = Snapshot::empty(None, None);
         for (path, text) in files {
@@ -232,7 +232,8 @@ impl Snapshot {
     }
 
     /// Overlay checked regular files, preserving the original root, history and symlink targets.
-    pub(crate) fn with_changes(&self, changes: &BTreeMap<RepoPath, Option<Arc<str>>>) -> Result<Self, String> {
+    #[doc(hidden)]
+    pub fn with_changes(&self, changes: &BTreeMap<RepoPath, Option<Arc<str>>>) -> Result<Self, String> {
         let mut next = self.clone();
         for (path, text) in changes {
             if let Some(text) = text {

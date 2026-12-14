@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use tsrs_lint::protocol::Diagnostic;
 
 #[derive(Default)]
-pub(crate) struct Projects {
+pub struct Projects {
     pub(super) oracle: Batch,
     pub(super) lint: Batch,
 }

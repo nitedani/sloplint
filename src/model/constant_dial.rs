@@ -30,7 +30,7 @@ impl LinearExpr {
         self.params == [0; 3] && self.constant_coeff == 0
     }
 
-    pub fn add(self, other: Self) -> Option<Self> {
+    pub fn checked_add(self, other: Self) -> Option<Self> {
         Some(Self {
             params: [
                 self.params[0].checked_add(other.params[0])?,
@@ -42,7 +42,7 @@ impl LinearExpr {
         })
     }
 
-    pub fn sub(self, other: Self) -> Option<Self> {
+    pub fn checked_sub(self, other: Self) -> Option<Self> {
         Some(Self {
             params: [
                 self.params[0].checked_sub(other.params[0])?,
@@ -54,7 +54,7 @@ impl LinearExpr {
         })
     }
 
-    pub fn neg(self) -> Option<Self> {
+    pub fn checked_neg(self) -> Option<Self> {
         Some(Self {
             params: [self.params[0].checked_neg()?, self.params[1].checked_neg()?, self.params[2].checked_neg()?],
             constant_coeff: self.constant_coeff.checked_neg()?,
@@ -133,7 +133,7 @@ impl DialCond {
     pub fn collect_threshold_diffs(&self, out: &mut Vec<LinearExpr>) {
         match self {
             DialCond::Cmp { lhs, rhs, .. } => {
-                if let Some(diff) = lhs.sub(*rhs)
+                if let Some(diff) = lhs.checked_sub(*rhs)
                     && diff.constant_coeff != 0
                 {
                     out.push(diff);

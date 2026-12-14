@@ -1,57 +1,8 @@
 //! The one impact model ranks every list: a traced production bug above an example script's P1 and
 //! a 30-finding style cluster, a 20-file cycle above five unused exports, a root declaration's 21
-//! casts above any one of them, and target, cluster and plan node #1 in the same currency. The
-//! crate has no library target, so its modules are mounted here as they are in `src/main.rs`.
-#![allow(dead_code, reason = "the binary's entry points are not called from here")]
+//! casts above any one of them, and target, cluster and plan node #1 in the same currency.
 
-#[path = "../src/cli.rs"]
-mod cli;
-#[path = "../src/closure.rs"]
-mod closure;
-#[path = "../src/config.rs"]
-mod config;
-#[path = "../src/correspondence.rs"]
-mod correspondence;
-#[path = "../src/diff.rs"]
-mod diff;
-#[path = "../src/finding.rs"]
-mod finding;
-#[path = "../src/flow/mod.rs"]
-mod flow;
-#[path = "../src/front/mod.rs"]
-mod front;
-#[path = "../src/gate.rs"]
-mod gate;
-#[path = "../src/graph.rs"]
-mod graph;
-#[path = "../src/history.rs"]
-mod history;
-#[path = "../src/impact.rs"]
-mod impact;
-#[path = "../src/markdown.rs"]
-mod markdown;
-#[path = "../src/model.rs"]
-mod model;
-#[path = "../src/output.rs"]
-mod output;
-#[path = "../src/plan/mod.rs"]
-mod plan;
-#[path = "../src/program/mod.rs"]
-mod program;
-#[path = "../src/rules/mod.rs"]
-mod rules;
-#[path = "../src/snapshot.rs"]
-mod snapshot;
-#[path = "../src/study/mod.rs"]
-mod study;
-#[path = "../src/targets.rs"]
-mod targets;
-#[path = "../src/update.rs"]
-mod update;
-#[path = "../src/view.rs"]
-mod view;
-#[path = "../src/workspace.rs"]
-mod workspace;
+use slopzero::*;
 
 mod support;
 

@@ -1,6 +1,6 @@
 //! Exact selection within each connected constraint component.
 
-pub(crate) mod review;
+pub mod review;
 
 use super::dag::{Conflict, RefactorDag};
 use super::search::{self, Position, outcome};

@@ -23,7 +23,7 @@ pub enum DbmBound {
 
 impl DbmBound {
     /// Adds two difference bounds with saturating arithmetic.
-    pub fn add(self, other: Self) -> Self {
+    pub fn saturating_add(self, other: Self) -> Self {
         match (self, other) {
             (Self::Inf, _) | (_, Self::Inf) => Self::Inf,
             (Self::Le(a), Self::Le(b)) => Self::Le(a.saturating_add(b)),
@@ -168,7 +168,7 @@ impl Dbm {
                     if matches!(dkj, DbmBound::Inf) {
                         continue;
                     }
-                    let sum = dik.add(dkj);
+                    let sum = dik.saturating_add(dkj);
                     if sum < self.matrix[i][j] {
                         self.matrix[i][j] = sum;
                     }

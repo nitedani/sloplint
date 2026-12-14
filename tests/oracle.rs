@@ -1,57 +1,9 @@
 //! The type oracle on in-memory programs: what the TypeScript checker answers for a span, reduced to an
-//! `OracleType`, and the spans `program::analyze` fills in. The crate has no library target, so its
-//! modules are mounted here as they are in `src/main.rs`.
-#![allow(dead_code, reason = "the binary's entry points are not called from here")]
+//! `OracleType`, and the spans `program::analyze` fills in.
 
-#[path = "../src/cli.rs"]
-mod cli;
-#[path = "../src/closure.rs"]
-mod closure;
-#[path = "../src/config.rs"]
-mod config;
-#[path = "../src/correspondence.rs"]
-mod correspondence;
-#[path = "../src/diff.rs"]
-mod diff;
-#[path = "../src/finding.rs"]
-mod finding;
-#[path = "../src/flow/mod.rs"]
-mod flow;
-#[path = "../src/front/mod.rs"]
-mod front;
-#[path = "../src/gate.rs"]
-mod gate;
-#[path = "../src/graph.rs"]
-mod graph;
-#[path = "../src/history.rs"]
-mod history;
-#[path = "../src/impact.rs"]
-mod impact;
-#[path = "../src/markdown.rs"]
-mod markdown;
-#[path = "../src/model.rs"]
-mod model;
-#[path = "../src/output.rs"]
-mod output;
-#[path = "../src/plan/mod.rs"]
-mod plan;
-#[path = "../src/program/mod.rs"]
-mod program;
-#[path = "../src/rules/mod.rs"]
-mod rules;
-#[path = "../src/snapshot.rs"]
-mod snapshot;
-#[path = "../src/study/mod.rs"]
-mod study;
 mod support;
-#[path = "../src/targets.rs"]
-mod targets;
-#[path = "../src/update.rs"]
-mod update;
-#[path = "../src/view.rs"]
-mod view;
-#[path = "../src/workspace.rs"]
-mod workspace;
+
+use slopzero::*;
 
 use config::{Filters, Policy};
 use front::oracle::{self, Queries};

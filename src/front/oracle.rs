@@ -18,12 +18,12 @@ use tsrs_vfs::{FS, bundled, osvfs};
 /// Per file, the spans `[start, end)` to ask about.
 pub type Queries = BTreeMap<FileId, Vec<(u32, u32)>>;
 
-#[cfg(test)]
+#[doc(hidden)]
 /// Per file, by span, the type of each queried span the checker has a node for.
 pub type Types = BTreeMap<FileId, crate::model::SpanTypes>;
 
 pub use crate::model::{Completeness, OracleConfig as Config, TupleBounds, TypeEvidence};
-#[cfg(test)]
+#[doc(hidden)]
 pub type Evidence = Types;
 
 /// The implementation reached by a declaration, when its body belongs to this snapshot.
@@ -131,12 +131,12 @@ pub fn check_files_fast(
     Ok((projects, findings))
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub fn types(program: &Program, queries: &Queries) -> Result<Types, String> {
     evidence(program, queries)
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub fn evidence(program: &Program, queries: &Queries) -> Result<Evidence, String> {
     let snapshot_files = typecheck::sources(program);
     let (answers, _) = collect(program, queries, None, snapshot_files, None, false)?;

@@ -524,7 +524,7 @@ impl Candidate {
     }
 }
 
-pub(crate) fn select(dag: &RefactorDag, moves: &[Scored], patches: &[Patch], cx: &PlanCx) -> Vec<usize> {
+pub fn select(dag: &RefactorDag, moves: &[Scored], patches: &[Patch], cx: &PlanCx) -> Vec<usize> {
     let paths = patches.iter().flat_map(|p| &p.files).map(|f| &f.path).collect::<BTreeSet<_>>();
     let first = cx.program.files.iter().find(|f| !paths.contains(&f.path)).map(|f| &f.path);
     let may_empty = first.is_none()

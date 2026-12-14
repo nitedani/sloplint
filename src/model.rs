@@ -478,7 +478,6 @@ pub struct StateMachine {
     /// For `ObjectType`: each construction site's state. No batches.
     pub constructed: Vec<Vec<SlotValue>>,
     /// The path enumeration hit its limit; the batches are single writes, which is still sound.
-    #[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests read it"))]
     pub coarse: bool,
 }
 
@@ -575,7 +574,6 @@ pub fn site_state(fields: &[LiteralField], slots: &[StateSlot]) -> Option<Vec<Sl
 #[derive(Clone, Debug)]
 pub struct CastFact {
     /// Index into the file's `functions`; `None` at module level.
-    #[cfg_attr(not(test), expect(dead_code, reason = "only the unit tests read it"))]
     pub function: Option<usize>,
     pub target: TypeRef,
     pub span: Span,
