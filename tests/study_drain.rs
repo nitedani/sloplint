@@ -819,3 +819,50 @@ export async function overSinkCap(
     assert_eq!(find("overFrameCap")["status"], "unknown");
     assert_eq!(find("overSinkCap")["status"], "unknown");
 }
+
+#[test]
+fn writable_need_drain_loop_guard_is_exhaustive_clean() {
+    let td = tempfile::tempdir().unwrap();
+    write(td.path(), "package.json", r#"{"name":"need-drain","private":true,"type":"module"}"#);
+    write(
+        td.path(),
+        "src/watchers.ts",
+        r#"
+import type { ServerResponse } from 'node:http';
+
+interface Log {
+  from(next: number): { n: number; text: string } | undefined;
+}
+interface Viewer {
+  res: ServerResponse;
+  next: number;
+}
+
+export function pourCond(log: Log, viewer: Viewer): void {
+  for (let line = log.from(viewer.next); line && !viewer.res.writableNeedDrain; line = log.from(viewer.next)) {
+    viewer.res.write(line.text);
+    viewer.next = line.n + 1;
+  }
+}
+
+export function pourBodyBreak(log: Log, viewer: Viewer): void {
+  while (true) {
+    const line = log.from(viewer.next);
+    if (!line) break;
+    viewer.res.write(line.text);
+    viewer.next = line.n + 1;
+    if (viewer.res.writableNeedDrain) break;
+  }
+}
+"#,
+    );
+
+    let out = slopzero(td.path(), &["--study", "drain", "--format", "json"]);
+    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2, "expected 2 cases, got: {cases:#?}");
+    for case in cases {
+        assert_eq!(case["status"], "exhaustive_within_scope", "expected clean for {case:#?}");
+    }
+}

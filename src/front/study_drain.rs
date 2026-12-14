@@ -1187,7 +1187,8 @@ fn walk_stmt_for_loops<'a>(
     match stmt {
         Statement::WhileStatement(w) => {
             let (source_kind, source_bound) = infer_while_source(&w.test, &w.body, env);
-            if let Some(ir) = try_extract_loop(ctx, fn_name, *loop_counter, w.span, &w.body, source_kind, source_bound, env) {
+            if let Some(ir) = try_extract_loop(ctx, fn_name, *loop_counter, w.span, Some(&w.test), &w.body, source_kind, source_bound, env)
+            {
                 *loop_counter += 1;
                 out.push(ir);
                 return;
@@ -1196,7 +1197,8 @@ fn walk_stmt_for_loops<'a>(
         }
         Statement::DoWhileStatement(w) => {
             let (source_kind, source_bound) = infer_while_source(&w.test, &w.body, env);
-            if let Some(ir) = try_extract_loop(ctx, fn_name, *loop_counter, w.span, &w.body, source_kind, source_bound, env) {
+            if let Some(ir) = try_extract_loop(ctx, fn_name, *loop_counter, w.span, Some(&w.test), &w.body, source_kind, source_bound, env)
+            {
                 *loop_counter += 1;
                 out.push(ir);
                 return;
@@ -1206,7 +1208,7 @@ fn walk_stmt_for_loops<'a>(
         Statement::ForOfStatement(f) => {
             let source_kind = if f.r#await { SourceKind::AsyncIterable } else { SourceKind::SyncIterable };
             let source_bound = infer_iterable_bound(&f.right, env);
-            if let Some(ir) = try_extract_loop(ctx, fn_name, *loop_counter, f.span, &f.body, source_kind, source_bound, env) {
+            if let Some(ir) = try_extract_loop(ctx, fn_name, *loop_counter, f.span, None, &f.body, source_kind, source_bound, env) {
                 *loop_counter += 1;
                 out.push(ir);
                 return;
@@ -1215,7 +1217,9 @@ fn walk_stmt_for_loops<'a>(
         }
         Statement::ForStatement(f) => {
             let source_bound = infer_for_bound(f, env);
-            if let Some(ir) = try_extract_loop(ctx, fn_name, *loop_counter, f.span, &f.body, SourceKind::SyncIterable, source_bound, env) {
+            if let Some(ir) =
+                try_extract_loop(ctx, fn_name, *loop_counter, f.span, f.test.as_ref(), &f.body, SourceKind::SyncIterable, source_bound, env)
+            {
                 *loop_counter += 1;
                 out.push(ir);
                 return;
@@ -1448,6 +1452,7 @@ fn try_extract_loop<'a>(
     fn_name: &str,
     loop_index: usize,
     loop_span: Span,
+    loop_test: Option<&'a Expression<'a>>,
     body: &'a Statement<'a>,
     source_kind: SourceKind,
     source_bound: SourceBound,
@@ -1474,6 +1479,33 @@ fn try_extract_loop<'a>(
         state.steps.iter().enumerate().filter_map(|(i, s)| matches!(s, ExtractedStep::Write { .. }).then_some(i)).collect();
     if write_steps.is_empty() {
         return None;
+    }
+
+    // Node's `Writable.writableNeedDrain` becomes `true` synchronously when `.write()` returns `false`.
+    // A loop condition checking `!sink.writableNeedDrain` (or `sink.writableNeedDrain === false`) exits before any premature write.
+    if let Some(test) = loop_test {
+        let mut guarded_sinks = Vec::new();
+        collect_negated_need_drain_sinks(test, &mut guarded_sinks);
+        for guarded in guarded_sinks {
+            let guarded_canon = local_env.resolve_alias(&guarded).to_string();
+            let matching_writes: Vec<(usize, String)> = state
+                .steps
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, step)| match step {
+                    ExtractedStep::Write { sink_name, .. } if local_env.resolve_alias(sink_name) == guarded_canon => {
+                        Some((idx, sink_name.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Some((_, sink_name)) = matching_writes.last().cloned() {
+                for (idx, _) in &matching_writes {
+                    mark_write_checked(&mut state, *idx);
+                }
+                state.steps.push(ExtractedStep::ConditionalExitOnFalse { sink_name });
+            }
+        }
     }
 
     // Check positive sink evidence for every sink written in the loop.
@@ -1968,6 +2000,28 @@ fn handle_if_statement<'a>(
             state.steps.push(ExtractedStep::ConditionalExitOnFalse { sink_name });
             return false;
         }
+        // `if (sink.writableNeedDrain) break;` exits immediately after `.write()` returned `false`.
+        if let Some(guarded) = match_positive_need_drain(&if_stmt.test) {
+            let guarded_canon = env.resolve_alias(&guarded).to_string();
+            let matching_writes: Vec<(usize, String)> = state
+                .steps
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, step)| match step {
+                    ExtractedStep::Write { sink_name, .. } if env.resolve_alias(sink_name) == guarded_canon => {
+                        Some((idx, sink_name.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Some((_, sink_name)) = matching_writes.last().cloned() {
+                for (idx, _) in &matching_writes {
+                    mark_write_checked(state, *idx);
+                }
+                state.steps.push(ExtractedStep::ConditionalExitOnFalse { sink_name });
+                return false;
+            }
+        }
         // Ordinary `if (done) { writable.end(); break; }`: does NOT execute on non-final iterations.
         return false;
     }
@@ -2425,6 +2479,54 @@ fn match_negated_inline_write<'a>(
             }
             None
         }
+        _ => None,
+    }
+}
+
+fn collect_negated_need_drain_sinks(expr: &Expression<'_>, out: &mut Vec<String>) {
+    match expr.without_parentheses() {
+        Expression::LogicalExpression(l) if matches!(l.operator, LogicalOperator::And) => {
+            collect_negated_need_drain_sinks(&l.left, out);
+            collect_negated_need_drain_sinks(&l.right, out);
+        }
+        Expression::UnaryExpression(u) if matches!(u.operator, UnaryOperator::LogicalNot) => {
+            if let Some(sink) = match_need_drain_member(&u.argument) {
+                out.push(sink);
+            }
+        }
+        Expression::BinaryExpression(b) if matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality) => {
+            if matches!(b.right.without_parentheses(), Expression::BooleanLiteral(bl) if !bl.value)
+                && let Some(sink) = match_need_drain_member(&b.left)
+            {
+                out.push(sink);
+            } else if matches!(b.left.without_parentheses(), Expression::BooleanLiteral(bl) if !bl.value)
+                && let Some(sink) = match_need_drain_member(&b.right)
+            {
+                out.push(sink);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn match_positive_need_drain(expr: &Expression<'_>) -> Option<String> {
+    match expr.without_parentheses() {
+        Expression::BinaryExpression(b) if matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality) => {
+            if matches!(b.right.without_parentheses(), Expression::BooleanLiteral(bl) if bl.value) {
+                return match_need_drain_member(&b.left);
+            }
+            if matches!(b.left.without_parentheses(), Expression::BooleanLiteral(bl) if bl.value) {
+                return match_need_drain_member(&b.right);
+            }
+            None
+        }
+        other => match_need_drain_member(other),
+    }
+}
+
+fn match_need_drain_member(expr: &Expression<'_>) -> Option<String> {
+    match expr.without_parentheses() {
+        Expression::StaticMemberExpression(m) if m.property.name.as_str() == "writableNeedDrain" => receiver_path(&m.object),
         _ => None,
     }
 }
