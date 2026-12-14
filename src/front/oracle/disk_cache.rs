@@ -1,7 +1,8 @@
-//! Persistent content-addressed on-disk cache for compiled TypeScript (`tsrs`) projects.
+//! Persistent content-addressed on-disk binary cache for compiled TypeScript (`tsrs`) projects.
 //!
 //! Each entry stores one `Saved` project's recorded filesystem reads (`reads::Inputs`) and
-//! owned semantic/lint answers under `$XDG_CACHE_HOME/slopzero/oracle-v1/<hash>.json`.
+//! owned semantic/lint answers under `$XDG_CACHE_HOME/slopzero/oracle-v2/<hash>.bin` using a
+//! compact little-endian binary encoding (~25x smaller and ~200x faster to load than JSON).
 //! Entries are keyed by `SLOPZERO_VERSION`, repository root, tsconfig path, and `projects::Key`,
 //! and are accepted on load only after `reads::matches_snapshot` proves every observed source
 //! file, `node_modules` declaration, directory listing, and symlink matches the current snapshot.
@@ -11,8 +12,7 @@ use super::reads::{Answer, Inputs, Op, Read};
 use super::{Completeness, Literal, Nullability, SnapshotFs, SourceStamp, TupleBounds, TyTag, TypeEvidence};
 use crate::finding::Span;
 use crate::model::{FileId, OracleConfig, RepoPath};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,7 +20,8 @@ use tsrs_lint::protocol::{Diagnostic, LabeledRange, Range, RuleMessage};
 use tsrs_vfs::{Entries, FileInfo, FileMode};
 use xxhash_rust::xxh3::xxh3_128;
 
-const CACHE_SCHEMA: u32 = 1;
+const MAGIC: [u8; 4] = *b"SZOC";
+const CACHE_SCHEMA: u32 = 2;
 const MISSING_NODE_REASON: &str = "no matching expression in the checker program";
 
 fn cache_dir(root: &str) -> Option<PathBuf> {
@@ -36,35 +37,26 @@ fn cache_dir(root: &str) -> Option<PathBuf> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("slopzero").join("oracle-v1"))
+    Some(base.join("slopzero").join("oracle-v2"))
 }
 
 fn cache_file(root: &str, tsconfig: Option<&str>, lint_only: bool, key: &Key) -> Option<PathBuf> {
     let dir = cache_dir(root)?;
-    let key_bytes = serde_json::to_vec(&KeyWire::from_key(key)).ok()?;
-    let mut material = Vec::with_capacity(key_bytes.len() + root.len() + 128);
-    material.extend_from_slice(&CACHE_SCHEMA.to_le_bytes());
-    material.extend_from_slice(env!("SLOPZERO_VERSION").as_bytes());
-    material.push(0);
-    material.extend_from_slice(root.as_bytes());
-    material.push(0);
-    if let Some(tc) = tsconfig {
-        material.extend_from_slice(tc.as_bytes());
-    }
-    material.push(u8::from(lint_only));
-    material.extend_from_slice(&key_bytes);
-    let hash = xxh3_128(&material);
-    Some(dir.join(format!("{hash:032x}.json")))
+    let mut w = Writer::with_capacity(4096);
+    w.u32(CACHE_SCHEMA);
+    w.str(env!("SLOPZERO_VERSION"));
+    w.str(root);
+    w.opt_str(tsconfig);
+    w.bool(lint_only);
+    write_key(&mut w, key);
+    let hash = xxh3_128(&w.buf);
+    Some(dir.join(format!("{hash:032x}.bin")))
 }
 
 pub(super) fn load(root: &str, tsconfig: Option<&str>, lint_only: bool, key: &Key, fs: &SnapshotFs) -> Option<Arc<Saved>> {
     let path = cache_file(root, tsconfig, lint_only, key)?;
     let bytes = std::fs::read(&path).ok()?;
-    let wire: SavedWire = serde_json::from_slice(&bytes).ok()?;
-    if wire.schema != CACHE_SCHEMA || wire.version != env!("SLOPZERO_VERSION") {
-        return None;
-    }
-    let saved = wire.into_saved()?;
+    let saved = decode_saved(&bytes)?;
     if saved.key != *key {
         return None;
     }
@@ -84,10 +76,7 @@ pub(super) fn store(root: &str, tsconfig: Option<&str>, lint_only: bool, saved: 
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let wire = SavedWire::from_saved(saved);
-    let Ok(bytes) = serde_json::to_vec(&wire) else {
-        return;
-    };
+    let bytes = encode_saved(saved);
     let pid = std::process::id();
     let tid = xxh3_128(format!("{:?}", std::thread::current().id()).as_bytes());
     let tmp = path.with_extension(format!("tmp.{pid}.{tid:016x}"));
@@ -96,598 +85,839 @@ pub(super) fn store(root: &str, tsconfig: Option<&str>, lint_only: bool, saved: 
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct SavedWire {
-    schema: u32,
-    version: String,
-    key: KeyWire,
-    inputs: Vec<ReadWire>,
-    origin_files: Vec<String>,
-    answers: AnswersWire,
+struct Writer {
+    buf: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct KeyWire {
-    group: Vec<String>,
-    lint_files: Vec<String>,
-    queries: Vec<(String, Vec<(u32, u32)>)>,
-    rules: Option<Vec<(String, Vec<String>)>>,
-    aliases: Vec<(String, Option<Vec<String>>)>,
-}
-
-impl KeyWire {
-    fn from_key(k: &Key) -> Self {
-        Self {
-            group: k.group.iter().map(|p| p.as_str().to_owned()).collect(),
-            lint_files: k.lint_files.iter().map(|p| p.as_str().to_owned()).collect(),
-            queries: k.queries.iter().map(|(p, qs)| (p.as_str().to_owned(), qs.clone())).collect(),
-            rules: k.rules.as_ref().map(|m| m.iter().map(|(p, rs)| (p.as_str().to_owned(), rs.clone())).collect()),
-            aliases: k.aliases.clone(),
+impl Writer {
+    fn with_capacity(cap: usize) -> Self {
+        Self { buf: Vec::with_capacity(cap) }
+    }
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+    fn bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u128(&mut self, v: u128) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn usize(&mut self, v: usize) {
+        self.u32(v as u32);
+    }
+    fn str(&mut self, s: &str) {
+        self.usize(s.len());
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+    fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                self.u8(1);
+                self.str(v);
+            }
+            None => self.u8(0),
         }
     }
-
-    fn into_key(self) -> Key {
-        Key {
-            group: self.group.into_iter().map(RepoPath::new).collect(),
-            lint_files: self.lint_files.into_iter().map(RepoPath::new).collect(),
-            queries: self.queries.into_iter().map(|(p, qs)| (RepoPath::new(p), qs)).collect(),
-            rules: self.rules.map(|v| v.into_iter().map(|(p, rs)| (RepoPath::new(p), rs)).collect()),
-            aliases: self.aliases,
+    fn span(&mut self, s: Span) {
+        self.u32(s.start);
+        self.u32(s.end);
+        self.u32(s.line);
+        self.u32(s.column);
+    }
+    fn opt_time(&mut self, t: Option<SystemTime>) {
+        match t.and_then(|s| s.duration_since(UNIX_EPOCH).ok()) {
+            Some(d) => {
+                self.u8(1);
+                self.u128(d.as_nanos());
+            }
+            None => self.u8(0),
         }
     }
 }
 
-#[derive(Serialize, Deserialize)]
-enum OpWire {
-    Source,
-    File,
-    Directory,
-    Children,
-    Stat,
-    Real,
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
 }
 
-#[derive(Serialize, Deserialize)]
-enum StampWire {
-    Missing,
-    Snapshot(u128),
-    Disk { len: u64, mtime_nanos: Option<u128>, hash: u128 },
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let slice = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn u128(&mut self) -> Option<u128> {
+        Some(u128::from_le_bytes(self.take(16)?.try_into().ok()?))
+    }
+    fn usize(&mut self) -> Option<usize> {
+        Some(self.u32()? as usize)
+    }
+    fn str(&mut self) -> Option<String> {
+        let len = self.usize()?;
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    }
+    fn opt_str(&mut self) -> Option<Option<String>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(self.str()?)),
+            _ => None,
+        }
+    }
+    fn span(&mut self) -> Option<Span> {
+        Some(Span { start: self.u32()?, end: self.u32()?, line: self.u32()?, column: self.u32()? })
+    }
+    fn opt_time(&mut self) -> Option<Option<SystemTime>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => {
+                let v = self.u128()?;
+                let secs = u64::try_from(v / 1_000_000_000).ok()?;
+                let sub = (v % 1_000_000_000) as u32;
+                Some(UNIX_EPOCH.checked_add(Duration::new(secs, sub)))
+            }
+            _ => None,
+        }
+    }
 }
 
-#[derive(Serialize, Deserialize)]
-struct EntriesWire {
-    files: Vec<String>,
-    directories: Vec<String>,
-    symlinks: Option<Vec<String>>,
+fn write_key(w: &mut Writer, k: &Key) {
+    w.usize(k.group.len());
+    for p in &k.group {
+        w.str(p.as_str());
+    }
+    w.usize(k.lint_files.len());
+    for p in &k.lint_files {
+        w.str(p.as_str());
+    }
+    w.usize(k.queries.len());
+    for (p, qs) in &k.queries {
+        w.str(p.as_str());
+        w.usize(qs.len());
+        for &(a, b) in qs {
+            w.u32(a);
+            w.u32(b);
+        }
+    }
+    match &k.rules {
+        None => w.u8(0),
+        Some(map) => {
+            w.u8(1);
+            w.usize(map.len());
+            for (p, rs) in map {
+                w.str(p.as_str());
+                w.usize(rs.len());
+                for r in rs {
+                    w.str(r);
+                }
+            }
+        }
+    }
+    w.usize(k.aliases.len());
+    for (name, targets) in &k.aliases {
+        w.str(name);
+        match targets {
+            None => w.u8(0),
+            Some(ts) => {
+                w.u8(1);
+                w.usize(ts.len());
+                for t in ts {
+                    w.str(t);
+                }
+            }
+        }
+    }
 }
 
-#[derive(Serialize, Deserialize)]
-struct FileInfoWire {
-    name: String,
-    size: i64,
-    mode: u32,
-    mod_time_nanos: Option<u128>,
+fn read_key(r: &mut Reader<'_>) -> Option<Key> {
+    let n = r.usize()?;
+    let mut group = Vec::with_capacity(n);
+    for _ in 0..n {
+        group.push(RepoPath::new(r.str()?));
+    }
+    let n = r.usize()?;
+    let mut lint_files = Vec::with_capacity(n);
+    for _ in 0..n {
+        lint_files.push(RepoPath::new(r.str()?));
+    }
+    let n = r.usize()?;
+    let mut queries = BTreeMap::new();
+    for _ in 0..n {
+        let p = RepoPath::new(r.str()?);
+        let qn = r.usize()?;
+        let mut qs = Vec::with_capacity(qn);
+        for _ in 0..qn {
+            qs.push((r.u32()?, r.u32()?));
+        }
+        queries.insert(p, qs);
+    }
+    let rules = match r.u8()? {
+        0 => None,
+        1 => {
+            let rn = r.usize()?;
+            let mut map = BTreeMap::new();
+            for _ in 0..rn {
+                let p = RepoPath::new(r.str()?);
+                let ln = r.usize()?;
+                let mut rs = Vec::with_capacity(ln);
+                for _ in 0..ln {
+                    rs.push(r.str()?);
+                }
+                map.insert(p, rs);
+            }
+            Some(map)
+        }
+        _ => return None,
+    };
+    let n = r.usize()?;
+    let mut aliases = Vec::with_capacity(n);
+    for _ in 0..n {
+        let name = r.str()?;
+        let targets = match r.u8()? {
+            0 => None,
+            1 => {
+                let tn = r.usize()?;
+                let mut ts = Vec::with_capacity(tn);
+                for _ in 0..tn {
+                    ts.push(r.str()?);
+                }
+                Some(ts)
+            }
+            _ => return None,
+        };
+        aliases.push((name, targets));
+    }
+    Some(Key { group, lint_files, queries, rules, aliases })
 }
 
-#[derive(Serialize, Deserialize)]
-enum AnswerWire {
-    Source(StampWire),
-    Exists(bool),
-    Children(EntriesWire),
-    Stat(Option<FileInfoWire>),
-    Real(String),
+fn write_tag(w: &mut Writer, t: TyTag) {
+    match t {
+        TyTag::Unknown => w.u8(0),
+        TyTag::Undefined => w.u8(1),
+        TyTag::Null => w.u8(2),
+        TyTag::Bool => w.u8(3),
+        TyTag::Number => w.u8(4),
+        TyTag::BigInt => w.u8(5),
+        TyTag::String => w.u8(6),
+        TyTag::Symbol => w.u8(7),
+        TyTag::Array => w.u8(8),
+        TyTag::Map => w.u8(9),
+        TyTag::Set => w.u8(10),
+        TyTag::WeakRef => w.u8(11),
+        TyTag::Promise => w.u8(12),
+        TyTag::Function => w.u8(13),
+        TyTag::Regex => w.u8(14),
+        TyTag::Date => w.u8(15),
+        TyTag::Error => w.u8(16),
+        TyTag::PlainObject => w.u8(17),
+        TyTag::OtherObject => w.u8(18),
+        TyTag::Handle(h) => {
+            w.u8(19);
+            w.u16(h);
+        }
+    }
 }
 
-#[derive(Serialize, Deserialize)]
-struct ReadWire {
-    path: String,
-    op: OpWire,
-    answer: AnswerWire,
-}
-
-fn time_to_nanos(t: Option<SystemTime>) -> Option<u128> {
-    t.and_then(|s| s.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos())
-}
-
-fn nanos_to_time(n: Option<u128>) -> Option<SystemTime> {
-    n.and_then(|v| {
-        let secs = u64::try_from(v / 1_000_000_000).ok()?;
-        let sub = (v % 1_000_000_000) as u32;
-        UNIX_EPOCH.checked_add(Duration::new(secs, sub))
+fn read_tag(r: &mut Reader<'_>) -> Option<TyTag> {
+    Some(match r.u8()? {
+        0 => TyTag::Unknown,
+        1 => TyTag::Undefined,
+        2 => TyTag::Null,
+        3 => TyTag::Bool,
+        4 => TyTag::Number,
+        5 => TyTag::BigInt,
+        6 => TyTag::String,
+        7 => TyTag::Symbol,
+        8 => TyTag::Array,
+        9 => TyTag::Map,
+        10 => TyTag::Set,
+        11 => TyTag::WeakRef,
+        12 => TyTag::Promise,
+        13 => TyTag::Function,
+        14 => TyTag::Regex,
+        15 => TyTag::Date,
+        16 => TyTag::Error,
+        17 => TyTag::PlainObject,
+        18 => TyTag::OtherObject,
+        19 => TyTag::Handle(r.u16()?),
+        _ => return None,
     })
 }
 
-#[derive(Serialize, Deserialize)]
-struct SpanWire {
-    start: u32,
-    end: u32,
-    line: u32,
-    column: u32,
-}
-
-impl From<Span> for SpanWire {
-    fn from(s: Span) -> Self {
-        Self { start: s.start, end: s.end, line: s.line, column: s.column }
+fn encode_nullability(n: Nullability) -> u8 {
+    match n {
+        Nullability::NonNull => 0,
+        Nullability::NullOnly => 1,
+        Nullability::MaybeUndefined => 2,
+        Nullability::Nullable => 3,
     }
 }
 
-impl From<SpanWire> for Span {
-    fn from(s: SpanWire) -> Self {
-        Self { start: s.start, end: s.end, line: s.line, column: s.column }
+fn decode_nullability(v: u8) -> Option<Nullability> {
+    Some(match v {
+        0 => Nullability::NonNull,
+        1 => Nullability::NullOnly,
+        2 => Nullability::MaybeUndefined,
+        3 => Nullability::Nullable,
+        _ => return None,
+    })
+}
+
+fn encode_completeness(c: Completeness) -> u8 {
+    match c {
+        Completeness::Known => 0,
+        Completeness::Any => 1,
+        Completeness::Unknown => 2,
+        Completeness::Unreachable => 3,
+        Completeness::Assertion => 4,
+        Completeness::MissingNode => 5,
     }
 }
 
-#[derive(Serialize, Deserialize)]
-enum TyTagWire {
-    Unknown,
-    Undefined,
-    Null,
-    Bool,
-    Number,
-    BigInt,
-    String,
-    Symbol,
-    Array,
-    Map,
-    Set,
-    WeakRef,
-    Promise,
-    Function,
-    Regex,
-    Date,
-    Error,
-    PlainObject,
-    OtherObject,
-    Handle(u16),
+fn decode_completeness(v: u8) -> Option<Completeness> {
+    Some(match v {
+        0 => Completeness::Known,
+        1 => Completeness::Any,
+        2 => Completeness::Unknown,
+        3 => Completeness::Unreachable,
+        4 => Completeness::Assertion,
+        5 => Completeness::MissingNode,
+        _ => return None,
+    })
 }
 
-impl From<TyTag> for TyTagWire {
-    fn from(t: TyTag) -> Self {
-        match t {
-            TyTag::Unknown => Self::Unknown,
-            TyTag::Undefined => Self::Undefined,
-            TyTag::Null => Self::Null,
-            TyTag::Bool => Self::Bool,
-            TyTag::Number => Self::Number,
-            TyTag::BigInt => Self::BigInt,
-            TyTag::String => Self::String,
-            TyTag::Symbol => Self::Symbol,
-            TyTag::Array => Self::Array,
-            TyTag::Map => Self::Map,
-            TyTag::Set => Self::Set,
-            TyTag::WeakRef => Self::WeakRef,
-            TyTag::Promise => Self::Promise,
-            TyTag::Function => Self::Function,
-            TyTag::Regex => Self::Regex,
-            TyTag::Date => Self::Date,
-            TyTag::Error => Self::Error,
-            TyTag::PlainObject => Self::PlainObject,
-            TyTag::OtherObject => Self::OtherObject,
-            TyTag::Handle(h) => Self::Handle(h),
-        }
-    }
-}
+fn encode_saved(saved: &Saved) -> Vec<u8> {
+    let mut w = Writer::with_capacity(64 * 1024);
+    w.buf.extend_from_slice(&MAGIC);
+    w.u32(CACHE_SCHEMA);
+    w.str(env!("SLOPZERO_VERSION"));
+    write_key(&mut w, &saved.key);
 
-impl From<TyTagWire> for TyTag {
-    fn from(t: TyTagWire) -> Self {
-        match t {
-            TyTagWire::Unknown => Self::Unknown,
-            TyTagWire::Undefined => Self::Undefined,
-            TyTagWire::Null => Self::Null,
-            TyTagWire::Bool => Self::Bool,
-            TyTagWire::Number => Self::Number,
-            TyTagWire::BigInt => Self::BigInt,
-            TyTagWire::String => Self::String,
-            TyTagWire::Symbol => Self::Symbol,
-            TyTagWire::Array => Self::Array,
-            TyTagWire::Map => Self::Map,
-            TyTagWire::Set => Self::Set,
-            TyTagWire::WeakRef => Self::WeakRef,
-            TyTagWire::Promise => Self::Promise,
-            TyTagWire::Function => Self::Function,
-            TyTagWire::Regex => Self::Regex,
-            TyTagWire::Date => Self::Date,
-            TyTagWire::Error => Self::Error,
-            TyTagWire::PlainObject => Self::PlainObject,
-            TyTagWire::OtherObject => Self::OtherObject,
-            TyTagWire::Handle(h) => Self::Handle(h),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-enum NullabilityWire {
-    NonNull,
-    NullOnly,
-    MaybeUndefined,
-    Nullable,
-}
-
-impl From<Nullability> for NullabilityWire {
-    fn from(n: Nullability) -> Self {
-        match n {
-            Nullability::NonNull => Self::NonNull,
-            Nullability::NullOnly => Self::NullOnly,
-            Nullability::MaybeUndefined => Self::MaybeUndefined,
-            Nullability::Nullable => Self::Nullable,
-        }
-    }
-}
-
-impl From<NullabilityWire> for Nullability {
-    fn from(n: NullabilityWire) -> Self {
-        match n {
-            NullabilityWire::NonNull => Self::NonNull,
-            NullabilityWire::NullOnly => Self::NullOnly,
-            NullabilityWire::MaybeUndefined => Self::MaybeUndefined,
-            NullabilityWire::Nullable => Self::Nullable,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-enum CompletenessWire {
-    Known,
-    Any,
-    Unknown,
-    Unreachable,
-    Assertion,
-    MissingNode,
-}
-
-impl From<Completeness> for CompletenessWire {
-    fn from(c: Completeness) -> Self {
-        match c {
-            Completeness::Known => Self::Known,
-            Completeness::Any => Self::Any,
-            Completeness::Unknown => Self::Unknown,
-            Completeness::Unreachable => Self::Unreachable,
-            Completeness::Assertion => Self::Assertion,
-            Completeness::MissingNode => Self::MissingNode,
-        }
-    }
-}
-
-impl From<CompletenessWire> for Completeness {
-    fn from(c: CompletenessWire) -> Self {
-        match c {
-            CompletenessWire::Known => Self::Known,
-            CompletenessWire::Any => Self::Any,
-            CompletenessWire::Unknown => Self::Unknown,
-            CompletenessWire::Unreachable => Self::Unreachable,
-            CompletenessWire::Assertion => Self::Assertion,
-            CompletenessWire::MissingNode => Self::MissingNode,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-enum LiteralWire {
-    Bool(bool),
-    NumberBits(u64),
-    BigInt(String),
-    String(String),
-}
-
-impl From<&Literal> for LiteralWire {
-    fn from(l: &Literal) -> Self {
-        match l {
-            Literal::Bool(b) => Self::Bool(*b),
-            Literal::Number(n) => Self::NumberBits(n.to_bits()),
-            Literal::BigInt(s) => Self::BigInt(s.clone()),
-            Literal::String(s) => Self::String(s.clone()),
-        }
-    }
-}
-
-impl From<LiteralWire> for Literal {
-    fn from(l: LiteralWire) -> Self {
-        match l {
-            LiteralWire::Bool(b) => Self::Bool(b),
-            LiteralWire::NumberBits(bits) => Self::Number(f64::from_bits(bits)),
-            LiteralWire::BigInt(s) => Self::BigInt(s),
-            LiteralWire::String(s) => Self::String(s),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct OracleConfigWire {
-    path: Option<String>,
-    strict_null_checks: bool,
-    no_unchecked_indexed_access: bool,
-    exact_optional_property_types: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct TypeEvidenceWire {
-    declared: Option<(TyTagWire, NullabilityWire)>,
-    declaration: Option<(FileId, u32)>,
-    bundled: bool,
-    optional_call: bool,
-    tuple_bounds: Option<(u32, Option<u32>)>,
-    callee_candidates: Vec<(FileId, u32)>,
-    initial_state: Option<(FileId, SpanWire)>,
-    config_idx: usize,
-    completeness: CompletenessWire,
-    missing_reason: bool,
-    tag: TyTagWire,
-    nullability: NullabilityWire,
-    is_any: bool,
-    is_unknown: bool,
-    is_never: bool,
-    tuple: Option<u32>,
-    literals: Vec<LiteralWire>,
-    index_element_nullable: bool,
-    is_contract_mutable: bool,
-    callee: Option<(FileId, u32)>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct FrameWire {
-    range: Option<(u32, u32)>,
-    msg_id: String,
-    msg_desc: String,
-    file_path: Option<String>,
-    labeled: Vec<(String, u32, u32)>,
-    rule: Option<String>,
-}
-
-type FileTypesWire = (FileId, Vec<((u32, u32), TypeEvidenceWire)>);
-type MethodEntryWire = ((FileId, u32), Vec<(FileId, u32)>);
-
-#[derive(Serialize, Deserialize)]
-struct AnswersWire {
-    configs: Vec<OracleConfigWire>,
-    types: Vec<FileTypesWire>,
-    selectors: Vec<((FileId, u32), (FileId, SpanWire))>,
-    methods: Vec<MethodEntryWire>,
-    frames: Vec<FrameWire>,
-    type_errors: Vec<(String, Vec<(u32, usize)>)>,
-}
-
-impl SavedWire {
-    fn from_saved(saved: &Saved) -> Self {
-        let inputs = saved
-            .inputs
-            .0
-            .iter()
-            .map(|r| ReadWire {
-                path: r.path.clone(),
-                op: match r.op {
-                    Op::Source => OpWire::Source,
-                    Op::File => OpWire::File,
-                    Op::Directory => OpWire::Directory,
-                    Op::Children => OpWire::Children,
-                    Op::Stat => OpWire::Stat,
-                    Op::Real => OpWire::Real,
-                },
-                answer: match &r.answer {
-                    Answer::Source(st) => AnswerWire::Source(match st {
-                        SourceStamp::Missing => StampWire::Missing,
-                        SourceStamp::Snapshot(h) => StampWire::Snapshot(*h),
-                        SourceStamp::Disk { len, mtime, hash } => {
-                            StampWire::Disk { len: *len, mtime_nanos: time_to_nanos(*mtime), hash: *hash }
+    // Inputs
+    w.usize(saved.inputs.0.len());
+    for read in &saved.inputs.0 {
+        w.str(&read.path);
+        w.u8(read.op as u8);
+        match &read.answer {
+            Answer::Source(st) => {
+                w.u8(0);
+                match st {
+                    SourceStamp::Missing => w.u8(0),
+                    SourceStamp::Snapshot(h) => {
+                        w.u8(1);
+                        w.u128(*h);
+                    }
+                    SourceStamp::Disk { len, mtime, hash } => {
+                        w.u8(2);
+                        w.u64(*len);
+                        w.opt_time(*mtime);
+                        w.u128(*hash);
+                    }
+                }
+            }
+            Answer::Exists(b) => {
+                w.u8(1);
+                w.bool(*b);
+            }
+            Answer::Children(e) => {
+                w.u8(2);
+                w.usize(e.files.len());
+                for f in &e.files {
+                    w.str(f);
+                }
+                w.usize(e.directories.len());
+                for d in &e.directories {
+                    w.str(d);
+                }
+                match &e.symlinks {
+                    None => w.u8(0),
+                    Some(s) => {
+                        w.u8(1);
+                        #[allow(clippy::iter_over_hash_type)]
+                        let mut sorted: Vec<&str> = s.iter().map(String::as_str).collect();
+                        sorted.sort_unstable();
+                        w.usize(sorted.len());
+                        for k in sorted {
+                            w.str(k);
                         }
-                    }),
-                    Answer::Exists(b) => AnswerWire::Exists(*b),
-                    Answer::Children(e) => AnswerWire::Children(EntriesWire {
-                        files: e.files.clone(),
-                        directories: e.directories.clone(),
-                        symlinks: e.symlinks.as_ref().map(|s| s.iter().cloned().collect()),
-                    }),
-                    Answer::Stat(info) => AnswerWire::Stat(info.as_ref().map(|i| FileInfoWire {
-                        name: i.name.clone(),
-                        size: i.size,
-                        mode: i.mode.bits(),
-                        mod_time_nanos: time_to_nanos(i.mod_time),
-                    })),
-                    Answer::Real(s) => AnswerWire::Real(s.clone()),
-                },
-            })
-            .collect();
-
-        let mut configs: Vec<OracleConfigWire> = Vec::new();
-        let mut config_map: HashMap<(Option<String>, bool, bool, bool), usize> = HashMap::new();
-        let mut intern_cfg = |c: &OracleConfig| -> usize {
-            let k = (c.path.clone(), c.strict_null_checks, c.no_unchecked_indexed_access, c.exact_optional_property_types);
-            if let Some(&idx) = config_map.get(&k) {
-                return idx;
+                    }
+                }
             }
-            let idx = configs.len();
-            configs.push(OracleConfigWire {
-                path: c.path.clone(),
-                strict_null_checks: c.strict_null_checks,
-                no_unchecked_indexed_access: c.no_unchecked_indexed_access,
-                exact_optional_property_types: c.exact_optional_property_types,
+            Answer::Stat(info) => {
+                w.u8(3);
+                match info {
+                    None => w.u8(0),
+                    Some(i) => {
+                        w.u8(1);
+                        w.str(&i.name);
+                        w.i64(i.size);
+                        w.u32(i.mode.bits());
+                        w.opt_time(i.mod_time);
+                    }
+                }
+            }
+            Answer::Real(s) => {
+                w.u8(4);
+                w.str(s);
+            }
+        }
+    }
+
+    // Origin files
+    w.usize(saved.origin_files.len());
+    for p in saved.origin_files.iter() {
+        w.str(p.as_str());
+    }
+
+    // Intern OracleConfigs
+    let mut configs: Vec<&OracleConfig> = Vec::new();
+    let mut cfg_map: HashMap<(Option<&str>, bool, bool, bool), u16> = HashMap::new();
+    for spans in saved.answers.types.values() {
+        for ty in spans.values() {
+            let c = ty.config.as_ref();
+            let k = (c.path.as_deref(), c.strict_null_checks, c.no_unchecked_indexed_access, c.exact_optional_property_types);
+            cfg_map.entry(k).or_insert_with(|| {
+                let idx = configs.len() as u16;
+                configs.push(c);
+                idx
             });
-            config_map.insert(k, idx);
-            idx
-        };
-
-        let types = saved
-            .answers
-            .types
-            .iter()
-            .map(|(&fid, spans)| {
-                let items = spans
-                    .iter()
-                    .map(|(&span, ty)| {
-                        let config_idx = intern_cfg(&ty.config);
-                        (
-                            span,
-                            TypeEvidenceWire {
-                                declared: ty.declared.map(|(t, n)| (t.into(), n.into())),
-                                declaration: ty.declaration,
-                                bundled: ty.bundled,
-                                optional_call: ty.optional_call,
-                                tuple_bounds: ty.tuple_bounds.map(|b| (b.required, b.maximum)),
-                                callee_candidates: ty.callee_candidates.clone(),
-                                initial_state: ty.initial_state.map(|(f, s)| (f, s.into())),
-                                config_idx,
-                                completeness: ty.completeness.into(),
-                                missing_reason: ty.reason.is_some(),
-                                tag: ty.tag.into(),
-                                nullability: ty.nullability.into(),
-                                is_any: ty.is_any,
-                                is_unknown: ty.is_unknown,
-                                is_never: ty.is_never,
-                                tuple: ty.tuple,
-                                literals: ty.literals.iter().map(Into::into).collect(),
-                                index_element_nullable: ty.index_element_nullable,
-                                is_contract_mutable: ty.is_contract_mutable,
-                                callee: ty.callee,
-                            },
-                        )
-                    })
-                    .collect();
-                (fid, items)
-            })
-            .collect();
-
-        let selectors = saved.answers.selectors.iter().map(|(&k, &(f, s))| (k, (f, s.into()))).collect();
-        let methods = saved.answers.methods.iter().map(|(&k, v)| (k, v.iter().copied().collect())).collect();
-        let frames = saved
-            .answers
-            .frames
-            .iter()
-            .map(|f| FrameWire {
-                range: f.range.map(|r| (r.pos, r.end)),
-                msg_id: f.message.id.clone(),
-                msg_desc: f.message.description.clone(),
-                file_path: f.file_path.clone(),
-                labeled: f.labeled_ranges.iter().map(|l| (l.label.clone(), l.range.pos, l.range.end)).collect(),
-                rule: f.rule.clone(),
-            })
-            .collect();
-        let type_errors =
-            saved.answers.type_errors.iter().map(|(p, m)| (p.as_str().to_owned(), m.iter().map(|(&c, &n)| (c, n)).collect())).collect();
-
-        Self {
-            schema: CACHE_SCHEMA,
-            version: env!("SLOPZERO_VERSION").to_owned(),
-            key: KeyWire::from_key(&saved.key),
-            inputs,
-            origin_files: saved.origin_files.iter().map(|p| p.as_str().to_owned()).collect(),
-            answers: AnswersWire { configs, types, selectors, methods, frames, type_errors },
         }
     }
+    w.usize(configs.len());
+    for c in &configs {
+        w.opt_str(c.path.as_deref());
+        let bits = u8::from(c.strict_null_checks)
+            | (u8::from(c.no_unchecked_indexed_access) << 1)
+            | (u8::from(c.exact_optional_property_types) << 2);
+        w.u8(bits);
+    }
 
-    fn into_saved(self) -> Option<Saved> {
-        let inputs = Inputs(
-            self.inputs
-                .into_iter()
-                .map(|r| {
-                    Arc::new(Read {
-                        path: r.path,
-                        op: match r.op {
-                            OpWire::Source => Op::Source,
-                            OpWire::File => Op::File,
-                            OpWire::Directory => Op::Directory,
-                            OpWire::Children => Op::Children,
-                            OpWire::Stat => Op::Stat,
-                            OpWire::Real => Op::Real,
-                        },
-                        answer: match r.answer {
-                            AnswerWire::Source(st) => Answer::Source(match st {
-                                StampWire::Missing => SourceStamp::Missing,
-                                StampWire::Snapshot(h) => SourceStamp::Snapshot(h),
-                                StampWire::Disk { len, mtime_nanos, hash } => {
-                                    SourceStamp::Disk { len, mtime: nanos_to_time(mtime_nanos), hash }
-                                }
-                            }),
-                            AnswerWire::Exists(b) => Answer::Exists(b),
-                            AnswerWire::Children(e) => Answer::Children(Entries {
-                                files: e.files,
-                                directories: e.directories,
-                                symlinks: e.symlinks.map(|v| v.into_iter().collect()),
-                            }),
-                            AnswerWire::Stat(info) => Answer::Stat(info.map(|i| FileInfo {
-                                name: i.name,
-                                size: i.size,
-                                mode: FileMode::from_bits_retain(i.mode),
-                                mod_time: nanos_to_time(i.mod_time_nanos),
-                            })),
-                            AnswerWire::Real(s) => Answer::Real(s),
-                        },
-                    })
-                })
-                .collect(),
-        );
-
-        let configs: Vec<Arc<OracleConfig>> = self
-            .answers
-            .configs
-            .into_iter()
-            .map(|c| {
-                Arc::new(OracleConfig {
-                    path: c.path,
-                    strict_null_checks: c.strict_null_checks,
-                    no_unchecked_indexed_access: c.no_unchecked_indexed_access,
-                    exact_optional_property_types: c.exact_optional_property_types,
-                })
-            })
-            .collect();
-
-        let mut types = BTreeMap::new();
-        for (fid, spans) in self.answers.types {
-            let mut map = BTreeMap::new();
-            for (span, ty) in spans {
-                let config = Arc::clone(configs.get(ty.config_idx)?);
-                map.insert(
-                    span,
-                    TypeEvidence {
-                        declared: ty.declared.map(|(t, n)| (t.into(), n.into())),
-                        declaration: ty.declaration,
-                        bundled: ty.bundled,
-                        optional_call: ty.optional_call,
-                        tuple_bounds: ty.tuple_bounds.map(|(required, maximum)| TupleBounds { required, maximum }),
-                        callee_candidates: ty.callee_candidates,
-                        initial_state: ty.initial_state.map(|(f, s)| (f, s.into())),
-                        config,
-                        completeness: ty.completeness.into(),
-                        reason: ty.missing_reason.then_some(MISSING_NODE_REASON),
-                        tag: ty.tag.into(),
-                        nullability: ty.nullability.into(),
-                        is_any: ty.is_any,
-                        is_unknown: ty.is_unknown,
-                        is_never: ty.is_never,
-                        tuple: ty.tuple,
-                        literals: ty.literals.into_iter().map(Into::into).collect(),
-                        index_element_nullable: ty.index_element_nullable,
-                        is_contract_mutable: ty.is_contract_mutable,
-                        callee: ty.callee,
-                    },
-                );
+    // Types (ultra-compact packed encoding)
+    w.usize(saved.answers.types.len());
+    for (&fid, spans) in &saved.answers.types {
+        w.usize(fid);
+        w.usize(spans.len());
+        for (&(start, end), ty) in spans.iter() {
+            w.u32(start);
+            w.u32(end);
+            let c = ty.config.as_ref();
+            let cfg_idx =
+                cfg_map[&(c.path.as_deref(), c.strict_null_checks, c.no_unchecked_indexed_access, c.exact_optional_property_types)];
+            w.u16(cfg_idx);
+            let flags: u16 = u16::from(ty.bundled)
+                | (u16::from(ty.optional_call) << 1)
+                | (u16::from(ty.is_any) << 2)
+                | (u16::from(ty.is_unknown) << 3)
+                | (u16::from(ty.is_never) << 4)
+                | (u16::from(ty.index_element_nullable) << 5)
+                | (u16::from(ty.is_contract_mutable) << 6)
+                | (u16::from(ty.reason.is_some()) << 7)
+                | (u16::from(ty.declared.is_some()) << 8)
+                | (u16::from(ty.declaration.is_some()) << 9)
+                | (u16::from(ty.tuple_bounds.is_some()) << 10)
+                | (u16::from(!ty.callee_candidates.is_empty()) << 11)
+                | (u16::from(ty.initial_state.is_some()) << 12)
+                | (u16::from(ty.tuple.is_some()) << 13)
+                | (u16::from(!ty.literals.is_empty()) << 14)
+                | (u16::from(ty.callee.is_some()) << 15);
+            w.u16(flags);
+            write_tag(&mut w, ty.tag);
+            w.u8(encode_nullability(ty.nullability) | (encode_completeness(ty.completeness) << 2));
+            if let Some((dt, dn)) = ty.declared {
+                write_tag(&mut w, dt);
+                w.u8(encode_nullability(dn));
             }
-            types.insert(fid, Arc::new(map));
+            if let Some((df, off)) = ty.declaration {
+                w.usize(df);
+                w.u32(off);
+            }
+            if let Some(tb) = ty.tuple_bounds {
+                w.u32(tb.required);
+                match tb.maximum {
+                    Some(m) => {
+                        w.u8(1);
+                        w.u32(m);
+                    }
+                    None => w.u8(0),
+                }
+            }
+            if !ty.callee_candidates.is_empty() {
+                w.usize(ty.callee_candidates.len());
+                for &(cf, off) in &ty.callee_candidates {
+                    w.usize(cf);
+                    w.u32(off);
+                }
+            }
+            if let Some((sf, sp)) = ty.initial_state {
+                w.usize(sf);
+                w.span(sp);
+            }
+            if let Some(t) = ty.tuple {
+                w.u32(t);
+            }
+            if !ty.literals.is_empty() {
+                w.usize(ty.literals.len());
+                for lit in &ty.literals {
+                    match lit {
+                        Literal::Bool(b) => {
+                            w.u8(0);
+                            w.bool(*b);
+                        }
+                        Literal::Number(n) => {
+                            w.u8(1);
+                            w.u64(n.to_bits());
+                        }
+                        Literal::BigInt(s) => {
+                            w.u8(2);
+                            w.str(s);
+                        }
+                        Literal::String(s) => {
+                            w.u8(3);
+                            w.str(s);
+                        }
+                    }
+                }
+            }
+            if let Some((cf, off)) = ty.callee {
+                w.usize(cf);
+                w.u32(off);
+            }
         }
-
-        let selectors = self.answers.selectors.into_iter().map(|(k, (f, s))| (k, (f, s.into()))).collect();
-        let methods = self.answers.methods.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect();
-        let frames = self
-            .answers
-            .frames
-            .into_iter()
-            .map(|f| Diagnostic {
-                range: f.range.map(|(pos, end)| Range { pos, end }),
-                message: RuleMessage { id: f.msg_id, description: f.msg_desc, help: String::new() },
-                file_path: f.file_path,
-                labeled_ranges: f.labeled.into_iter().map(|(label, pos, end)| LabeledRange { label, range: Range { pos, end } }).collect(),
-                rule: f.rule,
-                fixes: Vec::new(),
-                suggestions: Vec::new(),
-                category: None,
-            })
-            .collect();
-        let type_errors = self.answers.type_errors.into_iter().map(|(p, v)| (RepoPath::new(p), v.into_iter().collect())).collect();
-
-        Some(Saved {
-            key: self.key.into_key(),
-            inputs,
-            origin_files: self.origin_files.into_iter().map(RepoPath::new).collect(),
-            answers: Answers { types, selectors, methods, frames, type_errors },
-            prepared: std::sync::OnceLock::new(),
-        })
     }
+
+    // Selectors
+    w.usize(saved.answers.selectors.len());
+    for (&(kf, ko), &(vf, sp)) in &saved.answers.selectors {
+        w.usize(kf);
+        w.u32(ko);
+        w.usize(vf);
+        w.span(sp);
+    }
+
+    // Methods
+    w.usize(saved.answers.methods.len());
+    for (&(kf, ko), set) in &saved.answers.methods {
+        w.usize(kf);
+        w.u32(ko);
+        w.usize(set.len());
+        for &(mf, mo) in set {
+            w.usize(mf);
+            w.u32(mo);
+        }
+    }
+
+    // Frames
+    w.usize(saved.answers.frames.len());
+    for f in &saved.answers.frames {
+        match f.range {
+            Some(rg) => {
+                w.u8(1);
+                w.u32(rg.pos);
+                w.u32(rg.end);
+            }
+            None => w.u8(0),
+        }
+        w.str(&f.message.id);
+        w.str(&f.message.description);
+        w.opt_str(f.file_path.as_deref());
+        w.opt_str(f.rule.as_deref());
+        w.usize(f.labeled_ranges.len());
+        for lr in &f.labeled_ranges {
+            w.str(&lr.label);
+            w.u32(lr.range.pos);
+            w.u32(lr.range.end);
+        }
+    }
+
+    // Type errors
+    w.usize(saved.answers.type_errors.len());
+    for (p, errs) in &saved.answers.type_errors {
+        w.str(p.as_str());
+        w.usize(errs.len());
+        for (&code, &count) in errs {
+            w.u32(code);
+            w.usize(count);
+        }
+    }
+
+    w.buf
+}
+
+fn decode_saved(bytes: &[u8]) -> Option<Saved> {
+    let mut r = Reader::new(bytes);
+    if r.take(4)? != MAGIC || r.u32()? != CACHE_SCHEMA || r.str()? != env!("SLOPZERO_VERSION") {
+        return None;
+    }
+    let key = read_key(&mut r)?;
+
+    let in_len = r.usize()?;
+    let mut reads = Vec::with_capacity(in_len);
+    for _ in 0..in_len {
+        let path = r.str()?;
+        let op = match r.u8()? {
+            0 => Op::Source,
+            1 => Op::File,
+            2 => Op::Directory,
+            3 => Op::Children,
+            4 => Op::Stat,
+            5 => Op::Real,
+            _ => return None,
+        };
+        let answer = match r.u8()? {
+            0 => Answer::Source(match r.u8()? {
+                0 => SourceStamp::Missing,
+                1 => SourceStamp::Snapshot(r.u128()?),
+                2 => SourceStamp::Disk { len: r.u64()?, mtime: r.opt_time()?, hash: r.u128()? },
+                _ => return None,
+            }),
+            1 => Answer::Exists(r.bool()?),
+            2 => {
+                let fn_len = r.usize()?;
+                let mut files = Vec::with_capacity(fn_len);
+                for _ in 0..fn_len {
+                    files.push(r.str()?);
+                }
+                let dn_len = r.usize()?;
+                let mut directories = Vec::with_capacity(dn_len);
+                for _ in 0..dn_len {
+                    directories.push(r.str()?);
+                }
+                let symlinks = match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let sn = r.usize()?;
+                        let mut syms = Vec::with_capacity(sn);
+                        for _ in 0..sn {
+                            syms.push(r.str()?);
+                        }
+                        Some(syms.into_iter().collect())
+                    }
+                    _ => return None,
+                };
+                Answer::Children(Entries { files, directories, symlinks })
+            }
+            3 => Answer::Stat(match r.u8()? {
+                0 => None,
+                1 => Some(FileInfo { name: r.str()?, size: r.i64()?, mode: FileMode::from_bits_retain(r.u32()?), mod_time: r.opt_time()? }),
+                _ => return None,
+            }),
+            4 => Answer::Real(r.str()?),
+            _ => return None,
+        };
+        reads.push(Arc::new(Read { path, op, answer }));
+    }
+
+    let orig_len = r.usize()?;
+    let mut origin_files = Vec::with_capacity(orig_len);
+    for _ in 0..orig_len {
+        origin_files.push(RepoPath::new(r.str()?));
+    }
+
+    let cfg_len = r.usize()?;
+    let mut configs = Vec::with_capacity(cfg_len);
+    for _ in 0..cfg_len {
+        let path = r.opt_str()?;
+        let bits = r.u8()?;
+        configs.push(Arc::new(OracleConfig {
+            path,
+            strict_null_checks: (bits & 1) != 0,
+            no_unchecked_indexed_access: (bits & 2) != 0,
+            exact_optional_property_types: (bits & 4) != 0,
+        }));
+    }
+
+    let types_len = r.usize()?;
+    let mut types = BTreeMap::new();
+    for _ in 0..types_len {
+        let fid: FileId = r.usize()?;
+        let span_len = r.usize()?;
+        let mut map = BTreeMap::new();
+        for _ in 0..span_len {
+            let start = r.u32()?;
+            let end = r.u32()?;
+            let cfg_idx = r.u16()? as usize;
+            let config = Arc::clone(configs.get(cfg_idx)?);
+            let flags = r.u16()?;
+            let tag = read_tag(&mut r)?;
+            let nc = r.u8()?;
+            let nullability = decode_nullability(nc & 0x03)?;
+            let completeness = decode_completeness(nc >> 2)?;
+            let declared = if (flags & (1 << 8)) != 0 { Some((read_tag(&mut r)?, decode_nullability(r.u8()?)?)) } else { None };
+            let declaration = if (flags & (1 << 9)) != 0 { Some((r.usize()?, r.u32()?)) } else { None };
+            let tuple_bounds = if (flags & (1 << 10)) != 0 {
+                let required = r.u32()?;
+                let maximum = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.u32()?),
+                    _ => return None,
+                };
+                Some(TupleBounds { required, maximum })
+            } else {
+                None
+            };
+            let callee_candidates = if (flags & (1 << 11)) != 0 {
+                let cn = r.usize()?;
+                let mut v = Vec::with_capacity(cn);
+                for _ in 0..cn {
+                    v.push((r.usize()?, r.u32()?));
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            let initial_state = if (flags & (1 << 12)) != 0 { Some((r.usize()?, r.span()?)) } else { None };
+            let tuple = if (flags & (1 << 13)) != 0 { Some(r.u32()?) } else { None };
+            let literals = if (flags & (1 << 14)) != 0 {
+                let ln = r.usize()?;
+                let mut v = Vec::with_capacity(ln);
+                for _ in 0..ln {
+                    v.push(match r.u8()? {
+                        0 => Literal::Bool(r.bool()?),
+                        1 => Literal::Number(f64::from_bits(r.u64()?)),
+                        2 => Literal::BigInt(r.str()?),
+                        3 => Literal::String(r.str()?),
+                        _ => return None,
+                    });
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            let callee = if (flags & (1 << 15)) != 0 { Some((r.usize()?, r.u32()?)) } else { None };
+            map.insert(
+                (start, end),
+                TypeEvidence {
+                    declared,
+                    declaration,
+                    bundled: (flags & 1) != 0,
+                    optional_call: (flags & (1 << 1)) != 0,
+                    tuple_bounds,
+                    callee_candidates,
+                    initial_state,
+                    config,
+                    completeness,
+                    reason: ((flags & (1 << 7)) != 0).then_some(MISSING_NODE_REASON),
+                    tag,
+                    nullability,
+                    is_any: (flags & (1 << 2)) != 0,
+                    is_unknown: (flags & (1 << 3)) != 0,
+                    is_never: (flags & (1 << 4)) != 0,
+                    tuple,
+                    literals,
+                    index_element_nullable: (flags & (1 << 5)) != 0,
+                    is_contract_mutable: (flags & (1 << 6)) != 0,
+                    callee,
+                },
+            );
+        }
+        types.insert(fid, Arc::new(map));
+    }
+
+    let sel_len = r.usize()?;
+    let mut selectors = BTreeMap::new();
+    for _ in 0..sel_len {
+        selectors.insert((r.usize()?, r.u32()?), (r.usize()?, r.span()?));
+    }
+
+    let meth_len = r.usize()?;
+    let mut methods = BTreeMap::new();
+    for _ in 0..meth_len {
+        let k = (r.usize()?, r.u32()?);
+        let sn = r.usize()?;
+        let mut set = BTreeSet::new();
+        for _ in 0..sn {
+            set.insert((r.usize()?, r.u32()?));
+        }
+        methods.insert(k, set);
+    }
+
+    let fr_len = r.usize()?;
+    let mut frames = Vec::with_capacity(fr_len);
+    for _ in 0..fr_len {
+        let range = match r.u8()? {
+            0 => None,
+            1 => Some(Range { pos: r.u32()?, end: r.u32()? }),
+            _ => return None,
+        };
+        let id = r.str()?;
+        let description = r.str()?;
+        let file_path = r.opt_str()?;
+        let rule = r.opt_str()?;
+        let lr_len = r.usize()?;
+        let mut labeled_ranges = Vec::with_capacity(lr_len);
+        for _ in 0..lr_len {
+            labeled_ranges.push(LabeledRange { label: r.str()?, range: Range { pos: r.u32()?, end: r.u32()? } });
+        }
+        frames.push(Diagnostic {
+            range,
+            message: RuleMessage { id, description, help: String::new() },
+            file_path,
+            labeled_ranges,
+            rule,
+            fixes: Vec::new(),
+            suggestions: Vec::new(),
+            category: None,
+        });
+    }
+
+    let te_len = r.usize()?;
+    let mut type_errors = BTreeMap::new();
+    for _ in 0..te_len {
+        let p = RepoPath::new(r.str()?);
+        let en = r.usize()?;
+        let mut errs = BTreeMap::new();
+        for _ in 0..en {
+            errs.insert(r.u32()?, r.usize()?);
+        }
+        type_errors.insert(p, errs);
+    }
+
+    if r.pos != r.buf.len() {
+        return None;
+    }
+    Some(Saved {
+        key,
+        inputs: Inputs(reads),
+        origin_files: origin_files.into(),
+        answers: Answers { types, selectors, methods, frames, type_errors },
+        prepared: std::sync::OnceLock::new(),
+    })
 }

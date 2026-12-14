@@ -1300,10 +1300,20 @@ fn choose(
                     exclusions.extend(ids.iter().map(|&id| (id, why.clone())));
                     continue;
                 }
+                if let Some((exact, relevant)) =
+                    writer_conflict(plan, cx.program, ids, &failure).or_else(|| local_conflict(plan, cx, ids, &failure))
+                {
+                    exclusions.extend(relevant.into_iter().map(|id| (id, why.clone())));
+                    plan.dag.forbidden.push(exact);
+                    continue;
+                }
                 if cx.budget.is_limited() && !trials.escrow.admits_refinement(plan.moves.len(), true) {
-                    // Budget expired during multi-batch conflict recovery: emit the highest-scoring
-                    // already-verified batch from `trials.seen` so zero unverified patches escape.
-                    if let Some(fallback) = best_cached_verified_batch(plan, cx, trials, start, verified_batches) {
+                    // Budget expired during multi-batch conflict recovery: first try one fast
+                    // composition of all file-disjoint fast-verified batches, else fall back to
+                    // the highest-scoring single verified batch from `trials.seen`.
+                    let fallback = compose_disjoint_fast_batches(plan, cx, trials, start, verified_batches)
+                        .or_else(|| best_cached_verified_batch(plan, cx, trials, start, verified_batches));
+                    if let Some(fallback) = fallback {
                         exclusions.extend(ids.iter().filter(|id| !fallback.included.contains(id)).map(|&id| (id, why.clone())));
                         plan.endstate = fallback;
                     } else {
@@ -1317,13 +1327,6 @@ fn choose(
                         };
                     }
                     break None;
-                }
-                if let Some((exact, relevant)) =
-                    writer_conflict(plan, cx.program, ids, &failure).or_else(|| local_conflict(plan, cx, ids, &failure))
-                {
-                    exclusions.extend(relevant.into_iter().map(|id| (id, why.clone())));
-                    plan.dag.forbidden.push(exact);
-                    continue;
                 }
                 let failing =
                     dag::isolate(ids.clone(), |trial| check_selection(plan, cx, trials, trial, false).is_err_and(|e| e == failure));
@@ -1385,6 +1388,81 @@ fn check_selection(
         *count -= 1;
     }
     Ok((checked, patch, evidence))
+}
+
+/// Greedily merges all file-disjoint, signature-stable verified batches and certifies the union
+/// via `try_judge_fast` so budget expiry in Phase 3 never discards dozens of verified leaf fixes.
+fn compose_disjoint_fast_batches(
+    plan: &mut Plan,
+    cx: &PlanCx,
+    trials: &mut Trials,
+    start: &Position,
+    verified_batches: &[Vec<usize>],
+) -> Option<endstate::EndState> {
+    if verified_batches.len() <= 1 {
+        return None;
+    }
+    let mut selected = Vec::new();
+    let mut used_files: BTreeSet<RepoPath> = BTreeSet::new();
+    let mut used_aims: BTreeSet<usize> = BTreeSet::new();
+    for batch in verified_batches {
+        if batch.is_empty() {
+            continue;
+        }
+        let all_fast = batch.iter().all(|&id| {
+            let mv = &plan.moves[id];
+            mv.payoff.cyclic_files == 0
+                && plan.patches[id].mapping.is_empty()
+                && !mv.mv.aims.is_empty()
+                && mv.mv.aims.iter().all(|&a| {
+                    cx.reported
+                        .get(a)
+                        .is_some_and(|r| matches!(r.finding.rule.rule().run, crate::rules::Run::Local(_) | crate::rules::Run::TypeAware(_)))
+                })
+        });
+        if !all_fast {
+            continue;
+        }
+        let files: BTreeSet<RepoPath> = batch.iter().flat_map(|&id| plan.patches[id].files.iter().map(|f| f.path.clone())).collect();
+        let aims: BTreeSet<usize> = batch.iter().flat_map(|&id| plan.moves[id].clears.iter().copied()).collect();
+        if !files.is_disjoint(&used_files) || !aims.is_disjoint(&used_aims) {
+            continue;
+        }
+        used_files.extend(files);
+        used_aims.extend(aims);
+        selected.extend(batch.iter().copied());
+    }
+    if selected.len() <= verified_batches.iter().map(Vec::len).max().unwrap_or(0) {
+        return None;
+    }
+    let waves = plan.dag.layers(&selected);
+    if waves.is_empty() {
+        return None;
+    }
+    let ordered = waves.concat();
+    let patch = together(cx.program, &plan.patches, &ordered).ok()?;
+    if trials.review && endstate::review::exceeds_limits(&patch, cx) {
+        return None;
+    }
+    let selected_moves: Vec<&Scored> = ordered.iter().map(|&id| &plan.moves[id]).collect();
+    let checked = trials.judge.try_judge_fast(&patch, &selected_moves, cx.reported)?.ok()?;
+    if !checked.regressions.is_empty() {
+        return None;
+    }
+    let findings_cured: usize = checked.closed.values().sum();
+    let states_cut = ordered.iter().map(|&id| plan.moves[id].payoff.states_cut.clone()).sum();
+    plan.dag.waves = waves;
+    Some(endstate::EndState {
+        included: ordered,
+        patch,
+        findings_cured,
+        cyclic_files_before: start.cyclic_files() as usize,
+        cyclic_files_after: start.cyclic_files() as usize,
+        states_cut,
+        verified_zero_regressions: true,
+        greedy_fallback: true,
+        ..Default::default()
+    })
 }
 
 fn best_cached_verified_batch(
