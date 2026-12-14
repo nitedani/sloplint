@@ -3439,7 +3439,16 @@ const studyOps = {
     return tone ? ['study-pill', tone].join(' ') : 'study-pill';
   },
   pill(tone, text) {
-    return el('span', studyOps.pillClass(tone), text);
+    return el('span', studyOps.pillClass(tone), text ?? '');
+  },
+  chunkBox(title, ...kids) {
+    return el('div', 'study-chunk-box', studyOps.label(title), ...kids);
+  },
+  compareGrid(...kids) {
+    return el('div', 'study-chunk-compare', ...kids);
+  },
+  cmdBox(...kids) {
+    return el('div', 'study-ci-cmd', ...kids);
   },
   toneClass(ok) {
     return ok ? 'study-pill-ok' : 'study-pill-bad';
@@ -3610,13 +3619,10 @@ const studyOps = {
       }
     }
 
-    const head = el('div', 'study-widget-head',
-      el('span', 'study-widget-title', 'Split here'),
-      el('div', 'study-widget-actions', streamBtn, clearBtn),
-    );
+    const head = studyOps.widgetHead('Split here', el('div', 'study-widget-actions', streamBtn, clearBtn));
     const compare = el('div', 'study-chunk-compare',
-      el('div', 'study-chunk-box', studyOps.label('Single read'), singleOut),
-      el('div', 'study-chunk-box', studyOps.label('Split read'), splitOut),
+      studyOps.chunkBox('Single read', singleOut),
+      studyOps.chunkBox('Split read', splitOut),
     );
     const badges = el('div', 'study-badge-row', jsonBadge, diffBadge, cutsNote);
     sync();
@@ -3632,9 +3638,7 @@ const studyOps = {
     let modeIdx = Math.max(0, modes.findIndex(m => m.default));
     let cutIdx = 0;
 
-    const modeBar = el('div', 'study-switch-row');
-    modeBar.setAttribute('role', 'group');
-    modeBar.setAttribute(ariaLabel, 'Write strategy');
+    const modeBar = studyOps.switchRow('Write strategy');
     const modeBtns = modes.map((mode, idx) => {
       const btn = studyOps.makeBtn(mode.label, 'study-toggle-btn study-mode-btn', () => selectMode(idx));
       btn.dataset.modeId = mode.id;
@@ -3693,16 +3697,13 @@ const studyOps = {
       nextCode.textContent = String(cut.after_next_save ?? '');
       const lost = Array.isArray(cut.lost) ? cut.lost : [];
       if (lost.length) {
-        lostBox.replaceChildren(...lost.map(item => el('span', 'study-pill ' + studyOps.toneClass(false) + ' study-lost-pill', 'Lost: ' + item)));
+        lostBox.replaceChildren(...lost.map(item => studyOps.pill(studyOps.toneClass(false) + ' study-lost-pill', 'Lost: ' + item)));
       } else {
-        lostBox.replaceChildren(el('span', 'study-pill ' + studyOps.toneClass(true) + ' study-preserved-pill', 'No records lost'));
+        lostBox.replaceChildren(studyOps.pill(studyOps.toneClass(true) + ' study-preserved-pill', 'No records lost'));
       }
     }
 
-    const head = el('div', 'study-widget-head',
-      el('span', 'study-widget-title', 'Kill after byte K'),
-      modeBar,
-    );
+    const head = studyOps.widgetHead('Kill after byte K', modeBar);
     const grid = el('div', 'study-restart-grid',
       studyOps.restartRow('Disk bytes', diskCode),
       tempWrap,
@@ -3717,9 +3718,7 @@ const studyOps = {
     const scenarios = Array.isArray(spec.scenarios) ? spec.scenarios : [];
     let selected = Math.max(0, scenarios.findIndex(s => s.default));
 
-    const toggleRow = el('div', 'study-switch-row');
-    toggleRow.setAttribute('role', 'group');
-    toggleRow.setAttribute(ariaLabel, 'Consumer scenario');
+    const toggleRow = studyOps.switchRow('Consumer scenario');
     const scenarioBtns = scenarios.map((sc, idx) => {
       const btn = studyOps.makeBtn(sc.label, 'study-toggle-btn study-scenario-btn', () => pick(idx));
       btn.dataset.scenarioId = sc.id;
@@ -3751,10 +3750,7 @@ const studyOps = {
       consumerSlot.replaceChildren(studyOps.renderCode(String(sc.consumer_code ?? '')));
     }
 
-    const head = el('div', 'study-widget-head',
-      el('span', 'study-widget-title', 'Consumer compatibility'),
-      toggleRow,
-    );
+    const head = studyOps.widgetHead('Consumer compatibility', toggleRow);
     const decls = el('div', 'study-decl-grid');
     if (spec.base_code) {
       decls.append(el('div', 'study-decl-pane', studyOps.label(spec.base_label ?? 'Base'), studyOps.renderCode(spec.base_code)));
@@ -3879,8 +3875,8 @@ const studyOps = {
 
     const head = studyOps.widgetHead('Shared stderr transcript', badge, codeRow);
     const compare = el('div', 'study-chunk-compare',
-      el('div', 'study-chunk-box', studyOps.label(fbLabel), fbOut),
-      el('div', 'study-chunk-box', studyOps.label(fastLabel), fastOut),
+      studyOps.chunkBox(fbLabel, fbOut),
+      studyOps.chunkBox(fastLabel, fastOut),
     );
     render();
     return el('div', 'study-widget study-parity-lab', head, txRow, txSlot, compare);
@@ -3973,8 +3969,8 @@ const studyOps = {
     const sequences = Array.isArray(spec.sequences) ? spec.sequences : [];
     if (!sequences.length) return null;
     const seqRow = studyOps.switchRow('Input sequence');
-    const inputSlot = el('div', 'study-ci-cmd');
-    const compareSlot = el('div', 'study-chunk-compare');
+    const inputSlot = studyOps.cmdBox();
+    const compareSlot = studyOps.compareGrid();
     const buttons = sequences.map((seq, idx) =>
       studyOps.toggleBtn(seq.label ?? seq.id, () => pick(idx)),
     );
@@ -3995,6 +3991,71 @@ const studyOps = {
     pick(0);
     return el('div', 'study-widget study-fields-lab', head, inputSlot, compareSlot);
   },
+  memoScenarioState(sc, withFix) {
+    if (withFix) {
+      return {
+        stale: sc.stale_fixed === true,
+        keyA: sc.key_a_fixed ?? '',
+        keyB: sc.key_b_fixed ?? '',
+        warm: sc.warm_b_fixed ?? '',
+      };
+    }
+    return {
+      stale: sc.stale_raw === true,
+      keyA: sc.key_a_raw ?? '',
+      keyB: sc.key_b_raw ?? '',
+      warm: sc.warm_b_raw ?? '',
+    };
+  },
+  memoKeyBox(label, callText, keyText) {
+    return studyOps.chunkBox(label, el('code', '', callText), studyOps.note('Key: ' + keyText));
+  },
+  buildMemoLab(spec) {
+    const scenarios = Array.isArray(spec.scenarios) ? spec.scenarios : [];
+    if (!scenarios.length) return null;
+    let activeIdx = 0;
+    let withFix = false;
+
+    const orderRow = studyOps.switchRow('Call order');
+    const orderBtns = scenarios.map((sc, idx) => {
+      const btn = studyOps.toggleBtn(sc.label ?? sc.id, () => { activeIdx = idx; render(); });
+      orderRow.append(btn);
+      return btn;
+    });
+
+    const fixBtn = studyOps.toggleBtn('With key fix', () => { withFix = !withFix; render(); });
+    if (spec.refined_key_expr) orderRow.append(fixBtn);
+
+    const badgeSlot = el('span', '');
+    const callsGrid = studyOps.compareGrid();
+    const coldOut = el('code', '');
+    const warmOut = el('code', '');
+    const fixSlot = studyOps.cmdBox();
+
+    function render() {
+      orderBtns.forEach((btn, i) => pressed(btn, i === activeIdx));
+      pressed(fixBtn, withFix);
+      const sc = scenarios[activeIdx] ?? scenarios[0];
+      const st = studyOps.memoScenarioState(sc, withFix);
+      badgeSlot.replaceChildren(studyOps.pill(studyOps.toneClass(!st.stale), st.stale ? 'Stale warm hit' : 'Exact match'));
+      callsGrid.replaceChildren(
+        studyOps.memoKeyBox('Call A (populates cache)', sc.call_a ?? '', st.keyA),
+        studyOps.memoKeyBox('Call B (probes cache)', sc.call_b ?? '', st.keyB),
+      );
+      coldOut.textContent = String(sc.cold_b ?? '');
+      warmOut.textContent = String(st.warm);
+      const extras = withFix && spec.repair_code ? [studyOps.renderCode(spec.repair_code)] : [];
+      fixSlot.replaceChildren(...extras);
+    }
+
+    const head = studyOps.widgetHead('Cache-key equivalence · ' + (spec.cache_name ?? 'cache'), badgeSlot, orderRow);
+    const compare = studyOps.compareGrid(
+      studyOps.chunkBox('Cold Call B (expected)', coldOut),
+      studyOps.chunkBox('Warm Call B (after Call A)', warmOut),
+    );
+    render();
+    return el('div', 'study-widget study-memo-lab', head, callsGrid, compare, fixSlot);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -4003,14 +4064,13 @@ const studyOps = {
     if (spec.kind === 'ci') return studyOps.buildCiLab(spec);
     if (spec.kind === 'parity') return studyOps.buildParityLab(spec);
     if (spec.kind === 'wake') return studyOps.buildWakeLab(spec);
+    if (spec.kind === 'memo') return studyOps.buildMemoLab(spec);
     if (spec.kind === 'fields') return studyOps.buildFieldsLab(spec);
     return null;
   },
   buildAlternatives(alts) {
     if (!Array.isArray(alts) || !alts.length) return null;
-    const bar = el('div', 'study-switch-row');
-    bar.setAttribute('role', 'group');
-    bar.setAttribute(ariaLabel, 'Scenario alternatives');
+    const bar = studyOps.switchRow('Scenario alternatives');
     const panel = el('div', 'study-alt-panel');
     const buttons = alts.map((alt, idx) => {
       const dot = el('span', 'study-alt-dot ' + (alt.breaks ? 'study-dot-bad' : 'study-dot-ok'));
@@ -4027,7 +4087,7 @@ const studyOps = {
       for (const [i, btn] of buttons.entries()) pressed(btn, i === idx);
       const kids = [
         el('div', 'study-alt-head',
-          el('span', 'study-pill ' + studyOps.toneClass(!alt.breaks), alt.breaks ? 'Breaks' : 'Safe'),
+          studyOps.pill(studyOps.toneClass(!alt.breaks), alt.breaks ? 'Breaks' : 'Safe'),
           el('span', 'study-alt-summary', alt.summary),
         ),
       ];
@@ -4080,7 +4140,7 @@ const studyOps = {
     const top = el('div', 'study-card-head',
       el('div', 'study-card-tags',
         el('span', 'study-pill study-kind-pill', item.study),
-        el('span', 'study-pill ' + statusCls, studyOps.statusLabel(item.status)),
+        studyOps.pill(statusCls, studyOps.statusLabel(item.status)),
       ),
       el('h2', '', item.title),
     );

@@ -4,6 +4,7 @@ pub mod chunks;
 pub mod ci;
 pub mod consumer;
 pub mod fields;
+pub mod memo;
 pub mod parity;
 pub mod restart;
 pub mod wake;
@@ -23,6 +24,7 @@ pub enum StudyKind {
     Ci,
     Parity,
     Wake,
+    Memo,
     Fields,
     All,
 }
@@ -36,6 +38,7 @@ impl StudyKind {
             Self::Ci => "ci",
             Self::Parity => "parity",
             Self::Wake => "wake",
+            Self::Memo => "memo",
             Self::Fields => "fields",
             Self::All => "all",
         }
@@ -132,6 +135,7 @@ pub fn run(
         StudyKind::Ci => ci::run(head, base),
         StudyKind::Parity => parity::run(head, base),
         StudyKind::Wake => wake::run(head, base),
+        StudyKind::Memo => memo::run(head, base),
         StudyKind::Fields => fields::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
@@ -140,6 +144,7 @@ pub fn run(
             all.extend(ci::run(head, base));
             all.extend(parity::run(head, base));
             all.extend(wake::run(head, base));
+            all.extend(memo::run(head, base));
             all.extend(fields::run(head, base));
             all
         }
