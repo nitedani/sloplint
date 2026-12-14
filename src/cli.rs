@@ -108,7 +108,7 @@ struct Cli {
     #[arg(help_heading = "Report", long)]
     compact: bool,
 
-    /// Run an offline verification study: consumers, chunks, restart, ci, parity, wake, memo, fields, replay, buffers, or all
+    /// Run an offline verification study: consumers, chunks, restart, ci, parity, wake, memo, fields, replay, buffers, bindings, or all
     #[arg(
         help_heading = "Report",
         value_name = "STUDY",

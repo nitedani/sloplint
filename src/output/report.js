@@ -3453,6 +3453,9 @@ const studyOps = {
   toneClass(ok) {
     return ok ? 'study-pill-ok' : 'study-pill-bad';
   },
+  neutralClass() {
+    return 'study-pill-neutral';
+  },
   diagLabel(prefix, status, ok) {
     if (status) return prefix + ': ' + status;
     return prefix + ': ' + (ok ? 'OK' : 'Error');
@@ -3774,7 +3777,7 @@ const studyOps = {
       : withCover && prog.in_cover ? 'Cover'
       : prog.bypass_reason ? 'Bypassed' : 'Unselected';
     const cls = active ? studyOps.toneClass(true)
-      : prog.bypass_reason ? studyOps.toneClass(false) : 'study-pill-neutral';
+      : prog.bypass_reason ? studyOps.toneClass(false) : studyOps.neutralClass();
     const detail = prog.bypass_reason ?? (prog.included_count + ' file' + (prog.included_count === 1 ? '' : 's'));
     return el('div', 'study-ci-row',
       el('code', 'study-ci-path', prog.tsconfig),
@@ -3883,7 +3886,7 @@ const studyOps = {
   },
   wakeEventRow(ev) {
     let tag = 'Idle';
-    let cls = 'study-pill-neutral';
+    let cls = studyOps.neutralClass();
     if (ev.fired === true) {
       tag = 'Fired';
       cls = studyOps.toneClass(true);
@@ -3952,7 +3955,7 @@ const studyOps = {
     const orderOk = codec.order_ok === true;
     let orderCls = studyOps.toneClass(false);
     if (orderOk) orderCls = studyOps.toneClass(true);
-    else if (getAllOk) orderCls = 'study-pill-neutral';
+    else if (getAllOk) orderCls = studyOps.neutralClass();
     const header = el('div', 'study-ci-row study-fields-head',
       studyOps.label(codec.label ?? codec.id),
       studyOps.fieldsPill(studyOps.toneClass(getAllOk), getAllOk ? 'getAll OK' : 'getAll lost'),
@@ -4056,7 +4059,6 @@ const studyOps = {
     render();
     return el('div', 'study-widget study-memo-lab', head, callsGrid, compare, fixSlot);
   },
-<<<<<<< HEAD
   replayFindEntry(entries, base, isRelative) {
     return entries.find(e => e.base === base && e.relative === isRelative) ?? entries[0];
   },
@@ -4160,6 +4162,47 @@ const studyOps = {
     pick(0);
     return el('div', 'study-widget study-buffers-lab', head, compare, detailSlot);
   },
+  bindingsSlotRow(row) {
+    const misbound = row.status === 'misbound';
+    const ok = row.status === 'ok';
+    const cls = misbound ? studyOps.toneClass(false) : ok ? studyOps.toneClass(true) : studyOps.neutralClass();
+    const tag = misbound ? 'Shifted' : ok ? 'Preserved' : String(row.status ?? 'removed');
+    return el('div', 'study-ci-row study-bindings-row',
+      studyOps.pill(cls, tag),
+      el('code', 'study-ci-path', String(row.name ?? '')),
+      studyOps.note(String(row.original ?? '') + ' → ' + String(row.after ?? '')),
+    );
+  },
+  buildBindingsLab(spec) {
+    const scenarios = Array.isArray(spec.scenarios) ? spec.scenarios : [];
+    if (!scenarios.length) return null;
+    const defaultIdx = Math.max(0, scenarios.findIndex(s => s.id === spec.default_scenario));
+    const toggleRow = studyOps.switchRow('Transform view');
+    const badgeSlot = el('span', '');
+    const summarySlot = studyOps.note('');
+    const codeSlot = studyOps.cmdBox();
+    const tableSlot = el('div', 'study-ci-list');
+    const buttons = scenarios.map((sc, idx) =>
+      studyOps.toggleBtn(sc.label ?? sc.id, () => pick(idx)),
+    );
+    toggleRow.append(...buttons);
+
+    function pick(idx) {
+      const sc = scenarios[idx] ?? scenarios[0];
+      buttons.forEach((btn, i) => pressed(btn, i === idx));
+      const breaks = sc.breaks === true;
+      badgeSlot.replaceChildren(studyOps.pill(studyOps.toneClass(!breaks), breaks ? 'Misbound' : 'Preserved'));
+      summarySlot.textContent = String(sc.summary ?? '');
+      codeSlot.replaceChildren(studyOps.renderCode(String(sc.code ?? '')));
+      const slots = Array.isArray(sc.slots) ? sc.slots : [];
+      tableSlot.replaceChildren(...slots.map(r => studyOps.bindingsSlotRow(r)));
+    }
+
+    const head = studyOps.widgetHead('Array-destructuring elision · ' + (spec.function_name ?? 'transform'), badgeSlot, toggleRow);
+    const tableWrap = el('div', 'study-ci-pane', studyOps.label('Slot mapping'), tableSlot);
+    pick(defaultIdx);
+    return el('div', 'study-widget study-bindings-lab', head, summarySlot, codeSlot, tableWrap);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -4172,6 +4215,7 @@ const studyOps = {
     if (spec.kind === 'fields') return studyOps.buildFieldsLab(spec);
     if (spec.kind === 'replay') return studyOps.buildReplayLab(spec);
     if (spec.kind === 'buffers') return studyOps.buildBuffersLab(spec);
+    if (spec.kind === 'bindings') return studyOps.buildBindingsLab(spec);
     return null;
   },
   buildAlternatives(alts) {
@@ -4242,7 +4286,7 @@ const studyOps = {
     card.dataset.studyKind = item.study;
     card.dataset.studyStatus = item.status;
     const statusCls = item.status === 'witness' ? studyOps.toneClass(false)
-      : item.status === 'exhaustive_within_scope' ? studyOps.toneClass(true) : 'study-pill-neutral';
+      : item.status === 'exhaustive_within_scope' ? studyOps.toneClass(true) : studyOps.neutralClass();
     const top = el('div', 'study-card-head',
       el('div', 'study-card-tags',
         el('span', 'study-pill study-kind-pill', item.study),
