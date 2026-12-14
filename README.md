@@ -63,6 +63,8 @@ Run `slopzero --study <name>` (or `--study all --format html`) to run determinis
 | `leases` | Solves closed-form and Floyd–Warshall DBM lease inequalities to expose client-renew vs server-expiry gaps and unanswered-reply stalls |
 | `bodies` | Solves HTTP response-body ownership transfer and cancellation across error, redirect, retry, and abort paths |
 | `redaction` | Proves log-redactor vs formatter traversal disagreements across enumerable Symbol keys (`util.inspect` vs `JSON.stringify`) |
+| `schema` | Proves JSON Schema `allOf` closed×open composition acceptance-boundary false accepts across all 1,024 finite 3-key cases |
+| `scopes` | Replays all 576 out-of-order concurrent scope entry/exit schedules to expose predecessor-chain corruption and quiescence-hidden cleanup leaks |
 
 ## How slopzero compares
 
