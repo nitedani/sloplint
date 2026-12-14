@@ -4056,6 +4056,7 @@ const studyOps = {
     render();
     return el('div', 'study-widget study-memo-lab', head, callsGrid, compare, fixSlot);
   },
+<<<<<<< HEAD
   replayFindEntry(entries, base, isRelative) {
     return entries.find(e => e.base === base && e.relative === isRelative) ?? entries[0];
   },
@@ -4114,6 +4115,51 @@ const studyOps = {
     render();
     return el('div', 'study-widget study-replay-lab', head, compare, fixSlot);
   },
+  buffersFormatBytes(n) {
+    return Number(n ?? 0).toLocaleString('en-US') + ' B';
+  },
+  buffersScheduleBadge(sc) {
+    if (sc.dominated === true) return studyOps.pill(studyOps.toneClass(false), 'Dominated (+' + studyOps.buffersFormatBytes(sc.delta_bytes) + ')');
+    if (sc.breaks === true) return studyOps.pill(studyOps.toneClass(false), 'Pins ' + String(sc.original_chunks_pinned ?? 0) + ' chunks');
+    return studyOps.pill(studyOps.toneClass(true), 'Owned / Released');
+  },
+  buildBuffersLab(spec) {
+    const schedules = Array.isArray(spec.schedules) ? spec.schedules : [];
+    if (!schedules.length) return null;
+    const row = studyOps.switchRow('Copy schedule');
+    const badgeSlot = el('span', '');
+    const payloadOut = el('code', '');
+    const reachableOut = el('code', '');
+    const storesOut = el('code', '');
+    const detailSlot = studyOps.cmdBox();
+    const buttons = schedules.map((sc, idx) =>
+      studyOps.toggleBtn(sc.label ?? sc.id, () => pick(idx)),
+    );
+    row.append(...buttons);
+
+    function pick(idx) {
+      const sc = schedules[idx] ?? schedules[0];
+      buttons.forEach((btn, i) => pressed(btn, i === idx));
+      badgeSlot.replaceChildren(studyOps.buffersScheduleBadge(sc));
+      payloadOut.textContent = studyOps.buffersFormatBytes(sc.payload_bytes);
+      reachableOut.textContent = studyOps.buffersFormatBytes(sc.reachable_bytes);
+      storesOut.textContent = String(sc.backing_stores ?? 0) + ' stores (' + String(sc.original_chunks_pinned ?? 0) + ' x 64 KiB pinned)';
+      const items = [
+        studyOps.restartRow('Copied at enqueue', el('code', '', studyOps.buffersFormatBytes(sc.copied_bytes))),
+        studyOps.restartRow('Backing stores', storesOut),
+      ];
+      if (sc.note) items.push(studyOps.note(sc.note));
+      detailSlot.replaceChildren(...items);
+    }
+
+    const head = studyOps.widgetHead('Backing-buffer retention', badgeSlot, row);
+    const compare = studyOps.compareGrid(
+      studyOps.chunkBox('Queued payload', payloadOut),
+      studyOps.chunkBox('Reachable backing bytes', reachableOut),
+    );
+    pick(0);
+    return el('div', 'study-widget study-buffers-lab', head, compare, detailSlot);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -4125,6 +4171,7 @@ const studyOps = {
     if (spec.kind === 'memo') return studyOps.buildMemoLab(spec);
     if (spec.kind === 'fields') return studyOps.buildFieldsLab(spec);
     if (spec.kind === 'replay') return studyOps.buildReplayLab(spec);
+    if (spec.kind === 'buffers') return studyOps.buildBuffersLab(spec);
     return null;
   },
   buildAlternatives(alts) {

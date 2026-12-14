@@ -56,11 +56,12 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | `slopzero --study memo` | Prove cache-key input omissions and lossy NaN collisions via two-call replay |
 | `slopzero --study fields` | Prove FormData / URLSearchParams multi-value codec fidelity across all 341 finite sequences |
 | `slopzero --study replay` | Prove React Strict Mode effect replay destination drift across the 48-mount navigation matrix |
+| `slopzero --study buffers` | Prove hidden backing-ArrayBuffer retention across queued typed-array views and Pareto copy schedules |
 | `slopzero --study all --format html > study.html` | Run all studies and render the interactive HTML Study Laboratory |
 
 Every enabled rule always runs and every finding is always reported in full. `--budget` (`20s` default, `60s`, `1m`, `500ms`, or `none`) bounds how long slopzero spends checking candidate fixes; it never drops findings and never changes the exit code.
 
-`--study <consumers|chunks|restart|ci|parity|wake|memo|fields|replay|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
+`--study <consumers|chunks|restart|ci|parity|wake|memo|fields|replay|buffers|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
 
 Use `--fix --dry-run` to preview planned file modifications, additions, deletions and line counts without writing to disk. Use `--patch <FILE>` to export the composed diff for `git apply` without mutating the working tree. Add `--fix-rules <RULES>` (comma-separated or repeated) to restrict `--fix` or `--patch` to verified moves for those rules.
 

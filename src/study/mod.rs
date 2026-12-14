@@ -1,5 +1,6 @@
 //! Deterministic offline verification and simulation studies (`--study`).
 
+pub mod buffers;
 pub mod chunks;
 pub mod ci;
 pub mod consumer;
@@ -28,6 +29,7 @@ pub enum StudyKind {
     Memo,
     Fields,
     Replay,
+    Buffers,
     All,
 }
 
@@ -43,6 +45,7 @@ impl StudyKind {
             Self::Memo => "memo",
             Self::Fields => "fields",
             Self::Replay => "replay",
+            Self::Buffers => "buffers",
             Self::All => "all",
         }
     }
@@ -141,6 +144,7 @@ pub fn run(
         StudyKind::Memo => memo::run(head, base),
         StudyKind::Fields => fields::run(head, base),
         StudyKind::Replay => replay::run(head, base),
+        StudyKind::Buffers => buffers::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -151,6 +155,7 @@ pub fn run(
             all.extend(memo::run(head, base));
             all.extend(fields::run(head, base));
             all.extend(replay::run(head, base));
+            all.extend(buffers::run(head, base));
             all
         }
     };
