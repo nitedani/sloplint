@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 445 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 446 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -15,7 +15,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
 | architecture | 45 | `module-cycle`, `unused-export`, `layer-inversion` |
-| duplication | 9 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
+| duplication | 10 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
 | contracts | 33 | `flag-parameter`, `optionality-regression`, `speculative-option` |
 | readability | 41 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
@@ -259,6 +259,7 @@ What the program shows about declarations whose every use slopzero sees: what ea
 | `repeated-dispatch` | P3 | shape | architecture | A string-literal union of three or more members that four or more functions in three or more files each test member by member: every new member must be added in each; `max` sets the number of functions |
 | `repeated-immutable-map-rebuild` | P3 | shape | correctness | An immutable record-deletion helper invoked repeatedly inside `.reduce()` or a loop, copying object maps on every iteration instead of batching deletions in one reference-identity-preserving pass |
 | `unpaired-registry-contract` | P3 | shape | contracts | Paired handler registries of three or more modules whose tag or prefix property widens to `string` without a compile-time `satisfies` tuple contract |
+| `duplicate-retry-protocol` | P3 | shape | duplication | Two or more bounded async write-retry loops in the same package duplicating the same transactional commit-push-rollback protocol and `committed`/`pushed` contract |
 | `unpassed-prop` | P3 | shape | contracts | A destructured prop of a component with two or more JSX sites, none spreading props, that no site passes |
 | `write-only-field` | P3 | shape | contracts | A type member that code writes and nothing reads, by name or as a string key; types with an index signature and values passed to `JSON.stringify` or `postMessage` aside |
 | `dead-default` | P4 | local | contracts | A parameter default that never applies: each call passes a literal, an object, or a value that cannot be `undefined` |

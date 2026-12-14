@@ -1,0 +1,6 @@
+{
+  "name": "storage-retry-fp1",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

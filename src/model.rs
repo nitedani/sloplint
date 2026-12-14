@@ -28,6 +28,10 @@ pub use transaction::*;
 mod listener_dispatch;
 pub use listener_dispatch::*;
 
+#[path = "model/retry_protocol.rs"]
+mod retry_protocol;
+pub use retry_protocol::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -326,6 +330,8 @@ pub struct SourceFacts {
     pub transaction: TransactionFacts,
     /// Candidate synchronous listener-dispatch loops for cross-module consolidation.
     pub listener_dispatch: ListenerDispatchFacts,
+    /// Bounded multi-attempt async storage write-retry protocol loops.
+    pub retry_protocol: RetryProtocolFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

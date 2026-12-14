@@ -21,6 +21,7 @@ mod listener_dispatch;
 pub mod patch;
 mod recheck;
 pub mod registry_contract;
+mod retry_protocol;
 mod safety_fix;
 pub mod search;
 mod sig_flow_fix;
@@ -85,6 +86,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &stable_sort::CollapseStableSorts,
     &registry_contract::RegistryContract,
     &listener_dispatch::ConsolidateListenerDispatch,
+    &retry_protocol::ConsolidateRetryProtocol,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,

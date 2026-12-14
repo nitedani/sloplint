@@ -399,10 +399,13 @@ fn check_rewritten_file(
 
     // Bug-fixing moves (`RepairAsync`, `RepairSafety`, `RepairResource`, `ProtectMutation`, `TightenTypes`)
     // intentionally repair buggy awaits/throws/cleanups/mutations and are verified by `Judge::judge`.
+    // Multi-file retry-protocol consolidation factors awaits into a newly synthesized `writeCycle`
+    // helper that single-function `legality::behavior` cannot trace; `Judge::judge` verifies the patch.
     if matches!(
         candidate.kind,
         MoveKind::RepairAsync | MoveKind::RepairSafety | MoveKind::RepairResource | MoveKind::ProtectMutation | MoveKind::TightenTypes
-    ) {
+    ) || matches!(candidate.proof, super::Proof::Semantic { strategy: "consolidate-retry-protocol", .. })
+    {
         return None;
     }
 

@@ -66,6 +66,7 @@ mod prop_drilling;
 mod pure_forwarder;
 mod repeated_dispatch;
 mod reset_effect;
+pub(crate) mod retry_protocol;
 mod scattered_env_read;
 mod shotgun_surgery;
 mod sibling_adapter_clone;
@@ -394,6 +395,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::pack_react::DUPLICATE_JSX_PROP,
     &listener_dispatch::RULE,
     &front::local::pack_bindings::DUPLICATE_OBJECT_OR_CLASS_MEMBER,
+    &retry_protocol::RULE,
     &front::local::duplicate_settlement::RULE,
     &front::local::duplicate_store_factory::RULE,
     &front::local::pack_tests::DUPLICATE_TEST_TITLE_OR_HOOK,

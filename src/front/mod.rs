@@ -22,6 +22,7 @@ pub mod oracle;
 mod react;
 mod renders;
 mod resolve;
+mod retry_protocol;
 pub mod rewrite;
 mod seams;
 mod state;
@@ -143,6 +144,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             wire_identity: Default::default(),
             transaction: Default::default(),
             listener_dispatch: Default::default(),
+            retry_protocol: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -245,6 +247,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         wire_identity: wire_identity::extract(cx, &bindings),
         transaction: transaction::extract(cx, &bindings),
         listener_dispatch: listener_dispatch::extract(cx, &bindings),
+        retry_protocol: retry_protocol::extract(cx, &bindings),
         decls,
         functions,
         statements,

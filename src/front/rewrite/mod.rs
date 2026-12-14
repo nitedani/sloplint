@@ -12,6 +12,7 @@ pub mod delivery;
 pub mod expr_prune;
 pub mod listener_dispatch;
 pub mod registry_contract;
+pub mod retry_protocol;
 pub mod safety;
 pub mod sig_flow;
 pub mod stable_sort;
