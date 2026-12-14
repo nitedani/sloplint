@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, and 443 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, and 444 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
@@ -57,6 +57,9 @@ Run `slopzero --study <name>` (or `--study all --format html`) to run determinis
 | `wake` | Solves closed-wait Horn clauses on async-generator streams to catch cancellation deadlocks before `finally` releases pending holds |
 | `memo` | Proves when a memoized function omits an output-affecting option from its cache key or collapses keys on `NaN` |
 | `fields` | Exhausts all 341 finite multi-value `FormData`/`URLSearchParams` sequences to expose repeated-key `getAll` data loss |
+| `bindings` | Proves tree-shaker array-destructuring comma-elision slot shifts across arities 2–6 |
+| `replay` | Proves React Strict Mode effect replay destination drift across the 48-mount navigation matrix |
+| `buffers` | Proves hidden backing-`ArrayBuffer` retention across queued typed-array views and Pareto copy schedules |
 
 ## How slopzero compares
 
