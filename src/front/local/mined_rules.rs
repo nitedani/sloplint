@@ -1793,6 +1793,40 @@ fn expr_always_truthy(expr: &Expression<'_>) -> bool {
     }
 }
 
+fn local_type_decl_always_truthy(cx: &Cx, name: &str) -> bool {
+    for node in cx.nodes() {
+        match node.kind() {
+            AstKind::TSInterfaceDeclaration(d) if d.id.name.as_str() == name => return true,
+            AstKind::Class(c) if c.id.as_ref().is_some_and(|id| id.name.as_str() == name) => return true,
+            AstKind::TSTypeAliasDeclaration(d) if d.id.name.as_str() == name => {
+                return matches!(
+                    &d.type_annotation,
+                    oxc_ast::ast::TSType::TSTypeLiteral(_)
+                        | oxc_ast::ast::TSType::TSArrayType(_)
+                        | oxc_ast::ast::TSType::TSTupleType(_)
+                        | oxc_ast::ast::TSType::TSFunctionType(_)
+                        | oxc_ast::ast::TSType::TSIntersectionType(_)
+                );
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn symbol_invoked_as_function(cx: &Cx, sym: oxc_semantic::SymbolId) -> bool {
+    let scoping = cx.semantic.scoping();
+    for node in cx.nodes() {
+        let AstKind::CallExpression(call) = node.kind() else { continue };
+        if let Expression::Identifier(id) = call.callee.get_inner_expression()
+            && id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) == Some(sym)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn map_value_type_always_truthy(cx: &Cx, map_sym: oxc_semantic::SymbolId) -> bool {
     let decl = cx.semantic.scoping().symbol_declaration(map_sym);
     let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(decl) else { return false };
@@ -1817,6 +1851,9 @@ fn map_value_type_always_truthy(cx: &Cx, map_sym: oxc_semantic::SymbolId) -> boo
         | oxc_ast::ast::TSType::TSFunctionType(_) => true,
         oxc_ast::ast::TSType::TSTypeReference(tr) => {
             let name = tr.type_name.span().source_text(cx.text());
+            if local_type_decl_always_truthy(cx, name) {
+                return true;
+            }
             // Common always-truthy container/object types (exclude single-letter/generic type params like `State` or `V`).
             matches!(
                 name,
@@ -1886,7 +1923,7 @@ fn check_falsy_cache_lookup(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         let Some(map_sym) = sym_of(&get_mem.object) else { continue };
-        if map_value_type_always_truthy(cx, map_sym) {
+        if map_value_type_always_truthy(cx, map_sym) || symbol_invoked_as_function(cx, val_sym) {
             continue;
         }
         // Verify `map_sym` is actually declared as `new Map(...)` or `new WeakMap(...)`.
@@ -2146,6 +2183,22 @@ export function safeObjectCache(key: string) {
     cache.set(key, bucket)
   }
   return bucket
+}
+type LocalObj = { value: unknown; push: (x: string) => void }
+export function safeTypedAliasCache(id: number, make: () => LocalObj) {
+  const map = new Map<number, LocalObj>()
+  let item = map.get(id)
+  if (!item) {
+    item = make()
+    map.set(id, item)
+  }
+  return item.value
+}
+export function safeCallableCache(key: object, build: (k: object) => (x: number) => number) {
+  const cache = new WeakMap<object, (x: number) => number>()
+  let fn = cache.get(key)
+  if (!fn) cache.set(key, (fn = build(key)))
+  return fn(42)
 }
 "#;
         let found = rules_on(code);
