@@ -440,6 +440,7 @@ pub(super) fn materialize_lazy(base: &Program, edits: &[Edit]) -> Result<Patch, 
     for edit in edits {
         match edit {
             Edit::Rewrite { file, span, text } => cx.replace(*file, range(*span), text.as_str())?,
+            Edit::Create { path, text } => cx.ops.push(FileOp::Create(path.clone(), text.as_str().into())),
             Edit::Unite { file, machine, slots, .. } => {
                 // A store generator may supply one atomic rewrite of the entire machine.
                 // Unite then describes the proven state reduction, without a second write.

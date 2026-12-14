@@ -1052,6 +1052,9 @@ fn edit_json(program: &Program, edit: &Edit) -> Value {
         Edit::Rewrite { file, span, text } => {
             json!({ "kind": "rewrite", "path": program.files[*file].path.as_str(), "span": position(*span), "text": text })
         }
+        Edit::Create { path, text } => {
+            json!({ "kind": "create", "path": path.as_str(), "text": text })
+        }
     }
 }
 

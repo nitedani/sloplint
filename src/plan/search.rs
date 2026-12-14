@@ -58,7 +58,7 @@ impl<'p> Position<'p> {
         for edit in &mv.edits {
             board.apply(edit.clone());
         }
-        let syntax_only = mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. }));
+        let syntax_only = mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. } | Edit::Create { .. }));
         let cycles = if syntax_only { self.cycles.clone() } else { board.components() };
         Position { impacts: self.impacts.clone(), by_file: self.by_file.clone(), baseline_rechecks: Default::default(), board, cycles }
     }
@@ -109,7 +109,7 @@ pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx
         affected.extend(cycle);
     }
     let aims: BTreeSet<usize> = moves.iter().flat_map(|m| m.aims.iter().copied()).collect();
-    let syntax_only = edits().all(|e| matches!(e, Edit::Rewrite { .. }));
+    let syntax_only = edits().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Create { .. }));
     let inside = |decls: &BTreeSet<DeclId>, i: usize| {
         let finding = &cx.reported[i].finding;
         decls.iter().any(|&d| {
@@ -175,7 +175,7 @@ pub fn outcome(before: &Position, after: &Position, moves: &[&Move], cx: &PlanCx
         .flat_map(|e| match e {
             Edit::Move { decls, .. } | Edit::Retarget { decls, .. } | Edit::Delete { decls } => decls.clone(),
             Edit::Invert { user, target } => vec![*user, *target],
-            Edit::CutImport { .. } | Edit::Unite { .. } | Edit::Rewrite { .. } => Vec::new(),
+            Edit::CutImport { .. } | Edit::Unite { .. } | Edit::Rewrite { .. } | Edit::Create { .. } => Vec::new(),
         })
         .collect();
     let touches: BTreeSet<usize> = links
@@ -235,6 +235,7 @@ pub fn edited_modules(board: &Board, moves: &[&Move]) -> BTreeSet<ModuleId> {
             Edit::CutImport { file, .. } | Edit::Unite { file, .. } | Edit::Rewrite { file, .. } => {
                 modules.insert(*file);
             }
+            Edit::Create { .. } => {}
         }
     }
     modules
@@ -524,7 +525,7 @@ pub fn search<'p>(
     while plies.len() < MAX_MULTI_PLY_DEPTH && plies.last().is_some_and(|p| !p.is_empty()) {
         let mut next: Vec<Node> = Vec::new();
         for node in plies.last().into_iter().flatten() {
-            if node.key.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. })) {
+            if node.key.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. } | Edit::Create { .. })) {
                 continue;
             }
             if stop_multi_ply(multi_ply_positions) {
@@ -535,7 +536,9 @@ pub fn search<'p>(
             let fresh: Vec<Move> = generators.par_iter().flat_map_iter(|g| g.on_line(&node.position.board, cx, &line)).collect();
             let unplayed = seeds.iter().enumerate().filter(|(i, _)| !node.seeds.contains(i)).map(|(i, m)| (Some(i), m));
             for (seed, candidate) in unplayed.chain(fresh.iter().map(|m| (None, m))) {
-                if candidate.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. })) && !candidate.aims.is_empty() {
+                if candidate.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. } | Edit::Create { .. }))
+                    && !candidate.aims.is_empty()
+                {
                     continue;
                 }
                 if candidate.edits.iter().any(|e| node.key.contains(e)) {

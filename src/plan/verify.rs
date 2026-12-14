@@ -303,7 +303,7 @@ fn build_metas(
             let finding_ids: BTreeSet<usize> = mv.mv.aims.iter().chain(&mv.clears).copied().collect();
             let finding_keys: BTreeSet<Key> = finding_ids.iter().map(|&idx| cx.reported[idx].finding.key()).collect();
             let local_semantic = matches!(mv.mv.proof, super::Proof::Semantic { .. })
-                && mv.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. }))
+                && mv.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Create { .. }))
                 && mv.payoff.cyclic_files == 0;
             let fast_eligible = local_semantic
                 && patch.mapping.is_empty()

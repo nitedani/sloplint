@@ -17,6 +17,7 @@ pub mod endstate;
 mod expr_prune_fix;
 pub mod intent;
 pub mod legality;
+mod listener_dispatch;
 pub mod patch;
 mod recheck;
 pub mod registry_contract;
@@ -83,6 +84,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &batch_remove::BatchRemove,
     &stable_sort::CollapseStableSorts,
     &registry_contract::RegistryContract,
+    &listener_dispatch::ConsolidateListenerDispatch,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,

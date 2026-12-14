@@ -24,6 +24,10 @@ pub use wire_identity::*;
 mod transaction;
 pub use transaction::*;
 
+#[path = "model/listener_dispatch.rs"]
+mod listener_dispatch;
+pub use listener_dispatch::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -320,6 +324,8 @@ pub struct SourceFacts {
     pub wire_identity: WireIdentityFacts,
     /// SQL transaction-token lifecycle, prepared-query sinks, and session call sites.
     pub transaction: TransactionFacts,
+    /// Candidate synchronous listener-dispatch loops for cross-module consolidation.
+    pub listener_dispatch: ListenerDispatchFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

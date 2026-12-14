@@ -13,6 +13,7 @@ mod flow;
 mod functions;
 mod index;
 pub mod library;
+mod listener_dispatch;
 pub mod local;
 mod machines;
 mod names;
@@ -141,6 +142,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             constant_dial: Default::default(),
             wire_identity: Default::default(),
             transaction: Default::default(),
+            listener_dispatch: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -242,6 +244,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         constant_dial: constant_dial::extract(cx, &bindings),
         wire_identity: wire_identity::extract(cx, &bindings),
         transaction: transaction::extract(cx, &bindings),
+        listener_dispatch: listener_dispatch::extract(cx, &bindings),
         decls,
         functions,
         statements,

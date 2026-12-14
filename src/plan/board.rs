@@ -2,7 +2,7 @@
 //! modules, with the edits of the moves applied so far.
 
 use crate::finding::Span;
-use crate::model::{DeclId, FileId, FileKind, ImportKind, Program, Resolution, Use};
+use crate::model::{DeclId, FileId, FileKind, ImportKind, Program, RepoPath, Resolution, Use};
 use crate::rules::module_cycle;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -49,6 +49,11 @@ pub enum Edit {
     Rewrite {
         file: FileId,
         span: Span,
+        text: String,
+    },
+    /// Create a new file with exact contents.
+    Create {
+        path: RepoPath,
         text: String,
     },
 }
@@ -186,7 +191,7 @@ impl<'p> Board<'p> {
                 self.cut.insert((*file, *import));
             }
             Edit::Delete { decls } => self.deleted.extend(decls),
-            Edit::Unite { .. } | Edit::Rewrite { .. } => {}
+            Edit::Unite { .. } | Edit::Rewrite { .. } | Edit::Create { .. } => {}
         }
         self.edits.push(edit);
     }
@@ -206,7 +211,7 @@ impl<'p> Board<'p> {
             Edit::Invert { user, .. } => vec![self.home(*user)],
             // A declaration that left the file took its uses to a module its move touched.
             Edit::CutImport { file, .. } => vec![*file],
-            Edit::Unite { .. } | Edit::Rewrite { .. } => Vec::new(),
+            Edit::Unite { .. } | Edit::Rewrite { .. } | Edit::Create { .. } => Vec::new(),
         }
     }
 

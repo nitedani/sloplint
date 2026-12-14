@@ -317,8 +317,8 @@ fn relation(a: &Scored, b: &Scored, footprints: (&Footprint, &Footprint), cluste
     }
     // Disjoint syntax replacements commute on the graph; competing rewrites for the same finding
     // are mutually exclusive tournament alternatives. Graph-vs-rewrite compatibility is proved by Judge.
-    let a_rewrite = a.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. }));
-    let b_rewrite = b.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. }));
+    let a_rewrite = a.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Create { .. }));
+    let b_rewrite = b.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Create { .. }));
     if a_rewrite && b_rewrite {
         return if a.mv.aims.iter().any(|i| b.mv.aims.contains(i)) { Relation::Exclusive } else { Relation::Independent };
     }
@@ -344,6 +344,7 @@ fn relation(a: &Scored, b: &Scored, footprints: (&Footprint, &Footprint), cluste
 fn overlap(x: &Edit, y: &Edit) -> bool {
     match (x, y) {
         (Edit::Rewrite { file: f, span: s, .. }, Edit::Rewrite { file: g, span: t, .. }) => f == g && s.start < t.end && t.start < s.end,
+        (Edit::Create { path: p, .. }, Edit::Create { path: q, .. }) => p == q,
         (Edit::Unite { file: f, machine: m, slots: s, .. }, Edit::Unite { file: g, machine: n, slots: t, .. }) => {
             f == g && m == n && s.iter().any(|slot| t.contains(slot))
         }
@@ -366,6 +367,7 @@ fn footprint(start: &Position, scored: &Scored, cx: &PlanCx) -> Footprint {
                 footprint.files.insert(*file);
                 continue;
             }
+            Edit::Create { .. } => continue,
         }
         graph.push(edit.clone());
     }

@@ -296,6 +296,7 @@ fn behavior_kept(candidate: &Move, cx: &PlanCx) -> Option<Blunder> {
                     touched_files.insert(program.symbols.decls[d].0);
                 }
             }
+            Edit::Create { .. } => {}
         }
     }
     if by_file.is_empty() {

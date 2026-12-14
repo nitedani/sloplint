@@ -45,6 +45,7 @@ mod internal_mock;
 mod layer_inversion;
 mod leaky_seam;
 pub mod lexicon;
+pub(crate) mod listener_dispatch;
 mod mined;
 mod misplaced_export;
 mod missing_abort_propagation;
@@ -391,6 +392,7 @@ pub static RULES: &[&Rule] = &[
     &duplicate_code::RULE,
     &front::local::pack_bindings::DUPLICATE_ENUM_VALUE,
     &front::local::pack_react::DUPLICATE_JSX_PROP,
+    &listener_dispatch::RULE,
     &front::local::pack_bindings::DUPLICATE_OBJECT_OR_CLASS_MEMBER,
     &front::local::duplicate_settlement::RULE,
     &front::local::duplicate_store_factory::RULE,

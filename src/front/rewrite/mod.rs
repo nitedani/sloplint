@@ -10,6 +10,7 @@ pub mod async_ops;
 pub mod batch_remove;
 pub mod delivery;
 pub mod expr_prune;
+pub mod listener_dispatch;
 pub mod registry_contract;
 pub mod safety;
 pub mod sig_flow;
