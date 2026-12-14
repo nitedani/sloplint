@@ -1316,13 +1316,14 @@ fn returns_argument(call: &CallExpression) -> bool {
 fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call: &CallExpression) -> bool {
     let span = lines.span(call.span.start, call.span.end);
     let Some(caller) = program.function_at(path, span) else { return false };
+    let Some(&(file, _)) = program.calls.functions.get(caller) else { return false };
     let calls = &program.function(caller).calls;
     let Some(index) = calls.iter().position(|c| c.span.start == span.start && c.span.end == span.end) else { return false };
-    let facts = &program.files[program.calls.functions[caller].0];
+    let facts = &program.files[file];
     let actuals = &calls[index].shapes;
     let answer = facts.oracle_types.get(&(span.start, span.end));
     let mut candidates = BTreeSet::new();
-    if let Some(id) = program.calls.targets[caller][index] {
+    if let Some(id) = program.calls.targets.get(caller).and_then(|t| t.get(index)).copied().flatten() {
         candidates.insert(id);
     }
     if let Some(answer) = answer {
@@ -1332,7 +1333,8 @@ fn handled_by_callee(program: &Program, path: &RepoPath, lines: &LineIndex, call
                 matches!(op, crate::model::Op::Call { this: Some(receiver), .. }
                     if *at == span && *receiver < cx.body.this())
             })
-            && (!program.frontier.closed[caller] || program.demand.callers[caller].is_empty())
+            && (!program.frontier.closed.get(caller).copied().unwrap_or(false)
+                || program.demand.callers.get(caller).is_none_or(Vec::is_empty))
         {
             // A public caller can receive an implementation from outside the project.
             return false;
@@ -1355,7 +1357,10 @@ fn handled_return(program: &Program, callee: usize, actuals: &[crate::model::Arg
 
 fn returns_observed(program: &Program, callee: usize, actuals: &[crate::model::ArgShape], active: &mut BTreeSet<usize>) -> bool {
     use crate::model::{AllocKind, ArgShape, CalleeRef, Key, Op, Term, Test, TyTag};
-    let summary = &program.summaries[callee];
+    let Some(summary) = program.summaries.get(callee) else { return false };
+    if program.calls.functions.get(callee).is_none() {
+        return false;
+    }
     let function = program.function(callee);
     if summary.trust != Trust::Exact || function.is_async {
         return false;

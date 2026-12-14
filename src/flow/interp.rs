@@ -31,8 +31,8 @@ pub struct Cx<'p> {
 impl<'p> Cx<'p> {
     /// The context of function `id`, or `None` when its body was not lowered.
     pub fn new(program: &'p Program, summaries: &'p [Summary], id: FunctionId) -> Option<Self> {
-        let (file, index) = program.calls.functions[id];
-        let facts = &program.files[file];
+        let &(file, index) = program.calls.functions.get(id)?;
+        let facts = program.files.get(file)?;
         let body = facts.flows.get(index)?.as_ref()?;
         let mut defs: Vec<Option<u32>> = vec![None; body.locals.len()];
         let mut defined = vec![0u32; body.locals.len()];

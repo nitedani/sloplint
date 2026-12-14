@@ -1482,6 +1482,9 @@ fn check_selection(
                 }
                 return Ok((None, patch, evidence));
             }
+            if cx.budget.is_limited() && !trials.escrow.admits_refinement(plan.moves.len(), true) {
+                return Err(Blocker::Regression("budget exhausted before full-judge endstate".into()));
+            }
         }
     }
     let (evidence, checked) = trials.check(&patch, need_program)?;
