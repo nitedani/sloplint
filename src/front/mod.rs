@@ -3,6 +3,7 @@
 mod args;
 mod awaits;
 mod casts;
+mod constant_dial;
 mod decisions;
 mod decls;
 mod elements;
@@ -125,6 +126,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             references: Default::default(),
             lines: (0, 0),
             rewrites: Default::default(),
+            constant_dial: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -223,6 +225,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         references,
         lines: if source { local::low_cohesion_module::lines(cx.semantic) } else { (0, 0) },
         rewrites: local::redundant_array_pass::candidates(cx),
+        constant_dial: constant_dial::extract(cx, &bindings),
         decls,
         functions,
         statements,

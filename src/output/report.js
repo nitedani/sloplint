@@ -627,10 +627,7 @@ function detail(f) {
   if (f.trace?.length) box.append(trace(f));
   else if (!inline) box.append(sourceBlock(f));
   if (!f.trace?.length && f.traceInput != null) box.append(el('code','input','Input  ' + clipped(f.traceInput)));
-  const cycleMap = archMapOps.buildFindingCycle(f);
-  if (cycleMap) box.append(cycleMap);
-  const repro = reproOps.build(f);
-  if (repro) box.append(repro);
+  box.append(...[archMapOps.buildFindingCycle(f), dialOps.build(f), reproOps.build(f)].filter(Boolean));
   if (edits.length) {
     const host = inline ? box : actions;
     host.append(reviewAction(f,id,inline));
@@ -1082,6 +1079,122 @@ const reproOps = {
     const preview = el('div', 'repro-preview', head, codeBox);
     preview.hidden = true;
     return el('div', 'repro', el('div', 'repro-controls', copyBtn, toggleBtn), preview);
+  },
+};
+
+const dialOps = {
+  MSG_PATTERN: /^`([A-Za-z_$][\w$]*)\s*=\s*(-?\d+)`\s+can move across\s+`(-?\d+)\.\.=(-?\d+)`\s+and all\s+(\d+)\s+tests? still pass\s+\(e\.g\.,\s+`([^`]+)`\s+changes from\s+`([^`]+)`\s+to\s+`([^`]+)`\s+at\s+`[A-Za-z_$][\w$]*\s*=\s*(-?\d+)`;\s+pin with\s+(.+)\)$/,
+  PIN_PATTERN: /`([^`]+)`/g,
+  parse(f) {
+    if (f?.rule !== 'under-tested-threshold-constant' || typeof f.message !== 'string') return null;
+    const m = f.message.match(dialOps.MSG_PATTERN);
+    if (!m) return null;
+    const value = Number.parseInt(m[2], 10);
+    const lo = Number.parseInt(m[3], 10);
+    const hi = Number.parseInt(m[4], 10);
+    const testCount = Number.parseInt(m[5], 10);
+    const altValue = Number.parseInt(m[9], 10);
+    if (![value, lo, hi, testCount, altValue].every(Number.isFinite) || hi < lo) return null;
+    const pins = [];
+    for (const hit of m[10].matchAll(dialOps.PIN_PATTERN)) {
+      const code = hit[1].trim();
+      if (code) pins.push(code.endsWith(';') ? code : code + ';');
+    }
+    if (!pins.length) return null;
+    return {
+      name: m[1],
+      value,
+      lo,
+      hi,
+      testCount,
+      sampleCall: m[6],
+      expected: m[7],
+      actual: m[8],
+      altValue,
+      pinCode: pins.join('\n'),
+    };
+  },
+  readoutText(spec, current) {
+    const inside = current >= spec.lo && current <= spec.hi;
+    if (!inside) {
+      return `At ${spec.name} = ${current}, an existing test fails (outside proved safe band ${spec.lo}..=${spec.hi}).`;
+    }
+    if (current === spec.value) {
+      return `Declared ${spec.name} = ${spec.value}: ${spec.sampleCall} returns ${spec.expected}; all ${spec.testCount} tests pass across ${spec.lo}..=${spec.hi}.`;
+    }
+    const crossed = spec.altValue < spec.value ? current <= spec.altValue : current >= spec.altValue;
+    if (crossed) {
+      return `Untested drift at ${spec.name} = ${current}: ${spec.sampleCall} flips from ${spec.expected} → ${spec.actual} while all ${spec.testCount} tests still pass.`;
+    }
+    return `Untested slack at ${spec.name} = ${current}: all ${spec.testCount} tests still pass (${spec.sampleCall} flips ${spec.expected} → ${spec.actual} at ${spec.name} = ${spec.altValue}).`;
+  },
+  syncView(spec, current, nodes) {
+    const inside = current >= spec.lo && current <= spec.hi;
+    nodes.headingValue.textContent = `${spec.name} = ${current}`;
+    nodes.badge.textContent = inside ? `All ${spec.testCount} tests pass` : 'Test fails';
+    nodes.badge.className = inside ? 'dial-badge dial-safe' : 'dial-badge dial-fail';
+    nodes.badge.dataset.dialState = inside ? 'safe' : 'fail';
+    nodes.currentTick.textContent = `current: ${current}`;
+    nodes.readout.textContent = dialOps.readoutText(spec, current);
+  },
+  build(f) {
+    const spec = dialOps.parse(f);
+    if (!spec) return null;
+    const min = spec.lo - 2;
+    const max = spec.hi + 2;
+    const span = Math.max(1, max - min);
+    const leftPct = (((spec.lo - min) / span) * 100).toFixed(2) + '%';
+    const widthPct = (((spec.hi - spec.lo) / span) * 100).toFixed(2) + '%';
+    const declaredPct = (((spec.value - min) / span) * 100).toFixed(2) + '%';
+
+    const headingValue = el('code', 'dial-value', `${spec.name} = ${spec.value}`);
+    const title = el('span', 'dial-title', 'Constant sensitivity dial — ', headingValue);
+    const badge = el('span', 'dial-badge dial-safe', `All ${spec.testCount} tests pass`);
+    const head = el('div', 'dial-head', title, badge);
+
+    const safeBar = el('div', 'dial-safe-band');
+    safeBar.style.left = leftPct;
+    safeBar.style.width = widthPct;
+    const declaredMark = el('div', 'dial-declared-mark');
+    declaredMark.style.left = declaredPct;
+    const track = el('div', 'dial-track', safeBar, declaredMark);
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.className = 'dial-range';
+    slider.min = String(min);
+    slider.max = String(max);
+    slider.step = '1';
+    slider.value = String(spec.value);
+    slider.setAttribute(ariaLabel, `Drag ${spec.name} value`);
+    const control = el('div', 'dial-slider-wrap', track, slider);
+
+    const loTick = el('span', 'dial-tick', `lo: ${spec.lo}`);
+    const currentTick = el('span', 'dial-tick dial-tick-current', `current: ${spec.value}`);
+    const hiTick = el('span', 'dial-tick', `hi: ${spec.hi}`);
+    const ticks = el('div', 'dial-ticks', loTick, currentTick, hiTick);
+
+    const readout = el('p', 'dial-readout');
+    const nodes = {headingValue, badge, currentTick, readout};
+    dialOps.syncView(spec, spec.value, nodes);
+
+    slider.addEventListener('input', () => {
+      const next = Number.parseInt(slider.value, 10);
+      if (Number.isFinite(next)) dialOps.syncView(spec, next, nodes);
+    });
+
+    const copyBtn = copyButton('Copy pinning test', () => spec.pinCode, 'copy', 'Copy pinning test');
+    copyBtn.type = 'button';
+    copyBtn.className = 'repro-copy dial-copy';
+    copyBtn.dataset.action = 'copy-dial-pin';
+    const pinPreview = el('code', 'dial-pin-code', spec.pinCode.replaceAll('\n', '  '));
+    const foot = el('div', 'dial-foot', copyBtn, pinPreview);
+
+    const card = el('section', 'dial-card', head, control, ticks, readout, foot);
+    card.dataset.dialName = spec.name;
+    card.dataset.dialLo = String(spec.lo);
+    card.dataset.dialHi = String(spec.hi);
+    return card;
   },
 };
 

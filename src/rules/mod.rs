@@ -9,6 +9,7 @@ mod broken_markdown_table;
 mod call_site_ritual;
 mod cast_and_probe;
 mod complexity_regression;
+mod constant_dial;
 mod constant_parameter;
 mod data_clump;
 mod dead_default;
@@ -666,6 +667,7 @@ pub static RULES: &[&Rule] = &[
     &flow_value::UNCONDITIONAL_RECURSION,
     &pack_modules::UNDECLARED_PACKAGE_DEPENDENCY,
     &front::local::pack_bindings::UNDECLARED_VARIABLE,
+    &constant_dial::RULE,
     &flow_taint::UNESCAPED_TEMPLATE_CONTEXT,
     &front::local::pack_bindings::UNEXPECTED_MULTILINE_CALL,
     &flow_protocol::UNHANDLED_NODE_CALLBACK_ERROR,

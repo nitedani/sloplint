@@ -958,6 +958,104 @@ def arch_map_and_simulator(page, binary, root):
     assert not errors, errors
 
 
+def constant_sensitivity_dial(page, binary, root):
+    errors = []
+    page.on("pageerror", lambda error: errors.append("pageerror: " + str(error)))
+    page.on("console", lambda msg: errors.append("console: " + msg.text) if msg.type == "error" else None)
+    page.on("request", lambda req: None if req.url.startswith(("file:", "blob:", "data:")) else errors.append("net: " + req.url))
+
+    (root / "package.json").write_text('{"name":"dial-demo","private":true,"type":"module"}')
+    src = root / "src"
+    src.mkdir()
+    (src / "quota-bar.ts").write_text(
+        "const NEAR_BAND = 5;\n"
+        "export function quotaTone(used: number, expected: number): 'ok' | 'near' | 'over' {\n"
+        "  if (used <= expected) return 'ok';\n"
+        "  if (used - expected <= NEAR_BAND) return 'near';\n"
+        "  return 'over';\n"
+        "}\n"
+    )
+    (src / "quota-bar.test.ts").write_text(
+        "import { describe, it, expect } from 'vitest';\n"
+        "import { quotaTone } from './quota-bar';\n"
+        "describe('quotaTone', () => {\n"
+        "  it('checks quota tones', () => {\n"
+        "    expect(quotaTone(0, 50)).toBe('ok');\n"
+        "    expect(quotaTone(40, 40)).toBe('ok');\n"
+        "    expect(quotaTone(43, 43)).toBe('ok');\n"
+        "    expect(quotaTone(44, 43)).toBe('near');\n"
+        "    expect(quotaTone(46, 43)).toBe('near');\n"
+        "    expect(quotaTone(60, 43)).toBe('over');\n"
+        "    expect(quotaTone(95, 50)).toBe('over');\n"
+        "  });\n"
+        "});\n"
+    )
+
+    html = subprocess.check_output(
+        [binary, "--format", "html", "--only", "under-tested-threshold-constant", "--fail-on", "none", "."],
+        cwd=root,
+    )
+    report_path = root / "dial.html"
+    report_path.write_bytes(html)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
+    page.goto(report_path.as_uri())
+
+    dial_card = page.locator("#problems .dial-card").first
+    dial_card.wait_for()
+    assert "Constant sensitivity dial" in dial_card.locator(".dial-title").inner_text()
+    assert "NEAR_BAND = 5" in dial_card.locator(".dial-value").inner_text()
+
+    badge = dial_card.locator(".dial-badge")
+    assert badge.inner_text().strip() == "All 7 tests pass"
+    assert badge.get_attribute("data-dial-state") == "safe"
+
+    slider = dial_card.locator('input.dial-range[type="range"]')
+    assert slider.get_attribute("min") == "1"
+    assert slider.get_attribute("max") == "18"
+    assert slider.input_value() == "5"
+
+    # Drag inside the untested slack band (3): all 7 tests still pass while behavior flips.
+    slider.fill("3")
+    slider.dispatch_event("input")
+    assert dial_card.locator(".dial-value").inner_text().strip() == "NEAR_BAND = 3"
+    assert badge.inner_text().strip() == "All 7 tests pass"
+    assert badge.get_attribute("data-dial-state") == "safe"
+    readout_3 = dial_card.locator(".dial-readout").inner_text()
+    assert "'near'" in readout_3 and "'over'" in readout_3, readout_3
+
+    # Drag below lo (2) and above hi (17): badge flips to failing boundary state.
+    slider.fill("2")
+    slider.dispatch_event("input")
+    assert badge.inner_text().strip() == "Test fails"
+    assert badge.get_attribute("data-dial-state") == "fail"
+
+    slider.fill("17")
+    slider.dispatch_event("input")
+    assert badge.inner_text().strip() == "Test fails"
+    assert badge.get_attribute("data-dial-state") == "fail"
+
+    # Copy pinning test button copies the synthesized expect(...) assertions cleanly.
+    page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: {writeText: async text => { window.dialCopied = text; }}
+    })""")
+    copy_btn = dial_card.get_by_role("button", name="Copy pinning test")
+    copy_btn.click()
+    page.wait_for_function("() => typeof window.dialCopied === 'string' && window.dialCopied.length > 0")
+    assert "Copied!" in copy_btn.inner_text()
+    copied = page.evaluate("window.dialCopied")
+    assert "expect(quotaTone(48, 43)).toBe('near');" in copied, copied
+    assert "expect(quotaTone(49, 43)).toBe('over');" in copied, copied
+
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        for vp in ({"width": 1440, "height": 900}, {"width": 390, "height": 844}, {"width": 320, "height": 568}):
+            page.set_viewport_size(vp)
+            overflow = page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert overflow, (scheme, vp)
+    assert not errors, errors
+
+
 if __name__ == "__main__":
     flags = Path("/etc/devnet/chrome-gpu-flags")
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
@@ -978,6 +1076,8 @@ if __name__ == "__main__":
                 regression_test_generator(page, Path(sys.argv[1]).resolve(), Path(repro_dir))
             with tempfile.TemporaryDirectory() as arch_dir:
                 arch_map_and_simulator(page, Path(sys.argv[1]).resolve(), Path(arch_dir))
+            with tempfile.TemporaryDirectory() as dial_dir:
+                constant_sensitivity_dial(page, Path(sys.argv[1]).resolve(), Path(dial_dir))
         finally:
             page.close()
             browser.close()

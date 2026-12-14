@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 433 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 434 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 136 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 137 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -223,6 +223,7 @@ What the linked program shows: the call graph, clone classes, tests and what the
 | `internal-mock` | P3 | local | tests | `vi.mock` or `jest.mock` of a module of this repository |
 | `near-duplicate-type` | P3 | shape | duplication | Two object types of four or more fields sharing 80% of them, but not all |
 | `test-only-export` | P3 | local | tests | An export of production code that only tests import |
+| `under-tested-threshold-constant` | P3 | shape | correctness | A numeric threshold constant or default parameter in a pure exported function that can move across a wider integer interval while every direct literal test assertion still passes |
 | `sibling-naming` | P4 | local | readability | A file exporting functions named with three synonyms for one verb: `getUser`, `fetchPosts`, `loadComments` |
 
 ## React rules

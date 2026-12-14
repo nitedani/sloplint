@@ -12,6 +12,10 @@ use std::fmt;
 mod flow;
 pub use flow::*;
 
+#[path = "model/constant_dial.rs"]
+mod constant_dial;
+pub use constant_dial::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -302,6 +306,8 @@ pub struct SourceFacts {
     pub lines: (usize, usize),
     /// Syntax only. Resolve the receiver and callback afresh in each linked revision.
     pub rewrites: BTreeMap<(u32, u32), ArrayPass>,
+    /// Exported pure numeric-threshold functions and direct literal test assertions.
+    pub constant_dial: ConstantDialFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
