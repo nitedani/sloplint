@@ -5,32 +5,73 @@
   </picture>
 </p>
 
-## What is this?
-
-slopzero is a TypeScript and JavaScript linter. It traces bugs across files and checks proposed refactors on an in-memory copy of your code.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, and 428 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
 pnpm dlx slopzero --diff main
-pnpm dlx slopzero --format html > report.html
-pnpm dlx slopzero --format json --budget 60s > report.json
+pnpm dlx slopzero --fix
+pnpm dlx slopzero --patch fixes.patch
+pnpm dlx slopzero --format html --compact > report.html
 ```
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/report-dark.png">
-  <img alt="A Vike refactor that stops at the first matching HTML tag with Array.some" src="assets/report-light.png">
+  <img alt="slopzero HTML report showing the codebase health gauge, priority breakdown, and a cross-file P1 null dereference trace from checkout.ts calling country({}) to customer.ts reading user.billing!.code" src="assets/report-light.png">
 </picture>
 
-## Pull requests
+## Cross-file bug proofs
 
-Add [this workflow](.github/workflows/slopzero.yml) to your default branch. [GitHub Actions](docs/cli.md#github-actions) scans ready pull requests and updates one comment with new or worsened findings. No app or secrets required.
+`slopzero` tracks values, promises, and tainted inputs across imports, re-exports, and installed packages. When a caller passes a missing field or an unvalidated value into another file, the report prints the concrete failing input, a safe sibling call, and the step-by-step trace to the failing line.
 
-## slopzero vs ESLint, Biome, and Oxlint
+- Cross-file null dereferences and impossible branches backed by witness inputs
+- Installed dependency behavior via `node_modules` `LibrarySummaries`
+- Unhandled promise rejections, async state races, and partial resource leaks in `Promise.all`
+- Prototype pollution, unescaped dynamic `RegExp` inputs, `Set-Cookie` header overwrites, and Windows path slicing bugs
 
-[ESLint](https://eslint.org/docs/latest/use/core-concepts/) supports custom rules and plugins. [Biome](https://biomejs.dev/guides/linter/) combines linting and formatting. [Oxlint](https://oxc.rs/docs/guide/usage/linter/type-aware) offers type-aware checks.
+## Verified multi-file refactors
 
-Use slopzero to see which caller passed a missing value or which imports would change if you moved a function. It also checks Markdown and code comments.
+Every proposed edit is re-checked in memory with the type checker and full rule suite before it is offered. If two patches work alone but clash together, the planner drops the conflict and ships a clean combined end-state.
 
-Run it locally or open `--format html > report.html` in a browser. Coding agents presenting results to a user should run `--format html > report.html` once, share the HTML report, and read its embedded `#slopzero-data` [JSON payload](docs/cli.md#output) directly. The scan requires no AI service.
+Structural moves include `BreakCycle` (extracting shared declarations into a new module and rewiring imports), `SplitModule`, `SynthesizeUnion`, and AST clone extraction alongside local async, safety, and type fixes. Apply them directly with `slopzero --fix`, preview touched files with `slopzero --fix --dry-run`, export a `git apply` diff with `slopzero --patch fixes.patch`, or restrict changes by rule with `--fix-rules`.
+
+The standalone HTML report includes an offline **All diffs** studio with a per-refactor checkbox picker, `Copy .patch` and `Download .patch` export, and TypeScript/JavaScript syntax-highlighted side-by-side diffs.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/diff-studio-dark.png">
+  <img alt="slopzero All diffs studio showing the per-refactor checkbox picker, Copy .patch and Download .patch controls, file jump list, and a syntax-highlighted Before and After split diff" src="assets/diff-studio-light.png">
+</picture>
+
+## How slopzero compares
+
+[ESLint](https://eslint.org/docs/latest/use/core-concepts/) has the widest plugin ecosystem, [Biome](https://biomejs.dev/guides/linter/) pairs fast linting with formatting, [Oxlint](https://oxc.rs/docs/guide/usage/linter/type-aware) brings fast syntax and type-aware lint rules, and [Knip](https://knip.dev/) specializes in unused files, exports, and dependencies. `slopzero` focuses on whole-program proofs and verified refactors that single-file linters do not attempt.
+
+| Capability | slopzero | ESLint | Biome | Oxlint | Knip |
+|---|---|---|---|---|---|
+| Single native binary, zero config | Yes | No | Yes | Yes | No |
+| Built-in TypeScript 7.1 type checker | Yes | Via plugin | Partial | Via plugin | Via TypeScript |
+| Cross-file null and taint witness traces | Yes | No | No | No | No |
+| `node_modules` `LibrarySummaries` analysis | Yes | No | No | No | No |
+| In-memory verified multi-file refactors | Yes | No | No | No | No |
+| Offline HTML report and selective `.patch` studio | Yes | No | No | No | No |
+| Git `patch-pileup` and diff-closure checks | Yes | No | No | No | No |
+| Unused files, exports, and module cycles | Yes | Via plugins | Partial | Partial | Yes |
+| Markdown and code comment checks | Yes | Via plugins | No | No | No |
+| Code formatting | No | No | Yes | No | No |
+
+## Measured performance
+
+| Benchmark or metric | Measured result |
+|---|---|
+| Telefunc (warm analysis) | 1.4 s |
+| Vike (warm analysis) | 3.5 s |
+| Shareable HTML via `--format html --compact` | ~80% smaller |
+| Required config files | 0 (single Rust binary) |
+
+## Pull requests and coding agents
+
+Add [the review workflow](.github/workflows/slopzero.yml) to your default branch (or run `slopzero --init-github`). [GitHub Actions](docs/cli.md#github-actions) scans ready pull requests against the base revision, checks whether disappeared findings were fixed or merely moved, and updates one comment with no GitHub App or secrets required.
+
+For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
 [Install and configure](docs/cli.md) · [428 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
