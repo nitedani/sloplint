@@ -558,6 +558,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::REDUCE_INITIALIZER_CAST,
     &front::local::redundant_array_pass::RULE,
     &front::typecheck::REDUNDANT_BOOLEAN_COMPARISON,
+    &crate::plan::stable_sort::RULE,
     &front::local::redundant_state_flag::RULE,
     &front::typecheck::REDUNDANT_TYPE_CONSTITUENT,
     &flow_protocol::REENTRANT_ACQUIRE,

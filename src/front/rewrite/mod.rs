@@ -13,6 +13,7 @@ pub mod expr_prune;
 pub mod registry_contract;
 pub mod safety;
 pub mod sig_flow;
+pub mod stable_sort;
 pub mod types;
 pub mod wire_identity;
 

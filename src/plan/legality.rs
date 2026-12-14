@@ -76,11 +76,24 @@ pub fn behavior(program: &Program, facts: &FileFacts, index: usize, callee: impl
                         out.writes.insert(name);
                     }
                 }
-                Op::Call { callee: CalleeRef::Site(site), .. } => {
-                    let Some(summary) = callee(f, *site).and_then(|id| program.summaries.get(id)) else { continue };
-                    out.throws |= summary.throws.may();
-                    if summary.effects.has(Effects::WRITES_OUTER) || summary.effects.has(Effects::WRITES_SLOT) {
-                        out.writes.insert(format!("through `{}`", facts.functions[f].calls[*site as usize].name));
+                Op::Call { callee: CalleeRef::Site(site), this, .. } => {
+                    if let Some(summary) = callee(f, *site).and_then(|id| program.summaries.get(id)) {
+                        out.throws |= summary.throws.may();
+                        if summary.effects.has(Effects::WRITES_OUTER) || summary.effects.has(Effects::WRITES_SLOT) {
+                            out.writes.insert(format!("through `{}`", facts.functions[f].calls[*site as usize].name));
+                        }
+                    } else if let Some(receiver) = this
+                        && is_mutating_array_method(&facts.functions[f].calls[*site as usize].name)
+                        && let Some(name) = reached(facts, body, f, *receiver)
+                    {
+                        out.writes.insert(name);
+                    }
+                }
+                Op::Call { callee: CalleeRef::Member { key }, this: Some(receiver), .. }
+                    if is_mutating_array_method(&facts.atoms[*key as usize]) =>
+                {
+                    if let Some(name) = reached(facts, body, f, *receiver) {
+                        out.writes.insert(name);
                     }
                 }
                 _ => {}
@@ -88,6 +101,10 @@ pub fn behavior(program: &Program, facts: &FileFacts, index: usize, callee: impl
         }
     }
     Some(out)
+}
+
+fn is_mutating_array_method(name: &str) -> bool {
+    matches!(name, "sort" | "reverse" | "splice" | "fill" | "copyWithin" | "push" | "pop" | "shift" | "unshift")
 }
 
 /// The outer state a write through `local` reaches: a parameter, `this`, or a variable outside the function.

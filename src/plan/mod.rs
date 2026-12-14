@@ -24,6 +24,7 @@ mod safety_fix;
 pub mod search;
 mod sig_flow_fix;
 mod split;
+pub(crate) mod stable_sort;
 mod states;
 mod syntax;
 mod types_fix;
@@ -78,6 +79,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &types_fix::TightenTypes,
     &arch_fix::CleanArchitecture,
     &batch_remove::BatchRemove,
+    &stable_sort::CollapseStableSorts,
     &registry_contract::RegistryContract,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
