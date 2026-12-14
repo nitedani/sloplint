@@ -3,6 +3,7 @@
 pub mod chunks;
 pub mod ci;
 pub mod consumer;
+pub mod parity;
 pub mod restart;
 
 use crate::model::Program;
@@ -18,6 +19,7 @@ pub enum StudyKind {
     Chunks,
     Restart,
     Ci,
+    Parity,
     All,
 }
 
@@ -28,6 +30,7 @@ impl StudyKind {
             Self::Chunks => "chunks",
             Self::Restart => "restart",
             Self::Ci => "ci",
+            Self::Parity => "parity",
             Self::All => "all",
         }
     }
@@ -121,11 +124,13 @@ pub fn run(
         StudyKind::Chunks => chunks::run(head, base),
         StudyKind::Restart => restart::run(head, base),
         StudyKind::Ci => ci::run(head, base),
+        StudyKind::Parity => parity::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
             all.extend(restart::run(head, base));
             all.extend(ci::run(head, base));
+            all.extend(parity::run(head, base));
             all
         }
     };

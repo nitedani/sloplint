@@ -3448,6 +3448,18 @@ const studyOps = {
     else node.append(content);
     return node;
   },
+  toggleBtn(text, onClick) {
+    return studyOps.makeBtn(text, 'study-toggle-btn', onClick);
+  },
+  switchRow(labelText) {
+    const row = el('div', 'study-switch-row');
+    row.setAttribute('role', 'group');
+    row.setAttribute(ariaLabel, labelText);
+    return row;
+  },
+  widgetHead(title, ...rest) {
+    return el('div', 'study-widget-head', el('span', 'study-widget-title', title), ...rest);
+  },
   restartRow(title, body) {
     return el('div', 'study-restart-row', studyOps.label(title), body);
   },
@@ -3783,11 +3795,9 @@ const studyOps = {
     const cover = Array.isArray(spec.cover) ? spec.cover : [];
     let withCover = false;
 
-    const toggleRow = el('div', 'study-switch-row');
-    toggleRow.setAttribute('role', 'group');
-    toggleRow.setAttribute(ariaLabel, 'CI command view');
-    const curBtn = studyOps.makeBtn('Current CI', 'study-toggle-btn', () => render(false));
-    const covBtn = studyOps.makeBtn('With minimal cover', 'study-toggle-btn', () => render(true));
+    const toggleRow = studyOps.switchRow('CI command view');
+    const curBtn = studyOps.toggleBtn('Current CI', () => render(false));
+    const covBtn = studyOps.toggleBtn('With minimal cover', () => render(true));
     toggleRow.append(curBtn);
     if (cover.length) toggleRow.append(covBtn);
 
@@ -3805,10 +3815,7 @@ const studyOps = {
       fileList.replaceChildren(...files.slice(0, 12).map(f => studyOps.ciFileRow(f, withCover)));
     }
 
-    const head = el('div', 'study-widget-head',
-      el('span', 'study-widget-title', 'CI tsconfig coverage'),
-      toggleRow,
-    );
+    const head = studyOps.widgetHead('CI tsconfig coverage', toggleRow);
     const grid = el('div', 'study-decl-grid',
       el('div', 'study-ci-pane', studyOps.label('Projects'), progList),
       el('div', 'study-ci-pane', studyOps.label('Files'), fileList),
@@ -3816,12 +3823,66 @@ const studyOps = {
     render(false);
     return el('div', 'study-widget study-ci-lab', head, cmdSlot, grid);
   },
+  parityTranscriptText(writes) {
+    return writes.map((w, idx) => 'write ' + (idx + 1) + ': ' + JSON.stringify(w)).join('\n');
+  },
+  buildParityLab(spec) {
+    const codes = Array.isArray(spec.exit_codes) && spec.exit_codes.length ? spec.exit_codes : [1, 2];
+    const transcripts = Array.isArray(spec.transcripts) ? spec.transcripts : [];
+    let activeCode = spec.default_exit_code ?? codes[0];
+    let activeIdx = Math.min(spec.default_transcript_index ?? 0, Math.max(0, transcripts.length - 1));
+
+    const codeRow = studyOps.switchRow('Exit code');
+    const codeBtns = codes.map(code => {
+      const btn = studyOps.toggleBtn('Exit ' + code, () => { activeCode = code; render(); });
+      codeRow.append(btn);
+      return [code, btn];
+    });
+
+    const txRow = studyOps.switchRow('Shared transcript');
+    const txBtns = transcripts.map((item, idx) => {
+      const btn = studyOps.toggleBtn(item.label ?? ('Case ' + (idx + 1)), () => { activeIdx = idx; render(); });
+      txRow.append(btn);
+      return btn;
+    });
+
+    const badge = el('span', 'study-pill');
+    const txSlot = el('div', 'study-ci-cmd');
+    const fbOut = el('code', '');
+    const fastOut = el('code', '');
+    const fbLabel = 'Fallback (' + (spec.fallback_name ?? 'fallback') + ')';
+    const fastLabel = 'Fast path (' + (spec.fast_name ?? 'fast') + ')';
+
+    function render() {
+      for (const [code, btn] of codeBtns) pressed(btn, code === activeCode);
+      for (const [idx, btn] of txBtns.entries()) pressed(btn, idx === activeIdx);
+      const entry = transcripts[activeIdx];
+      if (!entry) return;
+      const writes = Array.isArray(entry.writes) ? entry.writes : [];
+      txSlot.replaceChildren(studyOps.renderCode(studyOps.parityTranscriptText(writes)));
+      const res = entry.results?.[String(activeCode)];
+      const agrees = res?.agrees === true;
+      badge.textContent = agrees ? 'Agrees' : 'Disagrees';
+      badge.className = ['study-pill', studyOps.toneClass(agrees)].join(' ');
+      fbOut.textContent = String(res?.fallback ?? '');
+      fastOut.textContent = String(res?.fast ?? '');
+    }
+
+    const head = studyOps.widgetHead('Shared stderr transcript', badge, codeRow);
+    const compare = el('div', 'study-chunk-compare',
+      el('div', 'study-chunk-box', studyOps.label(fbLabel), fbOut),
+      el('div', 'study-chunk-box', studyOps.label(fastLabel), fastOut),
+    );
+    render();
+    return el('div', 'study-widget study-parity-lab', head, txRow, txSlot, compare);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
     if (spec.kind === 'restart') return studyOps.buildRestartLab(spec);
     if (spec.kind === 'consumers') return studyOps.buildConsumersLab(spec);
     if (spec.kind === 'ci') return studyOps.buildCiLab(spec);
+    if (spec.kind === 'parity') return studyOps.buildParityLab(spec);
     return null;
   },
   buildAlternatives(alts) {
