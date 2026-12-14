@@ -1198,6 +1198,11 @@ impl<'a, 's> SafetyCx<'a, 's> {
     }
 
     /// 7. `mixed-plus-operands` (P1 Tournament)
+    ///
+    /// Never emit `Number(l) + Number(r)` when either operand can be a string, function, object,
+    /// symbol, nested `+` chain, or when the expression is a cache/map key — coercing strings or
+    /// functions via `Number(...)` produces `NaN`, which `Map` SameValueZero collapses into a
+    /// single colliding key.
     fn fix_mixed_plus_operands(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
         if let Some(node) = self.find_overlapping(
             target.start,
@@ -1214,13 +1219,15 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 vec![(bin.span.start, bin.span.end, format!("`${{String({l})}}${{String({r})}}`"))],
                 false,
             );
-            self.push_candidate(
-                out,
-                "mixed-plus-number",
-                format!("coerce `+` operands with `Number(...)` at {}:{}", self.cx.path, target.line),
-                vec![(bin.span.start, bin.span.end, format!("Number({l}) + Number({r})"))],
-                false,
-            );
+            if self.mixed_plus_allows_number_coercion(node.id(), &bin.left, Some(&bin.right), target.message) {
+                self.push_candidate(
+                    out,
+                    "mixed-plus-number",
+                    format!("coerce `+` operands with `Number(...)` at {}:{}", self.cx.path, target.line),
+                    vec![(bin.span.start, bin.span.end, format!("Number({l}) + Number({r})"))],
+                    false,
+                );
+            }
             return;
         }
         if let Some(node) = self.find_overlapping(
@@ -1237,14 +1244,73 @@ impl<'a, 's> SafetyCx<'a, 's> {
                 vec![(a.right.span().start, a.right.span().end, format!("String({r})"))],
                 false,
             );
-            self.push_candidate(
-                out,
-                "mixed-plus-assign-number",
-                format!("coerce `+=` operand with `Number(...)` at {}:{}", self.cx.path, target.line),
-                vec![(a.right.span().start, a.right.span().end, format!("Number({r})"))],
-                false,
-            );
+            if self.mixed_plus_allows_number_coercion(node.id(), &a.right, None, target.message) {
+                self.push_candidate(
+                    out,
+                    "mixed-plus-assign-number",
+                    format!("coerce `+=` operand with `Number(...)` at {}:{}", self.cx.path, target.line),
+                    vec![(a.right.span().start, a.right.span().end, format!("Number({r})"))],
+                    false,
+                );
+            }
         }
+    }
+
+    fn mixed_plus_allows_number_coercion(
+        &self,
+        node_id: NodeId,
+        left: &Expression<'_>,
+        right: Option<&Expression<'_>>,
+        message: &str,
+    ) -> bool {
+        let lower = message.to_ascii_lowercase();
+        // If the type-checker diagnostic mentions any non-numeric type, coercing to `Number(...)`
+        // produces `NaN` or silently alters string concatenation semantics.
+        for bad in ["string", "function", "object", "symbol", "undefined", "null", "unknown", "any", "never", "void"] {
+            if lower.contains(bad) {
+                return false;
+            }
+        }
+        if !expr_plausibly_numeric_for_plus(left) || right.is_some_and(|r| !expr_plausibly_numeric_for_plus(r)) {
+            return false;
+        }
+        !self.flows_into_string_or_cache_key(node_id)
+    }
+
+    fn flows_into_string_or_cache_key(&self, node_id: NodeId) -> bool {
+        for ancestor in self.semantic.nodes().ancestors(node_id).skip(1).take(6) {
+            match ancestor.kind() {
+                AstKind::VariableDeclarator(d) => {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && ident_suggests_string_or_key(id.name.as_str())
+                    {
+                        return true;
+                    }
+                    if let Some(ta) = &d.type_annotation
+                        && self.slice(ta.span()).contains("string")
+                    {
+                        return true;
+                    }
+                }
+                AstKind::AssignmentExpression(a) => {
+                    if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+                        && ident_suggests_string_or_key(id.name.as_str())
+                    {
+                        return true;
+                    }
+                }
+                AstKind::CallExpression(c) => {
+                    if let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression()
+                        && matches!(m.property.name.as_str(), "get" | "set" | "has" | "delete")
+                    {
+                        return true;
+                    }
+                }
+                AstKind::TemplateLiteral(_) => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// 8. `unescaped-template-context` (P1)
@@ -4789,4 +4855,56 @@ fn negate_condition_text(test: &Expression<'_>, src: &str) -> String {
             }
         }
     }
+}
+
+fn expr_plausibly_numeric_for_plus(expr: &Expression<'_>) -> bool {
+    match expr.get_inner_expression() {
+        Expression::StringLiteral(_)
+        | Expression::TemplateLiteral(_)
+        | Expression::ObjectExpression(_)
+        | Expression::ArrayExpression(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::NullLiteral(_) => false,
+        Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => false,
+        Expression::Identifier(id) => !ident_suggests_string_or_key(id.name.as_str()),
+        Expression::StaticMemberExpression(m) => !ident_suggests_string_or_key(m.property.name.as_str()),
+        _ => true,
+    }
+}
+
+fn ident_suggests_string_or_key(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "key"
+            | "str"
+            | "s"
+            | "text"
+            | "msg"
+            | "message"
+            | "name"
+            | "source"
+            | "src"
+            | "html"
+            | "url"
+            | "path"
+            | "filename"
+            | "label"
+            | "parse"
+            | "format"
+            | "render"
+            | "compile"
+    ) || lower.contains("key")
+        || lower.contains("cache")
+        || lower.contains("str")
+        || lower.contains("text")
+        || lower.contains("name")
+        || lower.contains("source")
+        || lower.contains("path")
+        || lower.contains("url")
+        || lower.contains("html")
+        || lower.contains("prefix")
+        || lower.contains("suffix")
 }

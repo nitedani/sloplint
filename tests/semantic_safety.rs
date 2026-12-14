@@ -543,3 +543,38 @@ export function track(conn: object): void {
 ";
     assert_verified_fix(&[("src/overlap.ts", overlap)], "overlapping-cleanup", "repair-resource");
 }
+
+#[test]
+fn mixed_plus_never_emits_number_coercion_on_string_or_cache_key() {
+    // Reproduces Vue compiler-sfc parse.ts cacheKey = source + ... + compiler.parse.
+    // Coercing operands via `Number(...)` turns strings and functions into `NaN`, collapsing
+    // every cache entry under Map SameValueZero equality.
+    let src = "\
+const cache = new Map<string, string>()
+export function parseSfc(
+  source: string,
+  filename: string,
+  compiler: { parse: (s: string) => string },
+): string {
+  const cacheKey = source + filename + compiler.parse
+  const cached = cache.get(cacheKey)
+  if (cached) return cached
+  const result = compiler.parse(source)
+  cache.set(cacheKey, result)
+  return result
+}
+";
+    let report = run_plan(&[("src/parse.ts", src)]);
+    let moves = report["moves"].as_array().cloned().unwrap_or_default();
+    for mv in &moves {
+        let strategy = mv["proof"]["strategy"].as_str().unwrap_or("");
+        assert_ne!(strategy, "mixed-plus-number", "must never emit NaN-colliding mixed-plus-number on cache key: {mv}");
+        let edits_str = mv["edits"].to_string();
+        assert!(!edits_str.contains("Number("), "must never wrap cache-key `+` in Number(...): {mv}");
+    }
+    let patches = report["plan"]["patches"].as_array().cloned().unwrap_or_default();
+    for p in &patches {
+        let p_str = p.to_string();
+        assert!(!p_str.contains("Number("), "exported patch must never wrap cache-key `+` in Number(...): {p}");
+    }
+}

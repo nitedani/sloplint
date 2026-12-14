@@ -142,7 +142,12 @@ impl Workspace {
         let generated = self.generated_files.contains(path)
             || self.generated_globs.is_match(path.as_str())
             || GENERATED_SUFFIXES.iter().any(|s| name.ends_with(s))
-            || self.packages.iter().filter_map(|p| p.out_dir.as_deref()).any(|out| path.is_under(build_root(out)))
+            || self.packages.iter().any(|p| {
+                p.out_dir.as_deref().is_some_and(|out| {
+                    let root = build_root(out);
+                    !root.is_empty() && root != p.dir.as_str() && path.is_under(root)
+                })
+            })
             || has_generated_banner(text);
         if generated {
             FileKind::Generated
@@ -490,5 +495,18 @@ mod tests {
         let value = parse_jsonc("{\n  // a\n  \"a\": \"//not a comment\", /* b */\n  \"b\": [1, 2,],\n}").unwrap();
         assert_eq!(value, serde_json::json!({ "a": "//not a comment", "b": [1, 2] }));
         assert!(parse_jsonc("{ \"a\": }").is_err());
+    }
+
+    #[test]
+    fn out_dir_dot_does_not_mark_package_source_generated() {
+        let ws = workspace(&[
+            ("packages/router/package.json", r#"{ "name": "router" }"#),
+            ("packages/router/tsconfig.json", r#"{ "compilerOptions": { "outDir": "." } }"#),
+            ("packages/app/package.json", r#"{ "name": "app" }"#),
+            ("packages/app/tsconfig.json", r#"{ "compilerOptions": { "outDir": "dist" } }"#),
+        ]);
+        assert_eq!(ws.kind(&RepoPath::new("packages/router/lib/components.tsx"), "export const A = 1"), FileKind::Source);
+        assert_eq!(ws.kind(&RepoPath::new("packages/router/lib/components.d.ts"), "export declare const A: 1"), FileKind::Declaration);
+        assert_eq!(ws.kind(&RepoPath::new("packages/app/dist/index.js"), "export const A = 1"), FileKind::Generated);
     }
 }
