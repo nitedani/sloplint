@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 428 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 431 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,12 +8,12 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 132 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 134 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
-| tests | 24 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
+| tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
 | architecture | 44 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 8 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
 | contracts | 32 | `flag-parameter`, `optionality-regression`, `speculative-option` |
@@ -78,6 +78,7 @@ What one file's syntax, scopes and control flow show.
 | `compat-shim` | P2 | shape | architecture | `legacy`/`compat`/`shim` names, files and comments; `export const old = current`; `@deprecated` before 1.0; one function taking two argument orders |
 | `derived-state-effect` | P2 | local | lifecycle | A `useEffect` that only computes a value and stores it with a state setter |
 | `double-cast` | P2 | local | types | `as any`, `<any>x`, `as unknown as T`, outside tests |
+| `dual-package-instanceof` | P2 | local | correctness | `expr instanceof ImportedClass` on a class imported from a third-party package with no brand or structural fallback, which returns `false` across duplicate copies or dual ESM/CJS builds |
 | `dropped-error-cause` | P2 | local | errors | `throw new X(..)` in a `catch` without `{ cause }` or a mention of the caught error |
 | `duplicate-settlement` | P2 | local | async | `resolve` or `reject` called again on a path that already settled the promise |
 | `duplicate-store-factory` | P2 | shape | duplication | Two components in a file calling the same `create*` store factory in `useMemo` |
@@ -103,6 +104,7 @@ What one file's syntax, scopes and control flow show.
 | `switch-fallthrough` | P2 | local | correctness | A `case` with statements that can run on into the next case, with no `// falls through` comment |
 | `sync-named-async` | P2 | shape | contracts | A `*Sync` function that is `async` or returns a `Promise` |
 | `template-curly-in-string` | P2 | local | correctness | `'Hello ${name}'` in quotes where `name` is a variable in scope; `${ENV_VAR}` and tests aside |
+| `test-order-state-leak` | P2 | local | tests | A test mutating shared state (`process.env`, `globalThis`, builtin methods, imported singletons, or outer `let` bindings) without restoring it in `finally`/`afterEach`, or a `set*`/`install*`/`register*` helper setting a one-way sticky boolean latch with no reset path |
 | `then-truthiness` | P2 | local | correctness | `if (x.then)`, `x && x.then`, `!!x?.then` on a value typed `any`, `unknown` or generic, instead of `typeof x.then === 'function'` |
 | `try-named-throws` | P2 | shape | contracts | A `try*` function that throws itself |
 | `ts-ignore` | P2 | local | types | `@ts-ignore`, `@ts-nocheck`, a bare `@ts-expect-error`, at the start of a comment only |
@@ -112,6 +114,7 @@ What one file's syntax, scopes and control flow show.
 | `unreasoned-disable` | P2 | local | integrity | `eslint-disable*`, `oxlint-disable*` without `-- reason`; `biome-ignore` without `: reason` |
 | `unstable-store-args` | P2 | local | lifecycle | Inline or ternary-picked functions passed to `useSyncExternalStore` |
 | `unvalidated-parse` | P2 | local | types | `JSON.parse(text) as T`, `(await res.json()) as T`: parsed input given a type nothing checked |
+| `url-dot-segment-route-collapse` | P2 | local | correctness | Interpolating an unencoded dynamic path segment directly after `/` into navigation, `new URL(...)`, or `fetch(...)` without `encodeURIComponent(...)` or `..`/`.` validation, letting WHATWG URL normalization collapse the route |
 | `weak-boundary-type` | P2 | shape | contracts | An exported signature that takes or returns `Function`, `Object`, `{}` or `Record<string, any>` |
 | `wrapper-registry` | P2 | shape | architecture | A public wrapper factory remembering what it wrapped in a module `WeakMap`/`WeakSet` |
 | `zombie-branch` | P2 | local | correctness | A branch that can never run: its condition is a private `const` set to `true` or `false`, or a parameter every caller passes the same literal |

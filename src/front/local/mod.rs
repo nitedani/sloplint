@@ -125,6 +125,7 @@ pub mod unbounded_concurrency;
 pub mod unchecked_cast_helper;
 pub mod uncleared_interval;
 pub mod unload_listener;
+pub mod unprecedented_bugs;
 pub mod unreachable_code;
 pub mod unreasoned_disable;
 pub mod unreleased_reader;
