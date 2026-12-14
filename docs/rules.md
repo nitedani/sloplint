@@ -14,7 +14,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
-| architecture | 44 | `module-cycle`, `unused-export`, `layer-inversion` |
+| architecture | 45 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 8 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
 | contracts | 32 | `flag-parameter`, `optionality-regression`, `speculative-option` |
 | readability | 41 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
@@ -299,6 +299,7 @@ How modules, packages and layers depend on each other.
 | `unused-export` | P2 | local | architecture | An export no other module imports, types and re-exports included, in a module that is not an entry point |
 | `unused-file` | P2 | local | architecture | A file no entry point, framework convention, script or test reaches |
 | `barrel-bloat` | P3 | shape | architecture | An internal `index` file that re-exports ten or more modules, whose importers each use one or two of them |
+| `eager-heavy-dependency-cut` | P3 | shape | architecture | A production entry statically imports a heavy package (>= 150 KB of JS/TS source) whose bindings are only used inside deferred functions, reporting the exact minimum cut of static imports needed to detach it |
 | `prop-drilling` | P3 | shape | architecture | A value passed unchanged through four or more functions, over two or more files, before one reads it |
 | `pure-forwarder` | P3 | shape | architecture | A module-level function that only returns a call of another with its own parameters, unchanged; entry-point exports, values and `obj.method(x)` aside |
 | `scattered-env-read` | P3 | shape | architecture | The same `process.env.KEY` or `import.meta.env.KEY` read in three or more files of one package; examples aside |

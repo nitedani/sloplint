@@ -6,6 +6,7 @@ mod barrel_bloat;
 mod bolted_on_parameter;
 mod branch_accretion;
 mod broken_markdown_table;
+mod bundle_cut;
 mod call_site_ritual;
 mod cast_and_probe;
 mod complexity_regression;
@@ -395,6 +396,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::DUPLICATE_TYPE_CONSTITUENT,
     &duplicate_type_shape::RULE,
     &duplicate_union::RULE,
+    &bundle_cut::RULE,
     &front::local::early_let_mutation::RULE,
     &mined::EDGE_TOP_LEVEL_NODE_IMPORT,
     &effect_cascade::RULE,
