@@ -9,6 +9,7 @@ mod board;
 pub mod budget;
 mod causal;
 mod chunks;
+mod constructor_projection;
 mod cycle;
 pub mod dag;
 mod delivery;
@@ -89,6 +90,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &listener_dispatch::ConsolidateListenerDispatch,
     &retry_protocol::ConsolidateRetryProtocol,
     &literal_catalog::DeriveLiteralCatalog,
+    &constructor_projection::ConsolidateConstructorProjection,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,

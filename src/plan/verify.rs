@@ -1504,6 +1504,13 @@ fn check_selection(
     need_program: bool,
 ) -> Result<(Option<Checked>, Patch, Observation), Blocker> {
     let patch = together(cx.program, &plan.patches, ids)?;
+    if ids
+        .iter()
+        .any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-constructor-projection", .. }))
+        && !crate::front::rewrite::constructor_projection::verify_composed_patch(cx.program, &patch)
+    {
+        return Err(Blocker::Regression("constructor projection slot-destination proof failed on composed patch".into()));
+    }
     if !need_program {
         let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
         if !trials.seen.contains_key(&rev) {

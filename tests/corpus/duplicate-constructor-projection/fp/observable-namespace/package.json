@@ -1,0 +1,6 @@
+{
+  "name": "observable-namespace",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

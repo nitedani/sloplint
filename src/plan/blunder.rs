@@ -404,8 +404,10 @@ fn check_rewritten_file(
     if matches!(
         candidate.kind,
         MoveKind::RepairAsync | MoveKind::RepairSafety | MoveKind::RepairResource | MoveKind::ProtectMutation | MoveKind::TightenTypes
-    ) || matches!(candidate.proof, super::Proof::Semantic { strategy: "consolidate-retry-protocol", .. })
-    {
+    ) || matches!(
+        candidate.proof,
+        super::Proof::Semantic { strategy: "consolidate-retry-protocol" | "consolidate-constructor-projection", .. }
+    ) {
         return None;
     }
 

@@ -8,6 +8,7 @@
 pub mod arch;
 pub mod async_ops;
 pub mod batch_remove;
+pub mod constructor_projection;
 pub mod delivery;
 pub mod expr_prune;
 pub mod listener_dispatch;

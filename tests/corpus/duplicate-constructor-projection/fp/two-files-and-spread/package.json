@@ -1,0 +1,6 @@
+{
+  "name": "two-files-and-spread",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

@@ -12,6 +12,7 @@ mod cast_and_probe;
 mod complexity_regression;
 mod constant_dial;
 mod constant_parameter;
+pub(crate) mod constructor_projection;
 mod data_clump;
 mod dead_default;
 mod default_changed;
@@ -392,6 +393,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::unprecedented_bugs::DUAL_PACKAGE_INSTANCEOF,
     &front::local::duplicate_case::RULE,
     &duplicate_code::RULE,
+    &constructor_projection::RULE,
     &front::local::pack_bindings::DUPLICATE_ENUM_VALUE,
     &front::local::pack_react::DUPLICATE_JSX_PROP,
     &listener_dispatch::RULE,

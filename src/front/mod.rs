@@ -4,6 +4,7 @@ mod args;
 mod awaits;
 mod casts;
 mod constant_dial;
+mod constructor_projection;
 mod decisions;
 mod decls;
 mod elements;
@@ -150,6 +151,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             listener_dispatch: Default::default(),
             retry_protocol: Default::default(),
             literal_catalog: Default::default(),
+            constructor_projection: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -254,6 +256,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         listener_dispatch: listener_dispatch::extract(cx, &bindings),
         retry_protocol: retry_protocol::extract(cx, &bindings),
         literal_catalog: literal_catalog::extract(cx),
+        constructor_projection: constructor_projection::extract(cx, &module.imports, &module.bindings),
         decls,
         functions,
         statements,

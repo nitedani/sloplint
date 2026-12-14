@@ -140,6 +140,7 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<Module> {
         listener_dispatch: Default::default(),
         retry_protocol: Default::default(),
         literal_catalog: Default::default(),
+        constructor_projection: Default::default(),
     });
     let mut top_level = BTreeMap::<_, Vec<_>>::new();
     let mut exported = BTreeMap::<_, Vec<_>>::new();

@@ -36,6 +36,10 @@ pub use retry_protocol::*;
 mod literal_catalog;
 pub use literal_catalog::*;
 
+#[path = "model/constructor_projection.rs"]
+mod constructor_projection;
+pub use constructor_projection::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -338,6 +342,8 @@ pub struct SourceFacts {
     pub retry_protocol: RetryProtocolFacts,
     /// Immutable string-literal tuple catalogs and string-literal union type aliases.
     pub literal_catalog: LiteralCatalogFacts,
+    /// Repeated constructor object-literal projections and class constructor metadata.
+    pub constructor_projection: ConstructorProjectionFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

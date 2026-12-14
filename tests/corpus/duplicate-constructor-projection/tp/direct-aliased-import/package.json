@@ -1,0 +1,6 @@
+{
+  "name": "direct-aliased-import",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}
