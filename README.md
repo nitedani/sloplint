@@ -66,6 +66,7 @@ Run `slopzero --study <name>` (or `--study all --format html`) to run determinis
 | `schema` | Proves JSON Schema `allOf` closed×open composition acceptance-boundary false accepts across all 1,024 finite 3-key cases |
 | `scopes` | Replays all 576 out-of-order concurrent scope entry/exit schedules to expose predecessor-chain corruption and quiescence-hidden cleanup leaks |
 | `limits` | Solves SQL pagination cardinality across simple `SELECT` and `UNION ALL` blocks to catch dropped `LIMIT 0` clauses without flagging `OFFSET 0` |
+| `publication` | Explores run-to-suspension async queue-take schedules to expose concurrent registry lookup misses while registration is in flight |
 | `negotiation` | Proves RFC 9110 §12.5.1 HTTP content-negotiation specificity & quality selection across the 4,800-request wildcard matrix |
 
 ## How slopzero compares
