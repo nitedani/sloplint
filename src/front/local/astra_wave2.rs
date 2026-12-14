@@ -174,7 +174,23 @@ fn is_p_closing_block(tag: &str) -> bool {
 }
 
 fn is_portal_component_name(name: &str) -> bool {
-    name == "Portal" || name.ends_with("Portal")
+    name == "Portal"
+        || name.ends_with("Portal")
+        || matches!(
+            name,
+            "Modal"
+                | "TooltipContent"
+                | "PopoverContent"
+                | "DialogContent"
+                | "AlertDialogContent"
+                | "SheetContent"
+                | "DrawerContent"
+                | "HoverCardContent"
+                | "DropdownMenuContent"
+                | "ContextMenuContent"
+                | "SelectContent"
+                | "MenubarContent"
+        )
 }
 
 #[derive(Clone, Copy, Default)]
@@ -391,6 +407,7 @@ fn walk_jsx_element<'a>(
         }
         JSXElementName::IdentifierReference(id) => {
             if is_portal_component_name(id.name.as_str()) {
+                walk_jsx_children(cx, &el.children, HtmlContext::default(), local_components, visited, out);
                 return;
             }
             let mut next_ctx = HtmlContext { direct_table: false, ..ctx };
@@ -414,6 +431,7 @@ fn walk_jsx_element<'a>(
         }
         JSXElementName::MemberExpression(m) => {
             if is_portal_component_name(m.property.name.as_str()) {
+                walk_jsx_children(cx, &el.children, HtmlContext::default(), local_components, visited, out);
                 return;
             }
             let next_ctx = HtmlContext { direct_table: false, ..ctx };

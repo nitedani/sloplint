@@ -182,6 +182,47 @@ export function PortalBug({ host }: { host: HTMLElement }) {
         vec![r]
     );
 
+    // FP: portalized overlay content resets outer HTML ancestors (e.g. Radix/Base-UI TooltipContent inside <p>)
+    assert!(
+        check_only(
+            r,
+            "overlay-portal.tsx",
+            r#"
+import { Tooltip, TooltipContent, TooltipTrigger } from './tooltip'
+
+export function Limits() {
+  return (
+    <p>
+      <Tooltip>
+        <TooltipTrigger>Show</TooltipTrigger>
+        <TooltipContent>
+          <table><tbody><tr><td>Row</td></tr></tbody></table>
+        </TooltipContent>
+      </Tooltip>
+    </p>
+  )
+}
+"#
+        )
+        .is_empty()
+    );
+
+    // TP: nested bug INSIDE a portalized overlay component is still caught
+    assert_eq!(
+        check_only(
+            r,
+            "overlay-portal-inner-bug.tsx",
+            r#"
+import { TooltipContent } from './tooltip'
+
+export function BadOverlay() {
+  return <p><TooltipContent><button><button>Bad</button></button></TooltipContent></p>
+}
+"#
+        ),
+        vec![r]
+    );
+
     // FP: skipped in test files
     assert!(
         check_only(
