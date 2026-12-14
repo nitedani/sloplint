@@ -2,6 +2,7 @@
 
 pub(crate) mod consumer;
 pub(crate) mod dom;
+pub(crate) mod job;
 use super::typecheck;
 use crate::model::{FileId, Literal, Nullability, Program, RepoPath, Resolution, TyTag};
 use std::collections::{BTreeMap, BTreeSet, HashMap};

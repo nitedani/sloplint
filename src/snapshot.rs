@@ -272,6 +272,11 @@ fn is_config(name: &str) -> bool {
     (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json")
 }
 
+fn is_workflow(path: &RepoPath) -> bool {
+    let s = path.as_str();
+    s.starts_with(".github/workflows/") && (s.ends_with(".yml") || s.ends_with(".yaml"))
+}
+
 fn wanted(path: &RepoPath) -> bool {
     let name = path.file_name();
     workspace::is_source(path)
@@ -279,6 +284,7 @@ fn wanted(path: &RepoPath) -> bool {
         || CONTROL_FILES.contains(&path.as_str())
         || MANIFEST_NAMES.contains(&name)
         || is_config(name)
+        || is_workflow(path)
         || path.as_str().ends_with(".openapi-generator/FILES")
 }
 

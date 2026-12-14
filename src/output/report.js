@@ -3751,11 +3751,77 @@ const studyOps = {
     pick(selected);
     return el('div', 'study-widget study-consumers-lab', head, decls, consumerBox);
   },
+  ciProgramRow(prog, withCover) {
+    const active = prog.effective === true || (withCover && prog.in_cover === true);
+    const tag = prog.effective ? 'CI'
+      : withCover && prog.in_cover ? 'Cover'
+      : prog.bypass_reason ? 'Bypassed' : 'Unselected';
+    const cls = active ? studyOps.toneClass(true)
+      : prog.bypass_reason ? studyOps.toneClass(false) : 'study-pill-neutral';
+    const detail = prog.bypass_reason ?? (prog.included_count + ' file' + (prog.included_count === 1 ? '' : 's'));
+    return el('div', 'study-ci-row',
+      el('code', 'study-ci-path', prog.tsconfig),
+      el('span', ['study-pill', cls].join(' '), tag),
+      el('span', 'study-ci-note', detail),
+    );
+  },
+  ciFileRow(file, withCover) {
+    const covered = file.covered_by_ci === true || (withCover && file.covered_by_cover === true);
+    const tag = covered ? 'Covered' : file.regression ? 'Regression' : 'Blind';
+    const row = el('div', 'study-ci-row',
+      el('code', 'study-ci-path', file.path),
+      el('span', ['study-pill', studyOps.toneClass(covered)].join(' '), tag),
+    );
+    if (!covered && file.mutant?.diagnostic) {
+      row.append(el('span', 'study-diag-msg', file.mutant.diagnostic));
+    }
+    return row;
+  },
+  buildCiLab(spec) {
+    const programs = Array.isArray(spec.programs) ? spec.programs : [];
+    const files = Array.isArray(spec.files) ? spec.files : [];
+    const cover = Array.isArray(spec.cover) ? spec.cover : [];
+    let withCover = false;
+
+    const toggleRow = el('div', 'study-switch-row');
+    toggleRow.setAttribute('role', 'group');
+    toggleRow.setAttribute(ariaLabel, 'CI command view');
+    const curBtn = studyOps.makeBtn('Current CI', 'study-toggle-btn', () => render(false));
+    const covBtn = studyOps.makeBtn('With minimal cover', 'study-toggle-btn', () => render(true));
+    toggleRow.append(curBtn);
+    if (cover.length) toggleRow.append(covBtn);
+
+    const cmdSlot = el('div', 'study-ci-cmd');
+    const progList = el('div', 'study-ci-list');
+    const fileList = el('div', 'study-ci-list');
+
+    function render(nextCover) {
+      withCover = nextCover && cover.length > 0;
+      pressed(curBtn, !withCover);
+      pressed(covBtn, withCover);
+      const cmd = withCover ? (spec.cover_command ?? '') : (spec.current_command ?? '');
+      cmdSlot.replaceChildren(cmd ? studyOps.renderCode(cmd) : el('span', 'study-ci-note', 'No command'));
+      progList.replaceChildren(...programs.map(p => studyOps.ciProgramRow(p, withCover)));
+      fileList.replaceChildren(...files.slice(0, 12).map(f => studyOps.ciFileRow(f, withCover)));
+    }
+
+    const head = el('div', 'study-widget-head',
+      el('span', 'study-widget-title', 'CI tsconfig coverage'),
+      toggleRow,
+    );
+    const grid = el('div', 'study-decl-grid',
+      el('div', 'study-ci-pane', studyOps.label('Projects'), progList),
+      el('div', 'study-ci-pane', studyOps.label('Files'), fileList),
+    );
+    render(false);
+    return el('div', 'study-widget study-ci-lab', head, cmdSlot, grid);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
     if (spec.kind === 'restart') return studyOps.buildRestartLab(spec);
     if (spec.kind === 'consumers') return studyOps.buildConsumersLab(spec);
+    if (spec.kind === 'ci') return studyOps.buildCiLab(spec);
     return null;
   },
   buildAlternatives(alts) {

@@ -50,11 +50,12 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | `slopzero --study consumers --diff origin/main` | Run the absent-consumer TypeScript study between revisions |
 | `slopzero --study chunks` | Run the UTF-8 chunk-boundary partition study |
 | `slopzero --study restart` | Run the mid-save crash and recovery study |
+| `slopzero --study ci` | Prove CI typecheck tsconfig coverage and synthesize minimal cover |
 | `slopzero --study all --format html > study.html` | Run all studies and render the interactive HTML Study Laboratory |
 
 Every enabled rule always runs and every finding is always reported in full. `--budget` (`20s` default, `60s`, `1m`, `500ms`, or `none`) bounds how long slopzero spends checking candidate fixes; it never drops findings and never changes the exit code.
 
-`--study <consumers|chunks|restart|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
+`--study <consumers|chunks|restart|ci|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
 
 Use `--fix --dry-run` to preview planned file modifications, additions, deletions and line counts without writing to disk. Use `--patch <FILE>` to export the composed diff for `git apply` without mutating the working tree. Add `--fix-rules <RULES>` (comma-separated or repeated) to restrict `--fix` or `--patch` to verified moves for those rules.
 

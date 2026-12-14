@@ -1,6 +1,7 @@
 //! Deterministic offline verification and simulation studies (`--study`).
 
 pub mod chunks;
+pub mod ci;
 pub mod consumer;
 pub mod restart;
 
@@ -16,6 +17,7 @@ pub enum StudyKind {
     Consumers,
     Chunks,
     Restart,
+    Ci,
     All,
 }
 
@@ -25,6 +27,7 @@ impl StudyKind {
             Self::Consumers => "consumers",
             Self::Chunks => "chunks",
             Self::Restart => "restart",
+            Self::Ci => "ci",
             Self::All => "all",
         }
     }
@@ -117,10 +120,12 @@ pub fn run(
         StudyKind::Consumers => consumer::run(head, base),
         StudyKind::Chunks => chunks::run(head, base),
         StudyKind::Restart => restart::run(head, base),
+        StudyKind::Ci => ci::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
             all.extend(restart::run(head, base));
+            all.extend(ci::run(head, base));
             all
         }
     };

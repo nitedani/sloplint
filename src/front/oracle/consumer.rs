@@ -296,7 +296,7 @@ fn run_checker_program(
     })?
 }
 
-fn format_diagnostic_message(d: &P<tsrs_ast::Diagnostic>) -> String {
+pub(super) fn format_diagnostic_message(d: &P<tsrs_ast::Diagnostic>) -> String {
     let mut msg = d.message_text().to_owned();
     if let Some(first) = d.message_chain().first() {
         let detail = first.message_text();
