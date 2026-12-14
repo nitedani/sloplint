@@ -47,6 +47,7 @@ pub mod study_replay;
 pub mod study_restart;
 pub mod study_schema;
 pub mod study_scopes;
+pub mod study_upsert;
 pub mod study_wake;
 mod suppress;
 mod transaction;

@@ -21,6 +21,7 @@ pub mod replay;
 pub mod restart;
 pub mod schema;
 pub mod scopes;
+pub mod upsert;
 pub mod wake;
 
 use crate::model::Program;
@@ -53,6 +54,7 @@ pub enum StudyKind {
     Negotiation,
     Drain,
     Hydration,
+    Upsert,
     All,
 }
 
@@ -80,6 +82,7 @@ impl StudyKind {
             Self::Negotiation => "negotiation",
             Self::Drain => "drain",
             Self::Hydration => "hydration",
+            Self::Upsert => "upsert",
             Self::All => "all",
         }
     }
@@ -190,6 +193,7 @@ pub fn run(
         StudyKind::Negotiation => negotiation::run(head, base),
         StudyKind::Drain => drain::run(head, base),
         StudyKind::Hydration => hydration::run(head, base),
+        StudyKind::Upsert => upsert::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -212,6 +216,7 @@ pub fn run(
             all.extend(negotiation::run(head, base));
             all.extend(drain::run(head, base));
             all.extend(hydration::run(head, base));
+            all.extend(upsert::run(head, base));
             all
         }
     };

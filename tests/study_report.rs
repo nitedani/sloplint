@@ -57,6 +57,7 @@ fn study_modes_render_text_json_html_and_compact_html_with_exit_0() {
         "negotiation",
         "drain",
         "hydration",
+        "upsert",
         "all",
     ] {
         let text_out = slopzero(td.path(), &["--study", kind]);
