@@ -227,6 +227,13 @@ fn describe(mv: &mut Scored, patch: &Patch, cx: &PlanCx, model: &Model, impacts:
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JudgeLane {
+    Fast,
+    ScopedCone,
+    Full,
+}
+
 struct CandidateMeta {
     old: usize,
     writes: BTreeSet<RepoPath>,
@@ -237,11 +244,36 @@ struct CandidateMeta {
     changes_cycles: bool,
     local_semantic: bool,
     fast_eligible: bool,
+    scoped_cone_eligible: bool,
+    is_structural: bool,
     file_count: usize,
     line_est: usize,
 }
 
-fn build_metas(cx: &PlanCx, dag: &dag::RefactorDag, origin: &[usize], proposals: &[Scored], patches: &[Patch]) -> Vec<CandidateMeta> {
+impl CandidateMeta {
+    fn lane(&self) -> JudgeLane {
+        if self.fast_eligible {
+            JudgeLane::Fast
+        } else if self.scoped_cone_eligible {
+            JudgeLane::ScopedCone
+        } else {
+            JudgeLane::Full
+        }
+    }
+
+    fn needs_full_rebuild(&self) -> bool {
+        self.lane() == JudgeLane::Full
+    }
+}
+
+fn build_metas(
+    cx: &PlanCx,
+    judge: &Judge<'_>,
+    dag: &dag::RefactorDag,
+    origin: &[usize],
+    proposals: &[Scored],
+    patches: &[Patch],
+) -> Vec<CandidateMeta> {
     let mut importers_of: Vec<Vec<usize>> = vec![Vec::new(); cx.program.files.len()];
     for from in 0..cx.program.files.len() {
         for (_, to, _) in cx.program.imports.of(from) {
@@ -282,6 +314,8 @@ fn build_metas(cx: &PlanCx, dag: &dag::RefactorDag, origin: &[usize], proposals:
                         .get(a)
                         .is_some_and(|r| matches!(r.finding.rule.rule().run, crate::rules::Run::Local(_) | crate::rules::Run::TypeAware(_)))
                 });
+            let scoped_cone_eligible = !fast_eligible && judge.is_scoped_cone_move(mv, patch, cx.reported);
+            let is_structural = endstate::is_structural_move(mv.mv.kind);
             CandidateMeta {
                 old,
                 writes,
@@ -292,6 +326,8 @@ fn build_metas(cx: &PlanCx, dag: &dag::RefactorDag, origin: &[usize], proposals:
                 changes_cycles: mv.payoff.cyclic_files != 0,
                 local_semantic,
                 fast_eligible,
+                scoped_cone_eligible,
+                is_structural,
                 file_count: patch.files.len(),
                 line_est: endstate::review::line_bound(patch),
             }
@@ -347,22 +383,26 @@ fn pack_next_batch(
     metas: &[CandidateMeta],
     dag: &dag::RefactorDag,
     patches: &[Patch],
-    fast_lane: bool,
+    quick_only: bool,
     lane_cap: usize,
 ) -> Vec<usize> {
     if remaining.is_empty() {
         return Vec::new();
     }
-    let ordered: Vec<usize> = if fast_lane {
-        let mut by_cost: Vec<(bool, std::cmp::Reverse<u64>, usize, usize)> = remaining
+    let ordered: Vec<usize> = if quick_only {
+        // Prioritize quick moves (`Fast` and `ScopedCone`) ahead of `Full`, giving high-impact
+        // structural refactors early slots instead of starving them behind low-priority leaves.
+        let mut by_cost: Vec<(bool, std::cmp::Reverse<u64>, bool, usize, usize)> = remaining
             .iter()
             .enumerate()
             .map(|(pos, &id)| {
-                (!metas[id].fast_eligible, std::cmp::Reverse(search::score(&proposals[id].payoff).band), blast_radius(&metas[id]), pos)
+                let m = &metas[id];
+                let band = search::score(&proposals[id].payoff).band.max(if m.is_structural { 25 } else { 0 });
+                (m.needs_full_rebuild(), std::cmp::Reverse(band), !m.is_structural, blast_radius(m), pos)
             })
             .collect();
         by_cost.sort_unstable();
-        by_cost.into_iter().map(|(_, _, _, pos)| remaining[pos]).collect()
+        by_cost.into_iter().map(|(_, _, _, _, pos)| remaining[pos]).collect()
     } else {
         std::mem::take(remaining)
     };
@@ -372,13 +412,19 @@ fn pack_next_batch(
     let mut batch_files = 0usize;
     let mut batch_lines = 0usize;
     let mut batch_pkg: Option<&str> = None;
-    let mut batch_fast: Option<bool> = None;
+    let mut batch_lane: Option<JudgeLane> = None;
     let mut deferred = Vec::new();
+    let max_files_for = |lane: JudgeLane| match lane {
+        JudgeLane::ScopedCone => recheck::SCOPED_CONE_MAX_TOUCHED.min(MAX_FILES),
+        JudgeLane::Fast | JudgeLane::Full => MAX_FILES,
+    };
     for id in ordered {
         let pkg = metas[id].writes.iter().next().map(package_key);
+        let lane = metas[id].lane();
+        let file_limit = max_files_for(batch_lane.unwrap_or(lane));
         let fits_size =
-            batch.is_empty() || (batch_files + metas[id].file_count <= MAX_FILES && batch_lines + metas[id].line_est <= MAX_LINES);
-        let same_lane = batch_fast.is_none_or(|f| f == metas[id].fast_eligible);
+            batch.is_empty() || (batch_files + metas[id].file_count <= file_limit && batch_lines + metas[id].line_est <= MAX_LINES);
+        let same_lane = batch_lane.is_none_or(|l| l == lane);
         let independent = batch.len() < lane_cap
             && fits_size
             && same_lane
@@ -387,8 +433,8 @@ fn pack_next_batch(
             if batch_pkg.is_none() {
                 batch_pkg = pkg;
             }
-            if batch_fast.is_none() {
-                batch_fast = Some(metas[id].fast_eligible);
+            if batch_lane.is_none() {
+                batch_lane = Some(lane);
             }
             batch_files += metas[id].file_count;
             batch_lines += metas[id].line_est;
@@ -396,21 +442,22 @@ fn pack_next_batch(
             batch.push(id);
         } else if independent {
             deferred.push(id);
-        } else if !fast_lane {
+        } else if !quick_only {
             next_remaining.push(id);
         }
     }
     // Keep a batch within one package/tsconfig once we have >= 4 moves so `tsrs` reuses 35/36 projects.
     let spill_allowed = batch.len() < 4;
+    let file_limit = max_files_for(batch_lane.unwrap_or(JudgeLane::Fast));
     for id in deferred {
         if !spill_allowed {
-            if !fast_lane {
+            if !quick_only {
                 next_remaining.push(id);
             }
             continue;
         }
         let fits_size =
-            batch.is_empty() || (batch_files + metas[id].file_count <= MAX_FILES && batch_lines + metas[id].line_est <= MAX_LINES);
+            batch.is_empty() || (batch_files + metas[id].file_count <= file_limit && batch_lines + metas[id].line_est <= MAX_LINES);
         if batch.len() < lane_cap
             && fits_size
             && batch.iter().all(|&other| independent_pair(&metas[id], &metas[other], dag, &patches[id], &patches[other]))
@@ -419,11 +466,11 @@ fn pack_next_batch(
             batch_lines += metas[id].line_est;
             taken.insert(id);
             batch.push(id);
-        } else if !fast_lane {
+        } else if !quick_only {
             next_remaining.push(id);
         }
     }
-    if fast_lane {
+    if quick_only {
         remaining.retain(|id| !taken.contains(id));
     } else {
         *remaining = next_remaining;
@@ -674,14 +721,14 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
 
     let (standalone_queue, dependent_queue): (Vec<usize>, Vec<usize>) =
         (0..proposals.len()).partition(|&i| plan.dag.nodes[origin[i]].requirements.is_empty());
-    let metas = build_metas(cx, &plan.dag, &origin, &proposals, &patches);
+    let metas = build_metas(cx, &trials.judge, &plan.dag, &origin, &proposals, &patches);
 
-    // Phase 1: Parallel Judge worker pool. Signature-stable local/type-aware batches run
-    // through `try_judge_fast` (~10 MB RAM, single tsconfig project only), scaling cleanly up
-    // to 16 parallel workers on 32-core boxes; structural/cross-file batches fall back to full `judge`.
+    // Phase 1: Parallel Judge worker pool. Signature-stable local batches run through
+    // `try_judge_fast` and bounded structural moves run through `try_judge_scoped_cone`,
+    // scaling cleanly across workers; only unguarded cross-program batches hit full `judge`.
     let cores = rayon::current_num_threads();
-    let has_fast_candidates = standalone_queue.iter().any(|&i| metas[i].local_semantic);
-    let worker_ceiling = if has_fast_candidates { cores.div_ceil(2).clamp(4, 16) } else { cores.div_ceil(3).clamp(2, 8) };
+    let has_quick_candidates = standalone_queue.iter().any(|&i| !metas[i].needs_full_rebuild());
+    let worker_ceiling = if has_quick_candidates { cores.div_ceil(2).clamp(4, 16) } else { cores.div_ceil(3).clamp(2, 8) };
     let max_workers = if !cx.budget.is_limited() {
         worker_ceiling
     } else if cx.budget.left().is_some_and(|l| l < Duration::from_millis(500)) {
@@ -719,11 +766,22 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         let mut reg_paths = BTreeSet::new();
         let mut partial_obs = None;
         let batch_moves: Vec<&Scored> = ids.iter().map(|&i| &proposals[i]).collect();
-        let mut used_fast = false;
+        let mut used_full_rebuild = false;
         let res = if let Some(fast_res) = judge_ref.try_judge_fast(patch, &batch_moves, cx.reported) {
-            used_fast = true;
             fast_res.and_then(|checked| {
-                let obs = Observation { closed: checked.closed, cycles: 0 };
+                let obs = Observation { closed: checked.closed, cycles: checked.cycles_delta };
+                if let Some((_, why)) = checked.regressions.first() {
+                    for (p, _) in &checked.regressions {
+                        reg_paths.insert(p.clone());
+                    }
+                    partial_obs = Some(obs);
+                    return Err(Blocker::Regression(why.clone()));
+                }
+                Ok(obs)
+            })
+        } else if let Some(cone_res) = judge_ref.try_judge_scoped_cone(patch, &batch_moves, cx.reported) {
+            cone_res.and_then(|checked| {
+                let obs = Observation { closed: checked.closed, cycles: checked.cycles_delta };
                 if let Some((_, why)) = checked.regressions.first() {
                     for (p, _) in &checked.regressions {
                         reg_paths.insert(p.clone());
@@ -734,6 +792,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 Ok(obs)
             })
         } else {
+            used_full_rebuild = true;
             judge_ref.judge(patch).and_then(|checked| {
                 let cycles = cyclic_files(&checked.program);
                 let obs = Observation { closed: checked.closed, cycles: cycles - base_cycles };
@@ -751,15 +810,15 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         #[cfg(feature = "profiling")]
         eprintln!(
             "{{\"stage\":\"batch-outcome\",\"fast\":{},\"n\":{},\"ms\":{},\"ok\":{},\"reg_paths\":{},\"why\":{:?}}}",
-            used_fast,
+            !used_full_rebuild,
             ids.len(),
             elapsed.as_millis(),
             res.is_ok(),
             reg_paths.len(),
             res.as_ref().err().map(Blocker::reason).unwrap_or_default()
         );
-        let _ = (ids, used_fast);
-        (elapsed, res, reg_paths, partial_obs)
+        let _ = ids;
+        (elapsed, res, reg_paths, partial_obs, used_full_rebuild)
     };
 
     let PoolState { remaining, bisect_queue, seen, mut verified, mut failed, verified_batches, escrow, .. } = if !cx.budget.is_limited() {
@@ -773,9 +832,9 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 let ids = if let Some(half) = st.bisect_queue.pop_front() {
                     half
                 } else if !st.remaining.is_empty() {
-                    let want_fast = full_in_wave >= max_full_judges;
-                    let batch = pack_next_batch(&mut st.remaining, &proposals, &metas, dag_ref, &patches, want_fast, st.target_batch);
-                    if want_fast && batch.iter().any(|&id| !metas[id].fast_eligible) {
+                    let want_quick = full_in_wave >= max_full_judges;
+                    let batch = pack_next_batch(&mut st.remaining, &proposals, &metas, dag_ref, &patches, want_quick, st.target_batch);
+                    if want_quick && batch.iter().any(|&id| metas[id].needs_full_rebuild()) {
                         st.bisect_queue.push_front(batch);
                         break;
                     }
@@ -786,7 +845,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 if ids.is_empty() {
                     continue;
                 }
-                let is_full = ids.iter().any(|&id| !metas[id].fast_eligible);
+                let is_full = ids.iter().any(|&id| metas[id].needs_full_rebuild());
                 if is_full && full_in_wave >= max_full_judges && !wave.is_empty() {
                     st.bisect_queue.push_front(ids);
                     break;
@@ -819,12 +878,12 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             let outcomes: Vec<_> = wave
                 .into_par_iter()
                 .map(|(ids, rev, patch)| {
-                    let (elapsed, res, reg_paths, partial_obs) = run_judge(&ids, &patch);
-                    (ids, rev, elapsed, res, reg_paths, partial_obs)
+                    let (elapsed, res, reg_paths, partial_obs, used_full_rebuild) = run_judge(&ids, &patch);
+                    (ids, rev, elapsed, res, reg_paths, partial_obs, used_full_rebuild)
                 })
                 .collect();
-            for (ids, rev, elapsed, res, reg_paths, partial_obs) in outcomes {
-                st.escrow.record_judge(elapsed);
+            for (ids, rev, elapsed, res, reg_paths, partial_obs, used_full_rebuild) in outcomes {
+                st.escrow.record_judge_kind(elapsed, used_full_rebuild);
                 st.seen.insert(rev, res.clone());
                 st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
             }
@@ -857,12 +916,12 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 let full_fits =
                                     st.dispatched == 0 || cx.budget.left().is_some_and(|left| left > reserve.saturating_add(full_cost));
                                 let ids = if let Some(half) = st.bisect_queue.pop_front() {
-                                    let half_full = half.iter().any(|&id| !metas_ref[id].fast_eligible);
+                                    let half_full = half.iter().any(|&id| metas_ref[id].needs_full_rebuild());
                                     if half_full && (!full_fits || st.full_in_flight >= max_full_judges) {
                                         if full_fits {
                                             st.bisect_queue.push_back(half);
                                         }
-                                        if st.remaining.iter().any(|&id| metas_ref[id].fast_eligible) {
+                                        if st.remaining.iter().any(|&id| !metas_ref[id].needs_full_rebuild()) {
                                             let cap = st.target_batch.min(4);
                                             pack_next_batch(&mut st.remaining, proposals_ref, metas_ref, dag_ref, patches_ref, true, cap)
                                         } else if !full_fits {
@@ -877,10 +936,11 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                         half
                                     }
                                 } else if !st.remaining.is_empty() {
-                                    // Interleave fast low-blast-radius leaf batches with high-impact core refactors
-                                    // under limited budgets so quick wins commit continuously across workers.
-                                    let must_fast = !full_fits || st.full_in_flight >= max_full_judges;
-                                    if must_fast && !st.remaining.iter().any(|&id| metas_ref[id].fast_eligible) {
+                                    // Schedule high-impact scoped-cone structural refactors and fast leaf batches
+                                    // early; only true full-rebuild candidates are gated by `full_fits`.
+                                    let must_quick = !full_fits || st.full_in_flight >= max_full_judges;
+                                    let has_quick = st.remaining.iter().any(|&id| !metas_ref[id].needs_full_rebuild());
+                                    if must_quick && !has_quick {
                                         if !full_fits {
                                             st.stopped = true;
                                             pool_cvar.notify_all();
@@ -889,15 +949,15 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                         st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                                         continue;
                                     }
-                                    let fast_lane = must_fast || tight_budget || (st.dispatched % 2 == 1);
+                                    let quick_lane = must_quick || (tight_budget && has_quick) || (st.dispatched % 2 == 1);
                                     let lane_cap = if tight_budget {
                                         st.target_batch.min(4)
-                                    } else if fast_lane && cx.budget.left().is_some_and(|l| l < Duration::from_secs(12)) {
+                                    } else if quick_lane && cx.budget.left().is_some_and(|l| l < Duration::from_secs(12)) {
                                         st.target_batch.min(3)
                                     } else {
                                         st.target_batch
                                     };
-                                    pack_next_batch(&mut st.remaining, proposals_ref, metas_ref, dag_ref, patches_ref, fast_lane, lane_cap)
+                                    pack_next_batch(&mut st.remaining, proposals_ref, metas_ref, dag_ref, patches_ref, quick_lane, lane_cap)
                                 } else if st.in_flight > 0 {
                                     st = pool_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                                     continue;
@@ -909,7 +969,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 if ids.is_empty() {
                                     continue;
                                 }
-                                let is_full = ids.iter().any(|&id| !metas_ref[id].fast_eligible);
+                                let is_full = ids.iter().any(|&id| metas_ref[id].needs_full_rebuild());
                                 let built =
                                     if let [id] = ids[..] { Ok(patches_ref[id].clone()) } else { together(cx.program, patches_ref, &ids) };
                                 let patch = match built {
@@ -940,13 +1000,13 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 break (ids, rev, patch, is_full);
                             }
                         };
-                        let (elapsed, res, reg_paths, partial_obs) = run_judge(&ids, &patch);
+                        let (elapsed, res, reg_paths, partial_obs, used_full_rebuild) = run_judge(&ids, &patch);
                         let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
                         st.in_flight -= 1;
                         if is_full {
                             st.full_in_flight -= 1;
                         }
-                        st.escrow.record_judge_kind(elapsed, is_full);
+                        st.escrow.record_judge_kind(elapsed, used_full_rebuild);
                         st.seen.insert(rev, res.clone());
                         st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
                         pool_cvar.notify_all();
@@ -1297,13 +1357,24 @@ fn choose(
             continue;
         }
         // If a limited budget is already spent and this selection requires a slow full rebuild
-        // (not fast-certifiable), compose disjoint fast moves immediately instead of overshooting
-        // the wall-time budget by another 10-20s full judge.
+        // (neither fast- nor scoped-cone-certifiable), compose mixed verified structural + fast
+        // moves immediately instead of overshooting the wall-time budget.
+        let selection_needs_full = ids.iter().any(|&id| {
+            !trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported)
+                && !trials.judge.is_scoped_cone_move(&plan.moves[id], &plan.patches[id], cx.reported)
+        }) || {
+            let structural_files: BTreeSet<&RepoPath> = ids
+                .iter()
+                .filter(|&&id| !trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported))
+                .flat_map(|&id| plan.patches[id].files.iter().map(|f| &f.path))
+                .collect();
+            structural_files.len() > recheck::SCOPED_CONE_MAX_TOUCHED
+        };
         if cx.budget.is_limited()
             && !need_program
             && !trials.escrow.admits_refinement(plan.moves.len(), true)
-            && ids.iter().any(|&id| !trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported))
-            && let Some(fallback) = compose_disjoint_fast_batches(plan, cx, trials, start, verified_batches)
+            && selection_needs_full
+            && let Some(fallback) = compose_mixed_endstate(plan, cx, trials, start, verified_batches)
                 .or_else(|| best_cached_verified_batch(plan, cx, trials, start, verified_batches))
         {
             exclusions.extend(
@@ -1340,10 +1411,9 @@ fn choose(
                     continue;
                 }
                 if cx.budget.is_limited() && !trials.escrow.admits_refinement(plan.moves.len(), true) {
-                    // Budget expired during multi-batch conflict recovery: first try one fast
-                    // composition of all file-disjoint fast-verified batches, else fall back to
-                    // the highest-scoring single verified batch from `trials.seen`.
-                    let fallback = compose_disjoint_fast_batches(plan, cx, trials, start, verified_batches)
+                    // Budget expired during multi-batch conflict recovery: compose verified
+                    // structural + disjoint fast moves cleanly, else pick the best cached batch.
+                    let fallback = compose_mixed_endstate(plan, cx, trials, start, verified_batches)
                         .or_else(|| best_cached_verified_batch(plan, cx, trials, start, verified_batches));
                     if let Some(fallback) = fallback {
                         exclusions.extend(ids.iter().filter(|id| !fallback.included.contains(id)).map(|&id| (id, why.clone())));
@@ -1389,12 +1459,16 @@ fn check_selection(
         let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
         if !trials.seen.contains_key(&rev) {
             let selected_moves: Vec<&Scored> = ids.iter().map(|&id| &plan.moves[id]).collect();
-            if let Some(fast_res) = trials.judge.try_judge_fast(&patch, &selected_moves, cx.reported) {
+            let quick_res = trials
+                .judge
+                .try_judge_fast(&patch, &selected_moves, cx.reported)
+                .or_else(|| trials.judge.try_judge_scoped_cone(&patch, &selected_moves, cx.reported));
+            if let Some(fast_res) = quick_res {
                 let obs_res = fast_res.and_then(|checked| {
                     if let Some((_, why)) = checked.regressions.first() {
                         return Err(Blocker::Regression(why.clone()));
                     }
-                    Ok(Observation { closed: checked.closed, cycles: 0 })
+                    Ok(Observation { closed: checked.closed, cycles: checked.cycles_delta })
                 });
                 trials.seen.insert(rev, obs_res.clone());
                 let evidence = obs_res?;
@@ -1422,96 +1496,122 @@ fn check_selection(
     Ok((checked, patch, evidence))
 }
 
-/// Greedily merges file-disjoint, signature-stable verified moves across all verified batches
-/// and certifies the union via `try_judge_fast` so budget expiry in Phase 3 never discards
-/// dozens of verified leaf fixes.
-fn compose_disjoint_fast_batches(
+/// Composes verified structural refactors (prioritized by impact/leverage so architectural fixes
+/// win file overlaps over trivial leaf edits) together with disjoint verified fast/local moves
+/// into one conflict-free end-state, certifying via `try_judge_fast` / `try_judge_scoped_cone`
+/// with 1-step conflict/regression pruning.
+fn compose_mixed_endstate(
     plan: &mut Plan,
     cx: &PlanCx,
     trials: &mut Trials,
     start: &Position,
     verified_batches: &[Vec<usize>],
 ) -> Option<endstate::EndState> {
-    if verified_batches.len() <= 1 {
+    let candidates: Vec<usize> = verified_batches.iter().flatten().copied().collect();
+    let mut selected = endstate::select_mixed_disjoint(&plan.dag, &plan.moves, &plan.patches, &candidates);
+    if selected.is_empty() {
         return None;
     }
-    let mut candidates: Vec<usize> = verified_batches
-        .iter()
-        .flatten()
-        .copied()
-        .filter(|&id| {
-            plan.dag.nodes[id].requirements.is_empty() && trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported)
-        })
-        .collect();
-    candidates.sort_unstable();
-    candidates.dedup();
-    candidates.sort_by(|&a, &b| {
-        plan.moves[b]
-            .payoff
-            .cleared
-            .cmp(&plan.moves[a].payoff.cleared)
-            .then_with(|| plan.moves[b].clears.len().cmp(&plan.moves[a].clears.len()))
-            .then_with(|| a.cmp(&b))
-    });
-
-    let mut selected: Vec<usize> = Vec::new();
-    let mut selected_set: BTreeSet<usize> = BTreeSet::new();
-    let mut used_files: BTreeSet<RepoPath> = BTreeSet::new();
-    let mut used_aims: BTreeSet<usize> = BTreeSet::new();
-    for id in candidates {
-        let node = &plan.dag.nodes[id];
-        if node.conflicts.iter().any(|c| selected_set.contains(c)) || selected.iter().any(|&s| plan.dag.nodes[s].conflicts.contains(&id)) {
-            continue;
+    for _attempt in 0..4 {
+        if selected.is_empty() {
+            return None;
         }
-        let files: BTreeSet<RepoPath> = plan.patches[id].files.iter().map(|f| f.path.clone()).collect();
-        let aims: BTreeSet<usize> = plan.moves[id].clears.iter().copied().collect();
-        if !files.is_disjoint(&used_files) || !aims.is_disjoint(&used_aims) {
-            continue;
-        }
-        used_files.extend(files);
-        used_aims.extend(aims);
-        selected_set.insert(id);
-        selected.push(id);
-    }
-    let best_single = verified_batches.iter().map(Vec::len).max().unwrap_or(0);
-    if selected.len() <= best_single {
-        return None;
-    }
-    for _attempt in 0..2 {
         let waves = plan.dag.layers(&selected);
         if waves.is_empty() {
-            return None;
+            selected.pop();
+            continue;
         }
         let ordered = waves.concat();
-        let Ok(patch) = together(cx.program, &plan.patches, &ordered) else {
-            return None;
+        let patch = match together(cx.program, &plan.patches, &ordered) {
+            Ok(p) => p,
+            Err(Blocker::Source(bad) | Blocker::Overlap(bad) | Blocker::Collision(bad)) => {
+                // Drop the lowest-priority move touching the colliding file first.
+                let idx = selected.iter().rposition(|&id| plan.patches[id].files.iter().any(|f| f.path == bad))?;
+                selected.remove(idx);
+                continue;
+            }
+            Err(_) => return None,
         };
         if trials.review && endstate::review::exceeds_limits(&patch, cx) {
-            return None;
+            selected.pop();
+            continue;
         }
         let selected_moves: Vec<&Scored> = ordered.iter().map(|&id| &plan.moves[id]).collect();
-        let checked = trials.judge.try_judge_fast(&patch, &selected_moves, cx.reported)?.ok()?;
-        if checked.regressions.is_empty() {
-            let findings_cured: usize = checked.closed.values().sum();
-            let states_cut = ordered.iter().map(|&id| plan.moves[id].payoff.states_cut.clone()).sum();
-            plan.dag.waves = waves;
-            return Some(endstate::EndState {
-                included: ordered,
-                patch,
-                findings_cured,
-                cyclic_files_before: start.cyclic_files() as usize,
-                cyclic_files_after: start.cyclic_files() as usize,
-                states_cut,
-                verified_zero_regressions: true,
-                greedy_fallback: true,
-                ..Default::default()
+        let judged = if let Some(res) = trials.judge.try_judge_fast(&patch, &selected_moves, cx.reported) {
+            res
+        } else if let Some(res) = trials.judge.try_judge_scoped_cone(&patch, &selected_moves, cx.reported) {
+            res
+        } else if !cx.budget.is_limited() || trials.escrow.admits_trial(ordered.len(), false) {
+            trials.judge.judge(&patch).map(|checked| recheck::FastChecked {
+                closed: checked.closed,
+                cycles_delta: cyclic_files(&checked.program) - trials.cycles,
+                regressions: checked.regressions,
+            })
+        } else {
+            // Trim a non-scoped-cone move so the remaining structural + fast set certifies cheaply.
+            let pos = selected.iter().rposition(|&id| {
+                !trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported)
+                    && !trials.judge.is_scoped_cone_move(&plan.moves[id], &plan.patches[id], cx.reported)
             });
-        }
-        let bad_paths: BTreeSet<&RepoPath> = checked.regressions.iter().map(|(p, _)| p).collect();
-        let before = selected.len();
-        selected.retain(|&id| !plan.patches[id].files.iter().any(|f| bad_paths.contains(&f.path)));
-        if selected.len() == before || selected.len() <= best_single {
-            return None;
+            match pos {
+                Some(idx) => {
+                    selected.remove(idx);
+                    continue;
+                }
+                None => {
+                    // Trim tail structural file if combined structural files exceeded cone cap.
+                    selected.pop();
+                    continue;
+                }
+            }
+        };
+        match judged {
+            Ok(checked) if checked.regressions.is_empty() => {
+                let findings_cured: usize = checked.closed.values().sum();
+                if findings_cured == 0 && checked.cycles_delta >= 0 {
+                    return None;
+                }
+                let states_cut = ordered.iter().map(|&id| plan.moves[id].payoff.states_cut.clone()).sum();
+                let before_cycles = start.cyclic_files() as usize;
+                let after_cycles = (before_cycles as i32 + checked.cycles_delta).max(0) as usize;
+                plan.dag.waves = waves;
+                return Some(endstate::EndState {
+                    included: ordered,
+                    patch,
+                    findings_cured,
+                    cyclic_files_before: before_cycles,
+                    cyclic_files_after: after_cycles,
+                    states_cut,
+                    verified_zero_regressions: true,
+                    greedy_fallback: true,
+                    ..Default::default()
+                });
+            }
+            Ok(checked) => {
+                // 1-step regression pruning: first drop only moves directly touching a regressed
+                // path; if the regression landed in an untouched importer, expand one hop to its
+                // imported dependencies so the culprit move is pruned cleanly.
+                let direct_bad: BTreeSet<RepoPath> = checked.regressions.iter().map(|(p, _)| p.clone()).collect();
+                let before = selected.len();
+                selected.retain(|&id| !plan.patches[id].files.iter().any(|f| direct_bad.contains(&f.path)));
+                if selected.len() == before {
+                    let mut dep_bad = direct_bad;
+                    for (p, _) in &checked.regressions {
+                        if let Some(bf) = cx.program.file(p) {
+                            for (_, to, _) in cx.program.imports.of(bf) {
+                                dep_bad.insert(cx.program.files[to].path.clone());
+                            }
+                        }
+                    }
+                    selected.retain(|&id| !plan.patches[id].files.iter().any(|f| dep_bad.contains(&f.path)));
+                }
+                if selected.len() == before {
+                    selected.pop();
+                }
+            }
+            Err(_) => {
+                selected.pop();
+            }
         }
     }
     None
@@ -1925,5 +2025,188 @@ mod tests {
         finish(&mut plan, &cx, raw, &start);
         assert!(plan.moves.iter().any(|m| m.clears.contains(&first)));
         assert!(plan.moves.iter().all(|m| !matches!(&m.mv.edits[..],[Edit::Rewrite{text,..}] if text=="\n")));
+    }
+
+    #[test]
+    fn compose_mixed_endstate_combines_structural_and_disjoint_fast_moves_prioritizes_structural_and_prunes_clash() {
+        let a_src = "import { y } from './b'\nexport const z: number = 1\nexport function x(v: unknown): number { return y() + (v as unknown as number) }\n";
+        let b_src = "import { z } from './a'\nexport function y(): number { return z }\n";
+        let leaf_src = "export function leaf(v: unknown): number { return typeof v === 'number' ? v : (v as unknown as number) }\n";
+        let clash_src = "export function clash(v: unknown): number { return typeof v === 'number' ? v : (v as unknown as number) }\n";
+        let main_src = "import { x } from './a'\nimport { leaf } from './leaf'\nimport { clash } from './clash'\nconsole.log(x(1), leaf(2), clash(3))\n";
+        let snapshot = Snapshot::from_texts(&[
+            ("package.json", r#"{"name":"app","private":true,"type":"module","main":"src/main.ts"}"#),
+            ("src/main.ts", main_src),
+            ("src/a.ts", a_src),
+            ("src/b.ts", b_src),
+            ("src/leaf.ts", leaf_src),
+            ("src/clash.ts", clash_src),
+        ]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let (program, raw) = crate::program::build(&snapshot, &policy).unwrap();
+        let reported = diff::full_scan(&program, crate::gate::gate(&program, raw.clone(), &policy), &policy);
+
+        let cycle_aim = reported.iter().position(|r| r.finding.rule.name() == "module-cycle").expect("module-cycle");
+        let a_cast_aim = reported
+            .iter()
+            .position(|r| r.finding.rule.name() == "double-cast" && r.finding.path.as_str() == "src/a.ts")
+            .expect("double-cast in src/a.ts");
+        let leaf_cast_aim = reported
+            .iter()
+            .position(|r| r.finding.rule.name() == "double-cast" && r.finding.path.as_str() == "src/leaf.ts")
+            .expect("double-cast in src/leaf.ts");
+        let clash_cast_aim = reported
+            .iter()
+            .position(|r| r.finding.rule.name() == "double-cast" && r.finding.path.as_str() == "src/clash.ts")
+            .expect("double-cast in src/clash.ts");
+
+        let model = Model::new(&program);
+        let impacts: Vec<u64> = reported.iter().map(|r| model.impact(r)).collect();
+        let targets = targets::Targets { list: vec![], of: vec![None; reported.len()], health: None };
+        let expired_budget = crate::plan::Budget::of(Duration::from_millis(1), Instant::now() - Duration::from_secs(1));
+        let cx = PlanCx { program: &program, policy: &policy, reported: &reported, targets: &targets, budget: expired_budget };
+        let start = Position::new(Board::new(&program)).with_impacts(&cx, impacts.clone());
+
+        // Move 0: leaf edit on `src/a.ts` (overlaps structural BreakCycle on `src/a.ts`).
+        let p0 = Patch::from_ops(
+            &snapshot,
+            vec![FileOp::Replace(
+                RepoPath::new("src/a.ts"),
+                0..a_src.len(),
+                "import { y } from './b'\nexport const z: number = 1\nexport function x(v: unknown): number { return y() + (typeof v === 'number' ? v : 0) }\n".into(),
+            )],
+        )
+        .unwrap();
+        let mut m0 = Scored {
+            mv: Move {
+                kind: MoveKind::TightenTypes,
+                edits: Vec::new(),
+                aims: vec![a_cast_aim],
+                proof: Proof::Semantic { strategy: "narrow-cast", cascading: false },
+                steps: Vec::new(),
+                text: None,
+            },
+            clears: vec![a_cast_aim],
+            payoff: Default::default(),
+            touches: Vec::new(),
+            carries: Vec::new(),
+            explanation: String::new(),
+        };
+        describe(&mut m0, &p0, &cx, &model, &impacts);
+
+        // Move 1: high-impact structural BreakCycle touching `src/a.ts`, `src/b.ts`, creating `src/shared.ts`.
+        let p1 = Patch::from_ops(
+            &snapshot,
+            vec![
+                FileOp::Create(RepoPath::new("src/shared.ts"), "export const z: number = 1\n".into()),
+                FileOp::Replace(
+                    RepoPath::new("src/a.ts"),
+                    0..a_src.len(),
+                    "import { y } from './b'\nexport function x(v: unknown): number { return y() + (v as unknown as number) }\n".into(),
+                ),
+                FileOp::Replace(
+                    RepoPath::new("src/b.ts"),
+                    0..b_src.len(),
+                    "import { z } from './shared'\nexport function y(): number { return z }\n".into(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut m1 = Scored {
+            mv: Move {
+                kind: MoveKind::BreakCycle,
+                edits: Vec::new(),
+                aims: vec![cycle_aim],
+                proof: Proof::Acyclic { before: 2, after: 0, searched: 1, exhaustive: true },
+                steps: Vec::new(),
+                text: None,
+            },
+            clears: vec![cycle_aim],
+            payoff: crate::plan::Payoff { cyclic_files: -2, ..Default::default() },
+            touches: Vec::new(),
+            carries: Vec::new(),
+            explanation: String::new(),
+        };
+        describe(&mut m1, &p1, &cx, &model, &impacts);
+
+        // Move 2: disjoint fast leaf move on `src/leaf.ts`.
+        let p2 = Patch::from_ops(
+            &snapshot,
+            vec![FileOp::Replace(
+                RepoPath::new("src/leaf.ts"),
+                0..leaf_src.len(),
+                "export function leaf(v: unknown): number { return typeof v === 'number' ? v : 0 }\n".into(),
+            )],
+        )
+        .unwrap();
+        let mut m2 = Scored {
+            mv: Move {
+                kind: MoveKind::TightenTypes,
+                edits: Vec::new(),
+                aims: vec![leaf_cast_aim],
+                proof: Proof::Semantic { strategy: "narrow-cast", cascading: false },
+                steps: Vec::new(),
+                text: None,
+            },
+            clears: vec![leaf_cast_aim],
+            payoff: Default::default(),
+            touches: Vec::new(),
+            carries: Vec::new(),
+            explanation: String::new(),
+        };
+        describe(&mut m2, &p2, &cx, &model, &impacts);
+
+        // Move 3: clashing move on `src/clash.ts` that introduces a TS2322 type error and must be pruned.
+        let p3 = Patch::from_ops(
+            &snapshot,
+            vec![FileOp::Replace(
+                RepoPath::new("src/clash.ts"),
+                0..clash_src.len(),
+                "export function clash(v: unknown): number { return typeof v === 'number' ? v : 'bad' }\n".into(),
+            )],
+        )
+        .unwrap();
+        let mut m3 = Scored {
+            mv: Move {
+                kind: MoveKind::TightenTypes,
+                edits: Vec::new(),
+                aims: vec![clash_cast_aim],
+                proof: Proof::Semantic { strategy: "narrow-cast", cascading: false },
+                steps: Vec::new(),
+                text: None,
+            },
+            clears: vec![clash_cast_aim],
+            payoff: Default::default(),
+            touches: Vec::new(),
+            carries: Vec::new(),
+            explanation: String::new(),
+        };
+        describe(&mut m3, &p3, &cx, &model, &impacts);
+
+        let mut plan = Plan { moves: vec![m0, m1, m2, m3], patches: vec![p0, p1, p2, p3], ..Default::default() };
+        plan.dag.nodes = (0..4).map(|id| dag::DagNode { id, move_index: id, ..Default::default() }).collect();
+
+        let mut escrow = Escrow::new(cx.budget);
+        escrow.record_judge(Duration::from_millis(50));
+        assert!(!escrow.admits_trial(4, false), "budget must be expired so full Judge::judge cannot run");
+        let mut trials = Trials {
+            judge: Judge::at(&program, &policy, raw),
+            review: false,
+            cycles: cyclic_files(&program),
+            seen: BTreeMap::new(),
+            escrow,
+        };
+        let end = compose_mixed_endstate(&mut plan, &cx, &mut trials, &start, &[vec![0, 2], vec![1], vec![3]])
+            .expect("compose_mixed_endstate should compose structural + disjoint fast moves");
+
+        assert!(end.verified_zero_regressions);
+        assert!(end.included.contains(&1), "must include high-impact BreakCycle structural move: {:?}", end.included);
+        assert!(end.included.contains(&2), "must include disjoint fast move on src/leaf.ts: {:?}", end.included);
+        assert!(!end.included.contains(&0), "overlapping lower-impact leaf edit on src/a.ts must yield to BreakCycle: {:?}", end.included);
+        assert!(!end.included.contains(&3), "clashing move on src/clash.ts must be pruned cleanly: {:?}", end.included);
+        assert_eq!(end.cyclic_files_before, 2);
+        assert_eq!(end.cyclic_files_after, 0);
+        assert!(end.findings_cured >= 2, "expected both cycle and leaf double-cast cured, got {}", end.findings_cured);
+        assert!(end.patch.apply(&snapshot).is_ok());
     }
 }

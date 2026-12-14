@@ -425,6 +425,82 @@ impl Solver<'_> {
     }
 }
 
+/// Architectural cross-file refactor kinds that receive priority over leaf edits when
+/// file sets overlap during mixed end-state composition.
+pub(crate) fn is_structural_move(kind: super::MoveKind) -> bool {
+    matches!(
+        kind,
+        super::MoveKind::BreakCycle
+            | super::MoveKind::SplitModule
+            | super::MoveKind::SynthesizeUnion
+            | super::MoveKind::Extract
+            | super::MoveKind::CleanArchitecture
+            | super::MoveKind::RefactorSignature
+    )
+}
+
+/// Orders verified candidates so high-leverage structural refactors win file overlaps over
+/// lower-impact leaf edits, then packs every conflict-free, file-disjoint, aim-disjoint
+/// verified move into one mixed end-state selection.
+pub(crate) fn select_mixed_disjoint(
+    dag: &RefactorDag,
+    moves: &[Scored],
+    patches: &[super::patch::Patch],
+    candidates: &[usize],
+) -> Vec<usize> {
+    let mut ordered: Vec<usize> =
+        candidates.iter().copied().filter(|&id| dag.nodes.get(id).is_some_and(|n| n.requirements.is_empty())).collect();
+    ordered.sort_unstable();
+    ordered.dedup();
+    ordered.sort_by(|&a, &b| {
+        let key = |id: usize| {
+            let mv = &moves[dag.nodes[id].move_index];
+            let structural = is_structural_move(mv.mv.kind);
+            let score = search::score(&mv.payoff);
+            let effective_band = if structural { score.band.max(25) } else { score.band };
+            (
+                std::cmp::Reverse(effective_band),
+                std::cmp::Reverse(structural),
+                std::cmp::Reverse(score),
+                std::cmp::Reverse(mv.payoff.cleared),
+                std::cmp::Reverse(mv.clears.len()),
+                id,
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+
+    let mut selected: Vec<usize> = Vec::new();
+    let mut selected_set: BTreeSet<usize> = BTreeSet::new();
+    let mut used_files: BTreeSet<&crate::model::RepoPath> = BTreeSet::new();
+    let mut used_aims: BTreeSet<usize> = BTreeSet::new();
+    for id in ordered {
+        let node = &dag.nodes[id];
+        if node.conflicts.iter().any(|c| selected_set.contains(c)) || selected.iter().any(|&s| dag.nodes[s].conflicts.contains(&id)) {
+            continue;
+        }
+        let patch = &patches[node.move_index];
+        let files: Vec<&crate::model::RepoPath> = patch.files.iter().map(|f| &f.path).chain(patch.preimage.keys()).collect();
+        if files.iter().any(|p| used_files.contains(p)) {
+            continue;
+        }
+        let aims = &moves[node.move_index].clears;
+        if aims.iter().any(|a| used_aims.contains(a)) {
+            continue;
+        }
+        selected_set.insert(id);
+        let forbidden = dag.forbidden.iter().any(|f| f.excludes(&selected_set));
+        if forbidden {
+            selected_set.remove(&id);
+            continue;
+        }
+        used_files.extend(files);
+        used_aims.extend(aims.iter().copied());
+        selected.push(id);
+    }
+    selected
+}
+
 fn components(dag: &RefactorDag, moves: &[Scored], patches: &[super::patch::Patch]) -> Vec<Vec<usize>> {
     let mut root: Vec<usize> = (0..dag.nodes.len()).collect();
     fn find(root: &mut [usize], mut n: usize) -> usize {
