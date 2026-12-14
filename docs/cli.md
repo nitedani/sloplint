@@ -69,11 +69,12 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | `slopzero --study drain` | Prove Node/Web stream backpressure and premature writes before `'drain'` across 126 chunk sequences × H ∈ {1, 2, 3} and bounded product-graph SCC analysis |
 | `slopzero --study hydration` | Prove SSR hydration comment-nesting & marker-depth parity across all balanced forests (0–4 nested pairs) via bounded DFA language intersection |
 | `slopzero --study upsert` | Prove SQL upsert conflict-action preservation across chained builder methods and dialect joins over the 3-key 8-mask conflict model (158 clause lists, 1,264 cases) |
+| `slopzero --study sourcemaps` | Prove stack-frame wrapper-prefix UTF-16 offset & ECMA-426 source-map remap fidelity across first-line and later-line coordinates |
 | `slopzero --study all --format html > study.html` | Run all studies and render the interactive HTML Study Laboratory |
 
 Every enabled rule always runs and every finding is always reported in full. `--budget` (`20s` default, `60s`, `1m`, `500ms`, or `none`) bounds how long slopzero spends checking candidate fixes; it never drops findings and never changes the exit code.
 
-`--study <consumers|chunks|restart|ci|parity|wake|memo|fields|replay|buffers|bindings|leases|bodies|redaction|schema|scopes|limits|publication|negotiation|drain|hydration|upsert|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
+`--study <consumers|chunks|restart|ci|parity|wake|memo|fields|replay|buffers|bindings|leases|bodies|redaction|schema|scopes|limits|publication|negotiation|drain|hydration|upsert|sourcemaps|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
 
 Use `--fix --dry-run` to preview planned file modifications, additions, deletions and line counts without writing to disk. Use `--patch <FILE>` to export the composed diff for `git apply` without mutating the working tree. Add `--fix-rules <RULES>` (comma-separated or repeated) to restrict `--fix` or `--patch` to verified moves for those rules.
 

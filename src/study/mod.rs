@@ -21,6 +21,7 @@ pub mod replay;
 pub mod restart;
 pub mod schema;
 pub mod scopes;
+pub mod sourcemaps;
 pub mod upsert;
 pub mod wake;
 
@@ -55,6 +56,7 @@ pub enum StudyKind {
     Drain,
     Hydration,
     Upsert,
+    Sourcemaps,
     All,
 }
 
@@ -83,6 +85,7 @@ impl StudyKind {
             Self::Drain => "drain",
             Self::Hydration => "hydration",
             Self::Upsert => "upsert",
+            Self::Sourcemaps => "sourcemaps",
             Self::All => "all",
         }
     }
@@ -194,6 +197,7 @@ pub fn run(
         StudyKind::Drain => drain::run(head, base),
         StudyKind::Hydration => hydration::run(head, base),
         StudyKind::Upsert => upsert::run(head, base),
+        StudyKind::Sourcemaps => sourcemaps::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -217,6 +221,7 @@ pub fn run(
             all.extend(drain::run(head, base));
             all.extend(hydration::run(head, base));
             all.extend(upsert::run(head, base));
+            all.extend(sourcemaps::run(head, base));
             all
         }
     };
