@@ -1,10 +1,12 @@
 //! High-signal local anti-slop rules mined from production bug reviews and real-world incidents:
 //! - `async-read-before-await` (P1)
 //! - `fanout-shared-mutable-payload` (P1)
+//! - `mismatched-timer-cleanup` (P1)
 //! - `unbounded-stream-buffer` (P1)
 //! - `url-credential-leak-in-log` (P1)
 //! - `date-utc-two-digit-year` (P2)
 //! - `hardcoded-posix-path-split` (P2)
+//! - `http-header-case-or-media-type` (P2)
 //! - `shallow-clone-nested-mutable` (P2)
 //! - `defensive-optional-chain-after-assert` (P3)
 //! - `spread-concat-then-iterate` (P3)
@@ -183,6 +185,21 @@ pub static HTTP_HEADER_CASE_OR_MEDIA_TYPE: Rule = Rule {
     suppressible: true,
     max: None,
     run: Run::Local(check_http_header_case_or_media_type),
+    rewitness: None,
+};
+
+pub static MISMATCHED_TIMER_CLEANUP: Rule = Rule {
+    id: "mismatched-timer-cleanup",
+    summary: "A timer created with `setTimeout` cleared with `clearInterval` (or `setInterval` cleared with `clearTimeout`)",
+    help: "match `setTimeout` with `clearTimeout` and `setInterval` with `clearInterval`",
+    profile: None,
+    priority: Priority::P1,
+    category: Category::Correctness,
+    lane: Lane::Local,
+    shadows: &[],
+    suppressible: true,
+    max: None,
+    run: Run::Local(check_mismatched_timer_cleanup),
     rewitness: None,
 };
 
@@ -1514,6 +1531,133 @@ fn check_http_header_case_or_media_type(cx: &Cx, out: &mut Vec<Finding>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TimerKind {
+    Timeout,
+    Interval,
+}
+
+fn timer_creator_kind(expr: &Expression<'_>) -> Option<TimerKind> {
+    let Expression::CallExpression(call) = expr.get_inner_expression() else { return None };
+    let chain = super::callee_chain(&call.callee);
+    match chain.as_slice() {
+        ["setTimeout"] | ["window" | "globalThis" | "self", "setTimeout"] => Some(TimerKind::Timeout),
+        ["setInterval"] | ["window" | "globalThis" | "self", "setInterval"] => Some(TimerKind::Interval),
+        _ => None,
+    }
+}
+
+fn timer_clear_kind(call: &oxc_ast::ast::CallExpression<'_>) -> Option<TimerKind> {
+    let chain = super::callee_chain(&call.callee);
+    match chain.as_slice() {
+        ["clearTimeout"] | ["window" | "globalThis" | "self", "clearTimeout"] => Some(TimerKind::Timeout),
+        ["clearInterval"] | ["window" | "globalThis" | "self", "clearInterval"] => Some(TimerKind::Interval),
+        _ => None,
+    }
+}
+
+fn this_prop_name<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
+    match expr.get_inner_expression() {
+        Expression::StaticMemberExpression(m) if matches!(m.object.get_inner_expression(), Expression::ThisExpression(_)) => {
+            Some(m.property.name.as_str())
+        }
+        Expression::PrivateFieldExpression(m) if matches!(m.object.get_inner_expression(), Expression::ThisExpression(_)) => {
+            Some(m.field.name.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn this_prop_target<'a>(target: &'a AssignmentTarget<'a>) -> Option<&'a str> {
+    match target {
+        AssignmentTarget::StaticMemberExpression(m) if matches!(m.object.get_inner_expression(), Expression::ThisExpression(_)) => {
+            Some(m.property.name.as_str())
+        }
+        AssignmentTarget::PrivateFieldExpression(m) if matches!(m.object.get_inner_expression(), Expression::ThisExpression(_)) => {
+            Some(m.field.name.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn enclosing_class_span(cx: &Cx, id: oxc_semantic::NodeId) -> Option<oxc_span::Span> {
+    cx.ancestors(id).find_map(|(_, k)| match k {
+        AstKind::Class(c) => Some(c.span),
+        _ => None,
+    })
+}
+
+fn check_mismatched_timer_cleanup(cx: &Cx, out: &mut Vec<Finding>) {
+    let scoping = cx.semantic.scoping();
+    let mut sym_kinds: BTreeMap<oxc_semantic::SymbolId, BTreeSet<TimerKind>> = BTreeMap::new();
+    let mut prop_kinds: BTreeMap<(oxc_span::Span, String), BTreeSet<TimerKind>> = BTreeMap::new();
+
+    for node in cx.nodes() {
+        match node.kind() {
+            AstKind::VariableDeclarator(d) => {
+                let Some(init) = d.init.as_ref() else { continue };
+                let Some(kind) = timer_creator_kind(init) else { continue };
+                if let Some(sym) = d.id.get_binding_identifier().and_then(|b| b.symbol_id.get()) {
+                    sym_kinds.entry(sym).or_default().insert(kind);
+                }
+            }
+            AstKind::AssignmentExpression(a) => {
+                let Some(kind) = timer_creator_kind(&a.right) else { continue };
+                match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        if let Some(sym) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) {
+                            sym_kinds.entry(sym).or_default().insert(kind);
+                        }
+                    }
+                    other => {
+                        if let Some(prop) = this_prop_target(other)
+                            && let Some(class_span) = enclosing_class_span(cx, node.id())
+                        {
+                            prop_kinds.entry((class_span, prop.to_owned())).or_default().insert(kind);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if sym_kinds.is_empty() && prop_kinds.is_empty() {
+        return;
+    }
+
+    for node in cx.nodes() {
+        let AstKind::CallExpression(call) = node.kind() else { continue };
+        let Some(clear_kind) = timer_clear_kind(call) else { continue };
+        let Some(arg) = call.arguments.first().and_then(|a| a.as_expression()) else { continue };
+        let created_kinds = match arg.get_inner_expression() {
+            Expression::Identifier(id) => {
+                id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).and_then(|sym| sym_kinds.get(&sym))
+            }
+            other => this_prop_name(other)
+                .and_then(|prop| enclosing_class_span(cx, node.id()).map(|c| (c, prop.to_owned())))
+                .and_then(|k| prop_kinds.get(&k)),
+        };
+        let Some(kinds) = created_kinds else { continue };
+        if kinds.len() != 1 {
+            continue;
+        }
+        let created = *kinds.iter().next().unwrap();
+        if created == clear_kind {
+            continue;
+        }
+        let (creator_name, wrong_clear, right_clear) = match created {
+            TimerKind::Timeout => ("setTimeout", "clearInterval", "clearTimeout"),
+            TimerKind::Interval => ("setInterval", "clearTimeout", "clearInterval"),
+        };
+        out.push(cx.finding(
+            &MISMATCHED_TIMER_CLEANUP,
+            node.id(),
+            format!("timer created with `{creator_name}` is cleared with `{wrong_clear}`; use `{right_clear}` instead"),
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::config::{Filters, Policy};
@@ -1574,6 +1718,17 @@ export function mergeHeaders(callerHeaders: Record<string, string>) {
 export function isJson(req: Request) {
   return req.headers.get('content-type') === 'application/json'
 }
+export function badTimer() {
+  const id = setTimeout(() => {}, 100)
+  clearInterval(id)
+}
+function genMap(block: string, offset = 0) {
+  return `${block}:${offset}`
+}
+export function badCallbacks(items: string[]) {
+  items.forEach(genMap)
+  return items.map(parseInt)
+}
 "#;
         let found = rules_on(code);
         for expected in [
@@ -1587,6 +1742,8 @@ export function isJson(req: Request) {
             "shallow-clone-nested-mutable",
             "hardcoded-posix-path-split",
             "http-header-case-or-media-type",
+            "mismatched-timer-cleanup",
+            "array-callback-extra-args",
         ] {
             assert!(found.iter().any(|r| r == expected), "expected {expected} in {found:?}");
         }
@@ -1652,6 +1809,10 @@ export function safeMergeHeaders(callerHeaders: Record<string, string>) {
   if (!headers.has('content-type')) headers.set('content-type', 'application/json')
   return headers
 }
+export function safeTimer() {
+  const id = setTimeout(() => {}, 100)
+  clearTimeout(id)
+}
 "#;
         let found = rules_on(code);
         assert!(!found.iter().any(|r| r == "url-credential-leak-in-log"), "{found:?}");
@@ -1662,6 +1823,7 @@ export function safeMergeHeaders(callerHeaders: Record<string, string>) {
         assert!(!found.iter().any(|r| r == "shallow-clone-nested-mutable"), "{found:?}");
         assert!(!found.iter().any(|r| r == "hardcoded-posix-path-split"), "{found:?}");
         assert!(!found.iter().any(|r| r == "http-header-case-or-media-type"), "{found:?}");
+        assert!(!found.iter().any(|r| r == "mismatched-timer-cleanup"), "{found:?}");
         assert!(!found.iter().any(|r| r == "repeated-branch-subexpression"), "{found:?}");
     }
 }

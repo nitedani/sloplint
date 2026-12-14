@@ -559,6 +559,41 @@ impl<'a> Judge<'a> {
         Ok(Checked { program: head, raw: current, findings, closed, regressions })
     }
 
+    /// Whether a single move + patch satisfies all preconditions of [`Self::try_judge_fast`]
+    /// (syntax-rewrite kind, local/type-aware aims, and unchanged module import/export surface).
+    pub fn is_fast_move(&self, mv: &super::Scored, patch: &Patch, reported: &[crate::diff::Reported]) -> bool {
+        if !patch.mapping.is_empty() || patch.files.is_empty() || mv.payoff.cyclic_files != 0 || mv.mv.aims.is_empty() {
+            return false;
+        }
+        if !matches!(
+            mv.mv.kind,
+            super::MoveKind::RepairAsync
+                | super::MoveKind::RepairSafety
+                | super::MoveKind::RepairResource
+                | super::MoveKind::TightenTypes
+                | super::MoveKind::ProtectMutation
+                | super::MoveKind::FlattenControlFlow
+                | super::MoveKind::PruneLocal
+                | super::MoveKind::ReplaceChunk
+        ) {
+            return false;
+        }
+        if !mv
+            .mv
+            .aims
+            .iter()
+            .all(|&aim| reported.get(aim).is_some_and(|r| matches!(r.finding.rule.rule().run, Run::Local(_) | Run::TypeAware(_))))
+        {
+            return false;
+        }
+        patch.files.iter().all(|change| {
+            let Some(after) = change.after.as_deref() else { return false };
+            let Some(file_id) = self.base.file(&change.path) else { return false };
+            let analysis = analyze_as(self.base, self.policy, file_id, after);
+            analysis.facts.parsed && same_module_surface(&self.base.files[file_id], &analysis.facts)
+        })
+    }
+
     /// Signature-stable single-file fast Judge: verifies local/type-aware syntax rewrites that
     /// keep every edited file's imports, exports, and exported signatures unchanged by running
     /// only `front::analyze_file` + single-project `tsrs` on the edited file(s). Returns `None`

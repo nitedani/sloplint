@@ -40,8 +40,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let AstKind::AssignmentExpression(a) = node.kind() else { continue };
         let AssignmentTarget::ComputedMemberExpression(m) = &a.left else { continue };
         let (Some(key), Some(target)) = (symbol_of(&m.expression), root(&m.object).and_then(&symbol_of)) else { continue };
-        let Some((loop_span, source)) = key_loop(cx, key) else { continue };
-        if !super::is_parameter(cx, target) || symbol_of(source) == Some(target) || is_literal_object(cx, source) {
+        let Some((loop_span, source)) = key_loop(cx, key).or_else(|| foreach_key_loop(cx, key)) else { continue };
+        let target_is_exposed = super::is_parameter(cx, target) || is_returned_plain_object(cx, target);
+        if !target_is_exposed || symbol_of(source) == Some(target) || is_literal_object(cx, source) {
             continue;
         }
         if guarded(cx, loop_span) {
@@ -95,6 +96,74 @@ fn key_loop<'a>(cx: &Cx<'_, 'a>, key: SymbolId) -> Option<(oxc_span::Span, &'a E
         }
         _ => None,
     }
+}
+
+/// Also handles `src.forEach((value, key) => { target[key] = value })` (Headers/URLSearchParams/Map)
+/// and `Object.entries(src).forEach(([key, value]) => { target[key] = value })` /
+/// `Object.keys(src).forEach((key) => { target[key] = src[key] })`.
+fn foreach_key_loop<'a>(cx: &Cx<'_, 'a>, key: SymbolId) -> Option<(oxc_span::Span, &'a Expression<'a>)> {
+    let declaration = cx.semantic.scoping().symbol_declaration(key);
+    let mut ancestors = cx.ancestors(declaration);
+    let (_, cb_kind) = ancestors.find(|(_, k)| matches!(k, AstKind::ArrowFunctionExpression(_) | AstKind::Function(_)))?;
+    let (cb_span, params) = match cb_kind {
+        AstKind::ArrowFunctionExpression(a) => (a.span, &a.params),
+        AstKind::Function(f) => (f.span, &f.params),
+        _ => return None,
+    };
+    let (_, AstKind::CallExpression(call)) = ancestors.find(|(_, k)| matches!(k, AstKind::CallExpression(_)))? else { return None };
+    let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else { return None };
+    if member.property.name.as_str() != "forEach" {
+        return None;
+    }
+    let first_arg = call.arguments.first().and_then(Argument::as_expression)?;
+    if first_arg.span() != cb_span {
+        return None;
+    }
+    if let Expression::CallExpression(inner) = member.object.get_inner_expression() {
+        let chain = super::callee_chain(&inner.callee);
+        let source = inner.arguments.first().and_then(Argument::as_expression)?;
+        match chain.as_slice() {
+            ["Object", "keys"] => {
+                let p0 = params.items.first()?.pattern.get_binding_identifier()?;
+                return (p0.symbol_id.get() == Some(key)).then_some((call.span, source));
+            }
+            ["Object", "entries"] => {
+                let BindingPattern::ArrayPattern(arr) = &params.items.first()?.pattern else { return None };
+                let p0 = arr.elements.first()?.as_binding_pattern()?.get_binding_identifier()?;
+                return (p0.symbol_id.get() == Some(key)).then_some((call.span, source));
+            }
+            _ => {}
+        }
+    }
+    // `headers.forEach((value, key) => ...)`, `searchParams.forEach((value, key) => ...)`, `map.forEach((value, key) => ...)`
+    let second = params.items.get(1)?.pattern.get_binding_identifier()?;
+    if second.symbol_id.get() != Some(key) {
+        return None;
+    }
+    let obj_text = member.object.span().source_text(cx.text()).to_ascii_lowercase();
+    let looks_keyed = ["header", "searchparam", "params", "query", "formdata", "map", "entries"].iter().any(|h| obj_text.contains(h));
+    looks_keyed.then_some((call.span, &member.object))
+}
+
+/// A local plain `{}` object (not `Object.create(null)`) that is returned directly from its function.
+fn is_returned_plain_object(cx: &Cx, target: SymbolId) -> bool {
+    let scoping = cx.semantic.scoping();
+    let decl = scoping.symbol_declaration(target);
+    let AstKind::VariableDeclarator(d) = cx.semantic.nodes().kind(decl) else { return false };
+    if !matches!(d.init.as_ref().map(Expression::get_inner_expression), Some(Expression::ObjectExpression(_))) {
+        return false;
+    }
+    scoping.get_resolved_references(target).any(|r| {
+        cx.ancestors(r.node_id()).take(3).any(|(_, k)| match k {
+            AstKind::ReturnStatement(ret) => ret.argument.as_ref().is_some_and(|arg| {
+                matches!(
+                    arg.get_inner_expression(),
+                    Expression::Identifier(id) if id.reference_id.get().and_then(|rid| scoping.get_reference(rid).symbol_id()) == Some(target)
+                )
+            }),
+            _ => false,
+        })
+    })
 }
 
 /// A name bound to an object literal the file writes: its keys are known.

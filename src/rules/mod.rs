@@ -484,6 +484,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::MEANINGLESS_VOID,
     &front::local::micro_helper_fragmentation::RULE,
     &front::local::mirrored_expectation::RULE,
+    &front::local::mined_rules::MISMATCHED_TIMER_CLEANUP,
     &misplaced_export::RULE,
     &front::local::pack_operators::MISREFACTORED_ASSIGN_OP,
     &missing_abort_propagation::RULE,

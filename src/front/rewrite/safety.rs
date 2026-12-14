@@ -177,7 +177,9 @@ impl<'a, 's> SafetyCx<'a, 's> {
             "inconsistent-return" => self.fix_inconsistent_return(target, &mut out),
             "prototype-pollution-key" => self.fix_prototype_pollution_key(target, &mut out),
             "url-authority-injection" => self.fix_url_authority_injection(target, &mut out),
+            "array-callback-extra-args" => self.fix_array_callback_extra_args(target, &mut out),
             "array-callback-return" => self.fix_array_callback_return(target, &mut out),
+            "mismatched-timer-cleanup" => self.fix_mismatched_timer_cleanup(target, &mut out),
             "assignment-in-condition" => self.fix_assignment_in_condition(target, &mut out),
             "broken-comparison-chain-or-range" => self.fix_broken_comparison_chain(target, &mut out),
             "catch-falls-through" => self.fix_catch_falls_through(target, &mut out),
@@ -4462,6 +4464,47 @@ impl<'a, 's> SafetyCx<'a, 's> {
             "cap-stream-highwatermark",
             format!("enforce `HIGH_WATER_MARK` backpressure cap on `{buf}` at {}:{}", self.cx.path, line),
             edits,
+            false,
+        );
+    }
+
+    fn fix_mismatched_timer_cleanup(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
+        let Some(node) = self.find_exact(target.start, target.end, |k| matches!(k, AstKind::CallExpression(_))) else { return };
+        let AstKind::CallExpression(call) = node.kind() else { return };
+        let (span, replacement) = match call.callee.get_inner_expression() {
+            Expression::Identifier(id) if id.name == "clearInterval" => (id.span, "clearTimeout"),
+            Expression::Identifier(id) if id.name == "clearTimeout" => (id.span, "clearInterval"),
+            Expression::StaticMemberExpression(m) if m.property.name == "clearInterval" => (m.property.span, "clearTimeout"),
+            Expression::StaticMemberExpression(m) if m.property.name == "clearTimeout" => (m.property.span, "clearInterval"),
+            _ => return,
+        };
+        let line = target.line;
+        self.push_candidate(
+            out,
+            "match-timer-cleanup",
+            format!("use `{replacement}` to match timer creation at {}:{}", self.cx.path, line),
+            vec![(span.start, span.end, replacement.to_string())],
+            false,
+        );
+    }
+
+    fn fix_array_callback_extra_args(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
+        let Some(node) = self.find_exact(target.start, target.end, |k| matches!(k, AstKind::CallExpression(_))) else { return };
+        let AstKind::CallExpression(call) = node.kind() else { return };
+        let Some(cb) = call.arguments.first().and_then(Argument::as_expression) else { return };
+        let cb_span = cb.span();
+        let cb_src = self.slice(cb_span).trim();
+        let replacement = if cb_src == "parseInt" || cb_src == "Number.parseInt" {
+            format!("(item) => {cb_src}(item, 10)")
+        } else {
+            format!("(item) => {cb_src}(item)")
+        };
+        let line = target.line;
+        self.push_candidate(
+            out,
+            "wrap-array-callback",
+            format!("wrap `{cb_src}` in an arrow callback so the array index is not passed at {}:{}", self.cx.path, line),
+            vec![(cb_span.start, cb_span.end, replacement)],
             false,
         );
     }

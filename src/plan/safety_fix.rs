@@ -21,7 +21,9 @@ pub const SAFETY_RULES: &[&str] = &[
     "inconsistent-return",
     "prototype-pollution-key",
     "url-authority-injection",
+    "array-callback-extra-args",
     "array-callback-return",
+    "mismatched-timer-cleanup",
     "assignment-in-condition",
     "broken-comparison-chain-or-range",
     "catch-falls-through",
@@ -271,8 +273,29 @@ mod tests {
 
     #[test]
     fn covers_all_62_stream_s2_rules() {
-        assert_eq!(SAFETY_RULES.len(), 43);
+        assert_eq!(SAFETY_RULES.len(), 45);
         assert_eq!(RESOURCE_RULES.len(), 20);
+    }
+
+    #[test]
+    fn mismatched_timer_and_array_callback_extra_args_auto_fix() {
+        let src = r#"
+export function stop() {
+  const id = setTimeout(() => {}, 100)
+  clearInterval(id)
+}
+function parseItem(raw: string, offset = 0) {
+  return `${raw}:${offset}`
+}
+export function parseAll(items: string[]) {
+  return items.map(parseItem)
+}
+"#;
+        let (rules, applied) = run_seeds(&[("src/a.ts", src)]);
+        assert!(rules.contains(&"mismatched-timer-cleanup".to_string()), "{rules:?}");
+        assert!(rules.contains(&"array-callback-extra-args".to_string()), "{rules:?}");
+        assert!(applied.iter().any(|(_, text, _)| text.contains("clearTimeout(id)")), "{applied:?}");
+        assert!(applied.iter().any(|(_, text, _)| text.contains("items.map((item) => parseItem(item))")), "{applied:?}");
     }
 
     #[test]

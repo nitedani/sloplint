@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 419 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 420 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 123 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 124 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -130,6 +130,7 @@ What one file's syntax, scopes and control flow show.
 | `map-without-return` | P3 | local | correctness | A `.map`, `.filter`, `.find`, `.some`, `.every`, `.flatMap` or `.reduce` callback with a block body and no `return`, or a `.map` whose array is thrown away |
 | `micro-helper-fragmentation` | P3 | local | readability | A function that calls five or more one-line helpers in a row, each used only there |
 | `mirrored-expectation` | P3 | local | tests | `expect(f(x)).toEqual(f(x))`: a test whose expected value is computed the way the actual one is; determinism tests aside |
+| `mismatched-timer-cleanup` | P1 | local | correctness | A timer created with `setTimeout` cleared with `clearInterval` (or `setInterval` cleared with `clearTimeout`) |
 | `mixed-positional-options` | P3 | shape | contracts | `(a, { b }, c)`; callbacks, overload implementations and subclass methods aside |
 | `mixed-responsibility-name` | P3 | local | readability | `loadAndValidateAndSave` |
 | `module-state` | P3 | local | architecture | A module-level `let` that is reassigned, or a module-level `Map`, `Set`, array or object the file changes, outside tests |

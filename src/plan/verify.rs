@@ -1408,17 +1408,7 @@ fn compose_disjoint_fast_batches(
         .flatten()
         .copied()
         .filter(|&id| {
-            let mv = &plan.moves[id];
-            let node = &plan.dag.nodes[id];
-            node.requirements.is_empty()
-                && mv.payoff.cyclic_files == 0
-                && plan.patches[id].mapping.is_empty()
-                && !mv.mv.aims.is_empty()
-                && mv.mv.aims.iter().all(|&a| {
-                    cx.reported
-                        .get(a)
-                        .is_some_and(|r| matches!(r.finding.rule.rule().run, crate::rules::Run::Local(_) | crate::rules::Run::TypeAware(_)))
-                })
+            plan.dag.nodes[id].requirements.is_empty() && trials.judge.is_fast_move(&plan.moves[id], &plan.patches[id], cx.reported)
         })
         .collect();
     candidates.sort_unstable();

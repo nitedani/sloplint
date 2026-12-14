@@ -15,12 +15,12 @@ use crate::model::{
     TaintSet, Tested, Throws, Tick, Trust, TyTag,
 };
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use xxhash_rust::xxh3::xxh3_128;
+use xxhash_rust::xxh3::{xxh3_64, xxh3_128};
 
 const MAGIC: [u8; 4] = *b"SZEX";
-const CACHE_SCHEMA: u32 = 1;
+const CACHE_SCHEMA: u32 = 2;
 
 fn cache_dir(root: &Path) -> Option<PathBuf> {
     if std::env::var_os("SLOPZERO_NO_CACHE").is_some() {
@@ -56,6 +56,13 @@ fn cache_file(root: &Path, sigs: &[DemandSig], manifests: &[(RepoPath, u64)]) ->
     Some(dir.join(format!("{hash:032x}.bin")))
 }
 
+struct DecodedExternals {
+    stats: Stats,
+    library: LibrarySummaries,
+    reuse: ReuseKey,
+    user_dep_hashes: Vec<(RepoPath, u64)>,
+}
+
 pub(super) struct CachedExternals {
     pub stats: Stats,
     pub library: LibrarySummaries,
@@ -77,6 +84,12 @@ pub(super) fn load(
     let decoded = decode(&bytes, program.files.len(), program.calls.functions.len())?;
     if decoded.reuse.demands.as_slice() != sigs || decoded.reuse.manifests.as_slice() != manifests {
         return None;
+    }
+    for (upath, uhash) in &decoded.user_dep_hashes {
+        let text = program.snapshot.text(upath)?;
+        if xxh3_64(text.as_bytes()) != *uhash {
+            return None;
+        }
     }
     let disk_unchanged = decoded.reuse.disk_files.par_iter().all(|(p, len, mtime)| {
         let Ok(meta) = std::fs::metadata(p) else { return false };
@@ -113,7 +126,7 @@ pub(super) fn load(
 }
 
 pub(super) fn store(program: &Program, stats: &Stats, library: &LibrarySummaries, reuse: &ReuseKey) {
-    if program.snapshot.rev.is_some() || reuse.lib_touches_user || reuse.has_user_refs {
+    if program.snapshot.rev.is_some() || reuse.has_user_refs {
         return;
     }
     let Some(root) = program.snapshot.root.as_deref() else { return };
@@ -122,7 +135,12 @@ pub(super) fn store(program: &Program, stats: &Stats, library: &LibrarySummaries
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let bytes = encode(stats, library, reuse);
+    let mut user_dep_hashes = Vec::with_capacity(reuse.user_deps.len());
+    for upath in &reuse.user_deps {
+        let Some(text) = program.snapshot.text(upath) else { return };
+        user_dep_hashes.push((upath.clone(), xxh3_64(text.as_bytes())));
+    }
+    let bytes = encode(stats, library, reuse, &user_dep_hashes);
     let pid = std::process::id();
     let tid = xxh3_128(format!("{:?}", std::thread::current().id()).as_bytes());
     let tmp = path.with_extension(format!("tmp.{pid}.{tid:016x}"));
@@ -793,7 +811,7 @@ fn read_summary(r: &mut Reader<'_>, user_file_count: usize, user_fn_count: usize
     Some(Summary { effects, forwards_to, params, this, ret, outer, throws, trust })
 }
 
-fn encode(stats: &Stats, library: &LibrarySummaries, reuse: &ReuseKey) -> Vec<u8> {
+fn encode(stats: &Stats, library: &LibrarySummaries, reuse: &ReuseKey, user_dep_hashes: &[(RepoPath, u64)]) -> Vec<u8> {
     let mut w = Writer::with_capacity(256 * 1024);
     w.buf.extend_from_slice(&MAGIC);
     w.u32(CACHE_SCHEMA);
@@ -875,10 +893,16 @@ fn encode(stats: &Stats, library: &LibrarySummaries, reuse: &ReuseKey) -> Vec<u8
         w.str(name);
         w.usize(*target);
     }
+    w.bool(reuse.lib_touches_user);
+    w.usize(user_dep_hashes.len());
+    for (p, h) in user_dep_hashes {
+        w.str(p.as_str());
+        w.u64(*h);
+    }
     w.buf
 }
 
-fn decode(bytes: &[u8], user_file_count: usize, user_fn_count: usize) -> Option<CachedExternals> {
+fn decode(bytes: &[u8], user_file_count: usize, user_fn_count: usize) -> Option<DecodedExternals> {
     let mut r = Reader::new(bytes);
     if r.take(4)? != MAGIC {
         return None;
@@ -973,11 +997,22 @@ fn decode(bytes: &[u8], user_file_count: usize, user_fn_count: usize) -> Option<
         entry_paths.push((RepoPath::new(r.str()?), r.str()?, read_edge(&mut r)?, r.str()?, r.usize()?));
     }
 
+    let lib_touches_user = r.bool()?;
+    let ud_len = r.usize()?;
+    let mut user_dep_hashes = Vec::with_capacity(ud_len);
+    let mut user_deps = BTreeSet::new();
+    for _ in 0..ud_len {
+        let p = RepoPath::new(r.str()?);
+        let h = r.u64()?;
+        user_deps.insert(p.clone());
+        user_dep_hashes.push((p, h));
+    }
+
     if r.pos != r.buf.len() {
         return None;
     }
 
-    Some(CachedExternals {
+    Some(DecodedExternals {
         stats,
         library: LibrarySummaries {
             files,
@@ -998,12 +1033,13 @@ fn decode(bytes: &[u8], user_file_count: usize, user_fn_count: usize) -> Option<
             manifests,
             disk_files,
             unresolved,
-            lib_touches_user: false,
-            user_deps: Default::default(),
+            lib_touches_user,
+            user_deps,
             user_file_count,
             user_fn_count,
             entry_paths,
             has_user_refs: false,
         },
+        user_dep_hashes,
     })
 }
