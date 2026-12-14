@@ -902,7 +902,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 scope.spawn(|| {
                     let PoolView { proposals: proposals_ref, patches: patches_ref, metas: metas_ref, .. } = pool_view;
                     loop {
-                        let (ids, rev, patch, is_full) = {
+                        let (ids, rev, patch, allow_full) = {
                             let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 let reserve = st.escrow.endstate_escrow(st.verified.len(), !st.verified.is_empty());
@@ -984,18 +984,19 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                     pool_cvar.notify_all();
                                     continue;
                                 }
+                                let allow_full = is_full || (full_fits && st.full_in_flight < max_full_judges);
                                 st.dispatched += 1;
                                 st.in_flight += 1;
-                                if is_full {
+                                if allow_full {
                                     st.full_in_flight += 1;
                                 }
-                                break (ids, rev, patch, is_full);
+                                break (ids, rev, patch, allow_full);
                             }
                         };
-                        let outcome = run_judge(&ids, &patch, is_full);
+                        let outcome = run_judge(&ids, &patch, allow_full);
                         let mut st = pool_state.lock().unwrap_or_else(|e| e.into_inner());
                         st.in_flight -= 1;
-                        if is_full {
+                        if allow_full {
                             st.full_in_flight -= 1;
                         }
                         if let Some((elapsed, res, reg_paths, partial_obs, used_full_rebuild)) = outcome {
