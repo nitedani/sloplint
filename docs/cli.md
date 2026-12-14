@@ -41,6 +41,7 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | `slopzero --fix --fix-rules unused-binding,floating-promise` | Apply (or export with `--patch`) only verified moves targeting the named rules |
 | `slopzero --diff origin/main` | New and worsened findings since the merge base with `origin/main` |
 | `slopzero --format html > report.html` | Self-contained HTML report for user review that also embeds the exact `--format json` payload in `<script type="application/json" id="slopzero-data">` (required for AI agents presenting results to users) |
+| `slopzero --format html --compact > report.html` | Offline HTML report with gzip+base64-compressed payloads in `#slopzero-data-gz` and `#slopzero-view-gz` (~80% smaller, decoded in modern browsers) |
 | `slopzero --format json --budget 60s > report.json` | Headless JSON report for CI and scripts without a human viewer |
 | `slopzero --format sarif > report.sarif` | SARIF 2.1.0 results for code scanning |
 | `slopzero packages/app` | Findings under one path, with callers elsewhere in the repository |
@@ -65,7 +66,7 @@ AI agents presenting results to a user MUST run `slopzero --format html > report
 <script type="application/json" id="slopzero-data"> ... </script>
 ```
 
-Never run `slopzero` twice for `--format json` and `--format text`. Use `--format json` only in headless CI or scripts with no human viewer.
+Never run `slopzero` twice for `--format json` and `--format text`. Use `--format json` only in headless CI or scripts with no human viewer. Pass `--compact` with `--format html` when sharing smaller offline reports: the same JSON payload is gzip-compressed and base64-encoded inside `<script type="application/gzip+base64" id="slopzero-data-gz">`.
 
 - `findings` lists every finding with its location, priority, impact and trace.
 - `moves` lists every verified fix and its `patchId`.

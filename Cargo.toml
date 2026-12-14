@@ -16,6 +16,7 @@ profiling = []
 [dependencies]
 base64 = "0.23"
 clap = { version = "4", features = ["derive", "wrap_help"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 globset = "0.4"
 ignore = "0.4"
 oxc_allocator = "=0.162.0"

@@ -4,6 +4,7 @@ use crate::finding::Span;
 use crate::history::HistoryState;
 use crate::model::RepoPath;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -31,6 +32,13 @@ fn encode_script_json(value: &Value) -> String {
         .replace('<', "\\u003c")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
+}
+
+fn encode_gzip_base64(value: &Value) -> String {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
+    serde_json::to_writer(&mut encoder, value).expect("JSON values serialize");
+    let compressed = encoder.finish().expect("gzip finishes in memory");
+    STANDARD.encode(compressed)
 }
 
 /// Viewer-only helpers (shortest path labels and interned source excerpts), kept separate from
@@ -162,6 +170,14 @@ fn run_details(report: &Report) -> String {
 }
 
 pub(super) fn render(report: &Report) -> String {
+    render_page(report, false)
+}
+
+pub(super) fn render_compact(report: &Report) -> String {
+    render_page(report, true)
+}
+
+fn render_page(report: &Report, compact: bool) -> String {
     let mut out = run_details(report);
     out.push_str(r#"</aside><main id="results" tabindex="-1">"#);
     out.push_str("<section id=\"problems\"><noscript>");
@@ -211,6 +227,8 @@ pub(super) fn render(report: &Report) -> String {
     out.push_str("</noscript></section><section id=\"clusters\"></section><section id=\"audit\"></section><section id=\"advice\"></section></main></div>");
     let data = json_report(report);
     let view = view_data(report, &data);
+    let (data_slot, view_slot) =
+        if compact { (String::new(), String::new()) } else { (encode_script_json(&data), encode_script_json(&view)) };
     let mut page = format!(
         include_str!("index.html"),
         repo = esc(&report.repo),
@@ -221,9 +239,25 @@ pub(super) fn render(report: &Report) -> String {
         sans = STANDARD.encode(include_bytes!("../../assets/fonts/geist.woff2")),
         mono = STANDARD.encode(include_bytes!("../../assets/fonts/geist-mono.woff2")),
         body = out,
-        data = encode_script_json(&data),
-        view = encode_script_json(&view),
+        data = data_slot,
+        view = view_slot,
     );
+    if compact {
+        const DATA_TAG: &str = r#"<script type="application/json" id="slopzero-data"></script>"#;
+        const VIEW_TAG: &str = r#"<script type="application/json" id="slopzero-view"></script>"#;
+        let data_at = page.rfind(DATA_TAG).expect("data script slot");
+        let data_gz = encode_gzip_base64(&data);
+        page.replace_range(
+            data_at..data_at + DATA_TAG.len(),
+            &format!(r#"<script type="application/gzip+base64" id="slopzero-data-gz">{data_gz}</script>"#),
+        );
+        let view_at = page.rfind(VIEW_TAG).expect("view script slot");
+        let view_gz = encode_gzip_base64(&view);
+        page.replace_range(
+            view_at..view_at + VIEW_TAG.len(),
+            &format!(r#"<script type="application/gzip+base64" id="slopzero-view-gz">{view_gz}</script>"#),
+        );
+    }
     let at = page.rfind(" src=\"report.js\">").expect("module entry");
     page.replace_range(at..at + " src=\"report.js\">".len(), concat!(">", include_str!("report.js")));
     page
@@ -345,5 +379,93 @@ mod tests {
             Some("Budget 20s: analysis 8.2s, fixes 11.1s. Checked 389 of 412 fixes; 23 not reached (run with --budget 60s to check more).")
         );
         assert_eq!(budget_line(&Spent { complete: true, ..Default::default() }), None);
+    }
+
+    fn decode_gzip_base64_json(encoded: &str) -> Value {
+        let gz = STANDARD.decode(encoded).expect("valid base64");
+        let decoder = flate2::read::GzDecoder::new(gz.as_slice());
+        serde_json::from_reader(decoder).expect("valid gzipped JSON")
+    }
+
+    #[test]
+    fn render_compact_embeds_gzipped_data_and_view_without_altering_default() {
+        let snapshot = Snapshot::from_texts(&[(
+            "src/a.ts",
+            "export function f(a: unknown, b: unknown) { return a == b ? '</script><img src=x>' : '' }\n",
+        )]);
+        let policy = Policy::load(&snapshot, &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let analysis = program::analyze(&snapshot, &policy).unwrap();
+        let reported = diff::full_scan(&analysis.program, analysis.findings, &policy);
+        let impacts = vec![10; reported.len()];
+        let targets = targets::synthesize(&reported, &impacts, &targets::Extents::default(), &snapshot);
+        let plan = Plan::default();
+        let report = Report {
+            reported: &reported,
+            impacts: &impacts,
+            rank: impact::rank(&plan, &impacts),
+            targets: &targets,
+            plan: &plan,
+            program: &analysis.program,
+            inherited: 0,
+            head: &snapshot,
+            commit: None,
+            repo: "app".into(),
+            branch: None,
+            base: None,
+            policy: &policy,
+            files: FileCounts { analyzed: 1, generated: 0, unparsed: 0, skipped: vec![] },
+            suppressions: 0,
+            suppressions_added: None,
+            policy_changed: false,
+            coverage: Default::default(),
+            closures: None,
+            mass: None,
+            sort: Sort::Priority,
+            top: None,
+            lane: view::LaneFilter::All,
+            summary: false,
+            blobs_read: 0,
+            blobs_skipped: 0,
+        };
+
+        let expected_data = json_report(&report);
+        let expected_view = view_data(&report, &expected_data);
+
+        let plain = output::render(Format::Html, &report);
+        let compact = output::render_html_compact(&report);
+
+        assert!(plain.contains("<script type=\"application/json\" id=\"slopzero-data\">"));
+        assert!(plain.contains("<script type=\"application/json\" id=\"slopzero-view\">"));
+        assert!(!plain.contains("id=\"slopzero-data-gz\""));
+        assert!(!plain.contains("id=\"slopzero-view-gz\""));
+
+        assert!(!compact.contains("<script type=\"application/json\" id=\"slopzero-data\">"));
+        assert!(!compact.contains("<script type=\"application/json\" id=\"slopzero-view\">"));
+
+        let data_gz = compact
+            .split_once("<script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">")
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0;
+        let view_gz = compact
+            .split_once("<script type=\"application/gzip+base64\" id=\"slopzero-view-gz\">")
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0;
+
+        assert_eq!(decode_gzip_base64_json(data_gz), expected_data);
+        assert_eq!(decode_gzip_base64_json(view_gz), expected_view);
+
+        // Static <noscript> preview, styles, and inline module script stay identical.
+        let plain_head = plain.split_once("<script type=\"application/json\" id=\"slopzero-data\">").unwrap().0;
+        let compact_head = compact.split_once("<script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">").unwrap().0;
+        assert_eq!(compact_head, plain_head);
+        let plain_tail = plain.split_once("<script type=\"module\">").unwrap().1;
+        let compact_tail = compact.split_once("<script type=\"module\">").unwrap().1;
+        assert_eq!(compact_tail, plain_tail);
     }
 }

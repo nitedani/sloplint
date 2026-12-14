@@ -57,10 +57,12 @@ const AFTER_HELP: &str = concat!(
     "  Export fixes as a git patch           slopzero --patch fixes.patch\n",
     "  Check a branch or pull request        slopzero --diff origin/main\n",
     "  HTML report (human + agent JSON)      slopzero --format html > report.html\n",
+    "  Compact offline HTML (~80% smaller)   slopzero --format html --compact > report.html\n",
     "  CI and scripts                        slopzero --format json --budget 60s > report.json\n",
     "  Code scanning                         slopzero --format sarif > report.sarif\n\n",
     "Reading the report from a program\n",
     "  --format html embeds the exact --format json document inside <script type=\"application/json\" id=\"slopzero-data\">.\n",
+    "  --format html --compact gzip+base64-encodes the same payload inside <script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">.\n",
     "  findings lists every finding. moves lists every checked fix with its patch.\n",
     "  plan.budget says how many possible fixes were checked and how many were not reached.\n\n",
     "Exit codes\n",
@@ -101,6 +103,10 @@ struct Cli {
     /// html (REQUIRED for AI agents presenting to users; embeds exact JSON in #slopzero-data), text (terminal), json (headless CI/scripts), sarif (code scanning)
     #[arg(help_heading = "Report", value_name = "FORMAT", long, value_enum, default_value_t = Format::Text)]
     format: Format,
+
+    /// Compress embedded HTML JSON payloads with gzip+base64 (~80% smaller offline HTML; requires --format html)
+    #[arg(help_heading = "Report", long)]
+    compact: bool,
 
     /// Stop looking for more fixes after this long: 20s, 1m, or none. Every rule always runs and every finding is always reported; a longer budget checks more fixes [default: 20s]
     #[arg(help_heading = "Report", value_name = "DURATION", long, value_parser = parse_budget_arg)]
@@ -235,6 +241,9 @@ pub fn run() -> ExitCode {
 }
 
 fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
+    if cli.compact && !matches!(cli.format, Format::Html) {
+        return Err("--compact is only supported with --format html".to_string());
+    }
     if !cli.fix_rules.is_empty() && !cli.fix && cli.patch.is_none() {
         return Err("--fix-rules requires --fix or --patch".to_string());
     }
@@ -391,6 +400,7 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     };
     let output = match cli.format {
         Format::Text if let Some(terminal) = Terminal::stdout() => terminal.report(&report),
+        Format::Html if cli.compact => output::render_html_compact(&report),
         format => output::render(format, &report),
     };
     profile.mark("render");
