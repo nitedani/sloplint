@@ -353,7 +353,7 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 }
 @media print {
   :root { color-scheme:light }
-  aside,button:not(.path button),#utilities,.more,.skip,.meta a,dialog,.review,.filter-strip,.patch-picker,.hero-wins-actions { display:none }
+  aside,button:not(.path button),#utilities,.more,.skip,.meta a,dialog,.review,.filter-strip,.patch-picker,.hero-wins-actions,.repro-controls,.repro-runner { display:none }
   article,figure { break-inside:avoid }
   .changes { overflow:visible }
   .split,.unified { white-space:pre-wrap; min-width:0 }
@@ -608,6 +608,39 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 }
 .trace-arrow { color:var(--muted); font:500 13px/1 var(--sans); flex:none; user-select:none }
 
+/* One-click regression test synthesizer controls and preview. */
+.repro { margin-top:12px }
+.repro-controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.repro-copy,.repro-toggle {
+  min-height:34px; min-width:0; padding:5px 11px; border-radius:8px;
+  border:1px solid var(--line); background:var(--surface-card); color:var(--ink);
+  font:500 13px/18px var(--sans); gap:6px; white-space:nowrap;
+  box-shadow:0 1px 2px var(--ring-subtle);
+}
+.repro-copy { border-color:color-mix(in srgb,var(--accent) 28%,transparent); background:var(--soft); color:var(--accent) }
+.repro-copy:not(.copied):enabled:hover { background:var(--accent); color:#fff }
+.repro-copy.copied { border-color:var(--success); background:var(--plus); color:var(--success) }
+.repro-copy .icon,.repro-toggle .icon { width:15px; height:15px }
+.repro-toggle .icon { color:var(--muted) }
+.repro-toggle[aria-expanded=true] { border-color:var(--accent); color:var(--accent); background:var(--soft) }
+.repro-toggle[aria-expanded=true] .icon { color:var(--accent) }
+.repro-preview {
+  margin-top:10px; border:1px solid var(--line); border-radius:12px;
+  background:var(--surface-card); box-shadow:0 1px 2px var(--ring-subtle); overflow:hidden;
+}
+.repro-preview-head {
+  display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;
+  padding:6px 12px; border-bottom:1px solid var(--line); background:var(--paper);
+}
+.repro-meta { font:500 12px/18px var(--sans); color:var(--muted) }
+.repro-meta code { font:500 12px/18px var(--mono); color:var(--ink) }
+.repro-runner { gap:2px }
+.repro-runner button { min-height:28px; min-width:0; padding:3px 9px; font:500 12px/16px var(--sans); border-radius:6px }
+.repro-code { padding:10px 0; overflow-x:auto; font:400 13px/22px var(--mono); tab-size:2 }
+.repro-line { display:flex; align-items:baseline; gap:12px; padding:0 14px }
+.repro-line .number { width:3ch; color:var(--muted); font-size:12px }
+.repro-line code { white-space:pre; font:inherit; flex:1 }
+
 @media (max-width:900px) {
   .hero { grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; padding:16px }
   .hero-health { padding-right:16px }
@@ -624,4 +657,7 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
   .trace-strip { flex-direction:column; align-items:stretch; gap:4px; padding:8px }
   .trace-crumb { width:100% }
   .trace-arrow { align-self:flex-start; margin-left:10px; transform:rotate(90deg); font-size:12px }
+  .repro-copy,.repro-toggle { font-size:12px; padding:6px 10px }
+  .repro-line { gap:8px; padding:0 10px }
+  .repro-code { font-size:12px; line-height:20px }
 }

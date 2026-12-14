@@ -627,6 +627,8 @@ function detail(f) {
   if (f.trace?.length) box.append(trace(f));
   else if (!inline) box.append(sourceBlock(f));
   if (!f.trace?.length && f.traceInput != null) box.append(el('code','input','Input  ' + clipped(f.traceInput)));
+  const repro = reproOps.build(f);
+  if (repro) box.append(repro);
   if (edits.length) {
     const host = inline ? box : actions;
     host.append(reviewAction(f,id,inline));
@@ -864,6 +866,222 @@ function renderCodeLine(text, other, highlight) {
   if (pos < text.length) appendHighlighted(out, {text, from: pos, to: text.length, toks});
   return out;
 }
+
+const reproOps = {
+  NON_IMPORTABLE: new Set([
+    'require', 'constructor', 'fetch', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
+    'Promise', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'Object', 'Array',
+    'JSON', 'Math', 'Number', 'String', 'Boolean', 'Symbol', 'BigInt', 'RegExp', 'Date', 'Map', 'Set',
+    'WeakMap', 'WeakSet', 'URL', 'URLSearchParams', 'Response', 'Request', 'Headers', 'FormData',
+    'Blob', 'File', 'console', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURI', 'decodeURI',
+    'encodeURIComponent', 'decodeURIComponent', 'structuredClone', 'atob', 'btoa',
+  ]),
+  CALL_HEAD: /^([A-Za-z_$][\w$]*)\s*\(/,
+  CALL_NOTE: /^calls `([^`]+)`$/,
+  WHITESPACE: /\s+/g,
+  NEWLINE_WS: /\s*\n\s*/g,
+  skipQuoted(expr, start) {
+    const quote = expr[start];
+    for (let i = start + 1; i < expr.length; i++) {
+      if (expr[i] === '\\') { i++; continue; }
+      if (expr[i] === quote) return i;
+    }
+    return -1;
+  },
+  hasBalancedCall(expr, openIdx) {
+    let depth = 0;
+    for (let i = openIdx; i < expr.length; i++) {
+      const ch = expr[i];
+      if (ch === "'" || ch === '"' || ch === '`') {
+        i = reproOps.skipQuoted(expr, i);
+        if (i < 0) return false;
+        continue;
+      }
+      if (ch === '(') depth++;
+      else if (ch === ')' && --depth === 0) return i === expr.length - 1;
+    }
+    return false;
+  },
+  parseCall(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 300 || trimmed.includes('…')) return null;
+    const isAsync = trimmed.startsWith('await ');
+    const expr = isAsync ? trimmed.slice(6).trim() : trimmed;
+    const match = expr.match(reproOps.CALL_HEAD);
+    if (!match) return null;
+    const symbol = match[1];
+    if (TS_KEYWORDS.has(symbol) || reproOps.NON_IMPORTABLE.has(symbol)) return null;
+    if (!reproOps.hasBalancedCall(expr, match[0].length - 1)) return null;
+    return {symbol, call: expr.replace(reproOps.NEWLINE_WS, ' '), isAsync};
+  },
+  rawCallFromFinding(f) {
+    if (f.traceInput) return f.traceInput;
+    if (f.evidence?.input) return f.evidence.input;
+    const note = f.trace?.[0]?.note;
+    return note?.match(reproOps.CALL_NOTE)?.[1] ?? null;
+  },
+  targetPath(f, symbol) {
+    const steps = f.trace ?? [];
+    const byFn = steps.find(step => step.function === symbol && TS_JS_FILE.test(step.path));
+    if (byFn) return byFn.path;
+    if (f.function === symbol && TS_JS_FILE.test(f.path)) return f.path;
+    const callerPath = steps[0]?.path;
+    const callee = steps.slice(1).find(step => step.path !== callerPath && TS_JS_FILE.test(step.path));
+    if (callee) return callee.path;
+    return TS_JS_FILE.test(f.path) ? f.path : null;
+  },
+  moduleSpecifier(path) {
+    const trimmed = path.startsWith('./') ? path.slice(2) : path;
+    const clean = trimmed.replace(TS_JS_FILE, '');
+    const withoutIndex = clean.endsWith('/index') ? clean.slice(0, -6) : clean;
+    return './' + withoutIndex;
+  },
+  testFileName(path) {
+    const base = (path.split('/').pop() ?? 'repro').replace(TS_JS_FILE, '');
+    return (base.length ? base : 'repro') + '.test.ts';
+  },
+  escapeSingle(text) {
+    return text.replaceAll('\\', '\\\\').replaceAll("'", "\\'").replace(reproOps.WHITESPACE, ' ').trim();
+  },
+  testTitle(f, failCall) {
+    const cleanMsg = headline(f).replaceAll('`', '').replace(reproOps.WHITESPACE, ' ').trim();
+    const trimmed = cleanMsg.startsWith(failCall.call + ' ')
+      ? cleanMsg.slice(failCall.call.length + 1)
+      : cleanMsg;
+    const summary = trimmed ? ': ' + clipped(trimmed, 64) : '';
+    return reproOps.escapeSingle('handles ' + f.rule + summary);
+  },
+  extract(f) {
+    const fail = reproOps.parseCall(reproOps.rawCallFromFinding(f));
+    if (!fail) return null;
+    const filePath = reproOps.targetPath(f, fail.symbol);
+    if (!filePath) return null;
+    const rawSafe = f.evidence?.safe?.traceInput ?? f.evidence?.safe_input;
+    const parsedSafe = reproOps.parseCall(rawSafe);
+    const safe = parsedSafe && parsedSafe.symbol === fail.symbol ? parsedSafe : null;
+    const reason = clipped((f.message ?? f.rule).replaceAll('`', '').replace(reproOps.WHITESPACE, ' ').trim(), 120);
+    return {
+      symbol: fail.symbol,
+      modulePath: reproOps.escapeSingle(reproOps.moduleSpecifier(filePath)),
+      testFile: reproOps.testFileName(filePath),
+      title: reproOps.testTitle(f, fail),
+      reason,
+      fail,
+      safe,
+    };
+  },
+  assertion(entry, runner) {
+    if (runner === 'node') {
+      return entry.isAsync
+        ? 'await assert.doesNotReject(async () => { await ' + entry.call + '; });'
+        : 'assert.doesNotThrow(() => ' + entry.call + ');';
+    }
+    return entry.isAsync
+      ? 'await ' + entry.call + ';'
+      : 'expect(() => ' + entry.call + ').not.toThrow();';
+  },
+  renderCode(spec, runner) {
+    const isAsync = spec.fail.isAsync ? true : Boolean(spec.safe?.isAsync);
+    const fnHead = isAsync ? 'async () => {' : '() => {';
+    const lines = runner === 'node'
+      ? [
+        "import { describe, it } from 'node:test';",
+        "import assert from 'node:assert/strict';",
+      ]
+      : ["import { describe, it, expect } from 'vitest';"];
+    lines.push(
+      'import { ' + spec.symbol + " } from '" + spec.modulePath + "';",
+      '',
+      "describe('" + spec.symbol + "', () => {",
+      "  it('" + spec.title + "', " + fnHead,
+    );
+    if (spec.safe) {
+      lines.push(
+        '    // Safe baseline',
+        '    ' + reproOps.assertion(spec.safe, runner),
+        '',
+      );
+    }
+    lines.push(
+      '    // Fails before fix: ' + spec.reason,
+      '    ' + reproOps.assertion(spec.fail, runner),
+      '  });',
+      '});',
+    );
+    return lines.join('\n') + '\n';
+  },
+  renderPreview(container, code) {
+    const rawLines = code.endsWith('\n') ? code.slice(0, -1).split('\n') : code.split('\n');
+    const frag = document.createDocumentFragment();
+    for (const [i, line] of rawLines.entries()) {
+      const content = line ? renderCodeLine(line, null, true) : ' ';
+      frag.append(el('div', 'repro-line', el('span', 'number', i + 1), el('code', '', content)));
+    }
+    container.replaceChildren(frag);
+  },
+  buildRunnerSwitch(onSelect) {
+    const vitestBtn = button('Vitest', () => pick('vitest'));
+    const nodeBtn = button('node:test', () => pick('node'));
+    vitestBtn.type = 'button';
+    nodeBtn.type = 'button';
+    vitestBtn.dataset.runner = 'vitest';
+    nodeBtn.dataset.runner = 'node';
+    pressed(vitestBtn, true);
+    pressed(nodeBtn, false);
+    function pick(next) {
+      pressed(vitestBtn, next === 'vitest');
+      pressed(nodeBtn, next === 'node');
+      onSelect(next);
+    }
+    const group = el('div', 'switch repro-runner', vitestBtn, nodeBtn);
+    group.setAttribute('role', 'group');
+    group.setAttribute(ariaLabel, 'Test runner');
+    return group;
+  },
+  build(f) {
+    const spec = reproOps.extract(f);
+    if (!spec) return null;
+    let runner = 'vitest';
+    let rendered = false;
+    const codeBox = el('div', 'repro-code');
+    codeBox.setAttribute('role', 'region');
+    codeBox.setAttribute(ariaLabel, 'Generated regression test');
+    const copyBtn = copyButton('Copy regression test', () => reproOps.renderCode(spec, runner), 'copy', 'Copy regression test');
+    copyBtn.type = 'button';
+    copyBtn.className = 'repro-copy';
+    copyBtn.dataset.action = 'copy-repro';
+    const toggleBtn = button(icon('local'), () => {
+      const open = preview.hidden;
+      preview.hidden = !open;
+      toggleBtn.setAttribute(expanded, String(open));
+      previewLabel.textContent = open ? 'Hide test' : 'Preview test';
+      if (open && !rendered) {
+        reproOps.renderPreview(codeBox, reproOps.renderCode(spec, runner));
+        rendered = true;
+      }
+    });
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'repro-toggle';
+    toggleBtn.dataset.action = 'preview-repro';
+    toggleBtn.setAttribute(expanded, 'false');
+    const previewLabel = el('span', 'btn-label', 'Preview test');
+    toggleBtn.append(previewLabel);
+    const runnerSwitch = reproOps.buildRunnerSwitch(next => {
+      if (runner === next) return;
+      runner = next;
+      reproOps.renderPreview(codeBox, reproOps.renderCode(spec, runner));
+      rendered = true;
+    });
+    const head = el('div', 'repro-preview-head',
+      el('span', 'repro-meta', 'Regression test · ', el('code', '', spec.testFile)),
+      runnerSwitch,
+    );
+    const preview = el('div', 'repro-preview', head, codeBox);
+    preview.hidden = true;
+    return el('div', 'repro', el('div', 'repro-controls', copyBtn, toggleBtn), preview);
+  },
+};
 
 function appendChange(view, unified, removed, added) {
   if (unified) {

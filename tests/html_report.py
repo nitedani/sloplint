@@ -666,6 +666,115 @@ def flagship_ux_and_compact(page, browser, binary, root):
         bad_page.close()
 
 
+def regression_test_generator(page, binary, root):
+    errors = []
+    page.on("pageerror", lambda error: errors.append("pageerror: " + str(error)))
+    page.on("console", lambda msg: errors.append("console: " + msg.text) if msg.type == "error" else None)
+    page.on("request", lambda req: None if req.url.startswith(("file:", "blob:", "data:")) else errors.append("net: " + req.url))
+
+    (root / "package.json").write_text('{"name":"repro","private":true,"main":"checkout.ts","type":"module"}')
+    (root / "customer.ts").write_text(
+        "export function country(user: any) {\n"
+        "  return user.billing!.code\n"
+        "}\n"
+        "export const deadCode = 123\n"
+    )
+    (root / "checkout.ts").write_text(
+        "import { country } from './customer'\n"
+        "export function checkout() {\n"
+        "  country({ billing: { code: 'US' } })\n"
+        "  return country({})\n"
+        "}\n"
+    )
+
+    html = subprocess.check_output([binary, "--format", "html", "--fail-on", "none", "."], cwd=root)
+    report_path = root / "repro.html"
+    report_path.write_bytes(html)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
+    page.goto(report_path.as_uri())
+
+    raw_before = page.locator("#slopzero-data").text_content()
+    cards = page.locator("#problems article.finding")
+    assert cards.count() >= 2, cards.count()
+
+    # The P1 null-deref card with callable witness renders Copy regression test + Preview test.
+    p1_card = cards.filter(has_text="null-deref-on-feasible-path").first
+    copy_btn = p1_card.get_by_role("button", name="Copy regression test")
+    preview_btn = p1_card.get_by_role("button", name="Preview test")
+    copy_btn.wait_for()
+    preview_btn.wait_for()
+    assert preview_btn.get_attribute("aria-expanded") == "false"
+    assert p1_card.locator(".repro-preview").is_hidden()
+
+    # Findings lacking a callable witness MUST NOT render the regression test buttons.
+    non_witness_cards = page.locator('#problems article.finding:not(:has-text("null-deref-on-feasible-path"))')
+    assert non_witness_cards.count() >= 1
+    assert non_witness_cards.locator('button[data-action="copy-repro"]').count() == 0
+    assert non_witness_cards.locator('button[data-action="preview-repro"]').count() == 0
+
+    # Clicking Preview test reveals syntax-highlighted TS with import, failing call, and safe baseline.
+    preview_btn.click()
+    hide_btn = p1_card.get_by_role("button", name="Hide test")
+    hide_btn.wait_for()
+    assert hide_btn.get_attribute("aria-expanded") == "true"
+    code_region = p1_card.locator(".repro-code")
+    code_region.wait_for()
+    assert code_region.locator(".tok-kw").count() > 0
+    assert code_region.locator(".tok-str").count() > 0
+    assert code_region.locator(".tok-cmt").count() > 0
+    preview_text = code_region.inner_text()
+    assert "import { describe, it, expect } from 'vitest';" in preview_text, preview_text
+    assert "import { country } from './customer';" in preview_text, preview_text
+    assert "country({})" in preview_text, preview_text
+    assert "country({ billing: { code: 'US' } })" in preview_text, preview_text
+
+    # Clicking Copy regression test writes the runnable Vitest test to clipboard with Copied feedback.
+    page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: {writeText: async text => { window.reproCopied = text; }}
+    })""")
+    copy_btn.click()
+    page.wait_for_function("() => typeof window.reproCopied === 'string' && window.reproCopied.length > 0")
+    assert "Copied!" in copy_btn.inner_text()
+    copied_vitest = page.evaluate("window.reproCopied")
+    assert "import { describe, it, expect } from 'vitest';" in copied_vitest, copied_vitest
+    assert "import { country } from './customer';" in copied_vitest, copied_vitest
+    assert "country({})" in copied_vitest, copied_vitest
+    assert "country({ billing: { code: 'US' } })" in copied_vitest, copied_vitest
+
+    # Switching runner to node:test updates preview and copied output.
+    p1_card.locator('.repro-runner button[data-runner="node"]').click()
+    node_preview = code_region.inner_text()
+    assert "import { describe, it } from 'node:test';" in node_preview, node_preview
+    assert "assert.doesNotThrow(() => country({}))" in node_preview, node_preview
+    assert "assert.doesNotThrow(() => country({ billing: { code: 'US' } }))" in node_preview, node_preview
+    copy_btn.click()
+    page.wait_for_function("() => window.reproCopied.includes('node:test')")
+
+    # Zero overlap and zero horizontal overflow across desktop, tablet, and phone in light & dark modes.
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        for vp in ({"width": 1440, "height": 900}, {"width": 820, "height": 1080}, {"width": 390, "height": 844}, {"width": 320, "height": 568}):
+            page.set_viewport_size(vp)
+            ok = p1_card.locator(".repro").evaluate("""root => {
+                const btns = [...root.querySelectorAll('.repro-controls button')].map(b => b.getBoundingClientRect());
+                if (btns.length !== 2) return {ok: false, reason: 'expected 2 controls'};
+                const [a, b] = btns;
+                const xOverlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const yOverlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                if (xOverlap > 1 && yOverlap > 1) return {ok: false, reason: 'controls overlap'};
+                return {ok: document.documentElement.scrollWidth <= innerWidth, scrollWidth: document.documentElement.scrollWidth, innerWidth};
+            }""")
+            assert ok["ok"], (scheme, vp, ok)
+
+    # Collapsing Preview test hides the snippet cleanly; #slopzero-data stays 1:1 untouched.
+    hide_btn.click()
+    assert preview_btn.get_attribute("aria-expanded") == "false"
+    assert p1_card.locator(".repro-preview").is_hidden()
+    assert page.locator("#slopzero-data").text_content() == raw_before
+    assert not errors, errors
+
+
 if __name__ == "__main__":
     flags = Path("/etc/devnet/chrome-gpu-flags")
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
@@ -682,6 +791,8 @@ if __name__ == "__main__":
                 diff_studio(page, Path(sys.argv[1]).resolve(), Path(studio))
             with tempfile.TemporaryDirectory() as flagship:
                 flagship_ux_and_compact(page, browser, Path(sys.argv[1]).resolve(), Path(flagship))
+            with tempfile.TemporaryDirectory() as repro_dir:
+                regression_test_generator(page, Path(sys.argv[1]).resolve(), Path(repro_dir))
         finally:
             page.close()
             browser.close()
