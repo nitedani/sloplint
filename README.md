@@ -65,6 +65,8 @@ Run `slopzero --study <name>` (or `--study all --format html`) to run determinis
 | `redaction` | Proves log-redactor vs formatter traversal disagreements across enumerable Symbol keys (`util.inspect` vs `JSON.stringify`) |
 | `schema` | Proves JSON Schema `allOf` closed×open composition acceptance-boundary false accepts across all 1,024 finite 3-key cases |
 | `scopes` | Replays all 576 out-of-order concurrent scope entry/exit schedules to expose predecessor-chain corruption and quiescence-hidden cleanup leaks |
+| `limits` | Solves SQL pagination cardinality across simple `SELECT` and `UNION ALL` blocks to catch dropped `LIMIT 0` clauses without flagging `OFFSET 0` |
+| `negotiation` | Proves RFC 9110 §12.5.1 HTTP content-negotiation specificity & quality selection across the 4,800-request wildcard matrix |
 
 ## How slopzero compares
 
