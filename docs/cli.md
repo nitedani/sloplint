@@ -53,11 +53,12 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | `slopzero --study ci` | Prove CI typecheck tsconfig coverage and synthesize minimal cover |
 | `slopzero --study parity` | Prove fast-path vs fallback stderr transcript equivalence via 4-register product BFS |
 | `slopzero --study wake` | Prove async-generator cancellation deadlocks and synthesize wake edge |
+| `slopzero --study fields` | Prove FormData / URLSearchParams multi-value codec fidelity across all 341 finite sequences |
 | `slopzero --study all --format html > study.html` | Run all studies and render the interactive HTML Study Laboratory |
 
 Every enabled rule always runs and every finding is always reported in full. `--budget` (`20s` default, `60s`, `1m`, `500ms`, or `none`) bounds how long slopzero spends checking candidate fixes; it never drops findings and never changes the exit code.
 
-`--study <consumers|chunks|restart|ci|parity|wake|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
+`--study <consumers|chunks|restart|ci|parity|wake|fields|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
 
 Use `--fix --dry-run` to preview planned file modifications, additions, deletions and line counts without writing to disk. Use `--patch <FILE>` to export the composed diff for `git apply` without mutating the working tree. Add `--fix-rules <RULES>` (comma-separated or repeated) to restrict `--fix` or `--patch` to verified moves for those rules.
 

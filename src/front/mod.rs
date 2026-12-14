@@ -25,6 +25,7 @@ pub mod rewrite;
 mod seams;
 mod state;
 pub mod study_chunks;
+pub mod study_fields;
 pub mod study_parity;
 pub mod study_restart;
 pub mod study_wake;

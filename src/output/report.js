@@ -3939,6 +3939,62 @@ const studyOps = {
     pick(0);
     return el('div', 'study-widget study-wake-lab', head, note, summarySlot, pane, detailSlot);
   },
+  fieldsFormatEntries(entries) {
+    if (!Array.isArray(entries) || !entries.length) return '(empty)';
+    return entries.map(pair => pair[0] + '=' + pair[1]).join(', ');
+  },
+  fieldsFormatGetAll(map) {
+    const keys = map && typeof map === 'object' ? Object.keys(map) : [];
+    if (!keys.length) return '(none)';
+    return keys.map(k => "getAll('" + k + "') = " + JSON.stringify(map[k])).join(' · ');
+  },
+  fieldsPill(cls, text) {
+    return el('span', 'study-pill study-fields-pill ' + cls, text);
+  },
+  fieldsCodecBox(codec) {
+    const getAllOk = codec.get_all_ok === true;
+    const orderOk = codec.order_ok === true;
+    let orderCls = studyOps.toneClass(false);
+    if (orderOk) orderCls = studyOps.toneClass(true);
+    else if (getAllOk) orderCls = 'study-pill-neutral';
+    const header = el('div', 'study-ci-row study-fields-head',
+      studyOps.label(codec.label ?? codec.id),
+      studyOps.fieldsPill(studyOps.toneClass(getAllOk), getAllOk ? 'getAll OK' : 'getAll lost'),
+      studyOps.fieldsPill(orderCls, orderOk ? 'Exact order' : 'Reordered'),
+    );
+    return el('div', 'study-chunk-box study-fields-box',
+      header,
+      studyOps.restartRow('Serialized JSON', el('code', '', String(codec.serialized ?? ''))),
+      studyOps.restartRow('Decoded getAll', el('code', '', studyOps.fieldsFormatGetAll(codec.decoded_get_all))),
+      studyOps.restartRow('Exact sequence', el('code', '', studyOps.fieldsFormatEntries(codec.decoded_entries))),
+    );
+  },
+  buildFieldsLab(spec) {
+    const sequences = Array.isArray(spec.sequences) ? spec.sequences : [];
+    if (!sequences.length) return null;
+    const seqRow = studyOps.switchRow('Input sequence');
+    const inputSlot = el('div', 'study-ci-cmd');
+    const compareSlot = el('div', 'study-chunk-compare');
+    const buttons = sequences.map((seq, idx) =>
+      studyOps.toggleBtn(seq.label ?? seq.id, () => pick(idx)),
+    );
+    seqRow.append(...buttons);
+
+    function pick(idx) {
+      const seq = sequences[idx] ?? sequences[0];
+      buttons.forEach((btn, i) => pressed(btn, i === idx));
+      inputSlot.replaceChildren(
+        studyOps.restartRow('Input entries', el('code', '', studyOps.fieldsFormatEntries(seq.input_entries))),
+        studyOps.restartRow('Expected getAll', el('code', '', studyOps.fieldsFormatGetAll(seq.input_get_all))),
+      );
+      const codecs = Array.isArray(seq.codecs) ? seq.codecs : [];
+      compareSlot.replaceChildren(...codecs.map(c => studyOps.fieldsCodecBox(c)));
+    }
+
+    const head = studyOps.widgetHead((spec.container ?? 'FormData') + ' round-trip explorer', seqRow);
+    pick(0);
+    return el('div', 'study-widget study-fields-lab', head, inputSlot, compareSlot);
+  },
   buildInteractive(spec) {
     if (!spec || typeof spec.kind !== 'string') return null;
     if (spec.kind === 'chunks') return studyOps.buildChunksLab(spec);
@@ -3947,6 +4003,7 @@ const studyOps = {
     if (spec.kind === 'ci') return studyOps.buildCiLab(spec);
     if (spec.kind === 'parity') return studyOps.buildParityLab(spec);
     if (spec.kind === 'wake') return studyOps.buildWakeLab(spec);
+    if (spec.kind === 'fields') return studyOps.buildFieldsLab(spec);
     return null;
   },
   buildAlternatives(alts) {
