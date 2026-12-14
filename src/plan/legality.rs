@@ -71,7 +71,7 @@ pub fn behavior(program: &Program, facts: &FileFacts, index: usize, callee: impl
                 Op::Await { .. } => out.awaits |= f == index,
                 Op::StoreOuter { slot: Slot::Captured { function, .. }, .. } if family.contains(function) => {}
                 Op::StoreOuter { slot, .. } => _ = out.writes.insert(slot_name(facts, slot)),
-                Op::Store { base, .. } => {
+                Op::Store { base, .. } | Op::Delete { base, .. } => {
                     if let Some(name) = reached(facts, body, f, *base) {
                         out.writes.insert(name);
                     }

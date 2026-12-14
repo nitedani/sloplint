@@ -458,12 +458,16 @@ fn matched_enclosing_functions(facts: &FileFacts, new: &FileFacts, mapped: &[(Sp
     let mut pairs = Vec::new();
     for &(old_span, written) in mapped {
         let Some(mut index) = enclosing_function(facts, old_span) else { continue };
-        let Some(index_after) = enclosing_function(new, written) else { continue };
+        let Some(mut index_after) = enclosing_function(new, written) else { continue };
         // Replacing an entire nested callback expression with an extracted helper name resolves
-        // `enclosing_function(facts, old_span)` to the inner callback while `enclosing_function(new, written)` resolves to its parent.
+        // `enclosing_function(facts, old_span)` to the inner callback while `enclosing_function(new, written)` resolves to its parent;
+        // symmetrically, inserting a brand-new nested callback expression resolves `index_after` to the inserted callback.
         if facts.functions[index].span == old_span && new.functions[index_after].span != written {
             let Some(parent) = facts.functions[index].parent else { continue };
             index = parent;
+        } else if new.functions[index_after].span == written && facts.functions[index].span != old_span {
+            let Some(parent) = new.functions[index_after].parent else { continue };
+            index_after = parent;
         }
         if seen.insert((index, index_after)) {
             pairs.push((index, index_after));
