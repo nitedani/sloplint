@@ -6,6 +6,7 @@ pub mod alibi_comment;
 pub mod any_type;
 pub mod array_callback_return;
 pub mod assert_never_throws;
+pub mod astra_wave2;
 pub mod async_promise_executor;
 pub mod await_in_loop;
 pub mod boolean_naming;

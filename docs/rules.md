@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 431 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 433 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 134 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 136 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -36,6 +36,7 @@ What one file's syntax, scopes and control flow show.
 | `edge-top-level-node-import` | P1 | local | architecture | A top-level static `node:*` builtin import in an edge/worker-targeted package crashes non-Node runtimes at module load |
 | `fanout-shared-mutable-payload` | P1 | local | correctness | A loop delivering the same mutable binary buffer (`Uint8Array`/`ArrayBuffer`/`Buffer`/`DataView`) to multiple listeners without cloning per recipient |
 | `hardcoded-posix-path-split` | P2 | local | correctness | Calling `.split('/')`, `.startsWith('/')`, `.endsWith('/')`, or `.lastIndexOf('/')` directly on a raw OS filesystem path without separator normalization |
+| `html-nested-interactive-hydration` | P1 | local | correctness | Invalid HTML5 element nesting in JSX (`<button>`/`<a>` inside `<button>`/`<a>`, `<form>` inside `<form>`, block elements inside `<p>`, or `<tr>` directly inside `<table>` without `<tbody>`/`<thead>`/`<tfoot>`), which browsers repair before React hydrates |
 | `http-header-case-or-media-type` | P2 | local | correctness | Case-sensitive or parameter-blind HTTP header / `Content-Type` handling (spreading unknown headers over a hardcoded header key, exact `=== 'application/json'` check, or uppercase `req.headers['Content-Type']`) |
 | `node-engine-unsupported-api` | P1 | local | correctness | A runtime API newer than the package's declared `engines.node` minimum version crashes on supported Node releases |
 | `object-assign-proto-hijack` | P1 | local | correctness | `Object.assign(target, src)` or `Object.defineProperties(target, src)` copying directly from `JSON.parse(...)` or an HTTP request body into a normal object without filtering `__proto__`/`constructor`/`prototype` or validating the schema |
@@ -100,6 +101,7 @@ What one file's syntax, scopes and control flow show.
 | `repeated-condition` | P2 | local | correctness | The same test twice in one `if`/`else if` chain or one `&&`/`\|\|` chain |
 | `skipped-test` | P2 | local | tests | `it.skip`, `describe.skip`, `xit`, `xdescribe`, `xtest`, `test.fixme` |
 | `speculative-option` | P2 | shape | contracts | An option of a function that no call passes: a choice nobody makes |
+| `ssr-nondeterministic-render` | P2 | local | correctness | `Math.random()`, `crypto.randomUUID()`, `Date.now()`, or zero-argument `new Date()` formatting called during React component render and flowing into JSX output or `useState`, causing SSR hydration mismatches |
 | `stuck-inflight-flag` | P2 | local | async | `busy = true; await …; busy = false` with the reset outside `finally` |
 | `switch-fallthrough` | P2 | local | correctness | A `case` with statements that can run on into the next case, with no `// falls through` comment |
 | `sync-named-async` | P2 | shape | contracts | A `*Sync` function that is `async` or returns a `Promise` |
