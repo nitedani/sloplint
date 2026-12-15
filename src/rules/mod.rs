@@ -48,6 +48,7 @@ mod interface_churn;
 mod internal_mock;
 mod layer_inversion;
 mod leaky_seam;
+pub mod length_unit;
 pub mod lexicon;
 pub(crate) mod listener_dispatch;
 pub(crate) mod literal_catalog;
@@ -631,6 +632,7 @@ pub static RULES: &[&Rule] = &[
     &scattered_env_read::RULE,
     &import_emission::RULE,
     &proofs::SCHEMA_ALLOF_FALSE_ACCEPT,
+    &length_unit::RULE,
     &front::local::pack_bindings::SELF_ASSIGNMENT,
     &pack_modules::SELF_IMPORT,
     &front::local::sequential_await::RULE,

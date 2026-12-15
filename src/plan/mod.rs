@@ -21,6 +21,7 @@ mod import_emission;
 mod index_policy;
 pub mod intent;
 pub mod legality;
+mod length_unit;
 mod listener_dispatch;
 mod literal_catalog;
 pub mod patch;
@@ -103,6 +104,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &response_encoding::ConsolidateResponseEncoding,
     &generated_encoder::ConsolidateGeneratedEncoder,
     &retry_snapshot::ConsolidateRetrySnapshot,
+    &length_unit::ConsolidateLengthUnit,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,

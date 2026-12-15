@@ -64,6 +64,10 @@ pub use generated_encoder::*;
 mod retry_snapshot;
 pub use retry_snapshot::*;
 
+#[path = "model/length_unit.rs"]
+mod length_unit;
+pub use length_unit::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -380,6 +384,8 @@ pub struct SourceFacts {
     pub generated_encoder: GeneratedEncoderFacts,
     /// Retried-transaction eager snapshot sites for dual-oracle equivalence consolidation.
     pub retry_snapshot: RetrySnapshotFacts,
+    /// Schema Unicode scalar vs UTF-16 length validators, compiled templates, and JSON Schema contracts.
+    pub length_unit: LengthUnitFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -147,6 +147,7 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<Module> {
         response_encoding: Default::default(),
         generated_encoder: Default::default(),
         retry_snapshot: Default::default(),
+        length_unit: Default::default(),
     });
     let mut top_level = BTreeMap::<_, Vec<_>>::new();
     let mut exported = BTreeMap::<_, Vec<_>>::new();
