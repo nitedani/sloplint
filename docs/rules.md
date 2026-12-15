@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 485 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 486 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 160 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 161 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 36 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -592,6 +592,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `half-open-range-rounding` | P1 | local | correctness | A half-open `[min, max)` float range mapping whose IEEE-754 binary64 rounding emits the excluded upper endpoint `max` |
 | `histogram-bucket-conservation` | P1 | shape | correctness | A histogram exporter that drops a finite boundary or tail mass, overstates the overflow count, or emits duplicate `le="Infinity"` and `le="+Inf"` terminal labels |
 | `http-negotiation-specificity-bug` | P1 | local | correctness | HTTP content negotiation violating RFC 9110 media-range specificity or quality-value precedence |
+| `json-pointer-resolution-bug` | P1 | local | correctness | Local JSON Pointer (`#/...`) traversal that ignores nested segments, rejects `false` Boolean schemas via truthiness, or unescapes `~0` before `~1` |
 | `lease-deadline-gap` | P1 | shape | async | Client lease renewal timing that leaves an expiry gap past the server deadline or stalls on an unanswered reply |
 | `memo-cache-key-omission` | P1 | local | correctness | A memoized function omitting an output-affecting input from its cache key or collapsing distinct keys on `NaN` |
 | `multivalue-field-loss` | P1 | local | correctness | A `FormData` or `URLSearchParams` codec that drops repeated values under the same key |

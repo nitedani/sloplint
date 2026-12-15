@@ -23,6 +23,7 @@ pub mod memo;
 pub mod negotiation;
 pub mod once;
 pub mod parity;
+pub mod pointer;
 pub mod publication;
 pub mod redaction;
 pub mod removal;

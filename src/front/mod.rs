@@ -51,6 +51,7 @@ pub mod study_memo;
 pub mod study_negotiation;
 pub mod study_once;
 pub mod study_parity;
+pub mod study_pointer;
 pub mod study_publication;
 pub mod study_redaction;
 pub mod study_removal;

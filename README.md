@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 34 whole-program offline proof engines, and 485 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 35 whole-program offline proof engines, and 486 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
@@ -44,7 +44,7 @@ The standalone HTML report includes an offline **Patch** view with a cycle-break
 
 ## Whole-program offline proof engines
 
-All 34 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
+All 35 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
 
 | Rule | What it proves offline |
 |---|---|
@@ -82,6 +82,7 @@ All 34 deterministic whole-program proof engines run **automatically on every `s
 | `histogram-bucket-conservation` | Proves histogram producer-to-exporter bucket boundary, per-bucket mass conservation, and single terminal `le="+Inf"` label preservation across `<= 32` affine cuts and 2,540 concrete grids per exporter |
 | `half-open-range-rounding` | Proves IEEE-754 binary64 half-open `[min, max)` rounding violations over the full 53-bit fraction lattice (`4.75 × 10¹⁸` decisions across 528 integer pairs plus boundary intervals) |
 | `dst-elapsed-time-drift` | Proves DST elapsed-time arithmetic drift across 174,182,400,504 millisecond decisions via exact piecewise-affine interval splitting (3,793 intervals) |
+| `json-pointer-resolution-bug` | Proves exact node-identity local JSON Pointer (`#/...`) traversal, Boolean schema leaf handling, and RFC 6901 `~1`/`~0` escape ordering across 576 finite tree queries plus empty-token `#/$defs/` checks |
 
 ## How slopzero compares
 
@@ -115,4 +116,4 @@ Add [the review workflow](.github/workflows/slopzero.yml) to your default branch
 
 For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [485 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [486 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

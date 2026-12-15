@@ -1,4 +1,4 @@
-//! Bridges the 34 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 35 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -510,4 +510,15 @@ proof_rule!(
     study::elapsed::run,
     "elapsed-time units (ms, seconds, minutes, hours) are added on a projected wall-clock Date or scaled wrongly, causing DST transition overshoot or drift",
     "apply elapsed-time units directly to the UTC epoch first, return immediately when no calendar parts exist, and only then project onto wall clock for calendar days/months/years"
+);
+
+proof_rule!(
+    JSON_POINTER_RESOLUTION_BUG,
+    "json-pointer-resolution-bug",
+    P1,
+    Correctness,
+    Local,
+    study::pointer::run,
+    "local JSON Pointer (#/...) resolution walks only a fixed segment, rejects false Boolean schemas via truthiness, or unescapes ~0 before ~1",
+    "split after #/, unescape ~1 to / before ~0 to ~ globally, walk every token with Object.hasOwn, and accept Boolean schema terminals"
 );

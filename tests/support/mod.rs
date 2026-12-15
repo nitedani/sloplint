@@ -131,6 +131,7 @@ pub fn run_proof_study(dir: &Path, engine: &str, diff: Option<&str>) -> serde_js
         "histogram" => slopzero::study::histogram::run(&head_program, base_ref),
         "half-open" => slopzero::study::half_open::run(&head_program, base_ref),
         "elapsed" => slopzero::study::elapsed::run(&head_program, base_ref),
+        "pointer" => slopzero::study::pointer::run(&head_program, base_ref),
         other => panic!("unknown proof engine `{other}`"),
     };
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));

@@ -500,6 +500,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::pack_react::INVALID_PROMISE_COMBINATOR_ARGS,
     &front::local::pack_bindings::INVALID_SUPER_USAGE,
     &suppression::INVALID,
+    &proofs::JSON_POINTER_RESOLUTION_BUG,
     &front::local::json_roundtrip_clone::RULE,
     &layer_inversion::RULE,
     &front::local::pack_react::LEAKED_JSX_RENDER_VALUE,
