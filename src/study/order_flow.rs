@@ -497,6 +497,10 @@ impl<'p> Trace<'p> {
         run
     }
 
+    pub fn unknown(&mut self) -> Value {
+        self.fresh(Kind::Unknown)
+    }
+
     pub fn instance(&mut self, class: Class) -> Value {
         let v = self.fresh(Kind::Unknown);
         self.classes.insert(v, class);
@@ -912,14 +916,33 @@ impl<'p> Trace<'p> {
                 self.elements.entry(self.resolve(get(base))).or_default().push(get(from));
                 return None;
             }
-            Op::Load { base, key: Key::Index(0), .. } => {
-                let Kind::Call(i) = self.values[self.resolve(get(base))] else { return None };
-                let init = self.closure(*self.events[i].call()?.args.first()?)?;
-                return self.invoke(init, None, &[]);
-            }
-            Op::Load { base, key: Key::Index(i), .. } if self.lifecycle => {
-                let key = self.fresh(Kind::Number(f64::from(i)));
-                Kind::Indexed(self.resolve(get(base)), key)
+            Op::Load { base, key: Key::Index(idx), .. } => {
+                let resolved = self.resolve(get(base));
+                if let Some(&elem) = self.elements.get(&resolved).and_then(|elems| elems.get(idx as usize)) {
+                    return Some(elem);
+                }
+                if let Kind::Call(i) = self.values[resolved]
+                    && let Some(call) = self.events[i].call()
+                {
+                    if call.name == "all"
+                        && call.receiver.is_some_and(|r| matches!(self.values[self.resolve(r)], Kind::Global("Promise")))
+                        && let Some(&arr) = call.args.first()
+                        && let Some(&elem) = self.elements(arr).get(idx as usize)
+                    {
+                        return Some(elem);
+                    }
+                    if idx == 0
+                        && let Some(init) = call.args.first().and_then(|&a| self.closure(a))
+                    {
+                        return self.invoke(init, None, &[]);
+                    }
+                }
+                if self.lifecycle {
+                    let key = self.fresh(Kind::Number(f64::from(idx)));
+                    Kind::Indexed(resolved, key)
+                } else {
+                    return None;
+                }
             }
             Op::Spread { from, shallow: false, .. } if self.expand_async => {
                 if self.iteration {
@@ -1114,6 +1137,7 @@ impl Trace<'_> {
                         pending.extend(call.receiver);
                     }
                 }
+                Kind::Array(_) => pending.extend(self.elements(v)),
                 Kind::Unknown | Kind::Object => {
                     for (_, field, source) in self.writes(range.clone()) {
                         if matches!(self.values[field], Kind::Field(base, _) if base == v) {
@@ -1272,6 +1296,10 @@ impl<'a, 'p> Paths<'a, 'p> {
             events.push(i);
         }
         paths
+    }
+
+    pub fn entry(&self) -> Cursor {
+        Cursor { frame: 0, block: 0, offset: 0 }
     }
 
     pub fn at(&self, index: usize) -> Cursor {

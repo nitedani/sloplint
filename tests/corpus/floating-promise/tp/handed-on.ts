@@ -17,13 +17,13 @@ export class Authority {
   }
 
   private handOn(key: string): Promise<string | null> {
+    // ^ unread-response-body-leak
     const handed = this.settle(key, fetch(key).then(() => undefined))
     this.handing.set(key, handed)
     return handed
   }
 
   close(key: string | null): void {
-    // ^ unread-response-body-leak
     if (key !== null) this.handOn(key)
     // ^ floating-promise
   }

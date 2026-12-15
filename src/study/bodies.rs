@@ -203,8 +203,9 @@ struct Contract {
 
 struct Response<'a, 'p> {
     t: &'a Trace<'p>,
-    fetch: usize,
+    fetch: Option<usize>,
     value: Id,
+    depth: u8,
     readers: BTreeSet<Id>,
     lengths: BTreeSet<Id>,
     locations: BTreeSet<Id>,
@@ -213,16 +214,25 @@ struct Response<'a, 'p> {
 
 impl<'a, 'p> Response<'a, 'p> {
     fn new(t: &'a Trace<'p>, fetch: usize, value: Id) -> Self {
+        Self::build(t, Some(fetch), fetch + 1, value, 0)
+    }
+
+    fn from_param(t: &'a Trace<'p>, value: Id, depth: u8) -> Self {
+        Self::build(t, None, 0, value, depth)
+    }
+
+    fn build(t: &'a Trace<'p>, fetch: Option<usize>, start: usize, value: Id, depth: u8) -> Self {
         let mut r = Self {
             t,
             fetch,
             value,
+            depth,
             readers: BTreeSet::new(),
             lengths: BTreeSet::new(),
             locations: BTreeSet::new(),
             reads: BTreeSet::new(),
         };
-        for (_, c) in t.calls(fetch + 1..t.events.len()) {
+        for (_, c) in t.calls(start..t.events.len()) {
             let Some(receiver) = c.receiver else { continue };
             match c.name {
                 "getReader" if r.field(receiver, "body") => {
@@ -251,6 +261,45 @@ impl<'a, 'p> Response<'a, 'p> {
 
     fn is_response(&self, v: Id) -> bool {
         self.t.choices(self.t.fulfilled(v)).into_iter().any(|v| self.t.same(v, self.value))
+    }
+
+    fn transfers(&self, v: Id, until: usize) -> bool {
+        let mut pending = vec![v];
+        let mut seen = BTreeSet::new();
+        while let Some(raw) = pending.pop() {
+            let cur = self.t.resolve(raw);
+            if !seen.insert(cur) {
+                continue;
+            }
+            if self.is_response(cur) || self.field(cur, "body") || self.readers.contains(&cur) {
+                return true;
+            }
+            let fulfilled = self.t.fulfilled(cur);
+            if fulfilled != cur {
+                pending.push(fulfilled);
+            }
+            match self.t.values[cur] {
+                Kind::Choice(a, b) => pending.extend([a, b]),
+                Kind::Array(_) => pending.extend(self.t.elements(cur)),
+                Kind::Object | Kind::Unknown => {
+                    for (_, field, source) in self.t.writes(0..until) {
+                        if matches!(self.t.values[field], Kind::Field(base, _) if base == cur) {
+                            pending.push(source);
+                        }
+                    }
+                }
+                Kind::Call(i) => {
+                    if let Some(call) = self.t.events[i].call()
+                        && matches!(call.name, "all" | "race" | "allSettled" | "any")
+                        && call.receiver.is_some_and(|r| matches!(self.t.values[self.t.resolve(r)], Kind::Global("Promise")))
+                    {
+                        pending.extend(&call.args);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn field(&self, v: Id, key: &str) -> bool {
@@ -324,6 +373,20 @@ impl<'a, 'p> Response<'a, 'p> {
         }
         match call.name {
             "text" | "json" | "arrayBuffer" | "blob" | "bytes" | "formData" if response => Some(Release::Drained),
+            "then" if response => {
+                let &cb_val = call.args.first()?;
+                if self.depth >= 4 {
+                    return Some(Release::Opaque);
+                }
+                let Some(cb_id) = t.closure(cb_val) else { return Some(Release::Opaque) };
+                let mut sub = Trace::lifecycle(t.p);
+                let param = sub.unknown();
+                let _ = sub.run(cb_id, None, &[param]);
+                let sub_paths = Paths::new(&sub, cb_id);
+                let sub_r = Response::from_param(&sub, param, self.depth + 1);
+                let (release, _) = sub_r.outcome_from(&sub_paths, vec![sub_paths.entry()], Ending::DrainedOk, false);
+                Some(release)
+            }
             "pipeTo" if body => Some(Release::Drained),
             "tee" | "pipeThrough" if body => Some(Release::Opaque),
             "clone" if response => Some(Release::Opaque),
@@ -348,13 +411,20 @@ impl<'a, 'p> Response<'a, 'p> {
     }
 
     fn outcome(&self, paths: &Paths, ending: Ending, redirect: bool) -> (Release, usize) {
-        let t = self.t;
+        let fetch = self.fetch.unwrap_or(0);
         if !redirect && ending == Ending::NoBody {
-            return (Release::Absent, self.fetch);
+            return (Release::Absent, fetch);
         }
+        let start = paths.next(paths.at(fetch), None);
+        self.outcome_from(paths, start, ending, redirect)
+    }
+
+    fn outcome_from(&self, paths: &Paths, start: Vec<order_flow::Cursor>, ending: Ending, redirect: bool) -> (Release, usize) {
+        let t = self.t;
+        let fetch_idx = self.fetch.unwrap_or(0);
         // A successful read may set a cleanup flag that the throwing path never writes.
-        let initial: BTreeMap<_, _> = t.writes(0..self.fetch).filter_map(|(_, cell, v)| Some((cell, t.bool_value(v)?))).collect();
-        let mut todo: Vec<_> = paths.next(paths.at(self.fetch), None).into_iter().map(|cursor| (cursor, initial.clone())).collect();
+        let initial: BTreeMap<_, _> = t.writes(0..fetch_idx).filter_map(|(_, cell, v)| Some((cell, t.bool_value(v)?))).collect();
+        let mut todo: Vec<_> = start.into_iter().map(|cursor| (cursor, initial.clone())).collect();
         let mut seen = BTreeSet::new();
         let mut best = None;
         while let Some((cursor, mut flags)) = todo.pop() {
@@ -362,7 +432,14 @@ impl<'a, 'p> Response<'a, 'p> {
                 continue;
             }
             let Some(i) = paths.event(cursor) else {
-                todo.extend(paths.next(cursor, None).into_iter().map(|next| (next, flags.clone())));
+                let next = paths.next(cursor, None);
+                if next.is_empty() {
+                    best = Some(
+                        best.map_or((Release::Abandoned, fetch_idx), |previous| std::cmp::min(previous, (Release::Abandoned, fetch_idx))),
+                    );
+                } else {
+                    todo.extend(next.into_iter().map(|next| (next, flags.clone())));
+                }
                 continue;
             };
             let e = &t.events[i];
@@ -389,14 +466,9 @@ impl<'a, 'p> Response<'a, 'p> {
                         None
                     }
                 }
-                Action::Call(_) if i == self.fetch => Some(Release::Abandoned),
+                Action::Call(_) if self.fetch == Some(i) => Some(Release::Abandoned),
                 Action::Call(call) => self.effect(i, call),
-                Action::Exit(v)
-                    if e.depth() == 0
-                        && v.is_some_and(|v| self.is_response(v) || self.field(v, "body") || self.readers.contains(&t.resolve(v))) =>
-                {
-                    Some(Release::Transferred)
-                }
+                Action::Exit(v) if e.depth() == 0 && v.is_some_and(|v| self.transfers(v, i)) => Some(Release::Transferred),
                 _ => None,
             };
             let next = paths.next(cursor, branch);
@@ -410,14 +482,15 @@ impl<'a, 'p> Response<'a, 'p> {
             };
             best = Some(best.map_or((release, i), |previous| std::cmp::min(previous, (release, i))));
         }
-        best.unwrap_or((Release::Opaque, self.fetch))
+        best.unwrap_or((Release::Opaque, fetch_idx))
     }
 
     fn contract(&self, paths: &Paths) -> (Contract, BTreeMap<Option<Ending>, StudySite>) {
         let t = self.t;
         let mut endings = BTreeSet::from([Ending::DrainedOk]);
         let mut redirect = false;
-        for e in &t.events[self.fetch + 1..] {
+        let start = self.fetch.map_or(0, |f| f + 1);
+        for e in &t.events[start..] {
             let Action::Branch { value, .. } = e.action else { continue };
             if self.field(value, "ok") {
                 endings.insert(Ending::NonOkStatus);
@@ -465,16 +538,17 @@ fn pipelines(p: &Program) -> Vec<PipelineProof> {
                 continue;
             }
             let r = Response::new(&t, i, c.result);
-            if !parents.is_empty() && run.result.is_some_and(|v| r.is_response(v)) {
+            if !parents.is_empty() && run.result.is_some_and(|v| r.transfers(v, t.events.len())) {
                 continue;
             }
-            if t.calls(0..i)
-                .any(|(_, caller)| caller.end > i && caller.target.is_some() && !caller.returned.is_some_and(|v| r.is_response(v)))
-            {
+            if t.calls(0..i).any(|(_, caller)| {
+                caller.end > i && caller.target.is_some() && !caller.returned.is_some_and(|v| r.transfers(v, caller.end))
+            }) {
                 continue;
             }
             let (contract, sites) = r.contract(&paths);
-            let entry = t.events[i].root_site(p, "response acquired");
+            let entry =
+                order_flow::site(p, p.calls.functions[id].0, p.function(id).span, format!("pipeline entry `{}`", order_flow::name(p, id)));
             let mut proof = cache.entry(contract.clone()).or_insert_with(|| prove_pipeline(&contract, &entry)).clone();
             proof.entry_name = order_flow::name(p, id).into();
             proof.entry_path = entry.path.clone();

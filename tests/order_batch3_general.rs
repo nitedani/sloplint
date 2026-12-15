@@ -174,3 +174,37 @@ export async function receive(url: string, other: Response) {
         }
     }
 }
+
+#[test]
+fn container_returns_and_then_drains_do_not_false_positive_while_discarding_then_does() {
+    let dir = tempfile::tempdir().unwrap();
+    support::write(
+        dir.path(),
+        "src/transfer.ts",
+        r#"
+export async function tuplePromiseAll(url: string, other: () => Promise<number>) {
+    const [response, count] = await Promise.all([fetch(url), other()])
+    return [count, response]
+}
+export function arrayOfFetches(url: string) {
+    return [fetch(url), fetch(url)]
+}
+export function drainedInThen(url: string) {
+    return fetch(url).then((r) => r.text())
+}
+"#,
+    );
+    support::write(
+        dir.path(),
+        "src/discard.ts",
+        r#"
+export function discardedInThen(url: string) {
+    return fetch(url).then(() => undefined)
+}
+"#,
+    );
+    let (_, report) = support::json(dir.path(), &["--fail-on", "none"]);
+    let body_leaks: Vec<&str> =
+        report["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == BODIES).map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(body_leaks, vec!["src/discard.ts"]);
+}
