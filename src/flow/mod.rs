@@ -10,6 +10,7 @@ pub mod effects;
 pub mod interp;
 pub mod numeric;
 pub mod observation;
+pub mod observe;
 pub mod platform;
 pub mod presence;
 pub mod promises;

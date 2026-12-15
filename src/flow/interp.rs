@@ -4,10 +4,10 @@
 //! for a callee nothing knows (`apply_unknown`). A domain is one type implementing `Domain`; adding one
 //! touches no line of this file.
 
-use super::platform::{self, Row};
+use super::observe::{self, ResolvedTarget, ThrowMode};
+use super::platform::Row;
 use crate::model::{
-    BlockId, Callee, CalleeRef, Effects, FileFacts, FileId, FlowBody, Function, FunctionId, Local, Op, Program, Slot, Summary, Term, Test,
-    Trust,
+    BlockId, CalleeRef, Effects, FileFacts, FileId, FlowBody, Function, FunctionId, Local, Op, Program, Summary, Term, Test, Trust,
 };
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -108,71 +108,22 @@ pub enum Target<'p> {
     Unknown,
 }
 
-/// Resolves the call at `ops[at]`: through the call graph, a closure created in the same body, the
-/// platform table by the receiver's tag, the global or the import it names, or a library's summary.
+/// The transfer needs an exact summary or a platform contract for the observed binding.
 pub fn resolve<'p>(cx: &Cx<'p>, at: u32) -> Target<'p> {
-    let Op::Call { callee, this, new, .. } = &cx.body.ops[at as usize] else { return Target::Unknown };
-    let function = |id: FunctionId| match cx.summaries.get(id) {
-        Some(summary) if summary.trust == Trust::Exact => Target::Function { id, summary },
-        _ => Target::Unknown,
+    let target = observe::target(cx, at);
+    let (id, summary) = if let ResolvedTarget::Function(id) = target {
+        let Some(summary) = cx.summaries.get(id) else { return Target::Unknown };
+        (id, summary)
+    } else if let Some(row) = target.platform(cx) {
+        return Target::Platform(row);
+    } else if let Op::Call { callee: CalleeRef::Site(site), .. } = cx.body.ops[at as usize]
+        && let Some((index, summary)) = cx.program.installed.library.callee(cx.file, &cx.function.calls[site as usize].callee)
+    {
+        (cx.program.calls.functions.len() + index, summary)
+    } else {
+        return Target::Unknown;
     };
-    let global_of = |local: Local| match cx.defs[local as usize].map(|d| &cx.body.ops[d as usize]) {
-        Some(Op::LoadOuter { slot: Slot::Global(name), .. }) => Some(cx.atom(*name)),
-        _ => None,
-    };
-    let imported =
-        |import: usize, name: &str| platform::import(&cx.program.resolutions[cx.file][import], &cx.facts.imports[import].specifier, name);
-    // `fs.readFileSync()` on `import fs from 'node:fs'` or `import * as fs from 'node:fs'`.
-    let module_of = |local: Local| match cx.defs[local as usize].map(|d| &cx.body.ops[d as usize]) {
-        Some(Op::LoadOuter { slot: Slot::Import { import, name }, .. }) if matches!(cx.atom(*name), "*" | "default") => Some(*import),
-        _ => None,
-    };
-    let method = |name: &str| {
-        let receiver = (*this)?;
-        if let Some(import) = module_of(receiver) {
-            return imported(import, name);
-        }
-        match global_of(receiver) {
-            Some(owner) => platform::namespace(owner, name),
-            None => platform::method(cx.body.locals[receiver as usize].tag, name),
-        }
-    };
-    let found = match callee {
-        CalleeRef::Site(site) => {
-            if let Some(id) = cx.program.calls.targets[cx.id].get(*site as usize).copied().flatten() {
-                return function(id);
-            }
-            let call = &cx.function.calls[*site as usize];
-            if let Callee::Import { import, name } = &call.callee
-                && let Some(row) = imported(*import, name)
-            {
-                return Target::Platform(row);
-            }
-            if let Some((index, summary)) = cx.program.installed.library.callee(cx.file, &call.callee) {
-                // Library functions are numbered after the program's.
-                let id = cx.program.calls.functions.len() + index;
-                return if summary.trust == Trust::Exact { Target::Function { id, summary } } else { Target::Unknown };
-            }
-            match this {
-                Some(_) => method(&call.name),
-                None if call.callee == Callee::Unknown => platform::function(&call.name),
-                None => None,
-            }
-        }
-        CalleeRef::Member { key } => method(cx.atom(*key)),
-        CalleeRef::Global(name) if *new => platform::constructor(cx.atom(*name)),
-        CalleeRef::Global(name) => platform::function(cx.atom(*name)),
-        CalleeRef::Value(value) => match cx.definition(*value, at).map(|d| &cx.body.ops[d as usize]) {
-            Some(Op::Closure { function: index, .. }) => {
-                let first = cx.program.calls.functions.partition_point(|(f, _)| *f < cx.file);
-                return function(first + index);
-            }
-            Some(Op::LoadOuter { slot: Slot::Global(name), .. }) if *new => platform::constructor(cx.atom(*name)),
-            Some(Op::LoadOuter { slot: Slot::Global(name), .. }) => platform::function(cx.atom(*name)),
-            _ => None,
-        },
-    };
-    found.map_or(Target::Unknown, Target::Platform)
+    if summary.trust == Trust::Exact { Target::Function { id, summary } } else { Target::Unknown }
 }
 
 /// The facts at one program point: one value per local and what the domain keeps besides.
@@ -301,7 +252,7 @@ pub fn run<D: Domain>(cx: &Cx, domain: &mut D, report: bool) -> Outcome {
         let mut handler_state = None;
         let unwind = body.blocks[block as usize].unwind;
         for (at, op) in body.block_ops(block) {
-            if may_throw(cx, domain, at, op, &state) {
+            if observe::may_throw(op, ThrowMode::Interpreted(cx, at, &|base| domain.load_may_throw(cx, base, &state))) {
                 match unwind {
                     Some(_) => match &mut handler_state {
                         None => handler_state = Some(state.clone()),
@@ -393,20 +344,6 @@ fn merge<D: Domain>(domain: &D, current: &mut State<D>, new: &State<D>, widen: b
     let before = current.extra.clone();
     domain.join_extra(&mut current.extra, &new.extra, widen);
     changed || current.extra != before
-}
-
-fn may_throw<D: Domain>(cx: &Cx, domain: &D, at: u32, op: &Op, state: &State<D>) -> bool {
-    match op {
-        Op::Call { .. } => match resolve(cx, at) {
-            Target::Function { summary, .. } => summary.throws.may(),
-            Target::Platform(row) => row.throws,
-            Target::Unknown => true,
-        },
-        // A promise may reject; a generator may be resumed with a throw.
-        Op::Await { .. } | Op::Yield { .. } => true,
-        Op::Load { base, .. } => domain.load_may_throw(cx, *base, state),
-        _ => false,
-    }
 }
 
 /// One op: calls resolved and clobbered by what their target may do, suspensions clobbering what

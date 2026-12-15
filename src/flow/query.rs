@@ -4,6 +4,7 @@
 //! test and a read may change what the test saw. Places are given as source spans: a `finally` is
 //! lowered once per way into it, so one span may stand for several places.
 
+use super::observe::{self, ThrowMode};
 use crate::finding::Span;
 use crate::model::{BlockId, CalleeRef, Effects, FlowBody, Invoked, Key, Local, Op, Slot, Term};
 use std::collections::BTreeSet;
@@ -205,17 +206,7 @@ fn points(body: &FlowBody, span: Span, last: bool) -> Vec<Point> {
 }
 
 pub fn implicit_throw(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Call { .. }
-            | Op::Load { .. }
-            | Op::Store { .. }
-            | Op::Delete { .. }
-            | Op::Await { .. }
-            | Op::Yield { .. }
-            | Op::Spread { .. }
-            | Op::Iterate { .. }
-    )
+    observe::may_throw(op, ThrowMode::Structural)
 }
 
 /// The blocks control can enter from `block`: its successors, and where a throw inside it lands.
@@ -288,6 +279,45 @@ fn writes_at(body: &FlowBody, entering: &[BTreeSet<Def>], local: Local, point: P
     match (block.ops.start..point.at).rev().find(|&i| body.ops[i as usize].defines() == Some(local)) {
         Some(last) => BTreeSet::from([Def::Op(last)]),
         None => entering[point.block as usize].clone(),
+    }
+}
+
+pub(super) fn definitions(body: &FlowBody, local: Local, block: BlockId, at: u32) -> Vec<Def> {
+    let entering = reaching(body, local);
+    if entering[block as usize].is_empty() {
+        return Vec::new();
+    }
+    writes_at(body, &entering, local, Point { block, at }).into_iter().collect()
+}
+
+/// Branches every path to the use must take in the same direction.
+pub(super) fn guard_edges(body: &FlowBody, block: BlockId) -> impl Iterator<Item = (BlockId, bool)> {
+    let mut before = reaching_to(&predecessors(body), block);
+    before[block as usize] = true;
+    let use_at = Point { block, at: body.blocks[block as usize].ops.start };
+    body.order.iter().filter_map(move |&(id, _)| {
+        let branch = &body.blocks[id as usize];
+        let Term::Branch { then, otherwise, .. } = branch.term else { return None };
+        let holds = before[then as usize];
+        let test = Point { block: id, at: branch.ops.end };
+        (holds != before[otherwise as usize] && !bypassed(body, &[test], &[use_at])).then_some((id, holds))
+    })
+}
+
+pub(super) fn between(
+    body: &FlowBody,
+    (start, from): (BlockId, u32),
+    (end, to): (BlockId, u32),
+) -> impl Fn(BlockId, u32, Option<BlockId>) -> bool {
+    let after = reachable(body, [start]);
+    let before = reaching_to(&predecessors(body), end);
+    move |id, at, handler| {
+        let follows = (id == start && at > from) || after[id as usize];
+        follows
+            && match handler {
+                Some(next) => next == end || before[next as usize],
+                None => (id == end && at < to) || before[id as usize],
+            }
     }
 }
 

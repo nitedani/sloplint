@@ -18,11 +18,12 @@ mod text_use;
 use super::context::{self, Html, Part, Url};
 use super::interp::Cx;
 use super::observation::{Origin, origin};
+use super::observe::{self, ResolvedTarget, ThrowMode};
 use super::regex::{Growth, Regex};
 use crate::finding::{Span, TraceStep};
 use crate::model::{
-    AllocKind, BinOp, Callee, CalleeRef, Claim, Const, FileKind, FlowBody, FlowFinding, FlowKind, FunctionId, Key, Local, Op, Piece,
-    Program, Slot, TaintSet, Term, Test, Trace, TyTag, UnOp,
+    AllocKind, BinOp, CalleeRef, Claim, Const, FileKind, FlowBody, FlowFinding, FlowKind, FunctionId, Key, Local, Op, Piece, Program, Slot,
+    TaintSet, Term, Test, Trace, TyTag, UnOp,
 };
 use crate::program::places::{Body, Place, Root, Selector};
 use rayon::prelude::*;
@@ -549,33 +550,25 @@ pub fn analyze(program: &Program) -> Vec<FlowFinding> {
 /// Per function, the functions that call it, through the call graph or a closure they call.
 fn callers(program: &Program) -> Vec<Vec<FunctionId>> {
     let mut callers = vec![Vec::new(); program.calls.functions.len()];
-    for (id, targets) in program.calls.targets.iter().enumerate() {
-        for target in targets.iter().flatten() {
-            callers[*target].push(id);
-        }
-        let (file, index) = program.calls.functions[id];
-        let first = program.calls.functions.partition_point(|(f, _)| *f < file);
-        if let Some(Some(body)) = program.files[file].flows.get(index) {
-            let facts = &program.files[file];
-            let func = &facts.functions[index];
-            for op in &body.ops {
-                match op {
-                    Op::Closure { function, .. } => callers[first + function].push(id),
-                    Op::Call { callee, args, .. } => {
-                        let name = match callee {
-                            CalleeRef::Member { key } => Some(facts.atoms[*key as usize].as_str()),
-                            CalleeRef::Site(site) => Some(func.calls[*site as usize].name.as_str()),
-                            _ => None,
-                        };
-                        if matches!(name, Some("reduce" | "reduceRight" | "forEach"))
-                            && let Some(arg) = args.first().filter(|a| !a.spread)
-                            && let Some(Origin::Closure(cb)) = origin(program, Body::Function(id), arg.value)
-                        {
-                            callers[cb].push(id);
-                        }
+    for id in 0..program.calls.functions.len() {
+        let Some(cx) = Cx::new(program, &program.summaries, id) else { continue };
+        let first = program.functions_of(cx.file).start;
+        for (at, op) in cx.body.ops.iter().enumerate() {
+            match op {
+                Op::Closure { function, .. } => callers[first + function].push(id),
+                Op::Call { args, .. } => {
+                    let at = at as u32;
+                    if let Some(target) = observe::function_id(&cx, at) {
+                        callers[target].push(id);
                     }
-                    _ => {}
+                    if matches!(observe::method(&cx, at), Some((_, "reduce" | "reduceRight" | "forEach")))
+                        && let Some(arg) = args.first().filter(|a| !a.spread)
+                        && let Some(cb) = closure_of(&cx, arg.value)
+                    {
+                        callers[cb].push(id);
+                    }
                 }
+                _ => {}
             }
         }
     }
@@ -607,14 +600,9 @@ impl Roots {
                 continue;
             }
             let Some(cx) = Cx::new(program, &program.summaries, id) else { continue };
-            let first = program.calls.functions.partition_point(|(f, _)| *f < file);
-            for op in &cx.body.ops {
-                let Op::Call { args, this, callee, .. } = op else { continue };
-                let name = match callee {
-                    CalleeRef::Site(site) => cx.function.calls[*site as usize].name.as_str(),
-                    CalleeRef::Member { key } => cx.atom(*key),
-                    _ => continue,
-                };
+            for (at, op) in cx.body.ops.iter().enumerate() {
+                let Op::Call { args, this, callee: CalleeRef::Site(_) | CalleeRef::Member { .. }, .. } = op else { continue };
+                let Some(name) = observe::callee_name(&cx, at as u32) else { continue };
                 let first_text = args.first().and_then(|a| const_text(&cx, a.value));
                 let handles = match name {
                     "createServer" => true,
@@ -625,8 +613,8 @@ impl Roots {
                     continue;
                 }
                 for arg in args {
-                    if let Some(Op::Closure { function, .. }) = cx.defs[arg.value as usize].map(|d| &cx.body.ops[d as usize]) {
-                        request[first + function] |= 1;
+                    if let Some(handler) = observe::closure_id(&cx, arg.value) {
+                        request[handler] |= 1;
                     }
                 }
             }
@@ -683,15 +671,6 @@ fn literal_of(cx: &Cx, local: Local) -> Option<u32> {
         }
         _ => None,
     }
-}
-
-/// What a call reaches.
-#[derive(Clone, Copy)]
-enum Target<'p> {
-    Function(FunctionId),
-    Api(Api),
-    Method(&'p str),
-    Unknown,
 }
 
 /// One function's walk: the fixed point over its blocks, then one pass that reports.
@@ -790,7 +769,7 @@ impl<'p> Walk<'p, '_> {
             let mut out: Vec<(u32, Vec<Val>)> = Vec::new();
             let unwind = body.blocks[block as usize].unwind;
             for (at, op) in body.block_ops(block) {
-                if let (Some(handler), Op::Call { .. } | Op::Await { .. }) = (unwind, op) {
+                if let Some(handler) = unwind.filter(|_| observe::may_throw(op, ThrowMode::Handler)) {
                     out.push((handler, state.clone()));
                 }
                 self.step(at, op, &mut state, block);
@@ -1313,65 +1292,32 @@ impl<'p> Walk<'p, '_> {
         v
     }
 
-    fn target(&self, op: &Op, state: &[Val]) -> Target<'p> {
-        let Op::Call { callee, this, new, .. } = op else { return Target::Unknown };
-        let cx = self.cx;
-        let receiver = this.map(|t| state[t as usize].ident);
-        let method = |name: &'p str| match receiver.and_then(|ident| namespace_api(ident, name)) {
-            Some(api) => Target::Api(api),
-            None => Target::Method(name),
-        };
-        match callee {
-            CalleeRef::Site(site) => {
-                if let Some(id) = cx.program.calls.targets[cx.id].get(*site as usize).copied().flatten() {
-                    return Target::Function(id);
-                }
-                let call = &cx.function.calls[*site as usize];
-                match (&call.callee, this) {
-                    (Callee::Import { import, name }, _) => {
-                        let api = module(&cx.facts.imports[*import].specifier).and_then(|m| import_api(m, name));
-                        match api {
-                            Some(api) => Target::Api(api),
-                            None if call.name == "fetch" && this.is_none() => Target::Api(Api::Fetch),
-                            None if this.is_some() => method(call.name.as_str()),
-                            None => Target::Unknown,
-                        }
-                    }
-                    (_, Some(_)) => method(call.name.as_str()),
-                    (Callee::Unknown, None) if call.name == "addEventListener" => Target::Method(call.name.as_str()),
-                    (Callee::Unknown, None) => global_api(&call.name).map_or(Target::Unknown, Target::Api),
-                    _ => Target::Unknown,
-                }
-            }
-            CalleeRef::Member { key } => method(cx.atom(*key)),
-            CalleeRef::Global(name) if *new => constructor_api(cx.atom(*name)).map_or(Target::Unknown, Target::Api),
-            CalleeRef::Global(name) => global_api(cx.atom(*name)).map_or(Target::Unknown, Target::Api),
-            CalleeRef::Value(value) => match cx.defs[*value as usize].map(|d| &cx.body.ops[d as usize]) {
-                Some(Op::Closure { function, .. }) => {
-                    let first = cx.program.calls.functions.partition_point(|(f, _)| *f < cx.file);
-                    Target::Function(first + function)
-                }
-                _ => match state[*value as usize].ident {
-                    Ident::Api(api) if *new => match api {
-                        Api::RegExp | Api::NewFunction => Target::Api(api),
-                        _ => Target::Unknown,
-                    },
-                    Ident::Api(api) => Target::Api(api),
-                    Ident::UrlClass if *new => Target::Api(Api::NewUrl),
-                    _ => Target::Unknown,
-                },
-            },
-        }
-    }
-
     fn call(&mut self, at: u32, op: &Op, state: &mut [Val], block: u32) {
-        let Op::Call { to, this, args, .. } = op else { return };
+        let Op::Call { to, this, args, callee, new } = op else { return };
         let caught = self.cx.body.blocks[block as usize].unwind.is_some();
-        let result = match self.target(op, state) {
-            Target::Function(id) => self.instantiate(at, id, args, state, caught),
-            Target::Api(api) => self.api(at, api, args, state, caught),
-            Target::Method(name) => self.method(at, name, *this, args, state),
-            Target::Unknown => Val::SILENT,
+        let target = observe::target(self.cx, at);
+        let api = match target {
+            ResolvedTarget::Global { name, constructor: true } => constructor_api(name),
+            ResolvedTarget::Global { name, .. } => global_api(name),
+            ResolvedTarget::Imported { module: specifier, name, .. } => module(specifier)
+                .and_then(|m| import_api(m, name))
+                .or_else(|| (this.is_none() && observe::callee_name(self.cx, at) == Some("fetch")).then_some(Api::Fetch)),
+            ResolvedTarget::Method { receiver, name } => namespace_api(state[receiver as usize].ident, name),
+            ResolvedTarget::Unknown(_) if let CalleeRef::Value(value) = callee => match state[*value as usize].ident {
+                Ident::Api(api) if !new || matches!(api, Api::RegExp | Api::NewFunction) => Some(api),
+                Ident::UrlClass if *new => Some(Api::NewUrl),
+                _ => None,
+            },
+            _ => None,
+        };
+        let result = match target {
+            ResolvedTarget::Function(id) => self.instantiate(at, id, args, state, caught),
+            _ if let Some(api) = api => self.api(at, api, args, state, caught),
+            ResolvedTarget::Method { name, .. } | ResolvedTarget::Global { name: name @ "addEventListener", .. } => {
+                self.method(at, name, *this, args, state)
+            }
+            ResolvedTarget::Imported { name, .. } if this.is_some() => self.method(at, name, *this, args, state),
+            _ => Val::SILENT,
         };
         // What a callee is handed, it may check or keep.
         for a in args {
@@ -1962,11 +1908,7 @@ impl<'p> Walk<'p, '_> {
         };
         let Some(at) = call_op else { return };
         let Op::Call { this, args, .. } = &cx.body.ops[at as usize] else { return };
-        let name = match &cx.body.ops[at as usize] {
-            Op::Call { callee: CalleeRef::Site(site), .. } => cx.function.calls[*site as usize].name.as_str(),
-            Op::Call { callee: CalleeRef::Member { key }, .. } => cx.atom(*key),
-            _ => return,
-        };
+        let Some(name) = observe::callee_name(cx, at) else { return };
         let first = args.first().map(|a| a.value);
         if !holds {
             match (name, *this, first) {
@@ -2394,21 +2336,11 @@ fn def_call(cx: &Cx, mut local: Local) -> Option<u32> {
     None
 }
 
-fn closure_of(cx: &Cx, mut local: Local) -> Option<FunctionId> {
-    for _ in 0..8 {
-        match cx.defs[local as usize].map(|d| &cx.body.ops[d as usize]) {
-            Some(Op::Closure { function, .. }) => return Some(cx.program.functions_of(cx.file).start + function),
-            Some(Op::Copy { from, .. } | Op::Assert { from, .. }) => local = *from,
-            Some(Op::LoadOuter { .. }) => {
-                return match origin(cx.program, Body::Function(cx.id), local) {
-                    Some(Origin::Closure(id)) => Some(id),
-                    _ => None,
-                };
-            }
-            _ => return None,
-        }
+fn closure_of(cx: &Cx, local: Local) -> Option<FunctionId> {
+    match origin(cx.program, Body::Function(cx.id), local) {
+        Some(Origin::Closure(id)) => Some(id),
+        _ => None,
     }
-    None
 }
 
 fn unique_def(body: &FlowBody, local: Local) -> Option<&Op> {
