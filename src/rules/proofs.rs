@@ -1,4 +1,4 @@
-//! Bridges the 35 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 36 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -521,4 +521,15 @@ proof_rule!(
     study::pointer::run,
     "local JSON Pointer (#/...) resolution walks only a fixed segment, rejects false Boolean schemas via truthiness, or unescapes ~0 before ~1",
     "split after #/, unescape ~1 to / before ~0 to ~ globally, walk every token with Object.hasOwn, and accept Boolean schema terminals"
+);
+
+proof_rule!(
+    SAME_VALUE_ZERO_FOLDING,
+    "same-value-zero-folding",
+    P1,
+    Correctness,
+    Local,
+    study::same_value::run,
+    "a constant-value Set evaluator canonicalizes -0 to +0 via SameValueZero without tagging -0 on every numeric insertion path and restoring it on singleton readback",
+    "tag -0 with a private sentinel Symbol using Object.is(v, -0) on every numeric Set.add path (literal, unary, binary, logical, call) and restore the sentinel to -0 on singleton readback"
 );

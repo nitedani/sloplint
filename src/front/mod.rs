@@ -59,6 +59,7 @@ pub mod study_removal;
 pub mod study_replay;
 pub mod study_restart;
 pub mod study_route_match;
+pub mod study_same_value;
 pub mod study_schema;
 pub mod study_scopes;
 pub mod study_sourcemaps;

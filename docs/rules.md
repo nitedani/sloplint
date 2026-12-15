@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 487 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 488 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 161 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 162 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 36 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -599,6 +599,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `multivalue-field-loss` | P1 | local | correctness | A `FormData` or `URLSearchParams` codec that drops repeated values under the same key |
 | `reentrant-once-callback` | P1 | local | lifecycle | A one-shot callback that only stops in `finally`, letting synchronous reentrant triggers invoke it twice |
 | `route-hook-pathname-mismatch` | P1 | shape | correctness | Route selection and active-state hooks percent-decoding pathnames inconsistently or splitting `%2F` |
+| `same-value-zero-folding` | P1 | local | correctness | A constant-value `Set` evaluator canonicalizing `-0` to `+0` via `SameValueZero` without tagging every numeric insertion path and restoring `-0` on singleton readback |
 | `schema-allof-false-accept` | P1 | shape | contracts | JSON Schema `allOf` closed×open composition falsely accepting properties rejected by the combined schema |
 | `shadowed-conditional-export` | P2 | shape | contracts | `package.json#exports` placing `default` ahead of narrower conditions such as `types` or regenerating them out of order |
 | `sourcemap-wrapper-offset-drift` | P1 | local | correctness | Stack-frame remapping misapplying wrapper-prefix UTF-16 line or column offsets across wrapped lines |

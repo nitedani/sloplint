@@ -30,6 +30,7 @@ pub mod removal;
 pub mod replay;
 pub mod restart;
 pub mod route_match;
+pub mod same_value;
 pub mod schema;
 pub mod scopes;
 pub mod sourcemaps;

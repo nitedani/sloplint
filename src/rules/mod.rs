@@ -616,6 +616,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::roundtrip_conversion::RULE,
     &proofs::ROUTE_HOOK_PATHNAME_MISMATCH,
     &front::local::rules_of_hooks::RULE,
+    &proofs::SAME_VALUE_ZERO_FOLDING,
     &scattered_env_read::RULE,
     &import_emission::RULE,
     &proofs::SCHEMA_ALLOF_FALSE_ACCEPT,
