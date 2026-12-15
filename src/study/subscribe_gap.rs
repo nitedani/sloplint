@@ -1,9 +1,6 @@
 //! Pure Rust Bounded History Subscription-Gap Stale Snapshot Prover
 //! (`--study subscribe-gap`).
 //!
-//! Operates 100% on the parser-free `SubscribeGapProgramIr` extracted by
-//! `src/front/study_subscribe_gap.rs`.
-//!
 //! Starts the authoritative store at `0` and streams all words of `0..=5` writes
 //! over `{0, 1, 2}` split into `(prefix before construct, gap between construct
 //! and subscribe, suffix after subscribe)` = `sum_{n=0..5} 3^n * (n+1)*(n+2)/2`
@@ -15,8 +12,8 @@
 //! or direct store getter) and stale reads remaining at the final read
 //! (`1,094/6,652` -> `0`), plus empty-gap controls (`2,005/2,005` clean).
 
-use crate::front::study_subscribe_gap::{self, SnapshotSourceIr, SubscribeGapPipelineIr, SubscribeGapSite, SubscribeRefreshIr};
-use crate::model::Program;
+use super::order_flow::{self, Kind, Run, Trace, Value};
+use crate::model::{BinOp, FunctionId, Op, Program};
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,13 +25,74 @@ pub const EXPECTED_HISTORIES: usize = 6_652;
 /// Exact empty-gap control count: sum_{n=0..=5} 3^n * (n+1) = 2,005.
 pub const EXPECTED_EMPTY_GAP_CONTROLS: usize = 2_005;
 pub const MAX_HISTORIES: usize = 10_000;
-const MAX_CASES: usize = 64;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedProjectionIr {
+    pub field_name: String,
+    pub getter_name: String,
+    pub getter_site: StudySite,
+    pub init_site: Option<StudySite>,
+    pub update_method: Option<String>,
+    pub update_site: Option<StudySite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotSourceIr {
+    /// Snapshot getter reads directly from authoritative store state on every call.
+    DirectStoreRead { description: String, getter_site: StudySite },
+    /// Snapshot getter returns a cached projection field on the observer.
+    CachedProjection(Box<CachedProjectionIr>),
+    /// Projection depends on external/unmodeled state or getter cannot be resolved.
+    Unmodeled { reason: String, site: Option<StudySite> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubscribeRefreshIr {
+    /// Dominating unconditional refresh of the cached projection in the subscribe callback
+    /// before returning the disposer.
+    DominatingCallbackRefresh { method_name: String, site: StudySite },
+    /// Synchronous unconditional refresh/replay of the cached projection on attach /
+    /// first-listener (`subscribe`, `onSubscribe`, or `store.addObserver`).
+    SynchronousAttachRefresh { mechanism: String, site: StudySite },
+    /// Observer attaches eagerly to the store in its constructor and updates on delivery.
+    EagerConstructorAttach { site: StudySite },
+    /// Refresh call exists but is guarded by a condition that does NOT dominate the
+    /// subscribe path (e.g., restoration flag or conditional fetch guard).
+    GuardedRefresh { method_name: String, guard_excerpt: String, contradicts_subscribe: bool, site: StudySite },
+    /// No refresh occurs on subscribe/attach before returning the disposer.
+    MissingRefresh,
+    /// Not applicable (direct store read).
+    NotNeeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscribeGapPipelineIr {
+    pub adapter_path: String,
+    pub adapter_fn: String,
+    pub hook_name: String,
+    pub observer_path: Option<String>,
+    pub observer_name: String,
+    pub subscribable_path: Option<String>,
+    pub subscribable_name: Option<String>,
+    pub subscribe_method: Option<String>,
+    pub listener_field: Option<String>,
+    pub store_path: Option<String>,
+    pub store_name: Option<String>,
+    pub store_write_method: Option<String>,
+    pub store_state_field: Option<String>,
+    pub snapshot_source: SnapshotSourceIr,
+    pub subscribe_refresh: SubscribeRefreshIr,
+    pub updates_on_delivery: bool,
+    pub store_write_before_attach: bool,
+    pub blocking_reasons: Vec<String>,
+    pub sites: Vec<StudySite>,
+    pub source_digests: Vec<(String, String)>,
+}
 
 // ---------------------------------------------------------------------------
 // Pure Rust Bounded History Prover
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GapModelSpec {
     pub direct_store_read: bool,
     pub eager_attach_at_construct: bool,
@@ -199,7 +257,10 @@ pub fn model_spec_from_ir(pipe: &SubscribeGapPipelineIr) -> Result<GapModelSpec,
 }
 
 pub fn prove_pipeline(pipe: &SubscribeGapPipelineIr) -> Result<SubscribeGapProof, String> {
-    let spec = model_spec_from_ir(pipe)?;
+    prove(model_spec_from_ir(pipe)?)
+}
+
+fn prove(spec: GapModelSpec) -> Result<SubscribeGapProof, String> {
     let mut total_histories = 0usize;
     let mut empty_gap_controls = 0usize;
     let mut empty_gap_clean = 0usize;
@@ -288,11 +349,272 @@ fn replay_witness(pipe: &SubscribeGapPipelineIr, w: &SubscribeGapWitness) -> Opt
 // Top-Level Study Entry Point & `--diff` Contrast
 // ---------------------------------------------------------------------------
 
+fn extract_program(p: &Program) -> Vec<SubscribeGapPipelineIr> {
+    let mut pipelines = Vec::new();
+    for (id, body) in order_flow::functions(p) {
+        if !body.ops.iter().any(|op| matches!(op, Op::Call { args, .. } if args.len() >= 2))
+            || !body.ops.iter().any(|op| matches!(op, Op::Closure { .. }))
+        {
+            continue;
+        }
+        let mut trace = Trace::new(p);
+        let setup = trace.run(id, None, &[]);
+        for (hook, call) in trace.calls(setup.events) {
+            let [sub, get, ..] = call.args.as_slice() else { continue };
+            if call.target.is_some() && trace.calls(hook + 1..call.end).any(|(_, nested)| nested.args.starts_with(&[*sub, *get])) {
+                continue;
+            }
+            let Some(getter) = trace.closure(*get) else { continue };
+            if !p.function(getter).params.is_empty() {
+                continue;
+            }
+            let subscribe = trace.closure(*sub).or_else(|| {
+                let Kind::Call(i) = trace.values[trace.resolve(*sub)] else { return None };
+                trace.closure(*trace.events[i].call()?.args.first()?)
+            });
+            if let Some(pipe) = pipeline(trace.clone(), id, hook, subscribe, getter) {
+                pipelines.push(pipe);
+            }
+        }
+    }
+    pipelines
+}
+
+fn pipeline(
+    mut trace: Trace,
+    owner: FunctionId,
+    hook: usize,
+    subscribe: Option<FunctionId>,
+    getter: FunctionId,
+) -> Option<SubscribeGapPipelineIr> {
+    let p = trace.p;
+    let read = trace.run(getter, None, &[]);
+    let value = read.result?;
+    let cache = trace.cell(value);
+    let initial = trace.writes(0..hook).rfind(|(_, cell, _)| *cell == cache);
+    let direct = initial.is_none();
+    if !matches!(trace.values[cache], Kind::Field(..) | Kind::Binding(..)) {
+        return None;
+    }
+    let observer = match trace.values[cache] {
+        Kind::Field(base, _) => Some(base),
+        _ => None,
+    };
+    let mut sites = vec![trace.events[hook].site(p, "Snapshot and subscription handoff")];
+    let mut reasons = Vec::new();
+    let registration = subscribe.map(|id| trace.run(id, None, &[]));
+    let attach = registration.as_ref().and_then(|run| {
+        trace.calls(run.events.clone()).find_map(|(i, c)| {
+            if c.target.is_some() && c.receiver.is_some() && trace.registrations(i + 1..c.end).next().is_some() { Some(i) } else { None }
+        })
+    });
+    if attach.is_none() {
+        if initial.is_none() || observer.is_none() || subscribe.is_some() {
+            return None;
+        }
+        reasons.push("unresolved subscription callback".to_owned());
+    }
+    let mut refresh = SubscribeRefreshIr::MissingRefresh;
+    let mut delivered = None;
+    let mut listener = None;
+    if let Some(cut) = attach {
+        let run = registration.as_ref().unwrap();
+        let receiver = trace.events[cut].call()?.receiver?;
+        if !direct && observer.is_some_and(|base| base != receiver) {
+            return None;
+        }
+        sites.push(trace.events[cut].site(p, "Listener registration"));
+        let (added, collection) = trace.registrations(cut + 1..trace.events[cut].call()?.end).next()?;
+        listener = Some(collection);
+        sites.push(trace.events[added].site(p, "Add listener"));
+        if trace.deferred(run.events.clone()) || p.function(subscribe?).is_async {
+            reasons.push("batched/async subscription".to_owned());
+        }
+        if let Some((_, _, source)) = initial {
+            delivered = delivery(&trace, cache, source, run, &mut reasons);
+            if let Some(delivery) = &delivered {
+                refresh = if delivery.registered < hook {
+                    SubscribeRefreshIr::EagerConstructorAttach { site: trace.events[delivery.registered].site(p, "Eager store attachment") }
+                } else {
+                    refresh_after(&trace, cut, run, cache, delivery.state, listener)
+                };
+                sites.extend([delivery.write.clone(), delivery.update.clone()]);
+            }
+        }
+    }
+    let getter_site = read.events.clone().next().map(|i| trace.events[i].site(p, "Snapshot getter")).unwrap_or_else(|| sites[0].clone());
+    if !read.events.is_empty() {
+        sites.push(getter_site.clone());
+    }
+    let snapshot_source = if let Some((init, _, source)) = initial {
+        let init_site = trace.events[init].site(p, "Initial cached projection");
+        sites.push(init_site.clone());
+        if let Some((_, c)) = trace.calls(0..init).find(|(_, c)| {
+            matches!(
+                (c.receiver.map(|v| trace.values[v]), c.name),
+                (Some(Kind::Global("Date")), "now") | (Some(Kind::Global("Math")), "random")
+            ) && trace.depends_on(source, c.result, init)
+        }) {
+            reasons.push(format!("projection depends on {}.{}", trace.label(c.receiver?), c.name));
+        }
+        SnapshotSourceIr::CachedProjection(Box::new(CachedProjectionIr {
+            field_name: trace.label(cache).into(),
+            getter_name: order_flow::name(p, getter).into(),
+            getter_site,
+            init_site: Some(init_site),
+            update_method: Some(order_flow::name(p, trace.events[init].id()).into()),
+            update_site: delivered.as_ref().map(|d| d.update.clone()),
+        }))
+    } else {
+        refresh = SubscribeRefreshIr::NotNeeded;
+        SnapshotSourceIr::DirectStoreRead { description: trace.label(cache).into(), getter_site }
+    };
+    match &refresh {
+        SubscribeRefreshIr::SynchronousAttachRefresh { site, .. }
+        | SubscribeRefreshIr::DominatingCallbackRefresh { site, .. }
+        | SubscribeRefreshIr::GuardedRefresh { site, .. }
+        | SubscribeRefreshIr::EagerConstructorAttach { site } => sites.push(site.clone()),
+        _ => {}
+    }
+    if trace.incomplete {
+        reasons.push("unresolved recursive call".to_owned());
+    }
+    let class = |v: Value| trace.classes.get(&v).map(|&(file, i)| &p.files[file].types[i].name);
+    let observer_name = observer.and_then(class).cloned().unwrap_or_else(|| trace.label(cache).into());
+    let sub = attach.and_then(|i| trace.events[i].call());
+    let method = sub.and_then(|c| c.target);
+    let store = delivered.as_ref().map(|d| d.writer);
+    Some(SubscribeGapPipelineIr {
+        adapter_path: p.function_path(owner).to_string(),
+        adapter_fn: order_flow::name(p, owner).into(),
+        hook_name: trace.events[hook].call()?.name.into(),
+        observer_path: observer.and_then(|v| trace.classes.get(&v)).map(|&(file, _)| p.files[file].path.to_string()),
+        observer_name,
+        subscribable_path: method.map(|id| p.function_path(id).to_string()),
+        subscribable_name: method.and_then(|id| p.function(id).class.clone()),
+        subscribe_method: sub.map(|c| c.name.into()),
+        listener_field: listener.map(|v| trace.label(v).into()),
+        store_path: store.map(|id| p.function_path(id).to_string()),
+        store_name: store.and_then(|id| p.function(id).class.clone()),
+        store_write_method: store.map(|id| order_flow::name(p, id).into()),
+        store_state_field: delivered.as_ref().map(|d| trace.label(d.state).into()),
+        snapshot_source,
+        subscribe_refresh: refresh,
+        updates_on_delivery: delivered.is_some(),
+        store_write_before_attach: delivered.is_some(),
+        blocking_reasons: reasons,
+        source_digests: order_flow::digests(p, &sites),
+        sites,
+    })
+}
+
+struct Delivery {
+    writer: FunctionId,
+    state: Value,
+    registered: usize,
+    write: StudySite,
+    update: StudySite,
+}
+
+fn delivery(trace: &Trace, cache: Value, source: Value, run: &Run, reasons: &mut Vec<String>) -> Option<Delivery> {
+    let p = trace.p;
+    for (registered, collection) in trace.registrations(0..run.events.end) {
+        let Kind::Field(store, _) = trace.values[collection] else { continue };
+        let Some(&class) = trace.classes.get(&store) else { continue };
+        if !trace.depends_on(source, store, run.events.start) {
+            continue;
+        }
+        for id in order_flow::methods(p, class) {
+            if order_flow::name(p, id) == "constructor" {
+                continue;
+            }
+            let mut probe = trace.clone();
+            let dispatch = probe.run(id, Some(store), &[]);
+            for (write, state, _) in probe.writes(dispatch.events.clone()) {
+                if !matches!(probe.values[state], Kind::Field(base, _) if base == store)
+                    || !trace.depends_on(source, state, run.events.start)
+                {
+                    continue;
+                }
+                if probe.deferred(dispatch.events.clone()) || p.function(id).is_async {
+                    reasons.push("batched/async delivery to cached projection".to_owned());
+                    continue;
+                }
+                if let Some((update, _, _)) = probe
+                    .writes(write + 1..dispatch.events.end)
+                    .find(|&(i, cell, next)| cell == cache && probe.read_between(next, state, write + 1..i))
+                {
+                    return Some(Delivery {
+                        writer: probe.events[write].id(),
+                        state,
+                        registered,
+                        write: probe.events[write].site(p, "Authoritative store mutation"),
+                        update: probe.events[update].site(p, "Synchronous delivery updates the cache"),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn refresh_after(trace: &Trace, cut: usize, run: &Run, cache: Value, state: Value, listener: Option<Value>) -> SubscribeRefreshIr {
+    let attach = &trace.events[cut];
+    let mut refresh = SubscribeRefreshIr::MissingRefresh;
+    for (i, cell, value) in trace.writes(cut + 1..run.events.end) {
+        if cell != cache || !trace.read_between(value, state, cut + 1..i) {
+            continue;
+        }
+        let event = &trace.events[i];
+        let site = event.site(trace.p, "Refresh cached projection");
+        let method_name = order_flow::name(trace.p, event.id()).to_owned();
+        let extra = event.guards.iter().find(|&&(guard, holds)| {
+            if attach.guards.iter().any(|&(v, h)| trace.same(v, guard) && h == holds) {
+                return false;
+            }
+            if let Kind::Binary(BinOp::Eq, a, b) = trace.values[guard]
+                && holds
+                && matches!(trace.values[b], Kind::One)
+                && matches!(trace.values[trace.cell(a)], Kind::Field(base, "size") if Some(base) == listener)
+            {
+                return false;
+            }
+            if !holds
+                && let Kind::Call(index) = trace.values[guard]
+                && let Some(predicate) = trace.events[index].call()
+                && predicate.args.contains(&value)
+                && predicate.args.iter().any(|&a| trace.cell(a) == cache)
+            {
+                return false;
+            }
+            true
+        });
+        if let Some(&(guard, holds)) = extra {
+            refresh = SubscribeRefreshIr::GuardedRefresh {
+                method_name,
+                guard_excerpt: trace.label(guard).into(),
+                contradicts_subscribe: attach.guards.iter().any(|&(v, h)| trace.same(v, guard) && h != holds),
+                site,
+            };
+        } else if i < attach.call().unwrap().end {
+            return SubscribeRefreshIr::SynchronousAttachRefresh { mechanism: method_name, site };
+        } else {
+            return SubscribeRefreshIr::DominatingCallbackRefresh { method_name, site };
+        }
+    }
+    refresh
+}
+
 type BasePipeEntry<'a> = (&'a SubscribeGapPipelineIr, Result<SubscribeGapProof, String>);
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_subscribe_gap::extract_program(head);
-    let base_ir = base.map(study_subscribe_gap::extract_program);
+    let mut cache = BTreeMap::new();
+    let mut evaluate = |pipe: &SubscribeGapPipelineIr| {
+        let spec = model_spec_from_ir(pipe)?;
+        cache.entry(spec).or_insert_with(|| prove(spec)).clone()
+    };
+    let head_ir = extract_program(head);
+    let base_ir = base.map(extract_program);
 
     let mut base_by_full: BTreeMap<(String, String, String), BasePipeEntry<'_>> = BTreeMap::new();
     let mut base_by_adapter: BTreeMap<(String, String), BasePipeEntry<'_>> = BTreeMap::new();
@@ -300,12 +622,12 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
     let mut single_base: Option<BasePipeEntry<'_>> = None;
 
     if let Some(ref b_ir) = base_ir {
-        for bp in &b_ir.pipelines {
-            let res = prove_pipeline(bp);
+        for bp in b_ir {
+            let res = evaluate(bp);
             base_by_full.insert((bp.adapter_path.clone(), bp.adapter_fn.clone(), bp.observer_name.clone()), (bp, res.clone()));
             base_by_adapter.entry((bp.adapter_path.clone(), bp.adapter_fn.clone())).or_insert((bp, res.clone()));
             base_by_fn_obs.entry((bp.adapter_fn.clone(), bp.observer_name.clone())).or_insert((bp, res.clone()));
-            if b_ir.pipelines.len() == 1 {
+            if b_ir.len() == 1 {
                 single_base = Some((bp, res));
             }
         }
@@ -313,14 +635,14 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for pipe in head_ir.pipelines.iter().take(MAX_CASES) {
-        let fallback_single = if head_ir.pipelines.len() == 1 { single_base.as_ref() } else { None };
+    for pipe in &head_ir {
+        let fallback_single = if head_ir.len() == 1 { single_base.as_ref() } else { None };
         let base_match = base_by_full
             .get(&(pipe.adapter_path.clone(), pipe.adapter_fn.clone(), pipe.observer_name.clone()))
             .or_else(|| base_by_adapter.get(&(pipe.adapter_path.clone(), pipe.adapter_fn.clone())))
             .or_else(|| base_by_fn_obs.get(&(pipe.adapter_fn.clone(), pipe.observer_name.clone())))
             .or(fallback_single);
-        cases.push(build_case(pipe, base.is_some(), base_match, &mut used_ids));
+        cases.push(build_case(pipe, evaluate(pipe), base.is_some(), base_match, &mut used_ids));
     }
 
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
@@ -329,6 +651,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
 fn build_case(
     pipe: &SubscribeGapPipelineIr,
+    result: Result<SubscribeGapProof, String>,
     has_base: bool,
     base_match: Option<&BasePipeEntry<'_>>,
     used_ids: &mut BTreeSet<String>,
@@ -342,9 +665,9 @@ fn build_case(
     }
 
     let title = format!("Subscription-gap snapshot freshness: `{}` -> `{}`", pipe.adapter_fn, pipe.observer_name);
-    let sites = collect_sites(pipe);
+    let sites = pipe.sites.clone();
 
-    match prove_pipeline(pipe) {
+    match result {
         Err(reason) => build_unknown_case(id, title, pipe, reason, sites),
         Ok(proof) => build_proved_case(id, title, pipe, &proof, has_base, base_match, sites),
     }
@@ -591,7 +914,7 @@ fn snapshot_source_label(src: &SnapshotSourceIr) -> String {
     match src {
         SnapshotSourceIr::DirectStoreRead { description, .. } => format!("direct store read ({description})"),
         SnapshotSourceIr::CachedProjection(proj) => {
-            format!("cached field `this.{}` via `{}()`", proj.field_name, proj.getter_name)
+            format!("cached projection `{}` via `{}()`", proj.field_name, proj.getter_name)
         }
         SnapshotSourceIr::Unmodeled { reason, .. } => format!("unmodeled ({reason})"),
     }
@@ -623,23 +946,6 @@ fn discharge_label(pipe: &SubscribeGapPipelineIr) -> String {
     }
 }
 
-fn collect_sites(pipe: &SubscribeGapPipelineIr) -> Vec<StudySite> {
-    let mut out = Vec::new();
-    for s in &pipe.sites {
-        let converted = to_study_site(s);
-        if !out.iter().any(|x: &StudySite| {
-            x.path == converted.path && x.line == converted.line && x.column == converted.column && x.label == converted.label
-        }) {
-            out.push(converted);
-        }
-    }
-    out
-}
-
-fn to_study_site(site: &SubscribeGapSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 // ---------------------------------------------------------------------------
 // Unit Tests (Pure Rust Bounded History Prover Verification)
 // ---------------------------------------------------------------------------
@@ -647,16 +953,9 @@ fn to_study_site(site: &SubscribeGapSite) -> StudySite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_subscribe_gap::CachedProjectionIr;
 
-    fn mk_site(label: &str) -> SubscribeGapSite {
-        SubscribeGapSite {
-            path: "src/useBaseQuery.ts".to_string(),
-            line: 1,
-            column: 1,
-            label: label.to_string(),
-            excerpt: label.to_string(),
-        }
+    fn mk_site(label: &str) -> StudySite {
+        StudySite { path: "src/useBaseQuery.ts".to_string(), line: 1, column: 1, label: label.to_string(), excerpt: label.to_string() }
     }
 
     fn mk_cached_pipeline(refresh: SubscribeRefreshIr) -> SubscribeGapPipelineIr {

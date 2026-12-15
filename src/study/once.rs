@@ -1,6 +1,5 @@
 //! Pure Rust Explicit-Stack Reentrant One-Shot Callback Prover (`--study once`).
 //!
-//! Operates 100% on the parser-free `OnceProgramIr` extracted by `src/front/study_once.rs`.
 //! For each one-shot watcher/listener wrapper joined to its reactive effect/scheduler loop,
 //! explores the exact finite bounded history space using an explicit call stack:
 //! - Initial reactive value `0`; first external write in `{1, 2}` (`2` choices)
@@ -10,8 +9,8 @@
 //! - Explicit stack tracks `claimed`, `active`, `oldValue`, `storeValue`, pending `finally` frames,
 //!   and invocation count (`<= 2` nested entries, `<= 4` internal writes, `<= 2,048` distinct states).
 
-use crate::front::study_once::{self, CleanupTiming, OnceCandidateIr, OnceSite, PreCalloutClaim};
-use crate::model::Program;
+use super::order_flow::{self, Kind, Run, Trace, Value};
+use crate::model::{BinOp, FunctionId, Op, Program};
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +20,137 @@ pub const VALUE_DOMAIN: u8 = 3;
 /// Exact history count: 2 first writes * (1 + 3 + 9 + 27 + 81) scripts * 2 completion modes = 484.
 pub const TOTAL_HISTORIES: usize = 484;
 pub const MAX_STATES: usize = 2_048;
-const MAX_CASES: usize = 64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CleanupTiming {
+    /// Disposal/stop runs unconditionally before invoking the saved user callback.
+    PreCalloutStop,
+    /// Disposal/stop runs inside `finally` after `try { saved_cb(...) }`.
+    PostCalloutFinally,
+    /// Disposal/stop runs after `saved_cb(...)` without `try`/`finally` protection.
+    PostCalloutUnprotected,
+}
+
+impl CleanupTiming {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PreCalloutStop => "pre-callout stop before invoking callback",
+            Self::PostCalloutFinally => "post-callout finally cleanup",
+            Self::PostCalloutUnprotected => "post-callout unprotected cleanup (no finally)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimCheckLocation {
+    JobEntrance,
+    WrapperEntrance,
+    Both,
+}
+
+impl ClaimCheckLocation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::JobEntrance => "job entrance",
+            Self::WrapperEntrance => "wrapper entrance",
+            Self::Both => "job and wrapper entrance",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreCalloutClaim {
+    /// No pre-callout claim flag protects the wrapper.
+    None,
+    /// Claim flag is initialized, assigned the blocking boolean before callout, and checked on reentry.
+    SetsBlockingAndChecked { flag_name: String, checked_at: ClaimCheckLocation },
+    /// Claim flag is checked on reentry, but pre-callout assignment sets the non-blocking constant.
+    SetsNonBlockingBroken { flag_name: String, assigned_expr: String },
+    /// Claim flag is assigned before callout, but never tested at job or wrapper entrance.
+    AssignedButUnchecked { flag_name: String },
+    /// Claim assignment is not statically reducible to a boolean constant.
+    Opaque { flag_name: String, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchedulerRoute {
+    /// Direct synchronous attachment (`effect.scheduler = job` or `() => job()`).
+    SyncDirect,
+    /// Conditional scheduler with an enabled synchronous default/fallback branch.
+    SyncDefaultBranch,
+    /// Async/microtask/timer-only scheduling without any synchronous branch.
+    AsyncOnly { mechanism: String },
+    /// Unresolved external scheduler without a synchronous branch.
+    Unresolved { reason: String },
+    /// Dynamic scheduler or handler replacement after setup.
+    DynamicReplacement { reason: String },
+    /// No verifiable feedback edge from effect/scheduler back to the job.
+    MissingFeedbackEdge,
+}
+
+impl SchedulerRoute {
+    pub fn is_sync_enabled(&self) -> bool {
+        matches!(self, Self::SyncDirect | Self::SyncDefaultBranch)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::SyncDirect => "synchronous direct scheduler".to_string(),
+            Self::SyncDefaultBranch => "synchronous default scheduler branch".to_string(),
+            Self::AsyncOnly { mechanism } => format!("async-only scheduler ({mechanism})"),
+            Self::Unresolved { reason } => format!("unresolved scheduler ({reason})"),
+            Self::DynamicReplacement { reason } => format!("dynamic replacement ({reason})"),
+            Self::MissingFeedbackEdge => "missing synchronous feedback edge".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnceCandidateIr {
+    pub wrapper_path: String,
+    pub effect_path: String,
+    pub registration_name: String,
+    pub wrapper_cb_name: String,
+    pub saved_cb_name: String,
+    pub effect_class_name: String,
+    pub job_name: String,
+    pub cleanup_timing: CleanupTiming,
+    pub pre_callout_claim: PreCalloutClaim,
+    pub scheduler_route: SchedulerRoute,
+    pub has_change_comparison: bool,
+    pub updates_old_value_before_callout: bool,
+    pub effect_holds_scheduler_reentrancy_lock: bool,
+    pub active_checked_on_reentry: bool,
+    pub blocking_reasons: Vec<String>,
+    pub sites: Vec<StudySite>,
+    pub source_digests: Vec<(String, String)>,
+}
+
+impl OnceCandidateIr {
+    pub fn protection_summary(&self) -> String {
+        match (&self.cleanup_timing, &self.pre_callout_claim) {
+            (CleanupTiming::PreCalloutStop, _) => "pre-callout stop before callback".to_string(),
+            (CleanupTiming::PostCalloutFinally, PreCalloutClaim::SetsBlockingAndChecked { flag_name, checked_at }) => {
+                format!("pre-callout claim `{flag_name}` (tested at {}) + finally cleanup", checked_at.label())
+            }
+            (CleanupTiming::PostCalloutFinally, PreCalloutClaim::SetsNonBlockingBroken { flag_name, assigned_expr }) => {
+                format!("broken claim `{flag_name} = {assigned_expr}` + post-callout finally cleanup")
+            }
+            (CleanupTiming::PostCalloutFinally, PreCalloutClaim::AssignedButUnchecked { flag_name }) => {
+                format!("unchecked claim `{flag_name}` + post-callout finally cleanup")
+            }
+            (CleanupTiming::PostCalloutFinally, PreCalloutClaim::Opaque { flag_name, .. }) => {
+                format!("opaque claim `{flag_name}` + post-callout finally cleanup")
+            }
+            (CleanupTiming::PostCalloutFinally, PreCalloutClaim::None) => {
+                "post-callout finally cleanup only (no pre-callout claim)".to_string()
+            }
+            (CleanupTiming::PostCalloutUnprotected, PreCalloutClaim::SetsBlockingAndChecked { flag_name, checked_at }) => {
+                format!("pre-callout claim `{flag_name}` (tested at {}) + unprotected post-callout stop", checked_at.label())
+            }
+            (CleanupTiming::PostCalloutUnprotected, _) => "post-callout unprotected cleanup (no finally, no claim)".to_string(),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pure Rust Explicit-Stack Reentrancy Prover
@@ -108,7 +237,7 @@ impl OnceProof {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct OnceModel {
     cleanup_timing: CleanupTiming,
     pre_callout_claims: bool,
@@ -129,15 +258,12 @@ impl OnceModel {
             return Err(cand.scheduler_route.label());
         }
         let pre_callout_claims = matches!(cand.pre_callout_claim, PreCalloutClaim::SetsBlockingAndChecked { .. });
-        let scheduler_blocks_reentrancy = cand.effect_holds_scheduler_reentrancy_lock
-            || !cand.running_guard_cleared_before_callout
-            || !cand.notified_guard_cleared_before_trigger;
         Ok(Self {
             cleanup_timing: cand.cleanup_timing,
             pre_callout_claims,
             has_change_comparison: cand.has_change_comparison,
             updates_old_value_before_callout: cand.updates_old_value_before_callout,
-            scheduler_blocks_reentrancy,
+            scheduler_blocks_reentrancy: cand.effect_holds_scheduler_reentrancy_lock,
         })
     }
 }
@@ -174,7 +300,10 @@ struct HistoryOutcome {
 }
 
 pub fn prove_candidate(cand: &OnceCandidateIr) -> Result<OnceProof, String> {
-    let model = OnceModel::from_candidate(cand)?;
+    prove(OnceModel::from_candidate(cand)?)
+}
+
+fn prove(model: OnceModel) -> Result<OnceProof, String> {
     let mut visited_states: BTreeSet<StackStateKey> = BTreeSet::new();
 
     let mut total_histories = 0usize;
@@ -416,11 +545,339 @@ fn replay_witness(cand: &OnceCandidateIr, witness: &OnceWitness) -> Option<Histo
 // Top-Level Study Entry Point & `--diff` Contrast
 // ---------------------------------------------------------------------------
 
+fn extract_program(p: &Program) -> Vec<OnceCandidateIr> {
+    let mut candidates = Vec::new();
+    for (owner, body) in order_flow::functions(p) {
+        if body.params == 0 || !body.ops.iter().any(|op| matches!(op, Op::Closure { .. })) || !body.locals.iter().any(|l| l.captured) {
+            continue;
+        }
+        let mut trace = Trace::new(p);
+        let setup = trace.run(owner, None, &[]);
+        if let Some(wrapper) = setup.result.and_then(|v| trace.closure(v))
+            && let Some(candidate) = guarded_wrapper(trace.clone(), owner, wrapper, &setup)
+        {
+            candidates.push(candidate);
+        }
+        let mut seen = BTreeSet::new();
+        for (i, cell, value) in trace.writes(setup.events.clone()) {
+            let Kind::Binding(id, l) = trace.values[cell] else { continue };
+            if id != owner || l >= body.this() || !seen.insert(cell) {
+                continue;
+            }
+            let Some(wrapper) = trace.closure(value) else { continue };
+            if let Some(candidate) = watcher(trace.clone(), owner, wrapper, cell, i, &setup) {
+                candidates.push(candidate);
+            }
+        }
+        for (i, call) in trace.calls(setup.events.clone()) {
+            let remove = match call.name {
+                "addEventListener" => "removeEventListener",
+                "on" | "addListener" => "off",
+                _ => continue,
+            };
+            if call.name == "addEventListener"
+                && let Some(&options) = call.args.get(2)
+                && trace
+                    .writes(0..i)
+                    .rfind(|&(_, slot, _)| matches!(trace.values[slot], Kind::Field(base, "once") if base == trace.resolve(options)))
+                    .is_some_and(|(_, _, value)| trace.bool_value(value) == Some(true))
+            {
+                continue;
+            }
+            let Some(wrapper) = call.args.get(1).and_then(|v| trace.closure(*v)) else { continue };
+            let mut probe = trace.clone();
+            let run = probe.run(wrapper, None, &[]);
+            let stop = probe.calls(run.events.clone()).find_map(|(j, c)| {
+                (c.receiver == call.receiver
+                    && (c.name == remove || remove == "off" && c.name == "removeListener")
+                    && c.args.get(1).and_then(|v| probe.closure(*v)) == Some(wrapper)
+                    && c.args.first().zip(call.args.first()).is_some_and(|(&a, &b)| probe.same(a, b)))
+                .then_some(j)
+            });
+            if let Some(stop) = stop
+                && let Some(cut) = callback(&probe, owner, &run)
+                && let Some(candidate) = direct(&probe, &setup, owner, wrapper, cut, stop, i)
+            {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates
+}
+
+fn callback(trace: &Trace, owner: FunctionId, run: &Run) -> Option<usize> {
+    trace.calls(run.events.clone()).find_map(|(i, c)| {
+        let Kind::Binding(id, l) = trace.values[trace.resolve(c.callee?)] else { return None };
+        (id == owner && (l as usize) < trace.p.function(owner).params.len() && !c.new).then_some(i)
+    })
+}
+
+fn guarded_wrapper(mut trace: Trace, owner: FunctionId, wrapper: FunctionId, setup: &Run) -> Option<OnceCandidateIr> {
+    let run = trace.run(wrapper, None, &[]);
+    let cut = callback(&trace, owner, &run)?;
+    for (stop, cell, value) in trace.writes(run.events) {
+        let Some(open) = guard(&trace, cut, cell) else { continue };
+        if trace.bool_value(value) != Some(!open) {
+            continue;
+        }
+        let init =
+            trace.writes(setup.events.clone()).find_map(|(i, c, v)| (c == cell && trace.bool_value(v) == Some(open)).then_some(i))?;
+        return direct(&trace, setup, owner, wrapper, cut, stop, init);
+    }
+    None
+}
+
+fn guard(trace: &Trace, cut: usize, cell: Value) -> Option<bool> {
+    trace.events[cut].guards.iter().find_map(|&(v, holds)| (trace.cell(v) == cell).then_some(holds))
+}
+
+fn timing(trace: &Trace, cut: usize, stop: usize) -> CleanupTiming {
+    if stop < cut {
+        CleanupTiming::PreCalloutStop
+    } else if trace.events[cut].unwinds_through(trace.p, &trace.events[stop]) {
+        CleanupTiming::PostCalloutFinally
+    } else {
+        CleanupTiming::PostCalloutUnprotected
+    }
+}
+
+fn direct(
+    trace: &Trace,
+    setup: &Run,
+    owner: FunctionId,
+    wrapper: FunctionId,
+    cut: usize,
+    stop: usize,
+    registration: usize,
+) -> Option<OnceCandidateIr> {
+    let p = trace.p;
+    let callback = trace.events[cut].call()?.callee?;
+    let mut sites = vec![
+        trace.events[registration].site(p, "One-shot registration"),
+        trace.events[cut].site(p, "User callback"),
+        trace.events[stop].site(p, "Consume one-shot registration"),
+    ];
+    let mut reasons = Vec::new();
+    if p.function(wrapper).is_async || trace.incomplete || trace.deferred(cut.min(stop)..cut.max(stop)) {
+        reasons.push("unresolved synchronous invocation or cleanup".into());
+    }
+    if trace.events[stop].guards.iter().any(|&(v, h)| guard(trace, cut, trace.cell(v)) != Some(h)) {
+        reasons.push("conditional one-shot cleanup".into());
+    }
+    Some(OnceCandidateIr {
+        wrapper_path: p.function_path(owner).to_string(),
+        effect_path: p.function_path(wrapper).to_string(),
+        registration_name: order_flow::name(p, owner).into(),
+        wrapper_cb_name: trace.label(callback).into(),
+        saved_cb_name: trace.label(callback).into(),
+        effect_class_name: "one-shot registration".into(),
+        job_name: order_flow::name(p, wrapper).into(),
+        cleanup_timing: timing(trace, cut, stop),
+        pre_callout_claim: claim(trace, setup, setup.events.end, cut, None, &mut sites),
+        scheduler_route: SchedulerRoute::SyncDirect,
+        has_change_comparison: false,
+        updates_old_value_before_callout: false,
+        effect_holds_scheduler_reentrancy_lock: false,
+        active_checked_on_reentry: true,
+        blocking_reasons: reasons,
+        source_digests: order_flow::digests(p, &sites),
+        sites,
+    })
+}
+
+fn watcher(
+    mut trace: Trace,
+    owner: FunctionId,
+    wrapper: FunctionId,
+    cell: Value,
+    registration: usize,
+    setup: &Run,
+) -> Option<OnceCandidateIr> {
+    let p = trace.p;
+    let wrapped = trace.run(wrapper, None, &[]);
+    let cut = callback(&trace, owner, &wrapped)?;
+    let saved = trace.events[cut].call()?.callee?;
+    if trace.resolve(saved) != cell {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    let dynamic = trace.writes(registration + 1..setup.events.end).any(|(_, c, _)| c == cell);
+    if dynamic {
+        reasons.push("dynamic handler replacement outside one-shot wrapper".to_owned());
+    }
+    if trace.deferred(wrapped.events.clone()) || p.function(wrapper).is_async {
+        reasons.push("async cleanup inside one-shot wrapper".to_owned());
+    }
+    let (schedule, effect, key, route) = trace.writes(setup.events.clone()).find_map(|(i, c, v)| {
+        let Kind::Field(base, key) = trace.values[c] else { return None };
+        if !matches!(trace.values[base], Kind::Call(_)) || !trace.choices(v).iter().any(|&a| trace.closure(a).is_some()) {
+            return None;
+        }
+        Some((i, base, key, v))
+    })?;
+    let mut sites = vec![
+        trace.events[registration].site(p, "Install one-shot wrapper"),
+        trace.events[cut].site(p, "Invoke saved callback"),
+        trace.events[schedule].site(p, "Scheduler attachment"),
+    ];
+    let mut scheduler_route = SchedulerRoute::MissingFeedbackEdge;
+    let mut job = None;
+    let mut job_guard = None;
+    let mut old_write = false;
+    let mut compared = false;
+    let choices = trace.choices(route);
+    for &branch in &choices {
+        let Some(id) = trace.closure(branch) else { continue };
+        let run = trace.run(id, None, &[]);
+        if p.function(id).is_async || trace.deferred(run.events.clone()) {
+            scheduler_route = SchedulerRoute::AsyncOnly { mechanism: order_flow::name(p, id).into() };
+            continue;
+        }
+        let Some((invoke, c)) = trace.calls(run.events.clone()).find(|(_, c)| c.target == Some(wrapper)) else { continue };
+        job = Some(trace.events[invoke].id());
+        job_guard = Some(invoke);
+        if let Some(&next) = c.args.first() {
+            old_write = trace
+                .writes(run.events.start..invoke)
+                .any(|(_, storage, value)| matches!(trace.values[storage], Kind::Binding(f, _) if f == owner) && value == next);
+            compared = trace.calls(run.events.start..invoke).any(|(_, c)| c.args.len() >= 2 && c.args[0] == next);
+        }
+        scheduler_route = if choices.len() > 1 { SchedulerRoute::SyncDefaultBranch } else { SchedulerRoute::SyncDirect };
+        break;
+    }
+    let class = trace.classes.get(&effect).copied();
+    let mut locked = false;
+    let mut active = false;
+    if let Some(class) = class {
+        let mut trigger = None;
+        for id in order_flow::methods(p, class) {
+            if !p.function(id).calls.iter().any(|c| c.name == key) {
+                continue;
+            }
+            let run = trace.run(id, Some(effect), &[]);
+            if let Some((fire, _)) = trace.calls(run.events.clone()).find(|(_, c)| c.receiver == Some(effect) && c.name == key) {
+                trigger = Some(fire);
+                locked = trace
+                    .writes(run.events.start..fire)
+                    .any(|(_, slot, value)| guard(&trace, fire, slot).is_some_and(|b| trace.bool_value(value) == Some(!b)));
+                if p.function(id).is_async || trace.deferred(run.events) {
+                    reasons.push("async-only effect scheduler".into());
+                }
+                break;
+            }
+        }
+        if let Some(fire) = trigger {
+            sites.push(trace.events[fire].site(p, "Synchronous scheduler trigger"));
+        } else {
+            reasons.push("unresolved effect trigger".into());
+        }
+    } else {
+        reasons.push("unresolved effect class".into());
+    }
+    let stop = trace.writes(wrapped.events.clone()).find_map(|(i, slot, value)| {
+        if !matches!(trace.values[slot], Kind::Field(base, _) if base == effect) {
+            return None;
+        }
+        let mask = match trace.values[value] {
+            Kind::Binary(BinOp::BitAnd, base, neg) if trace.cell(base) == slot => {
+                let Kind::BitNot(bit) = trace.values[neg] else { return None };
+                Some(trace.cell(bit))
+            }
+            _ if trace.bool_value(value) == Some(false) => None,
+            _ => return None,
+        };
+        active = job_guard.is_some_and(|j| {
+            trace.events[j].guards.iter().any(|&(guard, holds)| {
+                if !holds {
+                    return false;
+                }
+                match trace.values[guard] {
+                    Kind::Binary(BinOp::BitAnd, base, bit) => trace.cell(base) == slot && Some(trace.cell(bit)) == mask,
+                    _ => trace.cell(guard) == slot && mask.is_none(),
+                }
+            })
+        });
+        Some(i)
+    });
+    let cleanup_timing = if let Some(stop) = stop {
+        sites.push(trace.events[stop].site(p, "Deactivate effect"));
+        timing(&trace, cut, stop)
+    } else {
+        reasons.push("unresolved effect cleanup".into());
+        CleanupTiming::PostCalloutUnprotected
+    };
+    if !active && job_guard.is_some() {
+        reasons.push("unresolved active guard on reentry".into());
+    }
+    let pre_callout_claim = claim(&trace, setup, wrapped.events.start, cut, job_guard, &mut sites);
+    if trace.incomplete {
+        reasons.push("unresolved recursive call".into());
+    }
+    Some(OnceCandidateIr {
+        wrapper_path: p.function_path(owner).to_string(),
+        effect_path: class.map_or_else(|| p.function_path(owner).to_string(), |(file, _)| p.files[file].path.to_string()),
+        registration_name: order_flow::name(p, owner).into(),
+        wrapper_cb_name: trace.label(cell).into(),
+        saved_cb_name: trace.label(saved).into(),
+        effect_class_name: class.map_or_else(|| "unresolved".into(), |(file, i)| p.files[file].types[i].name.clone()),
+        job_name: job.map_or("scheduler", |id| order_flow::name(p, id)).into(),
+        cleanup_timing,
+        pre_callout_claim,
+        scheduler_route,
+        has_change_comparison: compared,
+        updates_old_value_before_callout: old_write,
+        effect_holds_scheduler_reentrancy_lock: locked,
+        active_checked_on_reentry: active,
+        blocking_reasons: reasons,
+        source_digests: order_flow::digests(p, &sites),
+        sites,
+    })
+}
+
+fn claim(trace: &Trace, setup: &Run, start: usize, cut: usize, job: Option<usize>, sites: &mut Vec<StudySite>) -> PreCalloutClaim {
+    let mut unchecked = PreCalloutClaim::None;
+    for (i, cell, v) in trace.writes(start..cut).rev() {
+        if !trace.writes(setup.events.clone()).any(|(_, c, initial)| c == cell && trace.bool_value(initial).is_some()) {
+            continue;
+        }
+        let flag_name = trace.label(cell).to_string();
+        let wrapper = guard(trace, cut, cell);
+        let entrance = job.and_then(|j| guard(trace, j, cell));
+        let checked_at = match (wrapper, entrance) {
+            (Some(_), Some(_)) => ClaimCheckLocation::Both,
+            (Some(_), None) => ClaimCheckLocation::WrapperEntrance,
+            (None, Some(_)) => ClaimCheckLocation::JobEntrance,
+            _ => {
+                unchecked = PreCalloutClaim::AssignedButUnchecked { flag_name };
+                continue;
+            }
+        };
+        sites.push(trace.events[i].site(trace.p, "Pre-callout claim"));
+        if trace.events[i].guards.iter().any(|&(v, h)| guard(trace, cut, trace.cell(v)) != Some(h)) {
+            return PreCalloutClaim::Opaque { flag_name, reason: "conditional assignment".into() };
+        }
+        let Some(value) = trace.bool_value(v) else {
+            return PreCalloutClaim::Opaque { flag_name, reason: "non-constant assignment".into() };
+        };
+        return if Some(value) == wrapper.or(entrance) {
+            PreCalloutClaim::SetsNonBlockingBroken { flag_name, assigned_expr: value.to_string() }
+        } else {
+            PreCalloutClaim::SetsBlockingAndChecked { flag_name, checked_at }
+        };
+    }
+    unchecked
+}
+
 type BaseCandEntry<'a> = (&'a OnceCandidateIr, Result<OnceProof, String>);
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_once::extract_program(head);
-    let base_ir = base.map(study_once::extract_program);
+    let mut cache = BTreeMap::new();
+    let mut evaluate = |cand: &OnceCandidateIr| {
+        let model = OnceModel::from_candidate(cand)?;
+        cache.entry(model).or_insert_with(|| prove(model)).clone()
+    };
+    let head_ir = extract_program(head);
+    let base_ir = base.map(extract_program);
 
     let mut base_by_full: BTreeMap<(String, String, String, String), BaseCandEntry<'_>> = BTreeMap::new();
     let mut base_by_reg: BTreeMap<(String, String), BaseCandEntry<'_>> = BTreeMap::new();
@@ -428,15 +885,15 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
     let mut single_base: Option<BaseCandEntry<'_>> = None;
 
     if let Some(ref b_ir) = base_ir {
-        for bc in &b_ir.candidates {
-            let res = prove_candidate(bc);
+        for bc in b_ir {
+            let res = evaluate(bc);
             base_by_full.insert(
                 (bc.wrapper_path.clone(), bc.registration_name.clone(), bc.effect_path.clone(), bc.effect_class_name.clone()),
                 (bc, res.clone()),
             );
             base_by_reg.entry((bc.wrapper_path.clone(), bc.registration_name.clone())).or_insert((bc, res.clone()));
             base_by_names.entry((bc.registration_name.clone(), bc.effect_class_name.clone())).or_insert((bc, res.clone()));
-            if b_ir.candidates.len() == 1 {
+            if b_ir.len() == 1 {
                 single_base = Some((bc, res));
             }
         }
@@ -444,14 +901,14 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for cand in head_ir.candidates.iter().take(MAX_CASES) {
-        let fallback_single = if head_ir.candidates.len() == 1 { single_base.as_ref() } else { None };
+    for cand in &head_ir {
+        let fallback_single = if head_ir.len() == 1 { single_base.as_ref() } else { None };
         let base_match = base_by_full
             .get(&(cand.wrapper_path.clone(), cand.registration_name.clone(), cand.effect_path.clone(), cand.effect_class_name.clone()))
             .or_else(|| base_by_reg.get(&(cand.wrapper_path.clone(), cand.registration_name.clone())))
             .or_else(|| base_by_names.get(&(cand.registration_name.clone(), cand.effect_class_name.clone())))
             .or(fallback_single);
-        cases.push(build_case(cand, base.is_some(), base_match, &mut used_ids));
+        cases.push(build_case(cand, evaluate(cand), base.is_some(), base_match, &mut used_ids));
     }
 
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
@@ -460,6 +917,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
 fn build_case(
     cand: &OnceCandidateIr,
+    result: Result<OnceProof, String>,
     has_base: bool,
     base_match: Option<&BaseCandEntry<'_>>,
     used_ids: &mut BTreeSet<String>,
@@ -473,9 +931,9 @@ fn build_case(
     }
 
     let title = format!("Reentrant one-shot callback: `{}` -> `{}` (`{}`)", cand.registration_name, cand.job_name, cand.effect_class_name);
-    let sites = collect_sites(&cand.sites);
+    let sites = cand.sites.clone();
 
-    match prove_candidate(cand) {
+    match result {
         Err(reason) => build_unknown_case(id, title, cand, reason, sites),
         Ok(proof) => build_proved_case(id, title, cand, &proof, has_base, base_match, sites),
     }
@@ -585,7 +1043,7 @@ fn build_proved_case(
             .to_string(),
         "Outer one-shot callback performs 0..=4 synchronous writes over {0, 1, 2} and then returns normally or throws; nested callbacks return immediately."
             .to_string(),
-        "Default synchronous scheduler route is active; running/notified effect flags are cleared prior to user callout as extracted from the effect module."
+        "Synchronous delivery can recur during user code unless a guard or prior removal blocks the next entry."
             .to_string(),
     ];
 
@@ -733,24 +1191,6 @@ fn compute_diff_contrast(
     }
 }
 
-fn collect_sites(raw: &[OnceSite]) -> Vec<StudySite> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut seen = BTreeSet::new();
-    for s in raw {
-        let key = (s.path.clone(), s.line, s.column, s.label.clone());
-        if seen.insert(key) {
-            out.push(StudySite {
-                path: s.path.clone(),
-                line: s.line,
-                column: s.column,
-                label: s.label.clone(),
-                excerpt: s.excerpt.clone(),
-            });
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // Unit Tests (Pure Rust Explicit-Stack Prover Oracles)
 // ---------------------------------------------------------------------------
@@ -758,7 +1198,6 @@ fn collect_sites(raw: &[OnceSite]) -> Vec<StudySite> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_once::{ClaimCheckLocation, SchedulerRoute};
 
     fn base_candidate(cleanup_timing: CleanupTiming, pre_callout_claim: PreCalloutClaim) -> OnceCandidateIr {
         OnceCandidateIr {
@@ -767,7 +1206,6 @@ mod tests {
             registration_name: "watch".to_string(),
             wrapper_cb_name: "cb".to_string(),
             saved_cb_name: "_cb".to_string(),
-            effect_var_name: "effect".to_string(),
             effect_class_name: "ReactiveEffect".to_string(),
             job_name: "job".to_string(),
             cleanup_timing,
@@ -775,8 +1213,6 @@ mod tests {
             scheduler_route: SchedulerRoute::SyncDefaultBranch,
             has_change_comparison: true,
             updates_old_value_before_callout: true,
-            running_guard_cleared_before_callout: true,
-            notified_guard_cleared_before_trigger: true,
             effect_holds_scheduler_reentrancy_lock: false,
             active_checked_on_reentry: true,
             blocking_reasons: Vec::new(),
