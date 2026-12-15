@@ -142,6 +142,7 @@ pub fn run_proof_study(dir: &Path, engine: &str, diff: Option<&str>) -> serde_js
         "retry-input" => slopzero::study::retry_input::run(&head_program, base_ref),
         "captured-constant" => slopzero::study::captured_constant::run(&head_program, base_ref),
         "cyclic-next-hop" => slopzero::study::cyclic_next_hop::run(&head_program, base_ref),
+        "form-redecode" => slopzero::study::form_redecode::run(&head_program, base_ref),
         other => panic!("unknown proof engine `{other}`"),
     };
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));

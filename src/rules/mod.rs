@@ -455,6 +455,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::FLOATING_PROMISE,
     &front::local::focused_test::RULE,
     &front::typecheck::FOR_IN_ARRAY,
+    &proofs::FORM_VALUE_REDECODE,
     &forwarding_chain::RULE,
     &proofs::FRAGMENTED_PERMIT_DEADLOCK,
     &function_churn_thrash::RULE,

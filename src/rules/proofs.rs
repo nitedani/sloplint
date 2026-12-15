@@ -1,4 +1,4 @@
-//! Bridges the 45 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 46 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -631,4 +631,15 @@ proof_rule!(
     study::cyclic_next_hop::run,
     "all-pairs Floyd-Warshall binary64 relaxation installs a cyclic next-hop table that passes `dist[i][i] < 0` and loops forever in stateless reconstruction, or reverses tree-stack expansion into disconnected routes",
     "store immutable path-witness tree nodes during relaxation, push `(right, left)` onto an explicit LIFO stack so left expands first, and erase closed suffixes on repeated vertices"
+);
+
+proof_rule!(
+    FORM_VALUE_REDECODE,
+    "form-value-redecode",
+    P1,
+    Correctness,
+    Shape,
+    study::form_redecode::run,
+    "a paired `URLSearchParams` decoder runs `decodeURIComponent` a second time on entry values that WHATWG `application/x-www-form-urlencoded` parsing already decoded, corrupting ordinary percent strings or throwing `URIError`",
+    "remove the redundant `decodeURIComponent` call and consume the `URLSearchParams` entry value directly"
 );

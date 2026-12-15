@@ -46,6 +46,7 @@ pub mod study_elapsed;
 pub mod study_equality_match;
 pub mod study_export_order;
 pub mod study_fields;
+pub mod study_form_redecode;
 pub mod study_half_open;
 pub mod study_histogram;
 pub mod study_hydration;

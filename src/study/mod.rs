@@ -15,6 +15,7 @@ pub mod elapsed;
 pub mod equality_match;
 pub mod export_order;
 pub mod fields;
+pub mod form_redecode;
 pub mod half_open;
 pub mod histogram;
 pub mod hydration;
