@@ -135,6 +135,7 @@ pub fn run_proof_study(dir: &Path, engine: &str, diff: Option<&str>) -> serde_js
         "same-value" => slopzero::study::same_value::run(&head_program, base_ref),
         "semaphore" => slopzero::study::semaphore::run(&head_program, base_ref),
         "replace-template" => slopzero::study::replace_template::run(&head_program, base_ref),
+        "equality-match" => slopzero::study::equality_match::run(&head_program, base_ref),
         other => panic!("unknown proof engine `{other}`"),
     };
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));

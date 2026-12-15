@@ -1,4 +1,4 @@
-//! Bridges the 38 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 39 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -554,4 +554,15 @@ proof_rule!(
     study::replace_template::run,
     "passing a serialized value as a string replacement argument to String.prototype.replace/replaceAll triggers ECMAScript GetSubstitution (`$$`, `$&`, `$'`, `` $` ``) and silently corrupts configured inputs",
     "pass a replacer callback `() => serialized` (without invoking it eagerly) or escape every `$` with `.replace(/\\$/g, '$$$$')`"
+);
+
+proof_rule!(
+    REUSED_EQUALITY_MATCH,
+    "reused-equality-match",
+    P1,
+    Correctness,
+    Local,
+    study::equality_match::run,
+    "structural Set or Map equality reuses matched right-hand entries across outer iterations or pops the tail without swapping in the matched index, turning multiset equality into asymmetric containment",
+    "snapshot right-hand entries into an array and consume each matched index once via swap-and-pop (`remaining[i] = remaining[remaining.length - 1]; remaining.pop()`) or `remaining.splice(i, 1)`"
 );

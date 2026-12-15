@@ -614,6 +614,7 @@ pub static RULES: &[&Rule] = &[
     &flow_protocol::RESOURCE_LEAK_ON_ERROR_PATH,
     &front::local::rethrow_only_catch::RULE,
     &front::typecheck::RETURN_THIS_TYPE,
+    &proofs::REUSED_EQUALITY_MATCH,
     &front::local::rollback_array::RULE,
     &front::local::roundtrip_conversion::RULE,
     &proofs::ROUTE_HOOK_PATHNAME_MISMATCH,
