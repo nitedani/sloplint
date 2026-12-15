@@ -13,6 +13,7 @@ pub mod export_order;
 pub mod fields;
 pub mod hydration;
 pub mod invalidation;
+pub mod latest;
 pub mod leases;
 pub mod limits;
 pub mod memo;

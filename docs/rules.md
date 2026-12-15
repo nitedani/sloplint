@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 481 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 482 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -10,7 +10,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 |---|---|---|
 | correctness | 157 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
-| async | 35 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| async | 36 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
@@ -604,6 +604,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `stream-premature-write-before-drain` | P1 | local | async | Writing chunks after `stream.write()` returns `false` without awaiting `'drain'` |
 | `strict-mode-effect-replay-drift` | P1 | local | lifecycle | A React Strict Mode replayed effect drifting the navigation destination across mount replay |
 | `subscribe-gap-stale-snapshot` | P1 | shape | lifecycle | Store writes between observer construction and listener attachment leaving a subscriber stuck on a stale snapshot |
+| `superseded-stream-write` | P1 | shape | async | A streaming submission sink that omits or weakens the request-owner identity guard, letting an older superseded request overwrite a newer request's state |
 | `symbol-log-redaction-bypass` | P1 | local | integrity | Log redaction walking only string keys while the formatter prints enumerable `Symbol` keys |
 | `unread-response-body-leak` | P1 | local | lifecycle | An HTTP response body left unread and uncancelled on an error, redirect, retry, or early-return path |
 | `utf8-chunk-boundary-corruption` | P1 | local | correctness | Per-chunk UTF-8 decoding flushing incomplete multibyte sequences as `U+FFFD` across chunk boundaries |

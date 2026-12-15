@@ -1,4 +1,4 @@
-//! Bridges the 30 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 31 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -466,4 +466,15 @@ proof_rule!(
     study::subscribe_gap::run,
     "writes between observer construction and listener attachment leave the subscriber stuck on a stale snapshot",
     "re-read and reconcile the current store snapshot immediately after attaching the subscription listener"
+);
+
+proof_rule!(
+    SUPERSEDED_STREAM_WRITE,
+    "superseded-stream-write",
+    P1,
+    Async,
+    Shape,
+    study::latest::run,
+    "a streaming submission sink omits or weakens the request-owner identity guard, letting an older superseded request overwrite a newer request's state",
+    "guard every shared state or cache write inside the streaming sink with the exact per-request identity check (for example `if (ownerRef.current === requestController)`) before writing"
 );

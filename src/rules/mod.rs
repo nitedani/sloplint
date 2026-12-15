@@ -663,6 +663,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::stub_implementation::RULE,
     &front::local::stuck_inflight_flag::RULE,
     &proofs::SUBSCRIBE_GAP_STALE_SNAPSHOT,
+    &proofs::SUPERSEDED_STREAM_WRITE,
     &suppression_added::RULE,
     &suppression_cluster::RULE,
     &surface_growth::RULE,
