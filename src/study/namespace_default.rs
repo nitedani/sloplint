@@ -1,7 +1,6 @@
 //! Pure-Rust Exact Finite Setter-Delivery Prover (`namespace-default-substitution`).
 //!
-//! Operates 100% on the parser-free `NamespaceDefaultProgramIr` produced by
-//! `src/front/study_namespace_default.rs`. Explores the exact finite setter-delivery domain:
+//! Explores the exact finite setter-delivery domain:
 //! - 1 or 2 setter deliveries with a stable key set per branch,
 //! - 11 tagged own-`default` values:
 //!   - 7 falsy: `undefined`, `null`, `false`, `+0`, `-0`, `""`, `NaN`
@@ -28,17 +27,90 @@
 //!   reference contract (`0` CLI findings),
 //! - `StudyStatus::Unknown` on soundness blockers (`0` CLI findings).
 
-use crate::front::study_namespace_default::{
-    self, BranchKind, DefaultAssignMode, NamespaceDefaultEmitterIr, NamespaceDefaultSite, SetterBranchIr, SetterOp,
-};
+use super::value_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DefaultAssignMode {
+    LogicalOr,
+    NullishCoalescing,
+    InPresenceCheck,
+    InverseInPresenceCheck,
+    Direct,
+}
+
+impl DefaultAssignMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LogicalOr => "LogicalOr (mod.default || mod)",
+            Self::NullishCoalescing => "NullishCoalescing (mod.default ?? mod)",
+            Self::InPresenceCheck => "InPresenceCheck (\"default\" in mod ? mod.default : mod)",
+            Self::InverseInPresenceCheck => "InverseInPresenceCheck (!(\"default\" in mod) ? mod : mod.default)",
+            Self::Direct => "Direct (mod.default)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SetterOp {
+    AssignDefault { mode: DefaultAssignMode, fallback_is_namespace: bool },
+    ForInCopy { skips_default: bool, copies_own_enumerable: bool },
+    OtherWrite,
+}
+
+impl SetterOp {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::AssignDefault { mode, fallback_is_namespace } => {
+                format!("AssignDefault({}, fallback_is_namespace={fallback_is_namespace})", mode.label())
+            }
+            Self::ForInCopy { skips_default, copies_own_enumerable } => {
+                format!("ForInCopy(skips_default={skips_default}, copies_own_enumerable={copies_own_enumerable})")
+            }
+            Self::OtherWrite => "OtherWrite".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BranchKind {
+    Selected,
+    Enumerate,
+}
+
+impl BranchKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Selected => "selected",
+            Self::Enumerate => "enumerate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetterBranchIr {
+    pub kind: BranchKind,
+    pub label: String,
+    pub ops: Vec<SetterOp>,
+    pub site: StudySite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceDefaultEmitterIr {
+    pub path: String,
+    pub name: String,
+    pub source_digests: Vec<(String, String)>,
+    pub setter_param: String,
+    pub branches: Vec<SetterBranchIr>,
+    pub sites: Vec<StudySite>,
+    pub unknown_reasons: Vec<String>,
+}
+
 pub const NUM_PRESENT_VALUES: usize = 11;
 pub const MAX_DELIVERIES: usize = 2;
 pub const HISTORIES_PER_BRANCH: usize = 134;
-const MAX_CASES: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Finite Tagged Value Domain & Witness Types
@@ -381,11 +453,22 @@ fn replay_witness_trace(ops: &[SetterOp], deliveries: &[TaggedValue]) -> Vec<Str
 // StudyCase Builder & `--diff` Contrast
 // ---------------------------------------------------------------------------
 
-fn to_study_site(site: &NamespaceDefaultSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
+type Cache = BTreeMap<Vec<(BranchKind, Vec<SetterOp>)>, Result<NamespaceDefaultProof, String>>;
+
+fn cached(cache: &mut Cache, emitter: &NamespaceDefaultEmitterIr) -> Result<NamespaceDefaultProof, String> {
+    if !emitter.unknown_reasons.is_empty() {
+        return prove_emitter(emitter);
+    }
+    let key = emitter.branches.iter().map(|b| (b.kind, b.ops.clone())).collect();
+    cache.entry(key).or_insert_with(|| prove_emitter(emitter)).clone()
 }
 
-fn build_case(emitter: &NamespaceDefaultEmitterIr, base_emitter: Option<&NamespaceDefaultEmitterIr>, id: String) -> StudyCase {
+fn build_case(
+    cache: &mut Cache,
+    emitter: &NamespaceDefaultEmitterIr,
+    base_emitter: Option<&NamespaceDefaultEmitterIr>,
+    id: String,
+) -> StudyCase {
     let scope = format!(
         "1 or 2 setter deliveries over {NUM_PRESENT_VALUES} own-default values (7 falsy: undefined, null, false, +0, -0, \"\", NaN; 4 truthy: true, 1, \"x\", distinct object) plus 1 all-absent history per length = {HISTORIES_PER_BRANCH} histories per branch",
     );
@@ -397,11 +480,11 @@ fn build_case(emitter: &NamespaceDefaultEmitterIr, base_emitter: Option<&Namespa
         "subsequent property-copy loops execute to completion before consumers observe the imported binding".to_string(),
     ];
 
-    let base_proof = base_emitter.and_then(|be| prove_emitter(be).ok());
+    let base_proof = base_emitter.and_then(|be| cached(cache, be).ok());
 
-    match prove_emitter(emitter) {
+    match cached(cache, emitter) {
         Err(reason) => {
-            let sites: Vec<StudySite> = emitter.sites.iter().map(to_study_site).collect();
+            let sites: Vec<StudySite> = emitter.sites.clone();
             let interactive = serde_json::json!({
                 "status": "unknown",
                 "setter_param": emitter.setter_param,
@@ -430,10 +513,10 @@ fn build_case(emitter: &NamespaceDefaultEmitterIr, base_emitter: Option<&Namespa
             let mut sites: Vec<StudySite> = Vec::new();
             // Put the first failing branch's site first so the CLI Finding points at the exact buggy line.
             if let Some(first_fail_idx) = proof.branches.iter().position(|b| b.failing_histories > 0) {
-                sites.push(to_study_site(&emitter.branches[first_fail_idx].site));
+                sites.push(emitter.branches[first_fail_idx].site.clone());
             }
             for s in &emitter.sites {
-                let candidate = to_study_site(s);
+                let candidate = s.clone();
                 if !sites.iter().any(|existing| {
                     existing.path == candidate.path
                         && existing.line == candidate.line
@@ -645,16 +728,17 @@ fn build_case(emitter: &NamespaceDefaultEmitterIr, base_emitter: Option<&Namespa
 /// Runs the exact finite setter-delivery prover over `program` (with optional `before` program
 /// for `--diff` contrast).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_namespace_default::extract_program(program);
+    let head_ir = value_flow::setters(program);
     let base_map: BTreeMap<(String, String), NamespaceDefaultEmitterIr> = before
-        .map(study_namespace_default::extract_program)
-        .map(|ir| ir.emitters.into_iter().map(|e| ((e.path.clone(), e.name.clone()), e)).collect())
+        .map(value_flow::setters)
+        .map(|ir| ir.into_iter().map(|e| ((e.path.clone(), e.name.clone()), e)).collect())
         .unwrap_or_default();
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
 
-    for emitter in head_ir.emitters.iter().take(MAX_CASES) {
+    let mut cache = Cache::new();
+    for emitter in &head_ir {
         let base_id = format!("namespace-default:{}:{}", emitter.path, emitter.name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
@@ -665,19 +749,170 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
             format!("{base_id}:L{line}")
         };
         let base_emitter = base_map.get(&(emitter.path.clone(), emitter.name.clone()));
-        cases.push(build_case(emitter, base_emitter, id));
+        cases.push(build_case(&mut cache, emitter, base_emitter, id));
     }
 
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases
 }
 
+// These are the words emitted by the generator. Quoted strings stay distinct from bindings.
+fn words(mut code: &str) -> Vec<&str> {
+    let mut out = vec![];
+    while !code.is_empty() {
+        code = code.trim_start();
+        let Some(ch) = code.chars().next() else { break };
+        if let Some(comment) = code.strip_prefix("//") {
+            code = comment.split_once('\n').map_or("", |(_, rest)| rest);
+            continue;
+        }
+        if let Some(comment) = code.strip_prefix("/*") {
+            code = comment.split_once("*/").map_or("", |(_, rest)| rest);
+            continue;
+        }
+        let len = if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+            code.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).unwrap_or(code.len())
+        } else if matches!(ch, '\'' | '"') {
+            let Some(end) = code[1..].find(ch) else { break };
+            end + 2
+        } else {
+            ["!==", "===", "!=", "==", "||", "??", "=>"].iter().find(|op| code.starts_with(**op)).map_or(ch.len_utf8(), |op| op.len())
+        };
+        let (word, rest) = code.split_at(len);
+        code = rest;
+        out.push(match word {
+            "'default'" => "\"default\"",
+            _ => word,
+        });
+        if out.ends_with(&["[", "\"default\"", "]"]) {
+            out.truncate(out.len() - 3);
+            out.extend([".", "default"]);
+        }
+    }
+    out
+}
+
+fn has(tokens: &[&str], pattern: &[&str]) -> bool {
+    tokens.windows(pattern.len()).any(|w| w == pattern)
+}
+
+fn setter_mode(rhs: &[&str], param: &str) -> Option<DefaultAssignMode> {
+    use DefaultAssignMode::*;
+    let rhs: Vec<_> = rhs.iter().copied().filter(|s| !matches!(*s, "(" | ")")).collect();
+    match rhs.as_slice() {
+        [a, ".", "default", op, b] if *a == param && *b == param => match *op {
+            "||" => Some(LogicalOr),
+            "??" => Some(NullishCoalescing),
+            _ => None,
+        },
+        ["\"default\"", "in", a, "?", b, ".", "default", ":", c] if [*a, *b, *c] == [param; 3] => Some(InPresenceCheck),
+        ["!", "\"default\"", "in", a, "?", b, ":", c, ".", "default"] if [*a, *b, *c] == [param; 3] => Some(InverseInPresenceCheck),
+        [a, ".", "default", "?", b, ".", "default", ":", c] | ["!", a, ".", "default", "?", c, ":", b, ".", "default"]
+            if [*a, *b, *c] == [param; 3] =>
+        {
+            Some(LogicalOr)
+        }
+        [a, ".", "default", "!=", "null", "?", b, ".", "default", ":", c]
+        | [a, ".", "default", "==", "null", "?", c, ":", b, ".", "default"]
+            if [*a, *b, *c] == [param; 3] =>
+        {
+            Some(NullishCoalescing)
+        }
+        [a, ".", "default"] if *a == param => Some(Direct),
+        _ => None,
+    }
+}
+
+fn copy_after(body: &[&str], target: &str, param: &str) -> Option<SetterOp> {
+    let (i, key) = body.windows(9).enumerate().find_map(|(i, w)| match w {
+        [dst, "[", k, "]", "=", src, "[", j, "]"] if *dst == target && *src == param && k == j => Some((i, *k)),
+        _ => None,
+    })?;
+    let prefix = &body[..i];
+    if !(has(prefix, &["Object", ".", "keys", "(", param, ")"]) || has(prefix, &[key, "in", param])) {
+        return None;
+    }
+    let skips_default = has(prefix, &[key, "!==", "\"default\""])
+        || has(prefix, &[key, "!=", "\"default\""])
+        || has(prefix, &[key, "===", "\"default\"", ")", "return"])
+        || has(prefix, &[key, "===", "\"default\"", ")", "continue"]);
+    Some(SetterOp::ForInCopy { skips_default, copies_own_enumerable: true })
+}
+
+pub(super) fn generated(code: &str, site: &StudySite) -> Result<(String, Vec<SetterBranchIr>), String> {
+    let tokens = words(code);
+    let Some(register) = tokens.windows(4).position(|w| w == ["System", ".", "register", "("]) else {
+        return Err("unverified register wiring".into());
+    };
+    let tokens = &tokens[register..];
+    if has(tokens, &["new", "Proxy"]) || has(tokens, &["Object", ".", "defineProperty"]) && has(tokens, &["\"default\"", ",", "{", "get"]) {
+        return Err("custom Proxy or default getter".into());
+    }
+    let Some(start) = tokens.windows(3).position(|w| w == ["setters", ":", "["]) else { return Err("no wired setters array".into()) };
+    let mut rest = &tokens[start + 3..];
+    let mut branches = vec![];
+    let mut parameter = None;
+    while let ["function", "(", param, ")", "{", tail @ ..] | ["(", param, ")", "=>", "{", tail @ ..] | [param, "=>", "{", tail @ ..] = rest
+    {
+        parameter.get_or_insert(*param);
+        let mut depth = 1;
+        let end = tail
+            .iter()
+            .position(|&t| {
+                match t {
+                    "{" => depth += 1,
+                    "}" => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            })
+            .ok_or("incomplete setter body")?;
+        let body = &tail[..end];
+        let mut targets = BTreeMap::<&str, Vec<SetterOp>>::new();
+        for i in 0..body.len() {
+            let rhs = match &body[i + 1..] {
+                [".", "default", "=", rhs @ ..] => rhs,
+                ["=", rhs @ ..] if i == 0 || matches!(body[i - 1], ";" | "{") => rhs,
+                _ => continue,
+            };
+            let end = rhs.iter().position(|&w| w == ";").unwrap_or(rhs.len());
+            let Some(mode) = setter_mode(&rhs[..end], param) else {
+                if body[i + 1] == "." {
+                    return Err("unresolved default expression".into());
+                }
+                continue;
+            };
+            let ops = targets.entry(body[i]).or_default();
+            ops.push(SetterOp::AssignDefault { mode, fallback_is_namespace: mode != DefaultAssignMode::Direct });
+            let next = &rhs[end..];
+            let until = next.windows(3).position(|w| w == [".", "default", "="]).unwrap_or(next.len());
+            if let Some(copy) = copy_after(&next[..until], body[i], param) {
+                ops.push(copy);
+            }
+        }
+        for ops in targets.into_values() {
+            let kind =
+                if ops.iter().any(|op| matches!(op, SetterOp::ForInCopy { .. })) { BranchKind::Enumerate } else { BranchKind::Selected };
+            branches.push(SetterBranchIr { kind, label: kind.label().into(), ops, site: site.clone() });
+        }
+        rest = &tail[end + 1..];
+        if rest.first() == Some(&",") {
+            rest = &rest[1..];
+        }
+    }
+    if branches.is_empty() {
+        return Err("no verified default assignment in the registered setters".into());
+    }
+    branches.sort_by_key(|b| b.kind);
+    Ok((parameter.unwrap().into(), branches))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn dummy_site() -> NamespaceDefaultSite {
-        NamespaceDefaultSite { path: "src/emitter.js".to_string(), line: 1, column: 1, label: "test".to_string(), excerpt: String::new() }
+    fn dummy_site() -> StudySite {
+        StudySite { path: "src/emitter.js".to_string(), line: 1, column: 1, label: "test".to_string(), excerpt: String::new() }
     }
 
     #[test]

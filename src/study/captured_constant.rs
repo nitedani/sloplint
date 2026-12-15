@@ -1,23 +1,60 @@
 //! Pure-Rust lexical-capture prover for generated JS constants (`captured-generated-constant`).
 //!
-//! Operates exclusively on the parser-free `CapturedConstantProgramIr` produced by
-//! `src/front/study_captured_constant.rs`. Parses each emitted JS primitive expression
+//! Parses each emitted JS primitive expression
 //! (`void <e>`, unary `-`/`+`, binary `/`, `*`, `+`, `-`, parens, numeric literals, and
 //! identifiers `undefined`/`NaN`/`Infinity`) and evaluates it across all `4 × 27 × 2 = 216`
 //! `(constant, local-shadowing environment, observation)` decisions, distinguishing `-0` vs `+0`
 //! via IEEE-754 `to_bits()` and comparing `NaN == NaN`.
 
-use crate::front::study_captured_constant::{self, CapturedConstantCaseIr, CapturedConstantSite};
+use super::value_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkKind {
+    /// Dependency object storing expression + range, applied via `source.replace(range[0], range[1] - 1, dep.expr)`.
+    DependencyRangeReplace,
+    /// Direct 3-arg `source.replace(start, end, code)` or `source.overwrite(start, end, code)`.
+    DirectRangeReplace,
+    /// AST expression source splice (e.g., `path.replaceWithSourceString(code)` or `replaceWith(parseExpression(code))`).
+    AstExpressionSplice,
+    /// Explicit source-range string splice (`src.slice(0, start) + code + src.slice(end)`).
+    SliceSplice,
+}
+
+impl SinkKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DependencyRangeReplace => "dependency-range-replace",
+            Self::DirectRangeReplace => "direct-range-replace",
+            Self::AstExpressionSplice => "ast-expression-splice",
+            Self::SliceSplice => "slice-splice",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedConstantCaseIr {
+    pub path: String,
+    pub source_digest: String,
+    pub extra_digests: Vec<(String, String)>,
+    pub fn_name: String,
+    /// Emitted JS source expressions for `[undefined, NaN, +Infinity, -Infinity]`.
+    pub emitted: Option<[String; 4]>,
+    pub sink_kind: Option<SinkKind>,
+    pub emitter_site: StudySite,
+    pub call_site: Option<StudySite>,
+    pub helper_site: Option<StudySite>,
+    pub sink_site: Option<StudySite>,
+    pub unknown_reasons: Vec<String>,
+}
 
 pub const TOTAL_CONSTANTS: usize = 4;
 pub const TOTAL_ENVIRONMENTS: usize = 27;
 pub const TOTAL_OBSERVATIONS: usize = 2;
 pub const TOTAL_DECISIONS: usize = TOTAL_CONSTANTS * TOTAL_ENVIRONMENTS * TOTAL_OBSERVATIONS;
 
-const MAX_CASES: usize = 64;
 const MAX_EXPR_DEPTH: usize = 32;
 
 // ---------------------------------------------------------------------------
@@ -585,7 +622,9 @@ fn format_witness_snippet(env: [LocalBinding; 3], obs: Observation) -> (String, 
     (snippet, call)
 }
 
-fn prove_case(case: &CapturedConstantCaseIr) -> Result<CapturedConstantProof, String> {
+type Cache = BTreeMap<[String; 4], Result<CapturedConstantProof, String>>;
+
+fn prove_case(cache: &mut Cache, case: &CapturedConstantCaseIr) -> Result<CapturedConstantProof, String> {
     if !case.unknown_reasons.is_empty() {
         return Err(case.unknown_reasons.join("; "));
     }
@@ -596,18 +635,14 @@ fn prove_case(case: &CapturedConstantCaseIr) -> Result<CapturedConstantProof, St
         .emitted
         .as_ref()
         .ok_or_else(|| "emitter did not produce statically known primitive expressions for all 4 constants".to_string())?;
-    prove_emitted(emitted)
+    cache.entry(emitted.clone()).or_insert_with(|| prove_emitted(emitted)).clone()
 }
 
 // ---------------------------------------------------------------------------
 // StudyCase Construction & `--diff` Contrast
 // ---------------------------------------------------------------------------
 
-fn to_study_site(site: &CapturedConstantSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
-fn build_case(case: &CapturedConstantCaseIr, base_case: Option<&CapturedConstantCaseIr>, id: String) -> StudyCase {
+fn build_case(cache: &mut Cache, case: &CapturedConstantCaseIr, base_case: Option<&CapturedConstantCaseIr>, id: String) -> StudyCase {
     let mut source_digests = vec![(case.path.clone(), case.source_digest.clone())];
     for (p, d) in &case.extra_digests {
         if !source_digests.iter().any(|(ep, _)| ep == p) {
@@ -615,15 +650,15 @@ fn build_case(case: &CapturedConstantCaseIr, base_case: Option<&CapturedConstant
         }
     }
 
-    let mut sites = vec![to_study_site(&case.emitter_site)];
+    let mut sites = vec![case.emitter_site.clone()];
     if let Some(s) = &case.call_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     if let Some(s) = &case.helper_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     if let Some(s) = &case.sink_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
 
     let scope = format!(
@@ -637,7 +672,7 @@ fn build_case(case: &CapturedConstantCaseIr, base_case: Option<&CapturedConstant
         "SameValue comparison (NaN == NaN, -0 distinct from +0 via IEEE-754 sign bit)".to_string(),
     ];
 
-    match prove_case(case) {
+    match prove_case(cache, case) {
         Err(reason) => StudyCase {
             study: "captured-constant".to_string(),
             id,
@@ -681,7 +716,7 @@ fn build_case(case: &CapturedConstantCaseIr, base_case: Option<&CapturedConstant
             )];
 
             let diff_json = if let Some(base) = base_case {
-                match prove_case(base) {
+                match prove_case(cache, base) {
                     Ok(base_proof) => {
                         observations.push(format!(
                             "Base-to-head diff: {} -> {} wrong observations (out of {TOTAL_DECISIONS}).",
@@ -866,8 +901,8 @@ fn build_case(case: &CapturedConstantCaseIr, base_case: Option<&CapturedConstant
 /// Runs the lexical-capture generated-constant prover over `program`
 /// (with optional `before` program for `--diff` contrast).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_captured_constant::extract_program(program);
-    let base_cases = before.map(study_captured_constant::extract_program).map(|ir| ir.cases).unwrap_or_default();
+    let head_ir = value_flow::constants(program);
+    let base_cases = before.map(value_flow::constants).unwrap_or_default();
     let mut base_by_path_fn: BTreeMap<(String, String), &CapturedConstantCaseIr> = BTreeMap::new();
     let mut base_by_fn: BTreeMap<String, &CapturedConstantCaseIr> = BTreeMap::new();
     for b in &base_cases {
@@ -877,13 +912,14 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for case in head_ir.cases.iter().take(MAX_CASES) {
+    let mut cache = Cache::new();
+    for case in &head_ir {
         let base_id = format!("captured-constant:{}:{}", case.path, case.fn_name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
         let id = if *count == 1 { base_id } else { format!("{base_id}:L{}", case.emitter_site.line) };
         let base_match = base_by_path_fn.get(&(case.path.clone(), case.fn_name.clone())).or_else(|| base_by_fn.get(&case.fn_name)).copied();
-        cases.push(build_case(case, base_match, id));
+        cases.push(build_case(&mut cache, case, base_match, id));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases

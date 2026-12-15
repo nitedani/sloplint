@@ -1,10 +1,17 @@
 //! Trace values, guards and effects through linked bodies for the value proofs.
 
 use super::StudySite;
+use super::captured_constant::{CapturedConstantCaseIr, SinkKind};
 use super::elapsed::{DisambiguationMode, ElapsedArithmeticIr, ElapsedPlacement, ElapsedUnit, UnitMultiplierIr};
 use super::half_open::{BitStep, EndpointPolicy, ExclusionContract, FractionSource, HalfOpenCandidateIr, TransformKind, ZeroCase};
+use super::histogram::{
+    BucketAllocationKind, BucketUpdateKind, ExporterKind, HistogramExporterIr, HistogramPipelineIr, HistogramProducerIr,
+    HistogramProgramIr, NumericBoundPolicy, NumericCountStep, NumericLoopIr, NumericTailPolicy, SentinelCapabilities, SnapshotShapeKind,
+    TextBoundPolicy, TextLoopIr, TextTailPolicy,
+};
 use super::invalidation::{CoercionKind, CompareOp, InvalidationPipelineIr};
 use super::limits::{ClauseIr, ClauseKind, ClauseValue, CmpOp, GuardExpr, LimitQueryIr, LogicalOp, QueryBlockIr, QueryBlockKind};
+use super::namespace_default::{self, BranchKind, DefaultAssignMode, NamespaceDefaultEmitterIr, SetterBranchIr, SetterOp};
 use super::same_value::{CollectionKind, ExprSlot, ReadbackKind, SameValueEvaluatorIr, SlotExtractionIr, TagPolicy};
 use super::thenable_slot::{SlotRetentionPolicy, ThenableSlotDispatcherIr};
 use crate::finding::Span;
@@ -26,6 +33,9 @@ enum Demand {
     Elapsed,
     Invalidation,
     Slot,
+    Constant,
+    Setter,
+    Histogram,
 }
 
 type Id = usize;
@@ -92,6 +102,13 @@ struct State {
     locals: Vec<Id>,
 }
 
+struct Invocation {
+    at: Origin,
+    function: FunctionId,
+    args: Vec<Id>,
+    result: Id,
+}
+
 struct Trace<'p> {
     p: &'p Program,
     demand: Demand,
@@ -107,10 +124,48 @@ struct Trace<'p> {
     overrides: BTreeSet<(FileId, &'p str)>,
     imported: BTreeMap<Id, &'p str>,
     updates: Vec<Id>,
+    calls: Vec<Invocation>,
+    stores: Vec<(Id, Id, Id)>,
+    exports: BTreeMap<FileId, Id>,
+    registrations: BTreeMap<FunctionId, Origin>,
 }
 
 fn relevant(body: &FlowBody, atoms: &[String], calls: &[crate::model::Call], demand: Demand) -> bool {
     match demand {
+        Demand::Constant => {
+            let splice = calls.iter().any(|c| match c.name.as_str() {
+                "overwrite" | "replace" => c.args.len() == 3,
+                "replaceWith" | "replaceWithSourceString" => c.args.len() == 1,
+                "slice" => calls.iter().filter(|c| c.name == "slice").count() >= 2,
+                _ => false,
+            });
+            return splice
+                || body.ops.iter().any(|op| match op {
+                    Op::Call { callee: CalleeRef::Value(_), .. } => true,
+                    Op::Const { value: Const::String(a), .. } => {
+                        matches!(atoms[*a as usize].as_str(), "undefined" | "NaN" | "Infinity" | "-Infinity")
+                    }
+                    _ => false,
+                });
+        }
+        Demand::Setter => {
+            let register = |a: u32| atoms[a as usize].split(|c: char| !c.is_alphanumeric()).any(|s| s == "System");
+            return body.ops.iter().any(|op| match op {
+                Op::Store { key: Key::Static(k), .. } => atoms[*k as usize] == "setters",
+                Op::Const { value: Const::String(a), .. } | Op::LoadOuter { slot: Slot::Global(a), .. } => register(*a),
+                Op::Concat { parts, .. } => parts.iter().any(|part| matches!(part,Piece::Text(a) if register(*a))),
+                _ => false,
+            });
+        }
+        Demand::Histogram => {
+            return body.ops.iter().any(|op| match op {
+                Op::Call { callee: CalleeRef::Global(a), new: true, .. } => counter_array(&atoms[*a as usize]),
+                Op::Load { key: Key::Index(1), .. } => true,
+                Op::Const { value: Const::Number(n), .. } => *n == f64::INFINITY,
+                Op::Load { key: Key::Static(a), .. } => atoms[*a as usize] == "POSITIVE_INFINITY",
+                _ => false,
+            });
+        }
         Demand::Elapsed => {
             return calls
                 .iter()
@@ -181,6 +236,25 @@ fn collect<T>(p: &Program, demand: Demand, mut extract: impl FnMut(&mut Trace, F
         if facts.kind != FileKind::Source {
             continue;
         }
+        if matches!(demand, Demand::Setter | Demand::Histogram | Demand::Constant)
+            && facts.path.as_str().split('/').any(|dir| {
+                matches!(
+                    dir,
+                    "fixtures"
+                        | "__fixtures__"
+                        | "snapshots"
+                        | "__snapshots__"
+                        | "codegen"
+                        | "generated"
+                        | "__generated__"
+                        | "mocks"
+                        | "__mocks__"
+                        | "__tests__"
+                )
+            })
+        {
+            continue;
+        }
         let Some(body) = Body::Function(id).flow(p) else { continue };
         if relevant(body, &facts.atoms, &p.function(id).calls, demand) {
             roots.insert(id);
@@ -221,6 +295,10 @@ fn collect<T>(p: &Program, demand: Demand, mut extract: impl FnMut(&mut Trace, F
         overrides: BTreeSet::new(),
         imported: BTreeMap::new(),
         updates: vec![],
+        calls: vec![],
+        stores: vec![],
+        exports: BTreeMap::new(),
+        registrations: BTreeMap::new(),
     };
     let at = Origin { body: Body::Module(0), span: Span::default() };
     tr.node(at, ALWAYS, Value::Unknown);
@@ -243,6 +321,8 @@ fn collect<T>(p: &Program, demand: Demand, mut extract: impl FnMut(&mut Trace, F
         if demand == Demand::Range && p.function(id).params.len() < 2 {
             continue;
         }
+        tr.calls.clear();
+        tr.stores.clear();
         tr.tests.clear();
         tr.retries.clear();
         tr.updates.clear();
@@ -510,11 +590,23 @@ impl<'p> Trace<'p> {
             Op::Assert { from, .. } | Op::Copy { from, .. } | Op::Spread { from, .. } | Op::Await { of: from, .. } => return v(from),
             Op::LoadOuter { slot: Slot::Global(k), .. } => Value::Global(atom(k)),
             Op::LoadOuter { ref slot, .. } => {
+                if self.demand == Demand::Constant
+                    && let Slot::Import { import, name } = *slot
+                    && let Some(target) = p.imports.target(file, import)
+                    && let Some(&exports) = self.exports.get(&target)
+                {
+                    if atom(name) == "*" {
+                        return exports;
+                    }
+                    if let Some(value) = self.field(exports, atom(name)) {
+                        return value;
+                    }
+                }
                 let Some(key) = Place::binding(p, file, slot, None) else { return UNKNOWN };
                 if let Some(&v) = self.bindings.get(&key) {
                     return v;
                 }
-                if matches!(self.demand, Demand::Slot | Demand::Invalidation) {
+                if matches!(self.demand, Demand::Slot | Demand::Invalidation | Demand::Constant) {
                     let v = self.node(at, guard, Value::Unknown);
                     self.bindings.insert(key, v);
                     return v;
@@ -523,7 +615,7 @@ impl<'p> Trace<'p> {
             }
             Op::StoreOuter { ref slot, from } => {
                 if let Some(key) = Place::binding(p, file, slot, None) {
-                    if self.demand == Demand::Slot
+                    if matches!(self.demand, Demand::Slot | Demand::Histogram)
                         && let Some(&old) = self.bindings.get(&key)
                     {
                         self.record_update(old, v(from));
@@ -558,13 +650,27 @@ impl<'p> Trace<'p> {
                 }
             }
             Op::Store { base, ref key, from } => {
+                if let Key::Dynamic(index) = *key
+                    && matches!(self.demand, Demand::Histogram | Demand::Setter)
+                {
+                    self.stores.push((v(base), v(index), v(from)));
+                }
                 let k = match *key {
                     Key::Static(k) => atom(k).into(),
                     Key::Index(n) => n.to_string(),
                     Key::Dynamic(_) => return UNKNOWN,
                 };
+                if self.demand == Demand::Constant && matches!(at.body, Body::Module(_)) {
+                    if self.global(v(base), "module") && k == "exports" {
+                        self.exports.insert(file, v(from));
+                    }
+                    if self.global(v(base), "exports") {
+                        let object = *self.exports.entry(file).or_insert(v(base));
+                        self.fields.entry(object).or_default().insert(k.clone(), v(from));
+                    }
+                }
                 if v(base) != UNKNOWN {
-                    if self.demand == Demand::Slot
+                    if matches!(self.demand, Demand::Slot | Demand::Histogram)
                         && let Some(old) = self.field(v(base), &k)
                     {
                         self.record_update(old, v(from));
@@ -596,7 +702,16 @@ impl<'p> Trace<'p> {
                 let callee_value = match *callee {
                     CalleeRef::Value(l) => v(l),
                     CalleeRef::Site(_)
-                        if this.is_none() && matches!(self.demand, Demand::Elapsed | Demand::Invalidation | Demand::Slot) =>
+                        if this.is_none()
+                            && matches!(
+                                self.demand,
+                                Demand::Elapsed
+                                    | Demand::Invalidation
+                                    | Demand::Slot
+                                    | Demand::Constant
+                                    | Demand::Setter
+                                    | Demand::Histogram
+                            ) =>
                     {
                         let body = at.body.flow(p).unwrap();
                         (0..i as usize)
@@ -626,6 +741,26 @@ impl<'p> Trace<'p> {
                         },
                     },
                 };
+                if self.demand == Demand::Setter
+                    && name == "register"
+                    && self.global(receiver, "System")
+                    && let Some(&last) = inputs.last()
+                    && let Value::Function(f) = *self.val(last)
+                {
+                    self.registrations.insert(f, at);
+                }
+                if self.demand == Demand::Constant
+                    && new
+                    && cx.is_some()
+                    && let Some(proto) = self.field(callee_value, "prototype")
+                    && let Some(ctor) = self.field(proto, "constructor")
+                    && let Value::Function(f) = *self.val(ctor)
+                {
+                    let obj = self.node(at, guard, Value::Object(AllocKind::Object));
+                    self.invoke(Body::Function(f), &inputs, guard, obj);
+                    self.patch_methods(callee_value, obj, guard);
+                    return obj;
+                }
                 if self.demand == Demand::Elapsed
                     && matches!(at.body, Body::Module(_))
                     && let [arity, callback] = inputs.as_slice()
@@ -642,6 +777,17 @@ impl<'p> Trace<'p> {
                     && let Value::Function(f) = *self.val(cb)
                 {
                     self.visit(Body::Function(f), &[], guard);
+                }
+                if matches!(self.demand, Demand::Setter | Demand::Histogram)
+                    && matches!(name, "map" | "forEach")
+                    && let Some(&cb) = inputs.first()
+                    && let Value::Function(f) = *self.val(cb)
+                {
+                    let item = self.node(at, guard, Value::Element(receiver));
+                    let mapped = self.visit(Body::Function(f), &[item, UNKNOWN, receiver], guard);
+                    if name == "map" {
+                        return mapped;
+                    }
                 }
                 if self.demand == Demand::Invalidation
                     && name == "forEach"
@@ -684,6 +830,9 @@ impl<'p> Trace<'p> {
                 {
                     let this = if self.demand == Demand::Slot { receiver } else { UNKNOWN };
                     let result = self.invoke(Body::Function(id), &inputs, guard, this);
+                    if self.demand == Demand::Constant {
+                        self.calls.push(Invocation { at, function: id, args: inputs.clone(), result });
+                    }
                     if self.demand != Demand::Range || !matches!(self.val(result), Value::Object(_)) {
                         return result;
                     }
@@ -2307,4 +2456,945 @@ pub(super) fn invalidations(p: &Program) -> Vec<InvalidationPipelineIr> {
             Some(pipe)
         })
         .collect()
+}
+#[derive(Clone, PartialEq)]
+enum Primitive {
+    Missing,
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+}
+
+impl Primitive {
+    fn string(&self) -> String {
+        match self {
+            Self::Missing => "undefined".into(),
+            Self::Null => "null".into(),
+            Self::Bool(b) => b.to_string(),
+            Self::Number(n) if n.is_infinite() => if *n > 0. { "Infinity" } else { "-Infinity" }.into(),
+            Self::Number(n) => n.to_string(),
+            Self::Text(s) => s.clone(),
+        }
+    }
+
+    fn truthy(&self) -> bool {
+        match self {
+            Self::Missing | Self::Null => false,
+            Self::Bool(b) => *b,
+            Self::Number(n) => *n != 0. && !n.is_nan(),
+            Self::Text(s) => !s.is_empty(),
+        }
+    }
+
+    fn binary(self, op: BinOp, rhs: Self) -> Option<Self> {
+        use Primitive::*;
+        match op {
+            BinOp::StrictEq => Some(Bool(self == rhs)),
+            BinOp::StrictNotEq => Some(Bool(self != rhs)),
+            BinOp::Eq | BinOp::NotEq => {
+                let both_null = matches!(self, Missing | Null) && matches!(rhs, Missing | Null);
+                Some(Bool((self == rhs || both_null) == (op == BinOp::Eq)))
+            }
+            BinOp::Add if matches!(self, Text(_)) || matches!(rhs, Text(_)) => Some(Text(self.string() + &rhs.string())),
+            _ => {
+                let (Number(a), Number(b)) = (self, rhs) else { return None };
+                Some(match op {
+                    BinOp::Lt => Bool(a < b),
+                    BinOp::Le => Bool(a <= b),
+                    BinOp::Gt => Bool(a > b),
+                    BinOp::Ge => Bool(a >= b),
+                    BinOp::Add => Number(a + b),
+                    BinOp::Sub => Number(a - b),
+                    BinOp::Mul => Number(a * b),
+                    BinOp::Div => Number(a / b),
+                    _ => return None,
+                })
+            }
+        }
+    }
+}
+
+impl Trace<'_> {
+    fn primitive(
+        &self,
+        v: Id,
+        input: Id,
+        sample: &Primitive,
+        depth: usize,
+        cache: &mut BTreeMap<Id, Option<Primitive>>,
+    ) -> Option<Primitive> {
+        use Primitive::*;
+        if v == input {
+            return Some(sample.clone());
+        }
+        let depth = depth.checked_sub(1)?;
+        let mut eval = |v| {
+            if let Some(value) = cache.get(&v) {
+                return value.clone();
+            }
+            let value = self.primitive(v, input, sample, depth, cache);
+            cache.insert(v, value.clone());
+            value
+        };
+        Some(match *self.val(v) {
+            Value::Undefined | Value::Global("undefined") => Missing,
+            Value::Null => Null,
+            Value::Bool(b) => Bool(b),
+            Value::Number(n) => Number(n),
+            Value::Global("NaN") => Number(f64::NAN),
+            Value::Global("Infinity") => Number(f64::INFINITY),
+            Value::Field(base, "POSITIVE_INFINITY") if self.global(base, "Number") => Number(f64::INFINITY),
+            Value::Field(base, "NEGATIVE_INFINITY") if self.global(base, "Number") => Number(f64::NEG_INFINITY),
+            Value::Text(s) => Text(s.into()),
+            Value::And(a, b) => Bool(eval(a)?.truthy() && eval(b)?.truthy()),
+            Value::Or(a, b) => Bool(eval(a)?.truthy() || eval(b)?.truthy()),
+            Value::Unary(UnOp::Not, a) => Bool(!eval(a)?.truthy()),
+            Value::Unary(UnOp::Void, _) => Missing,
+            Value::Unary(UnOp::Neg, a) => {
+                let Number(n) = eval(a)? else { return None };
+                Number(-n)
+            }
+            Value::Unary(UnOp::TypeOf, a) => Text(
+                match eval(a)? {
+                    Missing => "undefined",
+                    Number(_) => "number",
+                    Null => "object",
+                    Bool(_) => "boolean",
+                    Text(_) => "string",
+                }
+                .into(),
+            ),
+            Value::Binary(BinOp::InstanceOf, a, base) if self.global(base, "RegExp") => {
+                eval(a)?;
+                Bool(false)
+            }
+            Value::Binary(op, a, b) => eval(a)?.binary(op, eval(b)?)?,
+            Value::Choice(test, a, b) => {
+                if let Some(condition) = eval(test) {
+                    return eval(if condition.truthy() { a } else { b });
+                }
+                let (Text(x), Text(y)) = (eval(a)?, eval(b)?) else { return None };
+                // Expression-position wrappers can differ only by a leading ASI barrier and parentheses.
+                let plain = |s: &str| s.trim_start_matches(';').trim_matches(['(', ')']).to_owned();
+                if plain(&x) != plain(&y) {
+                    return None;
+                }
+                Text(plain(&x))
+            }
+            Value::TextParts(ref parts) => {
+                let mut out = String::new();
+                for &part in parts {
+                    out.push_str(&eval(part)?.string());
+                }
+                Text(out)
+            }
+            Value::Call { receiver, name, ref args, new: false } => match (name, args.as_slice()) {
+                ("Number", [a]) if receiver == UNKNOWN => eval(*a)?,
+                ("String", [a]) if receiver == UNKNOWN => Text(eval(*a)?.string()),
+                ("toString", []) => Text(eval(receiver)?.string()),
+                ("isNaN", [a]) if self.global(receiver, "Number") || receiver == UNKNOWN => {
+                    Bool(matches!(eval(*a)?,Number(n) if n.is_nan()))
+                }
+                ("isFinite", [a]) if self.global(receiver, "Number") || receiver == UNKNOWN => {
+                    Bool(matches!(eval(*a)?,Number(n) if n.is_finite()))
+                }
+                ("is", [a, b]) if self.global(receiver, "Object") => Bool(match (eval(*a)?, eval(*b)?) {
+                    (Number(x), Number(y)) => x.to_bits() == y.to_bits() || x.is_nan() && y.is_nan(),
+                    (x, y) => x == y,
+                }),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    fn emitted(&self, result: Id, input: Id) -> Option<[String; 4]> {
+        use Primitive::*;
+        let mut out = std::array::from_fn(|_| String::new());
+        for (target, sample) in out.iter_mut().zip([Missing, Number(f64::NAN), Number(f64::INFINITY), Number(f64::NEG_INFINITY)]) {
+            let Text(s) = self.primitive(result, input, &sample, 96, &mut BTreeMap::new())? else { return None };
+            *target = s;
+        }
+        Some(out)
+    }
+}
+
+impl Trace<'_> {
+    // A patch may edit its own saved range, or delegate to a template class with the patch as an argument.
+    fn patch_methods(&mut self, class: Id, obj: Id, guard: Id) {
+        let classes = std::iter::once(class).chain(self.fields.get(&class).into_iter().flat_map(|m| m.values().copied()));
+        let mut methods = vec![];
+        for c in classes {
+            let Some(proto) = self.field(c, "prototype") else { continue };
+            for &method in self.fields.get(&proto).into_iter().flat_map(|m| m.values()) {
+                if let Value::Function(f) = *self.val(method)
+                    && self.p.function(f).calls.iter().any(|call| matches!(call.name.as_str(), "replace" | "overwrite"))
+                {
+                    methods.push((f, c == class));
+                }
+            }
+        }
+        for (f, own) in methods {
+            if own {
+                self.invoke(Body::Function(f), &[], guard, obj);
+            } else {
+                self.visit(Body::Function(f), &[obj], guard);
+            }
+        }
+    }
+
+    fn replacement(&self, v: Id) -> Option<(Id, SinkKind)> {
+        use SinkKind::*;
+        match self.val(v) {
+            Value::Call { name, args, .. } => match (*name, args.as_slice()) {
+                ("replace" | "overwrite", [_, _, code]) => {
+                    let kind = if self.at(v).body.file(self.p) != self.at(*code).body.file(self.p) {
+                        DependencyRangeReplace
+                    } else {
+                        DirectRangeReplace
+                    };
+                    Some((*code, kind))
+                }
+                ("replaceWithSourceString", [code]) => Some((*code, AstExpressionSplice)),
+                ("replaceWith", [expr]) => {
+                    let Value::Call { name: "parseExpression", args, .. } = self.val(*expr) else { return None };
+                    Some((*args.first()?, AstExpressionSplice))
+                }
+                _ => None,
+            },
+            Value::Binary(BinOp::Add, prefix, tail) => {
+                let Value::Binary(BinOp::Add, head, code) = *self.val(*prefix) else { return None };
+                self.slices(head, *tail).then_some((code, SliceSplice))
+            }
+            Value::TextParts(parts) => {
+                let [head, code, tail] = parts.as_slice() else { return None };
+                self.slices(*head, *tail).then_some((*code, SliceSplice))
+            }
+            _ => None,
+        }
+    }
+
+    fn slices(&self, a: Id, b: Id) -> bool {
+        matches!((self.val(a),self.val(b)),(Value::Call{receiver:x,name:"slice",..},Value::Call{receiver:y,name:"slice",..}) if x==y)
+    }
+
+    fn constant_case(
+        &mut self,
+        root: FunctionId,
+        start: Id,
+        code: Id,
+        sink: Option<(Id, SinkKind)>,
+    ) -> Option<(FunctionId, CapturedConstantCaseIr)> {
+        if code == UNKNOWN || (sink.is_none() && !matches!(self.val(code), Value::Choice(..))) {
+            return None;
+        }
+        let p = self.p;
+        let call = self.calls.iter().rev().find(|c| c.result == code && !c.args.is_empty());
+        let id = call.map_or(root, |c| c.function);
+        let at = call.map(|c| c.at);
+        let inputs = call.map_or_else(
+            || (start..self.nodes.len()).filter(|&v| matches!(self.val(v),Value::Input(f,_) if *f==root)).collect(),
+            |c| c.args.clone(),
+        );
+        let mut emitted = None;
+        for input in inputs {
+            if input == UNKNOWN
+                || !self.contains(code, |v| {
+                    v == input
+                        || matches!(self.val(v),Value::Call{args,..} if args.contains(&input))
+                        || matches!(self.val(v),Value::TextParts(parts) if parts.contains(&input))
+                })
+            {
+                continue;
+            }
+            if let Some(values) = self.emitted(code, input)
+                && values.iter().any(|s| s != &values[0])
+            {
+                emitted = Some(values);
+                break;
+            }
+        }
+        if emitted.is_none() && (sink.is_none() || call.is_none()) {
+            return None;
+        }
+        if sink.is_none() && id != root {
+            return None;
+        }
+        let file = p.calls.functions[id].0;
+        let mut unknown_reasons = vec![];
+        if (start..self.nodes.len()).any(|n| matches!(self.val(n), Value::Call { name: "eval" | "Function", receiver: UNKNOWN, .. })) {
+            unknown_reasons.push("dynamic evaluation in constant emitter".into());
+        }
+        if p.files[file]
+            .decls
+            .iter()
+            .flat_map(|d| &d.names)
+            .any(|s| matches!(s.as_str(), "Number" | "String" | "Object" | "RegExp" | "Boolean" | "NaN" | "Infinity" | "undefined"))
+        {
+            unknown_reasons.push("shadowed intrinsic in constant emitter".into());
+        }
+        let (path, source_digest) = self.digest(file);
+        let extra_digests = self.sources(start, self.nodes.len());
+        let fn_name = p.function(id).label().into();
+        Some((
+            id,
+            CapturedConstantCaseIr {
+                path,
+                source_digest,
+                extra_digests,
+                fn_name,
+                emitted,
+                sink_kind: sink.map(|(_, kind)| kind),
+                emitter_site: self.origin(id).site(p, "constant emitter"),
+                call_site: at.map(|a| a.site(p, "constant emission")),
+                helper_site: None,
+                sink_site: sink.map(|(v, kind)| self.at(v).site(p, kind.label())),
+                unknown_reasons,
+            },
+        ))
+    }
+}
+
+pub(super) fn constants(p: &Program) -> Vec<CapturedConstantCaseIr> {
+    let cases = collect(p, Demand::Constant, |tr, id, result, start| {
+        let mut cases = Vec::new();
+        for v in start..tr.nodes.len() {
+            if let Some((code, kind)) = tr.replacement(v)
+                && let Some(case) = tr.constant_case(id, start, code, Some((v, kind)))
+            {
+                cases.push(case);
+            }
+        }
+        if cases.is_empty()
+            && let Some(case) = tr.constant_case(id, start, result, None)
+        {
+            cases.push(case);
+        }
+        Some(cases)
+    });
+    let mut by_emitter = BTreeMap::new();
+    for (id, case) in cases.into_iter().flatten() {
+        if case.sink_kind.is_some() {
+            by_emitter.insert(id, case);
+        } else {
+            by_emitter.entry(id).or_insert(case);
+        }
+    }
+    by_emitter.into_values().collect()
+}
+
+impl Trace<'_> {
+    fn pushes(&self, start: Id, end: Id) -> impl Iterator<Item = (Id, Id, Id)> + '_ {
+        (start..end).filter_map(|v| {
+            let Value::Call { receiver, name: "push", args, .. } = self.val(v) else { return None };
+            Some((v, *receiver, *args.first()?))
+        })
+    }
+
+    fn selected_property(&self, part: Id, guard: Id) -> bool {
+        let Value::Call { args, .. } = self.val(part) else { return false };
+        if !args.first().is_some_and(|&a| matches!(self.val(a), Value::Object(AllocKind::Array))) {
+            return false;
+        }
+        self.requires(guard, |g| {
+            let Value::Binary(BinOp::StrictEq | BinOp::Eq, a, b) = *self.val(g) else { return false };
+            matches!(self.val(a), Value::Text("default")) || matches!(self.val(b), Value::Text("default"))
+        })
+    }
+
+    fn generated_text(&self, v: Id, out: &mut String, budget: &mut usize, depth: usize) -> Option<()> {
+        let depth = depth.checked_sub(1)?;
+        *budget = budget.checked_sub(1)?;
+        match self.val(v) {
+            Value::Text(s) => out.push_str(s),
+            Value::TextParts(parts) => {
+                for (i, &part) in parts.iter().enumerate() {
+                    if i == 1 && self.selected_property(part, self.nodes[v].guard) {
+                        // A selected export can be assigned a different slot from the wildcard default.
+                        out.push_str(&format!("$v{part}.default"));
+                    } else {
+                        self.generated_text(part, out, budget, depth)?;
+                    }
+                }
+            }
+            Value::Binary(BinOp::Add, a, b) => {
+                self.generated_text(*a, out, budget, depth)?;
+                self.generated_text(*b, out, budget, depth)?;
+            }
+            Value::Choice(_, a, b) => {
+                for &arm in [a, b] {
+                    if !matches!(self.val(arm), Value::Text("" | "function() {}")) {
+                        self.generated_text(arm, out, budget, depth)?;
+                    }
+                }
+            }
+            Value::Object(AllocKind::Array) => {
+                let mut i = 0;
+                while let Some(item) = self.field(v, &i.to_string()) {
+                    self.generated_text(item, out, budget, depth)?;
+                    out.push('\n');
+                    i += 1;
+                }
+                for (_, _, item) in self.pushes(v, self.nodes.len()).filter(|&(_, receiver, _)| receiver == v) {
+                    self.generated_text(item, out, budget, depth)?;
+                    out.push('\n');
+                }
+            }
+            Value::Call { receiver, name: "join", .. } => self.generated_text(*receiver, out, budget, depth)?,
+            Value::Call { args, new: true, .. } => self.generated_text(*args.first()?, out, budget, depth)?,
+            Value::Call { args, name, .. }
+                if args.len() == 1
+                    && !matches!(*name, "stringify" | "replace" | "replaceAll")
+                    && matches!(
+                        self.val(args[0]),
+                        Value::Object(AllocKind::Array) | Value::Call { name: "join", .. } | Value::TextParts(_)
+                    ) =>
+            {
+                self.generated_text(args[0], out, budget, depth)?;
+            }
+            _ => out.push_str(&format!("$v{v}")),
+        }
+        Some(())
+    }
+
+    fn direct_setters(&mut self, obj: Id) -> Option<(String, Vec<SetterBranchIr>)> {
+        let setters = self.field(obj, "setters")?;
+        let mut branches = vec![];
+        let mut param = None;
+        let mut i = 0;
+        while let Some(cb) = self.field(setters, &i.to_string()) {
+            i += 1;
+            let Value::Function(f) = *self.val(cb) else { return None };
+            let input = self.node(self.origin(f), ALWAYS, Value::Input(f, 0));
+            let start = self.nodes.len();
+            let stores = self.stores.len();
+            self.visit(Body::Function(f), &[input], ALWAYS);
+            let Some(default) = self.field(input, "default") else { continue };
+            for v in start..self.nodes.len() {
+                let Value::Choice(t, a, b) = *self.val(v) else { continue };
+                let (test, yes, no) = self.branches(t, a, b);
+                let mode = match *self.val(test) {
+                    _ if test == default && yes == default && no == input => DefaultAssignMode::LogicalOr,
+                    Value::Binary(BinOp::Eq, x, n)
+                        if x == default && matches!(self.val(n), Value::Null) && yes == input && no == default =>
+                    {
+                        DefaultAssignMode::NullishCoalescing
+                    }
+                    Value::Binary(BinOp::In, key, x)
+                        if x == input && matches!(self.val(key), Value::Text("default")) && yes == default && no == input =>
+                    {
+                        DefaultAssignMode::InPresenceCheck
+                    }
+                    _ => continue,
+                };
+                let dest = self.fields.iter().find_map(|(&obj, m)| (m.get("default") == Some(&v)).then_some(obj));
+                if dest.is_none() && !self.bindings.values().any(|&value| value == v) {
+                    continue;
+                }
+                let mut ops = vec![SetterOp::AssignDefault { mode, fallback_is_namespace: true }];
+                let mut kind = BranchKind::Selected;
+                for &(target, key, item) in &self.stores[stores..] {
+                    if Some(target) != dest || item < v || !matches!(self.val(item),Value::Index(base,None) if *base==input) {
+                        continue;
+                    }
+                    let Value::Element(keys) = *self.val(key) else { continue };
+                    if keys != input
+                        && !matches!(self.val(keys),Value::Call{receiver,name:"keys",args,..} if self.global(*receiver,"Object") && args.first()==Some(&input))
+                    {
+                        continue;
+                    }
+                    let skips_default = self.contains(self.nodes[item].guard, |g| matches!(self.val(g), Value::Text("default")));
+                    ops.push(SetterOp::ForInCopy { skips_default, copies_own_enumerable: true });
+                    kind = BranchKind::Enumerate;
+                }
+                param.get_or_insert(self.input_name(input)?.to_owned());
+                branches.push(SetterBranchIr {
+                    kind,
+                    label: kind.label().into(),
+                    ops,
+                    site: self.origin(f).site(self.p, "registered setter"),
+                });
+            }
+        }
+        Some((param?, branches))
+    }
+
+    fn setter(&mut self, id: FunctionId, result: Id, start: Id) -> Option<NamespaceDefaultEmitterIr> {
+        let p = self.p;
+        let file = p.calls.functions[id].0;
+        let direct = self.registrations.get(&id).copied();
+        let mut sites = vec![];
+        let mut unknown_reasons = vec![];
+        let (setter_param, branches) = if let Some(at) = direct {
+            sites.push(at.site(p, "System.register"));
+            self.direct_setters(result)?
+        } else {
+            let register = (start..self.nodes.len())
+                .find(|&v| matches!(self.val(v),Value::Text(s) if s.split(|c:char| !c.is_alphanumeric()).any(|s|s=="System")))?;
+            if self.at(register).body != Body::Function(id) {
+                return None;
+            }
+            let site = self.at(register).site(p, "generated System.register setter");
+            sites.push(site.clone());
+            let mut code = String::new();
+            if matches!(self.val(result),Value::Call{new:false,name,..} if *name!="join") {
+                unknown_reasons.push("opaque transform of generated setter".into());
+            }
+            let generated = self
+                .generated_text(result, &mut code, &mut 2048, 64)
+                .ok_or("setter assembly exceeds proof scope".to_string())
+                .and_then(|_| namespace_default::generated(&code, &site));
+            match generated {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    unknown_reasons.push(reason);
+                    (String::new(), vec![])
+                }
+            }
+        };
+        let name = p.function(id).label().into();
+        Some(NamespaceDefaultEmitterIr {
+            path: p.files[file].path.to_string(),
+            name,
+            source_digests: self.sources(start, self.nodes.len()),
+            setter_param,
+            branches,
+            sites,
+            unknown_reasons,
+        })
+    }
+}
+
+pub(super) fn setters(p: &Program) -> Vec<NamespaceDefaultEmitterIr> {
+    collect(p, Demand::Setter, |tr, id, result, start| tr.setter(id, result, start))
+}
+
+fn counter_array(name: &str) -> bool {
+    matches!(name, "Array" | "Uint8Array" | "Uint16Array" | "Uint32Array" | "Int8Array" | "Int16Array" | "Int32Array" | "Float64Array")
+}
+
+#[derive(Default)]
+struct HistogramFacts {
+    producer: Option<HistogramProducerIr>,
+    exporter: Option<HistogramExporterIr>,
+    infinity: Option<StudySite>,
+    unsorted: Option<StudySite>,
+}
+
+impl Trace<'_> {
+    fn infinity(&self, v: Id) -> bool {
+        self.number(v) == Some(f64::INFINITY)
+            || self.global(v, "Infinity")
+            || matches!(self.val(v),Value::Field(base,"POSITIVE_INFINITY") if self.global(*base,"Number"))
+    }
+
+    fn drops_last(&self, guard: Id, entries: Id) -> bool {
+        self.requires(guard, |g| {
+            let Value::Binary(BinOp::Lt, _, end) = *self.val(g) else { return false };
+            let Value::Binary(BinOp::Sub, len, one) = *self.val(end) else { return false };
+            self.number(one) == Some(1.) && matches!(self.val(len),Value::Field(base,"length") if *base==entries)
+        })
+    }
+
+    fn finite_only(&self, guard: Id, cut: Id) -> bool {
+        self.requires(guard, |g| {
+            let (test, positive) = if let Value::Unary(UnOp::Not, t) = *self.val(g) { (t, false) } else { (g, true) };
+            match self.val(test) {
+                Value::Call { receiver, name: "isFinite", args, .. }
+                    if positive && (self.global(*receiver, "Number") || *receiver == UNKNOWN) =>
+                {
+                    args.first() == Some(&cut)
+                }
+                Value::Binary(op, x, y) if (*x == cut && self.infinity(*y)) || (*y == cut && self.infinity(*x)) => {
+                    matches!((op, positive), (BinOp::Eq | BinOp::StrictEq, false) | (BinOp::NotEq | BinOp::StrictNotEq | BinOp::Lt, true))
+                }
+                _ => false,
+            }
+        })
+    }
+
+    fn producer(&mut self, id: FunctionId, result: Id, start: Id) -> Option<HistogramProducerIr> {
+        let p = self.p;
+        let file = p.calls.functions[id].0;
+        let end = self.nodes.len();
+        let (alloc, cuts, allocation, wrap) = (start..end).find_map(|v| {
+            let Value::Call { new: true, name, ref args, .. } = *self.val(v) else { return None };
+            if !counter_array(name) {
+                return None;
+            }
+            let &[size] = args.as_slice() else { return None };
+            let (len, allocation) = match *self.val(size) {
+                Value::Binary(BinOp::Add, n, one) if self.number(one) == Some(1.) => (n, BucketAllocationKind::BoundariesPlusOverflow),
+                _ => (size, BucketAllocationKind::BoundariesOnly),
+            };
+            let Value::Field(cuts, "length") = *self.val(len) else { return None };
+            Some((v, cuts, allocation, !matches!(name, "Array" | "Float64Array")))
+        })?;
+        let slots =
+            (alloc + 1..end).find(|&v| matches!(self.val(v),Value::Call{receiver,name:"fill",..} if *receiver==alloc)).unwrap_or(alloc);
+        let mut snapshots = vec![result];
+        let f = p.function(id);
+        if let Some(class) = &f.class
+            && f.name.as_deref() == Some("constructor")
+        {
+            let this = start + f.params.len();
+            for method in p.functions_of(file).filter(|&m| m != id && p.function(m).class.as_ref() == Some(class)) {
+                snapshots.push(self.invoke(Body::Function(method), &[], ALWAYS, this));
+            }
+        } else {
+            for n in start..end {
+                if let Value::Function(method) = *self.val(n)
+                    && self.fields.get(&result).is_some_and(|m| m.values().any(|&v| v == n))
+                {
+                    snapshots.push(self.visit(Body::Function(method), &[], ALWAYS));
+                }
+            }
+        }
+        let indexed = |v, base| matches!(self.val(v),Value::Index(b,None) if *b==base);
+        let &(_, _, increment) = self.stores.iter().find(|&&(obj, _, value)| {
+            obj == slots && matches!(self.val(value),Value::Binary(BinOp::Add,a,b) if indexed(*a,slots) && self.number(*b)==Some(1.))
+        })?;
+        let search = self.tests.iter().any(|&t| {
+            matches!(self.val(t),Value::Binary(BinOp::Le|BinOp::Gt,_,b) if indexed(*b,cuts))
+                || matches!(self.val(t),Value::Binary(BinOp::Ge|BinOp::Lt,a,_) if indexed(*a,cuts))
+        });
+        let (push, output, cumulative) = self.pushes(start, self.nodes.len()).find_map(|(v, output, pair)| {
+            if !indexed(self.field(pair, "0")?, cuts) {
+                return None;
+            }
+            let count = self.field(pair, "1")?;
+            if indexed(count, slots) {
+                return Some((v, output, false));
+            }
+            matches!(self.val(count),Value::Binary(BinOp::Add,_,b) if indexed(*b,slots)).then_some((v, output, true))
+        })?;
+        let (buckets_prop, total_prop) = snapshots.iter().find_map(|obj| {
+            let fields = self.fields.get(obj)?;
+            let buckets = fields.iter().find(|&(_, v)| *v == output)?.0.clone();
+            let total = fields
+                .iter()
+                .find(|&(_, v)| self.updates.iter().any(|&u| u == *v || matches!(self.val(u),Value::Binary(BinOp::Add,a,_) if a==v)))?
+                .0
+                .clone();
+            Some((buckets, total))
+        })?;
+        let snapshot = if self.drops_last(self.nodes[push].guard, cuts) {
+            SnapshotShapeKind::CumulativeTruncatedLast
+        } else if cumulative {
+            SnapshotShapeKind::CumulativePairsWithTotal
+        } else {
+            SnapshotShapeKind::NonCumulativePairsWithTotal
+        };
+        let update = if !search {
+            BucketUpdateKind::Unmodeled("unverified bucket search".into())
+        } else if !cumulative
+            && self.contains(self.nodes[increment].guard, |t| matches!(self.val(t),Value::Binary(BinOp::Le,_,b) if indexed(*b,cuts)))
+        {
+            BucketUpdateKind::CumulativeOnWrite
+        } else {
+            BucketUpdateKind::FirstBoundAtLeastSample
+        };
+        let mut blockers = vec![];
+        if wrap {
+            blockers.push(("fixed-width counter wrap".into(), Some(self.at(alloc).site(p, "counter storage"))));
+        }
+        for v in start..self.nodes.len() {
+            let reason = match *self.val(v) {
+                Value::Call { receiver, name: "fill", .. } if receiver == slots => "temporal delta reset during snapshot",
+                Value::Call { name: "isNaN", .. } | Value::Global("NaN") => "NaN handling changes bucket updates",
+                _ => continue,
+            };
+            blockers.push((reason.into(), Some(self.at(v).site(p, "producer operation"))));
+        }
+        let (path, source_digest) = self.digest(file);
+        Some(HistogramProducerIr {
+            path,
+            source_digest,
+            name: f.class.as_deref().unwrap_or_else(|| f.label()).into(),
+            buckets_prop,
+            total_prop,
+            allocation,
+            update,
+            snapshot,
+            sentinels: SentinelCapabilities {
+                allows_finite_only: true,
+                allows_explicit_infinity: false,
+                finite_only_site: Some(self.at(alloc).site(p, "supplied boundaries")),
+                explicit_infinity_site: None,
+            },
+            allocation_site: self.at(alloc).site(p, "bucket allocation"),
+            update_site: Some(self.at(increment).site(p, "bucket increment")),
+            snapshot_site: self.at(push).site(p, "snapshot pairs"),
+            blockers,
+        })
+    }
+
+    fn bucket_export(&mut self, id: FunctionId, result: Id, start: Id) -> Option<HistogramExporterIr> {
+        let p = self.p;
+        let end = self.nodes.len();
+        let pushes: Vec<_> = self.pushes(start, end).collect();
+        let (pair, cut, count, entries, sliced) = (start..end).find_map(|cut| {
+            let Value::Index(pair, Some(0)) = *self.val(cut) else { return None };
+            let items = match *self.val(pair) {
+                Value::Element(v) | Value::Index(v, None) => v,
+                _ => return None,
+            };
+            let (entries, sliced) = match self.val(items) {
+                Value::Call { receiver, name: "slice", args, .. } if args.last().is_some_and(|&a| self.number(a) == Some(-1.)) => {
+                    (*receiver, true)
+                }
+                _ => (items, false),
+            };
+            if !matches!(self.val(entries), Value::Field(..)) {
+                return None;
+            }
+            let count = (pair..end).find(|&v| matches!(self.val(v),Value::Index(base,Some(1)) if *base==pair))?;
+            Some((pair, cut, count, entries, sliced))
+        })?;
+        let Value::Field(state, prop) = *self.val(entries) else { return None };
+        let field = |v| {
+            if let Value::Field(base, key) = *self.val(v)
+                && base == state
+            {
+                Some(key)
+            } else {
+                None
+            }
+        };
+        let mut blockers = vec![];
+        if self.tests.iter().any(|&v| matches!(self.val(v),Value::Call{receiver,name:"isFinite",args,..} if args.first()==Some(&cut) && *receiver != UNKNOWN && !self.global(*receiver,"Number"))) {
+            blockers.push(("unverified finite-boundary predicate".into(),None));
+        }
+        let mut total = None;
+        let mut tail = None;
+        let (site, kind) = if let Some(&(site, bounds, _)) = pushes.iter().find(|&&(_, _, v)| v == cut) {
+            let (step, counts, count_step, previous) = pushes.iter().find_map(|&(v, receiver, item)| {
+                if receiver == bounds {
+                    return None;
+                }
+                match self.val(item) {
+                    Value::Binary(BinOp::Sub, c, prev) if *c == count => Some((v, receiver, NumericCountStep::CumulativeDiff, Some(*prev))),
+                    _ if item == count => Some((v, receiver, NumericCountStep::RawCumulative, None)),
+                    Value::Call { args, .. } if args.iter().any(|&a| self.contains(a, |n| n == count)) => {
+                        blockers
+                            .push(("unresolved custom aggregation of bucket counts".into(), Some(self.at(item).site(p, "aggregation"))));
+                        Some((v, receiver, NumericCountStep::CumulativeDiff, None))
+                    }
+                    _ => None,
+                }
+            })?;
+            let mut tail_policy = NumericTailPolicy::None;
+            for &(v, receiver, arg) in &pushes {
+                if receiver != counts || v <= step {
+                    continue;
+                }
+                tail = Some(v);
+                tail_policy = match *self.val(arg) {
+                    Value::Binary(BinOp::Sub, n, prev) if field(n).is_some() => {
+                        total = field(n);
+                        if previous == Some(prev) {
+                            NumericTailPolicy::TotalMinusLastCumulative
+                        } else if self.number(prev) == Some(0.) {
+                            NumericTailPolicy::FullTotal
+                        } else {
+                            blockers.push(("unverified overflow subtraction".into(), None));
+                            NumericTailPolicy::None
+                        }
+                    }
+                    _ if field(arg).is_some() => {
+                        total = field(arg);
+                        NumericTailPolicy::FullTotal
+                    }
+                    Value::Number(0.) => NumericTailPolicy::ConstantZero,
+                    _ => {
+                        blockers.push(("unresolved custom aggregation of overflow".into(), None));
+                        NumericTailPolicy::None
+                    }
+                };
+            }
+            let returned = self.fields.get(&result)?;
+            let exports = |obj| returned.values().any(|&v| v == obj || self.fields.get(&v).is_some_and(|m| m.values().any(|&x| x == obj)));
+            if !exports(bounds) || !exports(counts) {
+                return None;
+            }
+            let mut fields = returned.values().filter_map(|&v| field(v)).filter(|&name| name != prop);
+            let returned_total = fields.next();
+            if total.is_none() && fields.next().is_none() {
+                total = returned_total;
+            }
+            let guard = self.nodes[site].guard;
+            let bound_policy = if self.finite_only(guard, cut) {
+                NumericBoundPolicy::SkipPosInfinity
+            } else if self.drops_last(guard, entries) {
+                NumericBoundPolicy::DropLastIndex
+            } else {
+                NumericBoundPolicy::EmitAll
+            };
+            (
+                site,
+                ExporterKind::Numeric(NumericLoopIr {
+                    bound_policy,
+                    count_step,
+                    tail_policy,
+                    skip_count_when_bound_skipped: self.nodes[step].guard == guard,
+                    loop_excludes_last_entry: sliced || self.drops_last(self.nodes[pair].guard, entries),
+                    exports_total: returned_total.is_some(),
+                }),
+            )
+        } else {
+            let (site, lines, mapped) = pushes.iter().find_map(|&(v, target, item)| {
+                let Value::TextParts(parts) = self.val(item) else { return None };
+                if !parts.contains(&count) || !parts.iter().any(|&a| matches!(self.val(a),Value::Text(s) if s.contains("le="))) {
+                    return None;
+                }
+                let mapped = parts.iter().any(|&a| {
+                    matches!(self.val(a), Value::Choice(..))
+                        && self.contains(a, |n| n == cut)
+                        && self.contains(a, |n| matches!(self.val(n), Value::Text("+Inf")))
+                });
+                (mapped || parts.contains(&cut)).then_some((v, target, mapped))
+            })?;
+            let mut tail_policy = TextTailPolicy::None;
+            for &(v, target, item) in &pushes {
+                if target != lines || v <= site {
+                    continue;
+                }
+                let Value::TextParts(parts) = self.val(item) else { continue };
+                if !parts.iter().any(|&a| matches!(self.val(a),Value::Text(s) if s.contains("le=\"+Inf\""))) {
+                    continue;
+                }
+                total = parts.iter().find_map(|&a| field(a));
+                tail = Some(v);
+                tail_policy = if matches!(self.val(self.nodes[v].guard), Value::And(..)) {
+                    TextTailPolicy::AppendPlusInfIfMissing
+                } else {
+                    TextTailPolicy::AppendPlusInfTotal
+                };
+            }
+            let bound_policy = if mapped {
+                TextBoundPolicy::MapPosInfinityToPlusInf
+            } else if self.finite_only(self.nodes[site].guard, cut) {
+                TextBoundPolicy::SkipPosInfinity
+            } else {
+                TextBoundPolicy::PrintAllRaw
+            };
+            (site, ExporterKind::Text(TextLoopIr { bound_policy, tail_policy, emits_cumulative: true, exports_total: total.is_some() }))
+        };
+        let (path, source_digest) = self.digest(p.calls.functions[id].0);
+        Some(HistogramExporterIr {
+            path,
+            name: p.function(id).label().into(),
+            source_digest,
+            kind,
+            buckets_prop_hint: Some(prop.into()),
+            total_prop_hint: total.map(str::to_string),
+            site: self.origin(id).site(p, "histogram exporter"),
+            loop_site: self.at(site).site(p, "bucket emission"),
+            tail_site: tail.map(|v| self.at(v).site(p, "terminal bucket")),
+            blockers,
+        })
+    }
+}
+
+pub(super) fn histograms(p: &Program) -> HistogramProgramIr {
+    let facts = collect(p, Demand::Histogram, |tr, id, result, start| {
+        let file = p.calls.functions[id].0;
+        let mut facts = HistogramFacts::default();
+        for (v, _, arg) in tr.pushes(start, tr.nodes.len()) {
+            if tr.infinity(arg) {
+                facts.infinity = Some(tr.at(v).site(p, "explicit infinite boundary"))
+            }
+        }
+        let producer = tr.producer(id, result, start);
+        if producer.is_some() {
+            for (&obj, fields) in &tr.fields {
+                if tr.at(obj).body != Body::Module(file) || !matches!(tr.val(obj), Value::Object(AllocKind::Array)) {
+                    continue;
+                }
+                let values = (0..fields.len())
+                    .map(|i| {
+                        let item = tr.field(obj, &i.to_string())?;
+                        if tr.infinity(item) { Some(f64::INFINITY) } else { tr.number(item) }
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let Some(values) = values else { continue };
+                if values.last() == Some(&f64::INFINITY) {
+                    facts.infinity = Some(tr.at(obj).site(p, "explicit infinite boundary"));
+                }
+                if values.windows(2).any(|w| w[0] >= w[1] || w[0].is_nan() || w[1].is_nan()) {
+                    facts.unsorted = Some(tr.at(obj).site(p, "literal boundaries"));
+                }
+            }
+            facts.producer = producer;
+        } else {
+            facts.exporter = tr.bucket_export(id, result, start);
+        }
+        Some((file, facts))
+    });
+    let mut result = HistogramProgramIr::default();
+    let mut linked = BTreeSet::new();
+    let mut exporters = vec![];
+    let mut producers = vec![];
+    let mut sentinels = BTreeMap::new();
+    for (file, fact) in facts {
+        if let Some(site) = fact.infinity {
+            sentinels.insert(file, site);
+        }
+        if let Some(mut producer) = fact.producer {
+            if let Some(site) = fact.unsorted {
+                producer.blockers.push(("unsorted, NaN or duplicate boundaries".into(), Some(site)));
+            }
+            producers.push((file, producer));
+        }
+        if let Some(exporter) = fact.exporter {
+            exporters.push((file, exporter));
+        }
+    }
+    for (file, mut producer) in producers {
+        if let Some(site) = sentinels.get(&file).or_else(|| p.imports.of(file).find_map(|(_, target, _)| sentinels.get(&target))) {
+            producer.sentinels.allows_explicit_infinity = true;
+            producer.sentinels.explicit_infinity_site = Some(site.clone());
+        }
+        let mut matches = vec![];
+        let mut blockers = producer.blockers.clone();
+        let mut sources = BTreeMap::from([(producer.path.clone(), producer.source_digest.clone())]);
+        for (i, (owner, exp)) in exporters.iter().enumerate() {
+            if exp.buckets_prop_hint.as_ref() != Some(&producer.buckets_prop)
+                || exp.total_prop_hint.as_ref().is_some_and(|k| k != &producer.total_prop)
+            {
+                continue;
+            }
+            if *owner != file
+                && !p.imports.imports(*owner, file)
+                && !p.files[file]
+                    .exports
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, _)| p.referrers.get(&(file, idx)).is_some_and(|refs| refs.iter().any(|r| r.file == *owner)))
+            {
+                continue;
+            }
+            linked.insert(i);
+            sources.insert(exp.path.clone(), exp.source_digest.clone());
+            blockers.extend(exp.blockers.clone());
+            matches.push(exp.clone());
+        }
+        if !matches.is_empty() {
+            result.pipelines.push(HistogramPipelineIr {
+                producer,
+                exporters: matches,
+                source_digests: sources.into_iter().collect(),
+                blockers,
+            });
+        }
+    }
+    for (i, (_, exp)) in exporters.into_iter().enumerate() {
+        if !linked.contains(&i)
+            && let Some((reason, _)) = exp.blockers.first().cloned()
+        {
+            result.orphan_blockers.push((exp, reason));
+        }
+    }
+    result
 }

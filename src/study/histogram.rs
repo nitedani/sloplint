@@ -1,6 +1,5 @@
 //! Pure-Rust Histogram Bucket & Mass Conservation Prover (`histogram-bucket-conservation`).
 //!
-//! Operates 100% on the parser-free `HistogramProgramIr` extracted by `src/front/study_histogram.rs`.
 //! For each histogram producer joined to its reachable numeric (OTLP / OpenTelemetry) and text
 //! (Prometheus) exporters:
 //! 1. Lowers producer + exporter to exact integer affine maps over `k + 1` interval counts for
@@ -15,14 +14,172 @@
 //!    and `StudyStatus::Unknown` on soundness blockers (unsorted/duplicate boundaries, NaN,
 //!    counter wrap, temporal delta resets, or unresolved custom aggregation).
 
-use crate::front::study_histogram::{
-    self, BucketAllocationKind, BucketUpdateKind, ExporterKind, HistogramExporterIr, HistogramPipelineIr, HistogramProducerIr,
-    HistogramSite, MAX_CUTS, NumericBoundPolicy, NumericCountStep, NumericLoopIr, NumericTailPolicy, SnapshotShapeKind, TextBoundPolicy,
-    TextLoopIr, TextTailPolicy,
-};
+use super::value_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
+
+const MAX_CUTS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BucketAllocationKind {
+    /// Allocates `boundaries.length + 1` count slots (finite buckets + overflow slot).
+    BoundariesPlusOverflow,
+    /// Allocates only `boundaries.length` count slots (no overflow slot).
+    BoundariesOnly,
+    /// Allocation length cannot be proved statically.
+    Unmodeled(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BucketUpdateKind {
+    /// Increments the first bucket whose bound is `>= sample`, else the overflow slot, and increments total.
+    FirstBoundAtLeastSample,
+    /// Increments every bucket whose bound is `>= sample` directly (already cumulative), plus total.
+    CumulativeOnWrite,
+    /// Update behavior cannot be proved statically.
+    Unmodeled(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SnapshotShapeKind {
+    /// Emits `[bound, cumulative]` pairs for every supplied boundary plus a separate total count.
+    CumulativePairsWithTotal,
+    /// Truncates the last boundary when producing the snapshot.
+    CumulativeTruncatedLast,
+    /// Emits non-cumulative `[bound, count]` pairs alongside total.
+    NonCumulativePairsWithTotal,
+    /// Snapshot shape cannot be proved statically.
+    Unmodeled(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentinelCapabilities {
+    pub allows_finite_only: bool,
+    pub allows_explicit_infinity: bool,
+    pub finite_only_site: Option<StudySite>,
+    pub explicit_infinity_site: Option<StudySite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistogramProducerIr {
+    pub path: String,
+    pub name: String,
+    pub source_digest: String,
+    pub buckets_prop: String,
+    pub total_prop: String,
+    pub allocation: BucketAllocationKind,
+    pub update: BucketUpdateKind,
+    pub snapshot: SnapshotShapeKind,
+    pub sentinels: SentinelCapabilities,
+    pub allocation_site: StudySite,
+    pub update_site: Option<StudySite>,
+    pub snapshot_site: StudySite,
+    pub blockers: Vec<(String, Option<StudySite>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NumericBoundPolicy {
+    /// Unconditionally drops the last entry's boundary (`i < len - 1`, `slice(0, -1)`).
+    DropLastIndex,
+    /// Skips `+Infinity` / non-finite boundaries and keeps every finite boundary.
+    SkipPosInfinity,
+    /// Emits every boundary unconditionally (including `+Infinity` if present).
+    EmitAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NumericCountStep {
+    /// Emits per-bucket difference `count - prev` and updates `prev = count`.
+    CumulativeDiff,
+    /// Emits raw cumulative `count` without subtracting `prev`.
+    RawCumulative,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NumericTailPolicy {
+    /// Appends no extra overflow bucket after the loop.
+    None,
+    /// Appends `total - prev` (remaining tail mass) after the loop.
+    TotalMinusLastCumulative,
+    /// Appends full `total` without subtracting `prev` (overstates mass whenever any finite bucket is non-zero).
+    FullTotal,
+    /// Appends literal `0` after the loop.
+    ConstantZero,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NumericLoopIr {
+    pub bound_policy: NumericBoundPolicy,
+    pub count_step: NumericCountStep,
+    pub tail_policy: NumericTailPolicy,
+    pub skip_count_when_bound_skipped: bool,
+    pub loop_excludes_last_entry: bool,
+    pub exports_total: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TextBoundPolicy {
+    /// Formats every input boundary directly (`le="${bound}"`, printing `le="Infinity"` for `+Infinity`).
+    PrintAllRaw,
+    /// Skips `+Infinity` / non-finite boundaries in the loop.
+    SkipPosInfinity,
+    /// Maps `+Infinity` / non-finite boundaries to `"+Inf"` inside the loop.
+    MapPosInfinityToPlusInf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TextTailPolicy {
+    /// Always appends a terminal `le="+Inf"` line carrying total count after the loop.
+    AppendPlusInfTotal,
+    /// Appends `le="+Inf"` after the loop only when no `+Infinity` entry was seen.
+    AppendPlusInfIfMissing,
+    /// Appends no terminal `le="+Inf"` line after the loop.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextLoopIr {
+    pub bound_policy: TextBoundPolicy,
+    pub tail_policy: TextTailPolicy,
+    pub emits_cumulative: bool,
+    pub exports_total: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExporterKind {
+    Numeric(NumericLoopIr),
+    Text(TextLoopIr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistogramExporterIr {
+    pub path: String,
+    pub name: String,
+    pub source_digest: String,
+    pub kind: ExporterKind,
+    pub buckets_prop_hint: Option<String>,
+    pub total_prop_hint: Option<String>,
+    pub site: StudySite,
+    pub loop_site: StudySite,
+    pub tail_site: Option<StudySite>,
+    pub blockers: Vec<(String, Option<StudySite>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistogramPipelineIr {
+    pub producer: HistogramProducerIr,
+    pub exporters: Vec<HistogramExporterIr>,
+    pub source_digests: Vec<(String, String)>,
+    pub blockers: Vec<(String, Option<StudySite>)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistogramProgramIr {
+    pub pipelines: Vec<HistogramPipelineIr>,
+    /// Standalone exporters whose producer cannot be resolved or whose boundary ordering is outside any modeled producer.
+    pub orphan_blockers: Vec<(HistogramExporterIr, String)>,
+}
 
 const STUDY_ID: &str = "histogram";
 const GRID_MAX_CUTS: usize = 4;
@@ -318,8 +475,6 @@ pub enum FailureKind {
 
 #[derive(Debug, Clone, Default)]
 pub struct ExporterGridSummary {
-    pub exporter_name: String,
-    pub exporter_path: String,
     pub is_text: bool,
     pub total_decisions: usize,
     pub failing_decisions: usize,
@@ -517,12 +672,7 @@ fn check_exporter_concrete_grid(
     exporter: &HistogramExporterIr,
     variants: &[SentinelVariant],
 ) -> ExporterGridSummary {
-    let mut summary = ExporterGridSummary {
-        exporter_name: exporter.name.clone(),
-        exporter_path: exporter.path.clone(),
-        is_text: matches!(exporter.kind, ExporterKind::Text(_)),
-        ..Default::default()
-    };
+    let mut summary = ExporterGridSummary { is_text: matches!(exporter.kind, ExporterKind::Text(_)), ..Default::default() };
 
     for &variant in variants {
         for n in 1..=GRID_MAX_CUTS {
@@ -694,13 +844,14 @@ fn update_shortest(slot: &mut Option<ConcreteWitness>, candidate: &ConcreteWitne
 // ---------------------------------------------------------------------------
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_histogram::extract_program(head);
-    let base_ir = base.map(study_histogram::extract_program);
+    let mut cache = Cache::new();
+    let head_ir = value_flow::histograms(head);
+    let base_ir = base.map(value_flow::histograms);
 
     let mut base_totals: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     if let Some(bir) = &base_ir {
         for pipe in &bir.pipelines {
-            if let Some((failing, total)) = evaluate_pipeline_counts(pipe) {
+            if let Some((failing, total)) = evaluate_pipeline_counts(&mut cache, pipe) {
                 base_totals.insert(pipeline_key(pipe), (failing, total));
             }
         }
@@ -709,7 +860,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
     let mut cases = Vec::new();
     for (idx, pipe) in head_ir.pipelines.iter().enumerate() {
         let base_match = base_totals.get(&pipeline_key(pipe)).copied();
-        cases.push(build_pipeline_case(idx + 1, pipe, base.is_some(), base_match));
+        cases.push(build_pipeline_case(&mut cache, idx + 1, pipe, base.is_some(), base_match));
     }
 
     for (idx, (orphan, reason)) in head_ir.orphan_blockers.iter().enumerate() {
@@ -735,7 +886,32 @@ fn reachable_variants(producer: &HistogramProducerIr) -> Vec<SentinelVariant> {
     v
 }
 
-fn evaluate_pipeline_counts(pipe: &HistogramPipelineIr) -> Option<(usize, usize)> {
+type Cache = BTreeMap<
+    (BucketAllocationKind, BucketUpdateKind, SnapshotShapeKind, bool, bool, ExporterKind),
+    (AffineCheckResult, ExporterGridSummary),
+>;
+
+fn cached(
+    cache: &mut Cache,
+    producer: &HistogramProducerIr,
+    exp: &HistogramExporterIr,
+    variants: &[SentinelVariant],
+) -> (AffineCheckResult, ExporterGridSummary) {
+    let key = (
+        producer.allocation.clone(),
+        producer.update.clone(),
+        producer.snapshot.clone(),
+        producer.sentinels.allows_finite_only,
+        producer.sentinels.allows_explicit_infinity,
+        exp.kind.clone(),
+    );
+    cache
+        .entry(key)
+        .or_insert_with(|| (check_exporter_affine(producer, exp, variants), check_exporter_concrete_grid(producer, exp, variants)))
+        .clone()
+}
+
+fn evaluate_pipeline_counts(cache: &mut Cache, pipe: &HistogramPipelineIr) -> Option<(usize, usize)> {
     if !pipe.blockers.is_empty()
         || matches!(pipe.producer.allocation, BucketAllocationKind::Unmodeled(_))
         || matches!(pipe.producer.update, BucketUpdateKind::Unmodeled(_))
@@ -750,20 +926,26 @@ fn evaluate_pipeline_counts(pipe: &HistogramPipelineIr) -> Option<(usize, usize)
     let mut total = 0usize;
     let mut failing = 0usize;
     for exp in &pipe.exporters {
-        let g = check_exporter_concrete_grid(&pipe.producer, exp, &variants);
+        let (_, g) = cached(cache, &pipe.producer, exp, &variants);
         total += g.total_decisions;
         failing += g.failing_decisions;
     }
     Some((failing, total))
 }
 
-fn build_pipeline_case(index: usize, pipe: &HistogramPipelineIr, has_base: bool, base_counts: Option<(usize, usize)>) -> StudyCase {
+fn build_pipeline_case(
+    cache: &mut Cache,
+    index: usize,
+    pipe: &HistogramPipelineIr,
+    has_base: bool,
+    base_counts: Option<(usize, usize)>,
+) -> StudyCase {
     let id = format!("histogram:{}:{}:{}", index, pipe.producer.path, pipe.producer.name);
     let title = format!("Histogram conservation for `{}` ({} exporters)", pipe.producer.name, pipe.exporters.len());
 
     let mut sites: Vec<StudySite> = Vec::new();
-    let mut push_site = |s: &HistogramSite| {
-        let converted = to_study_site(s);
+    let mut push_site = |s: &StudySite| {
+        let converted = s.clone();
         if !sites.iter().any(|e| e.path == converted.path && e.line == converted.line && e.column == converted.column) {
             sites.push(converted);
         }
@@ -801,10 +983,7 @@ fn build_pipeline_case(index: usize, pipe: &HistogramPipelineIr, has_base: bool,
             title,
             headline: format!("Histogram conservation is Unknown: {reason}"),
             status: StudyStatus::Unknown,
-            scope: format!(
-                "Affine verification (1..={MAX_CUTS} cuts) + concrete grid (n=1..={GRID_MAX_CUTS}, l=1..={GRID_MAX_SAMPLES}); <= {} exporters",
-                study_histogram::MAX_EXPORTERS
-            ),
+            scope: format!("Affine verification (1..={MAX_CUTS} cuts) + concrete grid (n=1..={GRID_MAX_CUTS}, l=1..={GRID_MAX_SAMPLES})"),
             assumptions: default_assumptions(),
             source_digests: pipe.source_digests.clone(),
             sites,
@@ -830,8 +1009,7 @@ fn build_pipeline_case(index: usize, pipe: &HistogramPipelineIr, has_base: bool,
 
     let mut exporter_results: Vec<(&HistogramExporterIr, AffineCheckResult, ExporterGridSummary)> = Vec::new();
     for exp in &pipe.exporters {
-        let aff = check_exporter_affine(&pipe.producer, exp, &variants);
-        let grid = check_exporter_concrete_grid(&pipe.producer, exp, &variants);
+        let (aff, grid) = cached(cache, &pipe.producer, exp, &variants);
         total_affine_configs += aff.checked_configs;
         total_affine_coeffs += aff.checked_coefficients;
         total_affine_failures += aff.failing_configs;
@@ -1003,7 +1181,7 @@ fn build_orphan_unknown_case(index: usize, exp: &HistogramExporterIr, reason: &s
         scope: format!("Affine verification (1..={MAX_CUTS} cuts) + concrete grid (n=1..={GRID_MAX_CUTS}, l=1..={GRID_MAX_SAMPLES})"),
         assumptions: default_assumptions(),
         source_digests: vec![(exp.path.clone(), exp.source_digest.clone())],
-        sites: vec![to_study_site(&exp.loop_site)],
+        sites: vec![exp.loop_site.clone()],
         summary_metrics: vec![("Status".to_string(), "unknown".to_string())],
         input: String::new(),
         observations: vec![format!("Soundness blocker: {reason}")],
@@ -1054,10 +1232,6 @@ fn default_assumptions() -> Vec<String> {
     ]
 }
 
-fn to_study_site(site: &HistogramSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 // ---------------------------------------------------------------------------
 // Pure Mathematical Unit Tests
 // ---------------------------------------------------------------------------
@@ -1065,10 +1239,9 @@ fn to_study_site(site: &HistogramSite) -> StudySite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_histogram::SentinelCapabilities;
 
-    fn dummy_site(path: &str) -> HistogramSite {
-        HistogramSite { path: path.to_string(), line: 1, column: 1, label: String::new(), excerpt: String::new() }
+    fn dummy_site(path: &str) -> StudySite {
+        StudySite { path: path.to_string(), line: 1, column: 1, label: String::new(), excerpt: String::new() }
     }
 
     fn effect_producer() -> HistogramProducerIr {
