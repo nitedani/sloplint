@@ -638,6 +638,12 @@ fn select_fixes(program: &Program, plan: &plan::Plan, reported: &[Reported], fil
             if needs_import_proof && !crate::front::rewrite::import_emission::verify_composed_patch(program, &patch) {
                 continue;
             }
+            let needs_response_encoding_proof = move_ids
+                .iter()
+                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-response-encoding", .. }));
+            if needs_response_encoding_proof && !crate::front::rewrite::response_encoding::verify_composed_patch(program, &patch) {
+                continue;
+            }
             chosen = trial;
             composed = patch;
         }

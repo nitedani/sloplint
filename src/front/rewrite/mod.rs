@@ -17,6 +17,7 @@ pub mod listener_dispatch;
 pub mod literal_catalog;
 pub mod regexp_language;
 pub mod registry_contract;
+pub mod response_encoding;
 pub mod retry_protocol;
 pub mod safety;
 pub mod sig_flow;

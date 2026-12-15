@@ -27,7 +27,7 @@ pub static RULE: Rule = Rule {
 /// Keys a loop that checks them compares with.
 const KEYS: &[&str] = &["__proto__", "constructor", "prototype"];
 
-fn check(cx: &Cx, out: &mut Vec<Finding>) {
+pub(crate) fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
@@ -101,25 +101,77 @@ fn key_loop<'a>(cx: &Cx<'_, 'a>, key: SymbolId) -> Option<(oxc_span::Span, &'a E
     }
 }
 
-/// Also handles `src.forEach((value, key) => { target[key] = value })` (Headers/URLSearchParams/Map)
-/// and `Object.entries(src).forEach(([key, value]) => { target[key] = value })` /
-/// `Object.keys(src).forEach((key) => { target[key] = src[key] })`.
+/// Also handles `src.forEach((value, key) => { target[key] = value })` (Headers/URLSearchParams/Map),
+/// `Object.entries(src).forEach(([key, value]) => { target[key] = value })`,
+/// `Object.keys(src).forEach((key) => { target[key] = src[key] })`,
+/// and named local callbacks passed directly (`const writeHeader = (value, key) => ...; src.forEach(writeHeader)`).
 fn foreach_key_loop<'a>(cx: &Cx<'_, 'a>, key: SymbolId) -> Option<(oxc_span::Span, &'a Expression<'a>)> {
     let declaration = cx.semantic.scoping().symbol_declaration(key);
     let mut ancestors = cx.ancestors(declaration);
-    let (_, cb_kind) = ancestors.find(|(_, k)| matches!(k, AstKind::ArrowFunctionExpression(_) | AstKind::Function(_)))?;
+    let (cb_id, cb_kind) = ancestors.find(|(_, k)| matches!(k, AstKind::ArrowFunctionExpression(_) | AstKind::Function(_)))?;
     let (cb_span, params) = match cb_kind {
         AstKind::ArrowFunctionExpression(a) => (a.span, &a.params),
         AstKind::Function(f) => (f.span, &f.params),
         _ => return None,
     };
-    let (_, AstKind::CallExpression(call)) = ancestors.find(|(_, k)| matches!(k, AstKind::CallExpression(_)))? else { return None };
+    if let Some((_, AstKind::CallExpression(call))) = ancestors.find(|(_, k)| matches!(k, AstKind::CallExpression(_)))
+        && let Some((loop_span, source)) = match_foreach_call(cx, call, cb_span, params, key)
+    {
+        return Some((loop_span, source));
+    }
+    let cb_sym = local_callback_symbol(cx, cb_id)?;
+    let scoping = cx.semantic.scoping();
+    if scoping.symbol_is_mutated(cb_sym) {
+        return None;
+    }
+    for reference in scoping.get_resolved_references(cb_sym) {
+        let ref_span = cx.semantic.nodes().kind(reference.node_id()).span();
+        if let (_, AstKind::CallExpression(call)) = cx.parent(reference.node_id())
+            && let Some((_, source)) = match_foreach_call(cx, call, ref_span, params, key)
+        {
+            return Some((cb_span, source));
+        }
+    }
+    None
+}
+
+fn local_callback_symbol(cx: &Cx, cb_id: oxc_semantic::NodeId) -> Option<SymbolId> {
+    match cx.semantic.nodes().kind(cb_id) {
+        AstKind::Function(f) => {
+            if let Some(sym) = f.id.as_ref().and_then(|id| id.symbol_id.get()) {
+                return Some(sym);
+            }
+        }
+        AstKind::ArrowFunctionExpression(_) => {}
+        _ => return None,
+    }
+    let mut cur = cb_id;
+    loop {
+        let (pid, pkind) = cx.parent(cur);
+        if pid == cur {
+            return None;
+        }
+        match pkind {
+            AstKind::ParenthesizedExpression(_) | AstKind::TSAsExpression(_) | AstKind::TSSatisfiesExpression(_) => cur = pid,
+            AstKind::VariableDeclarator(vd) => return vd.id.get_binding_identifier()?.symbol_id.get(),
+            _ => return None,
+        }
+    }
+}
+
+fn match_foreach_call<'a>(
+    cx: &Cx<'_, 'a>,
+    call: &'a oxc_ast::ast::CallExpression<'a>,
+    arg_span: oxc_span::Span,
+    params: &'a oxc_ast::ast::FormalParameters<'a>,
+    key: SymbolId,
+) -> Option<(oxc_span::Span, &'a Expression<'a>)> {
     let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else { return None };
     if member.property.name.as_str() != "forEach" {
         return None;
     }
     let first_arg = call.arguments.first().and_then(Argument::as_expression)?;
-    if first_arg.span() != cb_span {
+    if first_arg.get_inner_expression().span() != arg_span && first_arg.span() != arg_span {
         return None;
     }
     if let Expression::CallExpression(inner) = member.object.get_inner_expression() {

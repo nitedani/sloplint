@@ -72,6 +72,7 @@ mod pure_forwarder;
 pub(crate) mod regexp_language;
 mod repeated_dispatch;
 mod reset_effect;
+pub(crate) mod response_encoding;
 pub(crate) mod retry_protocol;
 mod scattered_env_read;
 mod shotgun_surgery;
@@ -605,6 +606,7 @@ pub static RULES: &[&Rule] = &[
     &repeated_dispatch::RULE,
     &crate::plan::batch_remove::RULE,
     &front::local::repeated_literal::RULE,
+    &response_encoding::RULE,
     &flow_taint::REQUEST_FORGERY,
     &reset_effect::RULE,
     &flow_protocol::RESOURCE_LEAK_ON_ERROR_PATH,

@@ -52,6 +52,10 @@ pub use index_policy::*;
 mod import_emission;
 pub use import_emission::*;
 
+#[path = "model/response_encoding.rs"]
+mod response_encoding;
+pub use response_encoding::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -362,6 +366,8 @@ pub struct SourceFacts {
     pub index_policy: IndexPolicyFacts,
     /// JavaScript module-specifier import-emission fragments and Oxc round-trip checks.
     pub import_emission: ImportEmissionFacts,
+    /// Conditional HTTP response-body encoding sites and UTF-8 BOM preservation checks.
+    pub response_encoding: ResponseEncodingFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

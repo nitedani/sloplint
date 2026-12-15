@@ -27,6 +27,7 @@ mod react;
 mod regexp_language;
 mod renders;
 mod resolve;
+mod response_encoding;
 mod retry_protocol;
 pub mod rewrite;
 mod seams;
@@ -178,6 +179,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             regexp_language: Default::default(),
             index_policy: Default::default(),
             import_emission: Default::default(),
+            response_encoding: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -286,6 +288,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         regexp_language: regexp_language::extract(cx, &module.bindings),
         index_policy: index_policy::extract(cx, &module.bindings),
         import_emission: import_emission::extract(cx, &module.bindings),
+        response_encoding: response_encoding::extract(cx, &module.bindings),
         decls,
         functions,
         statements,
