@@ -1,4 +1,4 @@
-//! Bridges the 46 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 47 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -642,4 +642,15 @@ proof_rule!(
     study::form_redecode::run,
     "a paired `URLSearchParams` decoder runs `decodeURIComponent` a second time on entry values that WHATWG `application/x-www-form-urlencoded` parsing already decoded, corrupting ordinary percent strings or throwing `URIError`",
     "remove the redundant `decodeURIComponent` call and consume the `URLSearchParams` entry value directly"
+);
+
+proof_rule!(
+    POST_FLUSH_CURSOR_SKIP,
+    "post-flush-cursor-skip",
+    P1,
+    Correctness,
+    Shape,
+    study::cursor_skip::run,
+    "a job scheduler clears its main queue and resets its flush cursor to 0 before invoking post-flush callbacks while active-flush protection remains on, causing index 0 to be skipped by synchronous pre-drains and binary-search insertion",
+    "reset the flush cursor to -1 before clearing the queue and invoking post-flush callbacks, and derive insertion and pre-drain start offsets from `cursor + 1` so an empty queue has no protected prefix"
 );

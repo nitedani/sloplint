@@ -586,6 +586,7 @@ pub static RULES: &[&Rule] = &[
     &flow_taint::PATH_TRAVERSAL_FS_SINK,
     &persisted_rmw_across_await::RULE,
     &phantom_option_member::RULE,
+    &proofs::POST_FLUSH_CURSOR_SKIP,
     &pr_oversized::RULE,
     &front::local::predicate_returns_non_boolean::RULE,
     &flow_taint::PREFIX_CONTAINMENT_WITHOUT_BOUNDARY,

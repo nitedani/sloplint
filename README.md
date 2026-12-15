@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 48 whole-program offline proof engines, and 500 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 49 whole-program offline proof engines, and 501 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
@@ -44,7 +44,7 @@ The standalone HTML report includes an offline **Patch** view with a cycle-break
 
 ## Whole-program offline proof engines
 
-All 48 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
+All 49 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
 
 | Rule | What it proves offline |
 |---|---|
@@ -96,6 +96,7 @@ All 48 deterministic whole-program proof engines run **automatically on every `s
 | `cyclic-next-hop-reconstruction` | Proves IEEE-754 binary64 Floyd-Warshall relaxation + path-reconstruction termination and edge continuity across all 1,105 deduplicated 0–3-edge graphs, catching cyclic next-hop tables passing `dist[i][i] < 0` and reversed tree-stack pushes |
 | `form-value-redecode` | Exhausts all 9,302 WHATWG `URLSearchParams` round-trip decisions (`4,651` non-numeric words of lengths `0..=4` over `['%', '4', '0', 'F', 'a', '+', 'x', ' ']` × single field and repeated key) to prove when a paired decoder re-runs `decodeURIComponent` and corrupts percent strings or throws `URIError` |
 | `schema-length-unit-drift` | Exhausts 24,024 finite Unicode decisions (`364` words × `11` limits × `3` checks × `{runtime, compiled}`) to prove UTF-16 `.length` vs JSON Schema Unicode scalar drift and consolidates repaired checks via a dual-oracle 2,376-trace equivalence prover |
+| `post-flush-cursor-skip` | Exhausts all 2,652 finite scheduler histories (lengths 1–4 × ID permutations × pre-job masks across idle, running, and post-flush phases with and without explicit pre-drain) to prove when resetting a cleared queue's cursor to `0` instead of `-1` protects empty slot `0` and skips pre-drains or misorders queued jobs |
 
 ## How slopzero compares
 
@@ -129,4 +130,4 @@ Add [the review workflow](.github/workflows/slopzero.yml) to your default branch
 
 For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [500 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [501 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
