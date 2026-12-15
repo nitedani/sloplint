@@ -23,7 +23,15 @@ fn commit() -> Option<String> {
     let git_dir = git(&["rev-parse", "--git-dir"])?;
     let common_dir = git(&["rev-parse", "--git-common-dir"])?;
     let mut watched = vec![Path::new(&git_dir).join("HEAD"), Path::new(&common_dir).join("packed-refs")];
-    watched.extend(git(&["symbolic-ref", "-q", "HEAD"]).map(|branch| Path::new(&common_dir).join(branch)));
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        let ref_path = Path::new(&common_dir).join(&branch);
+        if ref_path.exists() {
+            watched.push(ref_path);
+        } else if let Some(parent) = ref_path.parent() {
+            // Packed branches have no loose ref file yet; watch the directory so creating it retriggers build.rs.
+            watched.push(parent.to_path_buf());
+        }
+    }
     for path in watched.iter().filter(|p| p.exists()) {
         println!("cargo:rerun-if-changed={}", path.display());
     }
