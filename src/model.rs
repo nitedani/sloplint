@@ -56,6 +56,10 @@ pub use import_emission::*;
 mod response_encoding;
 pub use response_encoding::*;
 
+#[path = "model/generated_encoder.rs"]
+mod generated_encoder;
+pub use generated_encoder::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -368,6 +372,8 @@ pub struct SourceFacts {
     pub import_emission: ImportEmissionFacts,
     /// Conditional HTTP response-body encoding sites and UTF-8 BOM preservation checks.
     pub response_encoding: ResponseEncodingFacts,
+    /// Generated SQL update-set column-encoder builders, codecs, driver sites, and export reducers.
+    pub generated_encoder: GeneratedEncoderFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

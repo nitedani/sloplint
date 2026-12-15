@@ -16,6 +16,7 @@ mod delivery;
 mod demand;
 pub mod endstate;
 mod expr_prune_fix;
+mod generated_encoder;
 mod import_emission;
 mod index_policy;
 pub mod intent;
@@ -99,6 +100,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &index_policy::ConsolidateIndexPolicy,
     &import_emission::ConsolidateImportEmission,
     &response_encoding::ConsolidateResponseEncoding,
+    &generated_encoder::ConsolidateGeneratedEncoder,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,

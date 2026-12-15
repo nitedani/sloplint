@@ -411,7 +411,8 @@ fn check_rewritten_file(
                 | "consolidate-constructor-projection"
                 | "consolidate-regexp-language"
                 | "consolidate-index-policy"
-                | "consolidate-import-emission",
+                | "consolidate-import-emission"
+                | "consolidate-generated-encoder",
             ..
         }
     ) {

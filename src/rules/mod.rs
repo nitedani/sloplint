@@ -34,6 +34,7 @@ mod flow_taint;
 mod flow_value;
 mod forwarding_chain;
 mod function_churn_thrash;
+pub mod generated_encoder;
 mod generated_marker_added;
 mod generic_imports_specific;
 mod god_module;
@@ -531,6 +532,7 @@ pub static RULES: &[&Rule] = &[
     &misplaced_export::RULE,
     &front::local::pack_operators::MISREFACTORED_ASSIGN_OP,
     &missing_abort_propagation::RULE,
+    &generated_encoder::RULE,
     &front::local::pack_bindings::MISSING_GETTER_RETURN,
     &front::local::missing_jsx_key::RULE,
     &pack_modules::MISSING_OR_INVALID_NAMED_IMPORT,
