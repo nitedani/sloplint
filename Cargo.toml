@@ -1,6 +1,6 @@
 [package]
 name = "slopzero"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 rust-version = "1.100"
 description = "A TypeScript and JavaScript linter that traces bugs across files and checks proposed refactors."
