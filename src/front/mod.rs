@@ -30,6 +30,7 @@ mod renders;
 mod resolve;
 mod response_encoding;
 mod retry_protocol;
+pub(crate) mod retry_snapshot;
 pub mod rewrite;
 mod seams;
 mod state;
@@ -63,6 +64,7 @@ pub mod study_replace_template;
 pub mod study_replay;
 pub mod study_response_completion;
 pub mod study_restart;
+pub mod study_retry_input;
 pub mod study_route_match;
 pub mod study_same_value;
 pub mod study_schema;
@@ -189,6 +191,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             import_emission: Default::default(),
             response_encoding: Default::default(),
             generated_encoder: Default::default(),
+            retry_snapshot: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -299,6 +302,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         import_emission: import_emission::extract(cx, &module.bindings),
         response_encoding: response_encoding::extract(cx, &module.bindings),
         generated_encoder: generated_encoder::extract(cx, &module.bindings),
+        retry_snapshot: retry_snapshot::extract(cx),
         decls,
         functions,
         statements,

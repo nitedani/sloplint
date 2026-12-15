@@ -20,6 +20,7 @@ pub mod regexp_language;
 pub mod registry_contract;
 pub mod response_encoding;
 pub mod retry_protocol;
+pub mod retry_snapshot;
 pub mod safety;
 pub mod sig_flow;
 pub mod stable_sort;

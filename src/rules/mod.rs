@@ -437,6 +437,7 @@ pub static RULES: &[&Rule] = &[
     &flow_value::ERROR_ENUMERATION_LOSS,
     &flow_taint::EVAL_OR_SCRIPT_URL,
     &front::local::exclusive_optional_fields::RULE,
+    &proofs::EXHAUSTED_RETRY_INPUT,
     &front::typecheck::EXHAUSTIVE_UNION,
     &flow_value::EXPLICIT_UNDEFINED_OVERRIDE,
     &front::local::pack_tests::EXPORT_OR_HOISTING_BUG_IN_TEST,

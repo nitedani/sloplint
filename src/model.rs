@@ -60,6 +60,10 @@ pub use response_encoding::*;
 mod generated_encoder;
 pub use generated_encoder::*;
 
+#[path = "model/retry_snapshot.rs"]
+mod retry_snapshot;
+pub use retry_snapshot::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -374,6 +378,8 @@ pub struct SourceFacts {
     pub response_encoding: ResponseEncodingFacts,
     /// Generated SQL update-set column-encoder builders, codecs, driver sites, and export reducers.
     pub generated_encoder: GeneratedEncoderFacts,
+    /// Retried-transaction eager snapshot sites for dual-oracle equivalence consolidation.
+    pub retry_snapshot: RetrySnapshotFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

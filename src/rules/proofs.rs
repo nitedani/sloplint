@@ -1,4 +1,4 @@
-//! Bridges the 42 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 43 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -598,4 +598,15 @@ proof_rule!(
     study::logical_clock::run,
     "a bit-packed logical-clock ID generator skips sequence-exhaustion carry on a backward or borrowed clock branch (or carries one call late), emitting the exact same packed ID twice",
     "reset sequence only on `now > lastTimestamp` and check `sequence >= M` carry (`lastTimestamp++; sequence = 0`) on every non-advancing clock reading without a separate backward-clock clamp branch"
+);
+
+proof_rule!(
+    EXHAUSTED_RETRY_INPUT,
+    "exhausted-retry-input",
+    P1,
+    Correctness,
+    Shape,
+    study::retry_input::run,
+    "a retried transaction or suspended collection update consumes an outer `Iterable` inside its callback, losing one-shot generator input after rollback",
+    "snapshot the `Iterable` eagerly (`Array.from(iter)`, `HashMap.fromIterable(iter)`, or `Array.from(iter).sort(...)`) before entering the suspended generator or `TxRef.update` callback"
 );

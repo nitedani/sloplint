@@ -29,6 +29,7 @@ mod regexp_language;
 pub mod registry_contract;
 mod response_encoding;
 mod retry_protocol;
+pub mod retry_snapshot;
 mod safety_fix;
 pub mod search;
 mod sig_flow_fix;
@@ -101,6 +102,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &import_emission::ConsolidateImportEmission,
     &response_encoding::ConsolidateResponseEncoding,
     &generated_encoder::ConsolidateGeneratedEncoder,
+    &retry_snapshot::ConsolidateRetrySnapshot,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,
