@@ -55,6 +55,7 @@ pub mod thenable_slot;
 pub mod trie_pruning;
 pub mod upsert;
 pub mod wake;
+mod word_flow;
 
 use serde::Serialize;
 

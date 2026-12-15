@@ -1,8 +1,7 @@
 //! Pure-Rust Exact WHATWG `application/x-www-form-urlencoded` + `decodeURIComponent` Prover
 //! (`form-value-redecode`).
 //!
-//! Operates 100% on the parser-free `FormRedecodeProgramIr` produced by
-//! `src/front/study_form_redecode.rs`. Composes:
+//! Composes the following operations on values traced by the word flow analysis.
 //! 1. Exact WHATWG URL Standard §5.1 `application/x-www-form-urlencoded` serializer (`URLSearchParams.toString`),
 //! 2. Exact WHATWG URL Standard §5.1 `application/x-www-form-urlencoded` parser (`new URLSearchParams(str).entries()`),
 //! 3. Exact ECMAScript §19.2.6 `encodeURIComponent` / `decodeURIComponent` (returning `Err(UriError)` on
@@ -19,7 +18,7 @@
 //! - `StudyStatus::ExhaustiveWithinScope` when all `9,302` decisions round-trip identically (`0` failures),
 //! - `StudyStatus::Unknown` on soundness blockers (silent in default CLI).
 
-use crate::front::study_form_redecode::{self, FormCodecPairIr, FormRedecodeSite, SecondDecodeMode};
+use super::word_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
@@ -28,7 +27,66 @@ pub const ALPHABET: [char; 8] = ['%', '4', '0', 'F', 'a', '+', 'x', ' '];
 pub const MAX_WORD_LEN: usize = 4;
 pub const WORDS_PER_SHAPE: usize = 4_651;
 pub const TOTAL_DECISIONS: usize = 9_302;
-const MAX_CASES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Decoder {
+    Component,
+    Uri,
+}
+
+impl Decoder {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Component => "decodeURIComponent",
+            Self::Uri => "decodeURI",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SecondDecodeMode {
+    /// No `decodeURIComponent` is called on `URLSearchParams` entry values.
+    None,
+    /// `decodeURIComponent(v)` is guarded by a `/%[0-9A-Fa-f]{2}/` predicate (inline or helper).
+    ConditionalPercentHex,
+    /// `decodeURIComponent(v)` is called unconditionally on every `URLSearchParams` entry value.
+    Unconditional,
+    /// `decodeURIComponent(encodeURIComponent(v))` is called — an exact identity no-op.
+    EncodeThenDecode,
+}
+
+impl SecondDecodeMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ConditionalPercentHex => "conditional-percent-hex",
+            Self::Unconditional => "unconditional",
+            Self::EncodeThenDecode => "encode-then-decode",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::None => "single form decode",
+            Self::ConditionalPercentHex => "conditional URI decode guarded by /%[0-9A-Fa-f]{2}/",
+            Self::Unconditional => "unconditional second URI decode on form values",
+            Self::EncodeThenDecode => "safe decodeURIComponent(encodeURIComponent(v)) identity",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormCodecPairIr {
+    pub path: String,
+    pub name: String,
+    pub source_digests: Vec<(String, String)>,
+    pub mode: SecondDecodeMode,
+    pub decoder: Decoder,
+    pub form_data: bool,
+    pub catches_uri_error: bool,
+    pub sites: Vec<StudySite>,
+    pub unknown_reasons: Vec<String>,
+}
 
 // ---------------------------------------------------------------------------
 // Exact WHATWG `application/x-www-form-urlencoded` & ECMAScript URI Codecs
@@ -147,6 +205,10 @@ pub fn encode_uri_component(input: &str) -> String {
 /// percent-escapes or invalid UTF-8 sequences (overlong encodings, lone continuations, surrogates,
 /// or out-of-range code points).
 pub fn decode_uri_component(input: &str) -> Result<String, UriError> {
+    decode(input, Decoder::Component)
+}
+
+fn decode(input: &str, decoder: Decoder) -> Result<String, UriError> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -158,7 +220,11 @@ pub fn decode_uri_component(input: &str) -> Result<String, UriError> {
         }
         let b0 = parse_pct_byte(bytes, i)?;
         if b0 & 0x80 == 0 {
-            out.push(b0);
+            if decoder == Decoder::Uri && b";/?:@&=+$,#".contains(&b0) {
+                out.extend_from_slice(&bytes[i..i + 3]);
+            } else {
+                out.push(b0);
+            }
             i += 3;
             continue;
         }
@@ -253,18 +319,18 @@ pub struct FormRedecodeWitness {
 }
 
 impl FormRedecodeWitness {
-    pub fn summary_line(&self) -> String {
+    fn summary_line(&self, source: &str, decoder: &str) -> String {
         let sender = match self.shape {
             ObservationShape::SingleField => format!("{{ q: {:?} }}", self.input),
             ObservationShape::RepeatedKey => format!("{{ q: [\"x\", {:?}] }}", self.input),
         };
         match &self.outcome {
             RedecodeOutcome::WrongReturn(actual) => format!(
-                "{sender} -> wire {:?} -> URLSearchParams returns {:?} -> second decodeURIComponent returns {:?} (expected {:?})",
+                "{sender} -> wire {:?} -> {source} returns {:?} -> {decoder} returns {:?} (expected {:?})",
                 self.wire, self.after_form_parse, actual, self.input,
             ),
             RedecodeOutcome::UriError(err) => format!(
-                "{sender} -> wire {:?} -> URLSearchParams returns {:?} -> second decodeURIComponent throws {} (expected {:?})",
+                "{sender} -> wire {:?} -> {source} returns {:?} -> {decoder} throws {} (expected {:?})",
                 self.wire,
                 self.after_form_parse,
                 err.label(),
@@ -306,12 +372,16 @@ pub fn prove_pair(pair: &FormCodecPairIr) -> Result<FormRedecodeProof, String> {
     if let Some(reason) = pair.unknown_reasons.first() {
         return Err(reason.clone());
     }
-    Ok(prove_mode(pair.mode, pair.catches_uri_error))
+    Ok(prove(pair.mode, pair.catches_uri_error, pair.decoder))
 }
 
 /// Evaluates all `9,302` decisions (`4,651` non-numeric words of lengths `0..=4` over
 /// `['%', '4', '0', 'F', 'a', '+', 'x', ' ']` × 2 observation shapes) for `(mode, catches_uri_error)`.
 pub fn prove_mode(mode: SecondDecodeMode, catches_uri_error: bool) -> FormRedecodeProof {
+    prove(mode, catches_uri_error, Decoder::Component)
+}
+
+fn prove(mode: SecondDecodeMode, catches_uri_error: bool, decoder: Decoder) -> FormRedecodeProof {
     let mut proof = FormRedecodeProof {
         total_decisions: 0,
         words_per_shape: 0,
@@ -358,7 +428,7 @@ pub fn prove_mode(mode: SecondDecodeMode, catches_uri_error: bool) -> FormRedeco
                     }
                 };
 
-                let decoded = apply_second_decode(&after_form_parse, mode, catches_uri_error);
+                let decoded = apply_second_decode(&after_form_parse, mode, catches_uri_error, decoder);
                 proof.total_decisions += 1;
                 let counts = match shape {
                     ObservationShape::SingleField => &mut proof.single_field,
@@ -400,18 +470,23 @@ pub fn prove_mode(mode: SecondDecodeMode, catches_uri_error: bool) -> FormRedeco
     proof
 }
 
-fn apply_second_decode(after_form_parse: &str, mode: SecondDecodeMode, catches_uri_error: bool) -> Result<String, UriError> {
+fn apply_second_decode(
+    after_form_parse: &str,
+    mode: SecondDecodeMode,
+    catches_uri_error: bool,
+    decoder: Decoder,
+) -> Result<String, UriError> {
     let res = match mode {
         SecondDecodeMode::None => Ok(after_form_parse.to_string()),
         SecondDecodeMode::EncodeThenDecode => decode_uri_component(&encode_uri_component(after_form_parse)),
         SecondDecodeMode::ConditionalPercentHex => {
             if has_percent_hex(after_form_parse) {
-                decode_uri_component(after_form_parse)
+                decode(after_form_parse, decoder)
             } else {
                 decode_uri_component(&encode_uri_component(after_form_parse))
             }
         }
-        SecondDecodeMode::Unconditional => decode_uri_component(after_form_parse),
+        SecondDecodeMode::Unconditional => decode(after_form_parse, decoder),
     };
     match res {
         Err(_) if catches_uri_error => Ok(after_form_parse.to_string()),
@@ -436,25 +511,36 @@ fn format_usize(n: usize) -> String {
     out
 }
 
-fn to_study_site(site: &FormRedecodeSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
+type Cache = BTreeMap<(SecondDecodeMode, bool, Decoder), FormRedecodeProof>;
+
+fn cached(cache: &mut Cache, pair: &FormCodecPairIr) -> Result<FormRedecodeProof, String> {
+    if let Some(reason) = pair.unknown_reasons.first() {
+        return Err(reason.clone());
+    }
+    Ok(cache
+        .entry((pair.mode, pair.catches_uri_error, pair.decoder))
+        .or_insert_with(|| prove(pair.mode, pair.catches_uri_error, pair.decoder))
+        .clone())
 }
 
-fn build_case(pair: &FormCodecPairIr, base_pair: Option<&FormCodecPairIr>, id: String) -> StudyCase {
+fn build_case(cache: &mut Cache, pair: &FormCodecPairIr, base_pair: Option<&FormCodecPairIr>, id: String) -> StudyCase {
+    let decoder = pair.decoder.name();
+    let source = if pair.form_data { "FormData" } else { "URLSearchParams" };
     let scope = format!(
-        "all {} non-numeric words of lengths 0..={MAX_WORD_LEN} over ['%', '4', '0', 'F', 'a', '+', 'x', ' '] × 2 observation shapes (single field `q=<wire>`, repeated key `q=x&q=<wire>`) = {} exact WHATWG URLSearchParams + ECMA-262 decodeURIComponent decisions",
+        "all {} non-numeric words of lengths 0..={MAX_WORD_LEN} over ['%', '4', '0', 'F', 'a', '+', 'x', ' '] × 2 observation shapes (single field `q=<wire>`, repeated key `q=x&q=<wire>`) = {} exact form parse + ECMA-262 {decoder} decisions",
         format_usize(WORDS_PER_SHAPE),
         format_usize(TOTAL_DECISIONS),
     );
     let assumptions = vec![
-        "standard WHATWG application/x-www-form-urlencoded URLSearchParams serialization and parsing hold (unshadowed URLSearchParams, no prototype mutation)".to_string(),
-        "standard ECMAScript decodeURIComponent / encodeURIComponent semantics hold (unshadowed globals)".to_string(),
-        "paired encoder serializes plain string values once via URLSearchParams without nested pre-encoding, and decoder preserves non-boolean non-numeric strings".to_string(),
+        format!("Standard {source} form values with unmodified prototypes."),
+        format!("Standard ECMAScript {decoder} and encodeURIComponent semantics."),
+        "The sender supplies plain form values without an extra encoding layer and the decoder preserves non-boolean non-numeric strings."
+            .to_string(),
     ];
-    let sites: Vec<StudySite> = pair.sites.iter().map(to_study_site).collect();
-    let base_proof = base_pair.and_then(|bp| prove_pair(bp).ok());
+    let sites = pair.sites.clone();
+    let base_proof = base_pair.and_then(|bp| cached(cache, bp).ok());
 
-    match prove_pair(pair) {
+    match cached(cache, pair) {
         Err(reason) => {
             let interactive = serde_json::json!({
                 "status": "unknown",
@@ -536,9 +622,9 @@ fn build_case(pair: &FormCodecPairIr, base_pair: Option<&FormCodecPairIr>, id: S
             });
 
             if let Some(w) = &proof.shortest_witness {
-                let input = w.summary_line();
+                let input = w.summary_line(source, decoder);
                 let headline = format!(
-                    "`{}` runs a second `decodeURIComponent` on already-decoded `URLSearchParams` entry values ({} / {} failing decisions: single field {} wrong + {} URIError, repeated key {} wrong + {} URIError)",
+                    "`{}` runs `{decoder}` on already-decoded `{source}` entry values ({} / {} failing decisions: single field {} wrong + {} URIError, repeated key {} wrong + {} URIError)",
                     pair.name,
                     format_usize(failing),
                     format_usize(proof.total_decisions),
@@ -580,13 +666,13 @@ fn build_case(pair: &FormCodecPairIr, base_pair: Option<&FormCodecPairIr>, id: S
                     },
                     StudyAlternative {
                         id: "remove-redecode".to_string(),
-                        label: "Use URLSearchParams decoded entry value directly".to_string(),
+                        label: format!("Use the decoded {source} entry directly"),
                         summary: format!(
-                            "0 / {} failures (0 wrong returns, 0 URIError exceptions): URLSearchParams already decodes WHATWG application/x-www-form-urlencoded percent escapes",
+                            "0 / {} failures (0 wrong returns, 0 URIError exceptions): the form reader already supplies the original string",
                             format_usize(proof.total_decisions),
                         ),
                         outcome: vec![format!(
-                            "{{ q: {:?} }} -> wire {:?} -> URLSearchParams returns {:?} (exact round-trip)",
+                            "{{ q: {:?} }} -> wire {:?} -> {source} returns {:?} (exact round-trip)",
                             w.input, w.wire, w.input,
                         )],
                         code: None,
@@ -724,15 +810,13 @@ fn build_case(pair: &FormCodecPairIr, base_pair: Option<&FormCodecPairIr>, id: S
 /// Runs the exact WHATWG `URLSearchParams` form-value re-decode prover over `program` (with optional
 /// `before` program for `--diff` comparison).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_form_redecode::extract_program(program);
-    let base_map: BTreeMap<(String, String), FormCodecPairIr> = before
-        .map(study_form_redecode::extract_program)
-        .map(|ir| ir.pairs.into_iter().map(|p| ((p.path.clone(), p.name.clone()), p)).collect())
-        .unwrap_or_default();
+    let mut cache = Cache::new();
+    let base_map: BTreeMap<(String, String), FormCodecPairIr> =
+        before.map(word_flow::forms).map(|ir| ir.into_iter().map(|p| ((p.path.clone(), p.name.clone()), p)).collect()).unwrap_or_default();
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for pair in head_ir.pairs.iter().take(MAX_CASES) {
+    for pair in &word_flow::forms(program) {
         let base_id = format!("form-redecode:{}:{}", pair.path, pair.name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
@@ -743,7 +827,7 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
             format!("{base_id}:L{line}")
         };
         let base_pair = base_map.get(&(pair.path.clone(), pair.name.clone()));
-        cases.push(build_case(pair, base_pair, id));
+        cases.push(build_case(&mut cache, pair, base_pair, id));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases

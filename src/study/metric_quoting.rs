@@ -1,10 +1,34 @@
 //! Round-trip one metric through the Fetch quoted-string collector used by Server Timing.
 
-use super::{StudyCase, StudyStatus};
-use crate::front::study_metric_quoting::{self, Branch, Emitter, Encoder};
+use super::{StudyCase, StudySite, StudyStatus, word_flow};
 use crate::model::Program;
 use serde::Serialize;
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Encoder {
+    None,
+    GlobalQuoteAndBackslash,
+    NonGlobalQuoteAndBackslash,
+    QuoteOnly,
+    BackslashOnly,
+    Opaque,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Branch {
+    pub encoder: Encoder,
+    pub with_duration: bool,
+    pub omit_empty: bool,
+    pub prefix: String,
+}
+
+pub(crate) struct Emitter {
+    pub id: String,
+    pub source_digests: Vec<(String, String)>,
+    pub sites: Vec<StudySite>,
+    pub branches: Vec<Branch>,
+}
 
 fn collect(quoted: &str) -> String {
     #[derive(Clone, Copy)]
@@ -106,7 +130,7 @@ fn prove(branches: &[Branch]) -> Option<Proof> {
     Some(proof)
 }
 
-fn study(emitter: Emitter, base: Option<&Proof>) -> StudyCase {
+fn study(emitter: Emitter, proof: Option<&Proof>, base: Option<usize>) -> StudyCase {
     let mut case = StudyCase {
         study: "metric-quoting".into(),
         id: emitter.id,
@@ -118,7 +142,7 @@ fn study(emitter: Emitter, base: Option<&Proof>) -> StudyCase {
             "Standard string, array and HTTP header methods, with emission enabled.".into(),
             "Middleware shares the request context and preserves the metric buffer.".into(),
         ],
-        source_digests: vec![(emitter.sites[0].path.clone(), emitter.digest)],
+        source_digests: emitter.source_digests,
         sites: emitter.sites,
         summary_metrics: vec![],
         input: String::new(),
@@ -128,19 +152,19 @@ fn study(emitter: Emitter, base: Option<&Proof>) -> StudyCase {
         coverage: String::new(),
         unknown_reason: None,
     };
-    let Some(proof) = prove(&emitter.branches) else {
+    let Some(proof) = proof else {
         case.unknown_reason = Some("Could not verify an unrestricted description and its complete path to Server-Timing.".into());
         return case;
     };
     let mut data = serde_json::json!(proof);
     if let Some(previous) = base {
-        data["diff_contrast"] = serde_json::json!({"base_failures": previous.failures, "head_failures": proof.failures});
+        data["diff_contrast"] = serde_json::json!({"base_failures": previous, "head_failures": proof.failures});
     }
     case.interactive = Some(data);
     case.coverage = format!("{} / {} descriptions change during parsing", proof.failures, proof.total_cases);
     case.headline = format!("Server-Timing: {}", case.coverage);
     case.status = StudyStatus::ExhaustiveWithinScope;
-    if let Some(w) = proof.witness {
+    if let Some(w) = &proof.witness {
         case.status = StudyStatus::Witness;
         case.input = format!("description {:?}", w.description);
         case.observations.push(format!("Server-Timing: {} parses as description {:?}", w.header, w.parsed));
@@ -149,13 +173,19 @@ fn study(emitter: Emitter, base: Option<&Proof>) -> StudyCase {
 }
 
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let base: BTreeMap<_, _> =
-        before.into_iter().flat_map(study_metric_quoting::extract_program).filter_map(|e| Some((e.id, prove(&e.branches)?))).collect();
-    study_metric_quoting::extract_program(program)
+    let mut cache = BTreeMap::new();
+    let mut base = BTreeMap::new();
+    for emitter in before.into_iter().flat_map(word_flow::metrics) {
+        if let Some(proof) = cache.entry(emitter.branches.clone()).or_insert_with(|| prove(&emitter.branches)) {
+            base.insert(emitter.id, proof.failures);
+        }
+    }
+    word_flow::metrics(program)
         .into_iter()
-        .map(|e| {
-            let previous = base.get(&e.id);
-            study(e, previous)
+        .map(|emitter| {
+            let previous = base.get(&emitter.id).copied();
+            let proof = cache.entry(emitter.branches.clone()).or_insert_with(|| prove(&emitter.branches));
+            study(emitter, proof.as_ref(), previous)
         })
         .collect()
 }

@@ -1,16 +1,12 @@
 //! Pure-Rust exact ECMAScript `GetSubstitution` prover (`replacement-template-drift`).
 //!
-//! Operates exclusively on the parser-free `ReplaceTemplateProgramIr` produced by
-//! `src/front/study_replace_template.rs`. Evaluates exact ECMA-262 `GetSubstitution` semantics
+//! Evaluates exact ECMA-262 GetSubstitution semantics
 //! (`$$`, `$&`, `` $` ``, `$'`, `$n`/`$nn`, `$<name>`) across the bounded 3,906-path lattice
 //! (`"/"` plus all nonempty words of length `1..=5` over `{'$', '&', '\'', 'a', '1'}` surrounded
 //! by slashes, generated shortest-first) against the consumer host initializer, comparing actual
 //! replacement output against exact literal splice.
 
-use crate::front::study_replace_template::{
-    self, MAX_OUTPUT_BYTES, MAX_SUBSTITUTIONS, MAX_WORDS, PreTransform, ReplaceTemplateCaseIr, ReplaceTemplateSite, ReplacementKind,
-    ValueDomain,
-};
+use super::word_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
@@ -19,7 +15,67 @@ pub const ALPHABET: [char; 5] = ['$', '&', '\'', 'a', '1'];
 pub const MAX_WORD_LEN: usize = 5;
 pub const TOTAL_LATTICE_PATHS: usize = 3_906;
 
-const MAX_CASES: usize = 64;
+pub const MAX_WORDS: usize = 4_096;
+pub const MAX_SUBSTITUTIONS: usize = 8;
+pub const MAX_OUTPUT_BYTES: usize = 65_536;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PreTransform {
+    /// `s.split(needle).join(replacement)` — exact literal split/join.
+    SplitJoin { needle: String, replacement: String },
+    /// `s.replace(pat, rep)` or `s.replaceAll(pat, rep)` with a literal string or simple literal regex.
+    Replace { needle: String, replacement: String, global: bool, replacement_is_callback: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReplacementKind {
+    /// Raw serialized string passed directly (e.g., `JSON.stringify(val)`).
+    RawString,
+    /// Serialized string with explicit string pre-transforms (e.g., `.replace(...)` or `.split().join()`).
+    TransformedString,
+    /// Factory returns a callback `() => serialized`, but caller eagerly invokes it (`rep()` or `factory(val)()`).
+    EagerFactoryCall,
+    /// Safe callback `() => serialized`, `function() { return serialized; }`, or un-invoked factory returning one.
+    SafeCallback,
+}
+
+impl ReplacementKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RawString => "raw-string",
+            Self::TransformedString => "transformed-string",
+            Self::EagerFactoryCall => "eager-factory-call",
+            Self::SafeCallback => "callback",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ValueDomain {
+    /// Path or general string domain admitting `$`, `&`, `'`, `a`, `1`, `/`.
+    PathString,
+    /// Statically guaranteed not to contain `$` (numeric, boolean, dollar-free constant, `encodeURIComponent`, or `$` guard).
+    DollarFree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceTemplateCaseIr {
+    pub path: String,
+    pub source_digest: String,
+    pub consumer_digest: Option<(String, String)>,
+    pub serialize_digest: Option<(String, String)>,
+    pub token: String,
+    pub host: String,
+    pub global: bool,
+    pub kind: ReplacementKind,
+    pub pre_transforms: Vec<PreTransform>,
+    pub domain: ValueDomain,
+    pub serialized: bool,
+    pub replace_site: StudySite,
+    pub consumer_site: Option<StudySite>,
+    pub serialize_site: Option<StudySite>,
+    pub unknown_reasons: Vec<String>,
+}
 
 // ---------------------------------------------------------------------------
 // Exact ECMA-262 §22.1.3.18.1 GetSubstitution
@@ -327,7 +383,8 @@ pub fn prove_case(case: &ReplaceTemplateCaseIr) -> Result<ReplaceTemplateProof, 
     };
 
     for path in &paths {
-        let json_value = serde_json::to_string(path).map_err(|e| format!("JSON serialization error: {e}"))?;
+        let json_value =
+            if case.serialized { serde_json::to_string(path).map_err(|e| format!("JSON serialization error: {e}"))? } else { path.clone() };
         let (expected_output, subs) =
             apply_string_replace(&case.host, &case.token, &json_value, case.global, true, Some(MAX_SUBSTITUTIONS), MAX_OUTPUT_BYTES)?;
         proof.substitutions_per_path = subs;
@@ -377,10 +434,6 @@ fn format_usize(n: usize) -> String {
     out.chars().rev().collect()
 }
 
-fn to_study_site(site: &ReplaceTemplateSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 fn collect_sites(case: &ReplaceTemplateCaseIr) -> Vec<StudySite> {
     let mut raw = Vec::new();
     raw.push(case.replace_site.clone());
@@ -390,14 +443,11 @@ fn collect_sites(case: &ReplaceTemplateCaseIr) -> Vec<StudySite> {
     if let Some(ref s) = case.serialize_site {
         raw.push(s.clone());
     }
-    if let Some(ref s) = case.normalizer_site {
-        raw.push(s.clone());
-    }
     let mut seen = BTreeMap::<(String, u32, u32), ()>::new();
     let mut out = Vec::new();
     for site in raw {
         if seen.insert((site.path.clone(), site.line, site.column), ()).is_none() {
-            out.push(to_study_site(&site));
+            out.push(site);
         }
     }
     out
@@ -409,13 +459,24 @@ fn collect_digests(case: &ReplaceTemplateCaseIr) -> Vec<(String, String)> {
     if let Some((ref p, ref d)) = case.consumer_digest {
         map.insert(p.clone(), d.clone());
     }
-    if let Some((ref p, ref d)) = case.normalizer_digest {
+    if let Some((ref p, ref d)) = case.serialize_digest {
         map.insert(p.clone(), d.clone());
     }
     map.into_iter().collect()
 }
 
-fn build_case(case: &ReplaceTemplateCaseIr, base_case: Option<&ReplaceTemplateCaseIr>, id: String) -> StudyCase {
+type Contract = (String, String, bool, bool, ReplacementKind, Vec<PreTransform>, ValueDomain);
+type Cache = BTreeMap<Contract, Result<ReplaceTemplateProof, String>>;
+
+fn cached(cache: &mut Cache, case: &ReplaceTemplateCaseIr) -> Result<ReplaceTemplateProof, String> {
+    if !case.unknown_reasons.is_empty() {
+        return prove_case(case);
+    }
+    let key = (case.host.clone(), case.token.clone(), case.global, case.serialized, case.kind, case.pre_transforms.clone(), case.domain);
+    cache.entry(key).or_insert_with(|| prove_case(case)).clone()
+}
+
+fn build_case(cache: &mut Cache, case: &ReplaceTemplateCaseIr, base_case: Option<&ReplaceTemplateCaseIr>, id: String) -> StudyCase {
     let sites = collect_sites(case);
     let source_digests = collect_digests(case);
     let scope = format!(
@@ -425,11 +486,11 @@ fn build_case(case: &ReplaceTemplateCaseIr, base_case: Option<&ReplaceTemplateCa
     let assumptions = vec![
         "Standard ECMAScript String.prototype.replace/replaceAll GetSubstitution semantics without custom Symbol.replace overrides"
             .to_string(),
-        "Serialized primitive string flows into a literal placeholder token in the paired host initializer".to_string(),
+        "A string is meant to replace a literal token verbatim. For dynamic hosts the example uses the token itself.".to_string(),
         "WHATWG URL pathname / encodeURI normalization preserves `$`, `&`, and `'` characters".to_string(),
     ];
 
-    match prove_case(case) {
+    match cached(cache, case) {
         Err(reason) => StudyCase {
             study: "replace-template".to_string(),
             id,
@@ -468,7 +529,7 @@ fn build_case(case: &ReplaceTemplateCaseIr, base_case: Option<&ReplaceTemplateCa
             )];
 
             let diff_json = if let Some(base) = base_case {
-                match prove_case(base) {
+                match cached(cache, base) {
                     Ok(base_proof) => {
                         observations.push(format!(
                             "Base-to-head diff: {} -> {} corrupted paths (out of {}).",
@@ -515,7 +576,7 @@ fn build_case(case: &ReplaceTemplateCaseIr, base_case: Option<&ReplaceTemplateCa
                         format_usize(proof.total_paths),
                     ),
                     _ => format!(
-                        "`{}` passes a serialized string to String.prototype.replace instead of a callback, corrupting {} / {} paths via `$` directives",
+                        "`{}` passes a string to String.prototype.replace, corrupting {} / {} paths via `$` directives",
                         case.token,
                         format_usize(proof.corrupted_paths),
                         format_usize(proof.total_paths),
@@ -657,8 +718,8 @@ fn build_case(case: &ReplaceTemplateCaseIr, base_case: Option<&ReplaceTemplateCa
 /// Runs the exact ECMAScript `GetSubstitution` replacement-template prover over `program`
 /// (with optional `before` program for `--diff` comparison).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_replace_template::extract_program(program);
-    let base_cases = before.map(study_replace_template::extract_program).map(|ir| ir.cases).unwrap_or_default();
+    let mut cache = Cache::new();
+    let base_cases = before.map(word_flow::replacements).unwrap_or_default();
     let mut base_by_path_tok: BTreeMap<(String, String), &ReplaceTemplateCaseIr> = BTreeMap::new();
     let mut base_by_tok: BTreeMap<String, &ReplaceTemplateCaseIr> = BTreeMap::new();
     for b in &base_cases {
@@ -668,13 +729,13 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for case in head_ir.cases.iter().take(MAX_CASES) {
+    for case in &word_flow::replacements(program) {
         let base_id = format!("replace-template:{}:{}", case.path, case.token);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
         let id = if *count == 1 { base_id } else { format!("{base_id}:L{}", case.replace_site.line) };
         let base_match = base_by_path_tok.get(&(case.path.clone(), case.token.clone())).or_else(|| base_by_tok.get(&case.token)).copied();
-        cases.push(build_case(case, base_match, id));
+        cases.push(build_case(&mut cache, case, base_match, id));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases
@@ -684,8 +745,8 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
 mod tests {
     use super::*;
 
-    fn mk_site(label: &str) -> ReplaceTemplateSite {
-        ReplaceTemplateSite {
+    fn mk_site(label: &str) -> StudySite {
+        StudySite {
             path: "src/node/plugins/clientInjections.ts".to_string(),
             line: 55,
             column: 10,
@@ -699,8 +760,8 @@ mod tests {
             path: "src/node/plugins/clientInjections.ts".to_string(),
             source_digest: "fnv1a:0000000000000000".to_string(),
             consumer_digest: None,
-            normalizer_digest: None,
-            fn_name: "transform".to_string(),
+            serialize_digest: None,
+            serialized: true,
             token: "__BASE__".to_string(),
             host: "__BASE__ || '/'".to_string(),
             global: true,
@@ -710,7 +771,6 @@ mod tests {
             replace_site: mk_site("replace"),
             consumer_site: Some(mk_site("consumer")),
             serialize_site: Some(mk_site("stringify")),
-            normalizer_site: None,
             unknown_reasons: Vec::new(),
         }
     }
