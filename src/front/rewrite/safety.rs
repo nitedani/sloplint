@@ -931,7 +931,9 @@ impl<'a, 's> SafetyCx<'a, 's> {
         if let Some((decl_id, res_name)) = decl_info
             && let Some((_, stmt_span)) = self.enclosing_statement(decl_id)
         {
-            let guard = format!("if (!{res_name}.ok) throw new Error(`HTTP ${{{res_name}.status}} ${{{res_name}.statusText}}`);");
+            let guard = format!(
+                "if (!{res_name}.ok) {{ await {res_name}.body?.cancel().catch(() => undefined); throw new Error(`HTTP ${{{res_name}.status}} ${{{res_name}.statusText}}`); }}"
+            );
             self.push_candidate(
                 out,
                 "check-fetch-res-ok",
@@ -957,7 +959,7 @@ impl<'a, 's> SafetyCx<'a, 's> {
             let res_name = self.fresh("response");
             let fetch_txt = self.slice(af.span());
             let preamble = format!(
-                "const {res_name} = {fetch_txt};{}{indent}if (!{res_name}.ok) throw new Error(`HTTP ${{{res_name}.status}} ${{{res_name}.statusText}}`);",
+                "const {res_name} = {fetch_txt};{}{indent}if (!{res_name}.ok) {{ await {res_name}.body?.cancel().catch(() => undefined); throw new Error(`HTTP ${{{res_name}.status}} ${{{res_name}.statusText}}`); }}",
                 self.nl,
                 indent = self.stmt_indent(stmt_span),
             );
