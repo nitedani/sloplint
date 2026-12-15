@@ -35,6 +35,44 @@ pub(super) fn functions(p: &Program) -> impl Iterator<Item = (FunctionId, &FlowB
     })
 }
 
+pub(super) fn global_users<'a>(p: &'a Program, global: &'a str) -> impl Iterator<Item = FunctionId> + 'a {
+    functions(p).filter_map(move |(id, body)| {
+        let facts = &p.files[p.calls.functions[id].0];
+        body.ops
+            .iter()
+            .any(|op| match op {
+                Op::LoadOuter { slot: Slot::Global(a), .. } | Op::Call { callee: CalleeRef::Global(a), .. } => {
+                    facts.atoms[*a as usize] == global
+                }
+                _ => false,
+            })
+            .then_some(id)
+    })
+}
+
+// Start with platform calls and walk back to the callers that may supply their arguments.
+pub(super) fn callers(p: &Program, global: &str) -> BTreeMap<FunctionId, Vec<FunctionId>> {
+    let mut incoming = BTreeMap::<_, Vec<_>>::new();
+    let mut pending: Vec<_> = global_users(p, global).collect();
+    if pending.is_empty() {
+        return BTreeMap::new();
+    }
+    for (id, _) in functions(p) {
+        for &target in p.calls.targets[id].iter().flatten() {
+            incoming.entry(target).or_default().push(id);
+        }
+    }
+    let mut selected = BTreeMap::new();
+    while let Some(id) = pending.pop() {
+        if let std::collections::btree_map::Entry::Vacant(entry) = selected.entry(id) {
+            let parents = incoming.remove(&id).unwrap_or_default();
+            pending.extend(&parents);
+            entry.insert(parents);
+        }
+    }
+    selected
+}
+
 pub(super) fn name(p: &Program, id: FunctionId) -> &str {
     let f = p.function(id);
     f.name.as_deref().unwrap_or(&f.anchor)
@@ -98,6 +136,7 @@ pub(super) enum Kind<'p> {
     Bool(bool),
     One,
     Zero,
+    Number(f64),
     Array(Option<usize>),
     Indexed(Value, Value),
     Element(Value),
@@ -130,6 +169,7 @@ pub(super) enum Action<'p> {
     Call(Call<'p>),
     Write { cell: Value, value: Value },
     Suspend,
+    Exit(Option<Value>),
     Await(Value),
     Delete(Value),
     Branch { value: Value, then: BlockId, otherwise: BlockId },
@@ -150,6 +190,10 @@ pub(super) struct Event<'p> {
 }
 
 impl<'p> Event<'p> {
+    pub fn flow<'a>(&self, p: &'a Program) -> &'a FlowBody {
+        Body::Function(self.id()).flow(p).unwrap()
+    }
+
     pub fn block(&self) -> BlockId {
         self.path.last().unwrap().block
     }
@@ -229,6 +273,7 @@ pub(super) struct Trace<'p> {
     versions: BTreeMap<Value, Value>,
     active: BTreeSet<FunctionId>,
     expand_async: bool,
+    lifecycle: bool,
     elements: BTreeMap<Value, Vec<Value>>,
     path: Vec<Point>,
     guards: Vec<(Value, bool)>,
@@ -249,6 +294,7 @@ impl<'p> Trace<'p> {
             versions: BTreeMap::new(),
             active: BTreeSet::new(),
             expand_async: false,
+            lifecycle: false,
             elements: BTreeMap::new(),
             path: vec![],
             guards: vec![],
@@ -258,6 +304,27 @@ impl<'p> Trace<'p> {
     // Protocols that reason about joins need the callee body and the promise returned to the caller.
     pub fn expanded(p: &'p Program) -> Self {
         Self { expand_async: true, ..Self::new(p) }
+    }
+
+    // Keep exception paths and exit values when a protocol distinguishes normal and abrupt exits.
+    pub fn lifecycle(p: &'p Program) -> Self {
+        Self { lifecycle: true, ..Self::expanded(p) }
+    }
+
+    pub fn parameter(&self, id: FunctionId, index: Local) -> Option<Value> {
+        self.bindings.get(&(id, index)).copied()
+    }
+
+    pub fn property(&self, base: Value, key: &str) -> Option<Value> {
+        let field = self.fields.get(&(self.resolve(base), key))?;
+        self.versions.get(field).copied()
+    }
+
+    pub fn run_until(&mut self, callback: FunctionId, stop: FunctionId) -> Run {
+        self.active.insert(stop);
+        let run = self.run(callback, None, &[]);
+        self.active.remove(&stop);
+        run
     }
 
     pub fn instance(&mut self, class: Class) -> Value {
@@ -286,6 +353,15 @@ impl<'p> Trace<'p> {
     pub fn resolve(&self, mut v: Value) -> Value {
         while let Kind::Read { source, .. } = self.values[v] {
             v = source;
+        }
+        v
+    }
+
+    pub fn fulfilled(&self, mut v: Value) -> Value {
+        while let Kind::Call(i) = self.values[self.resolve(v)]
+            && let Some(result) = self.events[i].call().and_then(|call| call.returned)
+        {
+            v = result;
         }
         v
     }
@@ -405,6 +481,17 @@ impl<'p> Trace<'p> {
         Run { events: start..self.events.len(), result }
     }
 
+    fn comparison(&mut self, cmp: crate::model::Cmp, a: Value, b: Value) -> Value {
+        use crate::model::Cmp;
+        let op = match cmp {
+            Cmp::Lt => BinOp::Lt,
+            Cmp::Le => BinOp::Le,
+            Cmp::Gt => BinOp::Gt,
+            Cmp::Ge => BinOp::Ge,
+        };
+        self.fresh(Kind::Binary(op, a, b))
+    }
+
     fn invoke(&mut self, id: FunctionId, receiver: Option<Value>, args: &[Value]) -> Option<Value> {
         let cx = Cx::new(self.p, &self.p.summaries, id)?;
         if cx.body.opaque || cx.function.is_generator || !self.active.insert(id) {
@@ -452,6 +539,9 @@ impl<'p> Trace<'p> {
                 continue;
             }
             reachable.extend(body.successors(block));
+            if self.lifecycle {
+                reachable.extend(body.blocks[block as usize].unwind);
+            }
             for (at, op) in body.block_ops(block) {
                 let point = Point { id, block, at };
                 self.path.push(point);
@@ -475,6 +565,7 @@ impl<'p> Trace<'p> {
                                 }
                             }
                             Test::Nullish | Test::Null | Test::Undefined if self.expand_async => holds = !holds,
+                            Test::Compare(cmp, other) if self.lifecycle => v = self.comparison(cmp, v, locals[other as usize]),
                             Test::In { key } => v = self.fresh(Kind::Binary(BinOp::In, locals[key as usize], v)),
                             Test::Eq { other, .. } => v = self.fresh(Kind::Binary(BinOp::Eq, v, locals[other as usize])),
                             _ => {}
@@ -491,6 +582,9 @@ impl<'p> Trace<'p> {
                         });
                         if let Some(v) = values.reduce(|a, b| if a == b { a } else { self.fresh(Kind::Choice(a, b)) }) {
                             locals[l as usize] = v;
+                            if self.lifecycle && body.locals[l as usize].captured {
+                                self.versions.insert(self.bindings[&(id, l)], v);
+                            }
                         }
                     }
                 }
@@ -501,6 +595,8 @@ impl<'p> Trace<'p> {
                     defs.insert(at, v);
                     if body.locals[to as usize].captured || to < body.this() {
                         self.write(self.bindings[&(id, to)], v);
+                    } else if self.lifecycle && cx.defs[to as usize].is_none() && self.bool_value(v).is_some() {
+                        self.emit(Action::Write { cell: entry[to as usize], value: v });
                     }
                 }
                 self.guards.truncate(before);
@@ -515,8 +611,24 @@ impl<'p> Trace<'p> {
                 {
                     value = locals[to as usize];
                 }
+                if self.lifecycle {
+                    match *test {
+                        Test::Truthy if cx.defs[on as usize].is_none() && self.bool_value(value).is_some() => value = entry[on as usize],
+                        Test::Compare(cmp, other) => value = self.comparison(cmp, value, locals[other as usize]),
+                        Test::Eq { other, .. } => value = self.fresh(Kind::Binary(BinOp::Eq, value, locals[other as usize])),
+                        _ => {}
+                    }
+                }
                 self.path.push(Point { id, block, at: body.blocks[block as usize].ops.end });
                 self.emit(Action::Branch { value, then, otherwise });
+                self.path.pop();
+            }
+            if self.lifecycle
+                && let term @ (Term::Return(_) | Term::Throw(_)) = &body.blocks[block as usize].term
+            {
+                let value = if let Term::Return(Some(l)) = term { Some(locals[*l as usize]) } else { None };
+                self.path.push(Point { id, block, at: body.blocks[block as usize].ops.end });
+                self.emit(Action::Exit(value));
                 self.path.pop();
             }
             if let Term::Return(Some(l)) = body.blocks[block as usize].term {
@@ -540,6 +652,7 @@ impl<'p> Trace<'p> {
                 Kind::Array(cx.body.array_lengths.get(&to).copied())
             }
             Op::Const { value: Const::Number(1.0), .. } => Kind::One,
+            Op::Const { value: Const::Number(n), .. } if self.lifecycle => Kind::Number(n),
             Op::Const { value: Const::String(a), .. } => Kind::Text(cx.atom(a)),
             Op::Closure { function, .. } => Kind::Closure(self.p.functions_of(cx.file).start + function),
             Op::Copy { from, .. } | Op::Assert { from, .. } => return Some(get(from)),
@@ -597,7 +710,7 @@ impl<'p> Trace<'p> {
             }
             Op::Await { of, .. } if self.expand_async => {
                 self.emit(Action::Await(get(of)));
-                return Some(get(of));
+                return Some(if self.lifecycle { self.fulfilled(get(of)) } else { get(of) });
             }
             Op::Call { .. } => return self.call(cx, at, locals),
             Op::Await { .. } | Op::Yield { .. } => {
@@ -641,6 +754,14 @@ impl<'p> Trace<'p> {
             _ => None,
         });
         let target = target.or_else(|| {
+            if self.lifecycle
+                && let Some(v) = called
+                && let Kind::Choice(_, _) = self.values[self.resolve(v)]
+            {
+                let mut options = self.choices(v).into_iter().filter_map(|v| self.closure(v));
+                let id = options.next()?;
+                return options.next().is_none().then_some(id);
+            }
             let field = self.fields.get(&(receiver?, key))?;
             self.closure(*self.versions.get(field)?)
         });
@@ -782,5 +903,187 @@ impl Trace<'_> {
             }
             _ => false,
         })
+    }
+}
+
+impl Trace<'_> {
+    pub fn number(&self, v: Value) -> Option<f64> {
+        match self.values[self.resolve(v)] {
+            Kind::Zero => Some(0.),
+            Kind::One => Some(1.),
+            Kind::Number(n) => Some(n),
+            Kind::Binary(op, a, b) => arithmetic(op, self.number(a)?, self.number(b)?),
+            Kind::Call(i) => {
+                let call = self.events[i].call()?;
+                if call.name != "pow" || !matches!(self.values[call.receiver?], Kind::Global("Math")) {
+                    return None;
+                }
+                Some(self.number(*call.args.first()?)?.powf(self.number(*call.args.get(1)?)?))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn constant(&self, v: Value) -> Option<(f64, StudySite)> {
+        let cell = self.cell(v);
+        let (body, binding, local) = match self.values[cell] {
+            Kind::Binding(owner, slot) => (Body::Function(owner), None, Some(slot)),
+            _ => {
+                let (place, _) = self.outer.iter().find(|&(_, &candidate)| candidate == cell)?;
+                let crate::program::places::Root::Module(file) = place.0 else { return None };
+                (Body::Module(file), Some(place), None)
+            }
+        };
+        let file = body.file(self.p);
+        let facts = &self.p.files[file];
+        let body = body.flow(self.p)?;
+        let mut numbers = vec![None; body.locals.len()];
+        let mut math = BTreeSet::new();
+        let mut found = None;
+        for (i, op) in body.ops.iter().enumerate() {
+            let number = |l: Local| numbers[l as usize];
+            let value = match *op {
+                Op::Const { value: Const::Number(n), .. } => Some(n),
+                Op::Copy { from, .. } | Op::Assert { from, .. } => number(from),
+                Op::LoadOuter { to, slot: Slot::Global(k) } if facts.atoms[k as usize] == "Math" => {
+                    math.insert(to);
+                    None
+                }
+                Op::Binary { op, a, b, .. } => number(a).zip(number(b)).and_then(|(a, b)| arithmetic(op, a, b)),
+                Op::Call { callee: CalleeRef::Member { key }, this: Some(base), ref args, .. }
+                    if math.contains(&base) && facts.atoms[key as usize] == "pow" && args.len() == 2 =>
+                {
+                    number(args[0].value).zip(number(args[1].value)).map(|(a, b)| a.powf(b))
+                }
+                _ => None,
+            };
+            let written = match op {
+                Op::StoreOuter { slot, from } => {
+                    binding.is_some_and(|place| Place::binding(self.p, file, slot, None).as_ref() == Some(place)).then_some(*from)
+                }
+                _ => op.defines().filter(|to| Some(*to) == local),
+            };
+            if let Some(to) = op.defines() {
+                numbers[to as usize] = value;
+            }
+            if let Some(to) = written {
+                if found.is_some() {
+                    return None;
+                }
+                let span = body.spans[i];
+                let n = numbers[to as usize]?;
+                found = Some((
+                    n,
+                    StudySite {
+                        path: facts.path.to_string(),
+                        line: span.line,
+                        column: span.column,
+                        excerpt: n.to_string(),
+                        label: "numeric constant".into(),
+                    },
+                ));
+            }
+        }
+        found
+    }
+}
+
+fn arithmetic(op: BinOp, a: f64, b: f64) -> Option<f64> {
+    Some(match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div => a / b,
+        BinOp::Exp => a.powf(b),
+        BinOp::Shl => ((a as i64 as i32).wrapping_shl(b as u32)) as f64,
+        BinOp::UShr => ((a as i64 as u32).wrapping_shr(b as u32)) as f64,
+        _ => return None,
+    })
+}
+
+// A frame identifies one invocation, so separate calls of the same helper keep distinct exits.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Cursor {
+    frame: usize,
+    block: BlockId,
+    offset: usize,
+}
+
+pub(super) struct Paths<'a, 'p> {
+    trace: &'a Trace<'p>,
+    frames: BTreeMap<usize, FunctionId>,
+    blocks: BTreeMap<(usize, BlockId), Vec<usize>>,
+    positions: Vec<Cursor>,
+}
+
+impl<'a, 'p> Paths<'a, 'p> {
+    pub fn new(trace: &'a Trace<'p>, root: FunctionId) -> Self {
+        let mut paths = Self { trace, frames: BTreeMap::from([(0, root)]), blocks: BTreeMap::new(), positions: vec![] };
+        let mut stack = vec![0];
+        for (i, e) in trace.events.iter().enumerate() {
+            stack.truncate(e.depth() + 1);
+            if e.depth() == stack.len() {
+                stack.push(i);
+                paths.frames.insert(i, e.id());
+            }
+            let frame = stack[e.depth()];
+            let block = e.block();
+            let events = paths.blocks.entry((frame, block)).or_default();
+            paths.positions.push(Cursor { frame, block, offset: events.len() });
+            events.push(i);
+        }
+        paths
+    }
+
+    pub fn at(&self, index: usize) -> Cursor {
+        self.positions[index]
+    }
+
+    pub fn event(&self, cursor: Cursor) -> Option<usize> {
+        self.blocks.get(&(cursor.frame, cursor.block))?.get(cursor.offset).copied()
+    }
+
+    pub fn next(&self, mut cursor: Cursor, branch: Option<bool>) -> Vec<Cursor> {
+        let frame = cursor.frame;
+        let flow = Body::Function(self.frames[&frame]).flow(self.trace.p).unwrap();
+        let block = &flow.blocks[cursor.block as usize];
+        if let Some(i) = self.event(cursor) {
+            match self.trace.events[i].action {
+                Action::Call(_) if self.frames.contains_key(&(i + 1)) => return vec![Cursor { frame: i + 1, block: 0, offset: 0 }],
+                Action::Branch { then, otherwise, .. } => {
+                    return [(then, true), (otherwise, false)]
+                        .into_iter()
+                        .filter(|&(_, edge)| branch.is_none_or(|b| b == edge))
+                        .map(|(block, _)| Cursor { frame, block, offset: 0 })
+                        .collect();
+                }
+                Action::Exit(_) => {}
+                _ => return vec![Cursor { offset: cursor.offset + 1, ..cursor }],
+            }
+        }
+        let throwing = matches!(block.term, Term::Throw(_));
+        if let Term::Goto(to) = block.term {
+            return vec![Cursor { frame, block: to, offset: 0 }];
+        }
+        if throwing && let Some(to) = block.unwind {
+            return vec![Cursor { frame, block: to, offset: 0 }];
+        }
+        if frame == 0 {
+            return vec![];
+        }
+        cursor = self.positions[frame - 1];
+        if !throwing {
+            return vec![Cursor { offset: cursor.offset + 1, ..cursor }];
+        }
+        loop {
+            let b = Body::Function(self.frames[&cursor.frame]).flow(self.trace.p).unwrap();
+            if let Some(to) = b.blocks[cursor.block as usize].unwind {
+                return vec![Cursor { frame: cursor.frame, block: to, offset: 0 }];
+            }
+            if cursor.frame == 0 {
+                return vec![];
+            }
+            cursor = self.positions[cursor.frame - 1];
+        }
     }
 }

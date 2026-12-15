@@ -1,9 +1,6 @@
 //! Pure-Rust Bounded Event-Product BFS Orphaned Response-Completion Prover
 //! (`orphaned-response-completion`).
 //!
-//! Operates 100% on the parser-free `ResponseCompletionProgramIr` extracted by
-//! `src/front/study_response_completion.rs`.
-//!
 //! For each HTTP/streaming request handler wrapping an inner async response-writer
 //! job inside `new Promise((resolve, reject?) => ...)`:
 //! 1. Runs a bounded event-product breadth-first search (`<= 512` product states,
@@ -18,15 +15,107 @@
 //!    - `31` prefixes (< 5 chunks) with premature close while blocked on `drain`.
 //! 3. Contrasts `base..head` revisions under `--diff`.
 
-use crate::front::study_response_completion::{
-    self, AbortHandling, ChainStepIr, CompletionSite, EventGuard, ListenerSettlementIr, MAX_CHUNKS, MAX_LISTENERS, MAX_PRODUCT_STATES,
-    ResponseCompletionCandidateIr, SettlementAction,
-};
-use crate::model::Program;
+use super::order_flow::{self, Call, Event, Kind, Trace, Value};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{BinOp, FunctionId, Program, Term};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-const MAX_CASES: usize = 64;
+pub const MAX_CHUNKS: usize = 5;
+pub const MAX_LISTENERS: usize = 8;
+pub const MAX_PRODUCT_STATES: usize = 512;
+
+type CompletionSite = StudySite;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SettlementAction {
+    None,
+    /// Returns the resolver function reference without calling it (e.g. `.finally(() => resolve)`).
+    UninvokedResolverRef,
+    Resolve,
+    Reject,
+}
+
+impl SettlementAction {
+    pub fn settles(self) -> bool {
+        matches!(self, Self::Resolve | Self::Reject)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EventGuard {
+    /// Fires unconditionally when the event occurs.
+    Always,
+    /// Fires only when `res.writableEnded` is false (premature close).
+    OnlyWhenNotEnded,
+    /// Fires only when `res.writableEnded` is true (close after end).
+    OnlyWhenEnded,
+    /// Guard depends on an unresolved condition.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ListenerSettlementIr {
+    pub event_name: String,
+    pub once: bool,
+    pub guard: EventGuard,
+    pub action: SettlementAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChainStepIr {
+    Then { on_fulfilled: SettlementAction, on_rejected: SettlementAction, handles_rejection: bool },
+    Catch { on_rejected: SettlementAction, rethrows: bool },
+    Finally { on_finally: SettlementAction },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AbortHandling {
+    /// Catches AbortError (or all errors) and returns normally -> inner job fulfills on disconnect.
+    SwallowsAbortAndFulfills,
+    /// Rethrows AbortError (or does not catch it) -> inner job rejects on disconnect.
+    RethrowsAbort,
+    /// Catch block has an opaque predicate or unprovable abort cleanup.
+    Uncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbortLinkIr {
+    pub controller_var: String,
+    pub close_guard: EventGuard,
+    pub aborts_on_premature_close: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamingWriterIr {
+    pub has_pipe_to: bool,
+    pub pipe_receives_signal: bool,
+    pub has_res_write: bool,
+    pub has_drain_wait: bool,
+    pub drain_wakes_on_close_or_abort: bool,
+    pub has_finally_end: bool,
+    pub abort_handling: AbortHandling,
+    pub may_never_exit_reason: Option<String>,
+    pub sites: Vec<CompletionSite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseCompletionCandidateIr {
+    pub path: String,
+    pub fn_name: String,
+    pub response_expr: String,
+    pub resolve_name: String,
+    pub reject_name: Option<String>,
+    pub listener_count: usize,
+    pub listener_settlements: Vec<ListenerSettlementIr>,
+    pub chain_steps: Vec<ChainStepIr>,
+    pub inner_job_direct_settle: SettlementAction,
+    pub abort_link: Option<AbortLinkIr>,
+    pub writer: Option<StreamingWriterIr>,
+    pub blocking_reasons: Vec<String>,
+    pub sites: Vec<CompletionSite>,
+    pub source_digests: Vec<(String, String)>,
+}
+
 /// Exact canonical history count: 63 finish + 63 premature-close + 31 blocked-drain premature-close = 157.
 pub const TOTAL_HISTORIES: usize = 157;
 pub const FINISH_HISTORIES: usize = 63;
@@ -146,8 +235,9 @@ impl ResponseCompletionProof {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ResponseCompletionModel {
+    chunks: usize,
     finish_listeners: Vec<ListenerSettlementIr>,
     close_listeners: Vec<ListenerSettlementIr>,
     chain_steps: Vec<ChainStepIr>,
@@ -165,27 +255,35 @@ impl ResponseCompletionModel {
         if cand.listener_count > MAX_LISTENERS {
             return Err(format!("response registers {} listeners (exceeds {MAX_LISTENERS}-listener bound)", cand.listener_count));
         }
-        let abort_link = cand.abort_link.as_ref().ok_or_else(|| "no paired AbortController close-abort linkage found".to_string())?;
-        let writer = cand.writer.as_ref().ok_or_else(|| "no paired streaming response writer found".to_string())?;
-        if writer.abort_handling == AbortHandling::Uncertain {
-            return Err("uncertain abort cleanup in streaming writer".to_string());
-        }
-        if let Some(reason) = &writer.may_never_exit_reason {
-            return Err(reason.clone());
-        }
-
-        let finish_listeners = cand.listener_settlements.iter().filter(|l| l.event_name == "finish").cloned().collect();
-        let close_listeners = cand.listener_settlements.iter().filter(|l| l.event_name == "close").cloned().collect();
-
-        Ok(Self {
-            finish_listeners,
-            close_listeners,
+        let mut model = Self {
+            chunks: 0,
+            finish_listeners: cand
+                .listener_settlements
+                .iter()
+                .filter(|l| matches!(l.event_name.as_str(), "finish" | "end"))
+                .cloned()
+                .collect(),
+            close_listeners: cand.listener_settlements.iter().filter(|l| l.event_name == "close").cloned().collect(),
             chain_steps: cand.chain_steps.clone(),
             inner_job_direct_settle: cand.inner_job_direct_settle,
-            aborts_on_premature_close: abort_link.aborts_on_premature_close,
-            drain_wakes_on_close_or_abort: !writer.has_drain_wait || writer.drain_wakes_on_close_or_abort,
-            abort_handling: writer.abort_handling,
-        })
+            aborts_on_premature_close: true,
+            drain_wakes_on_close_or_abort: false,
+            abort_handling: AbortHandling::RethrowsAbort,
+        };
+        if let Some(writer) = &cand.writer {
+            let abort_link = cand.abort_link.as_ref().ok_or_else(|| "no paired AbortController close-abort linkage found".to_string())?;
+            if writer.abort_handling == AbortHandling::Uncertain {
+                return Err("uncertain abort cleanup in streaming writer".to_string());
+            }
+            if let Some(reason) = &writer.may_never_exit_reason {
+                return Err(reason.clone());
+            }
+            model.chunks = MAX_CHUNKS;
+            model.aborts_on_premature_close = abort_link.aborts_on_premature_close;
+            model.drain_wakes_on_close_or_abort = !writer.has_drain_wait || writer.drain_wakes_on_close_or_abort;
+            model.abort_handling = writer.abort_handling;
+        }
+        Ok(model)
     }
 
     fn apply_finish_listeners(&self, mut outer: OuterPromiseState) -> OuterPromiseState {
@@ -367,7 +465,7 @@ fn run_bounded_product_bfs(model: &ResponseCompletionModel) -> Result<(usize, Op
                 fin.transport = TransportState::EndedPendingFinish;
                 nexts.push((fin, "end", Some(HistoryEnding::FinishThenClose)));
                 // Edge 3 & 4: write another chunk (up to MAX_CHUNKS = 5), either direct or needing drain.
-                if (st.chunks_written as usize) < MAX_CHUNKS {
+                if (st.chunks_written as usize) < model.chunks {
                     let mut direct = st;
                     direct.chunks_written += 1;
                     nexts.push((direct, "write", ending));
@@ -521,7 +619,11 @@ fn simulate_canonical_history(model: &ResponseCompletionModel, prefix_bits: u8, 
 
 pub fn prove_candidate(cand: &ResponseCompletionCandidateIr) -> Result<ResponseCompletionProof, String> {
     let model = ResponseCompletionModel::from_candidate(cand)?;
-    let (bfs_states_explored, shortest_witness) = run_bounded_product_bfs(&model)?;
+    prove(&model)
+}
+
+fn prove(model: &ResponseCompletionModel) -> Result<ResponseCompletionProof, String> {
+    let (bfs_states_explored, shortest_witness) = run_bounded_product_bfs(model)?;
 
     let mut finish_total = 0usize;
     let mut finish_orphaned = 0usize;
@@ -530,23 +632,23 @@ pub fn prove_candidate(cand: &ResponseCompletionCandidateIr) -> Result<ResponseC
     let mut disconnect_blocked_total = 0usize;
     let mut disconnect_blocked_orphaned = 0usize;
 
-    for len in 0..=MAX_CHUNKS {
+    for len in 0..=model.chunks {
         let count = 1usize << len;
         for bits in 0..count {
             let b = bits as u8;
             finish_total += 1;
-            if simulate_canonical_history(&model, b, len, HistoryEnding::FinishThenClose) {
+            if simulate_canonical_history(model, b, len, HistoryEnding::FinishThenClose) {
                 finish_orphaned += 1;
             }
 
             disconnect_idle_total += 1;
-            if simulate_canonical_history(&model, b, len, HistoryEnding::PrematureClose) {
+            if simulate_canonical_history(model, b, len, HistoryEnding::PrematureClose) {
                 disconnect_idle_orphaned += 1;
             }
 
-            if len < MAX_CHUNKS {
+            if len < model.chunks {
                 disconnect_blocked_total += 1;
-                if simulate_canonical_history(&model, b, len, HistoryEnding::PrematureCloseWhileBlockedOnDrain) {
+                if simulate_canonical_history(model, b, len, HistoryEnding::PrematureCloseWhileBlockedOnDrain) {
                     disconnect_blocked_orphaned += 1;
                 }
             }
@@ -582,18 +684,326 @@ fn replay_witness(cand: &ResponseCompletionCandidateIr, witness: &CompletionWitn
 // Public Study Entry Point (`--diff` & Standalone)
 // ---------------------------------------------------------------------------
 
+fn listener<'p>(t: &Trace<'p>, c: &Call<'p>) -> Option<(&'p str, Value)> {
+    if !matches!(c.name, "once" | "on" | "addListener" | "addEventListener") || c.target.is_some() {
+        return None;
+    }
+    let Kind::Text(event) = t.values[t.resolve(*c.args.first()?)] else { return None };
+    Some((event, *c.args.get(1)?))
+}
+
+struct Resolvers {
+    resolve: Value,
+    reject: Option<Value>,
+}
+
+impl Resolvers {
+    fn action(&self, t: &Trace, v: Value) -> SettlementAction {
+        if t.same(v, self.resolve) {
+            SettlementAction::Resolve
+        } else if self.reject.is_some_and(|r| t.same(v, r)) {
+            SettlementAction::Reject
+        } else {
+            SettlementAction::None
+        }
+    }
+
+    fn handler(&self, t: &Trace, callback: Value, response: Value) -> (SettlementAction, EventGuard) {
+        let Some(id) = t.closure(callback) else { return (self.action(t, callback), EventGuard::Always) };
+        let mut handler = t.clone();
+        let run = handler.run(id, None, &[]);
+        for (i, c) in handler.calls(run.events) {
+            if let Some(v) = c.callee {
+                let action = self.action(&handler, v);
+                if action.settles() {
+                    return (action, guard(&handler, &handler.events[i], response));
+                }
+            }
+        }
+        let action = if run.result.is_some_and(|v| self.action(&handler, v).settles()) {
+            SettlementAction::UninvokedResolverRef
+        } else {
+            SettlementAction::None
+        };
+        (action, EventGuard::Always)
+    }
+}
+
+fn guard(t: &Trace, e: &Event, response: Value) -> EventGuard {
+    match e.guards.as_slice() {
+        [] => EventGuard::Always,
+        [(v, holds)] if matches!(t.values[t.resolve(*v)],Kind::Field(base,"writableEnded") if base==response) => {
+            if *holds {
+                EventGuard::OnlyWhenEnded
+            } else {
+                EventGuard::OnlyWhenNotEnded
+            }
+        }
+        _ => EventGuard::Unknown,
+    }
+}
+
+fn extract(p: &Program) -> Vec<ResponseCompletionCandidateIr> {
+    let mut out = vec![];
+    for id in order_flow::global_users(p, "Promise") {
+        let mut t = Trace::lifecycle(p);
+        let run = t.run(id, None, &[]);
+        for (i, c) in t.calls(run.events) {
+            if t.events[i].depth() != 0 || !matches!(c.binding, ResolvedTarget::Global { name: "Promise", constructor: true }) {
+                continue;
+            }
+            if let Some(candidate) = candidate(&t, id, run.result, i, c) {
+                out.push(candidate)
+            }
+        }
+    }
+    out
+}
+
+fn candidate(t: &Trace, id: FunctionId, result: Option<Value>, i: usize, promise: &Call) -> Option<ResponseCompletionCandidateIr> {
+    let p = t.p;
+    let init = t.closure(*promise.args.first()?)?;
+    let resolve = p.function(init).params.first().and_then(|_| t.parameter(init, 0))?;
+    let reject = p.function(init).params.get(1).and_then(|_| t.parameter(init, 1));
+    let resolvers = Resolvers { resolve, reject };
+    let range = i + 1..promise.end;
+    let response = t.calls(range.clone()).find_map(|(_, c)| {
+        let (event, callback) = listener(t, c)?;
+        let base = c.receiver?;
+        (matches!(event, "finish" | "end") && resolvers.handler(t, callback, base).0.settles()).then_some(base)
+    })?;
+    let site = t.events[i].site(p, "outer completion promise");
+    let mut sites = vec![site.clone()];
+    let mut reasons = vec![];
+    if !result.is_some_and(|v| t.same(v, promise.result)) {
+        reasons.push("promise is not the returned completion contract".into())
+    }
+    if t.writes(0..promise.end)
+        .any(|(_, field, _)| matches!(t.values[field],Kind::Field(r,"end"|"write"|"once"|"emit"|"writableEnded") if r==response))
+    {
+        reasons.push("custom response semantics".into());
+    }
+    let mut listeners = vec![];
+    let mut chain_steps = vec![];
+    let mut direct = SettlementAction::None;
+    let mut abort_link = None;
+    let mut controller_value = None;
+    let mut writer = None;
+    let mut ended = false;
+    let mut chain = BTreeSet::new();
+    for (j, c) in t.calls(range) {
+        let e = &t.events[j];
+        if c.receiver == Some(response)
+            && let Some((event, callback)) = listener(t, c)
+        {
+            let (action, condition) = resolvers.handler(t, callback, response);
+            if condition == EventGuard::Unknown && action.settles() {
+                reasons.push("unresolved settlement guard".into())
+            }
+            let site = e.site(p, format!("{event} listener"));
+            sites.push(site);
+            listeners.push(ListenerSettlementIr { event_name: event.into(), once: c.name == "once", guard: condition, action });
+            if event == "close"
+                && let Some(id) = t.closure(callback)
+            {
+                let mut close = t.clone();
+                let run = close.run(id, None, &[]);
+                for (k, call) in close.calls(run.events) {
+                    if call.name != "abort" {
+                        continue;
+                    }
+                    let Some(controller) = call.receiver else { continue };
+                    let Kind::Call(ctor) = close.values[controller] else { continue };
+                    if !matches!(close.events[ctor].call()?.binding, ResolvedTarget::Global { name: "AbortController", constructor: true })
+                    {
+                        continue;
+                    }
+                    let condition = guard(&close, &close.events[k], response);
+                    controller_value = Some(controller);
+                    abort_link = Some(AbortLinkIr {
+                        controller_var: close.label(controller).into(),
+                        close_guard: condition,
+                        aborts_on_premature_close: guard_matches(condition, false),
+                    });
+                }
+            }
+        } else if c.receiver == Some(response) && c.name == "end" && c.target.is_none() {
+            ended = true;
+            sites.push(e.site(p, "end response"));
+        } else if c.name == "pipeTo" {
+            let w = streaming(t, j, c, response, controller_value);
+            sites.extend(w.sites.clone());
+            writer = Some(w);
+            for (_, job) in t.calls(i + 1..j) {
+                if job.end > j && job.target.is_some_and(|f| p.function(f).is_async) {
+                    chain.insert(job.result);
+                }
+            }
+        } else if c.receiver.is_some_and(|r| chain.contains(&r)) && matches!(c.name, "then" | "catch" | "finally") {
+            let site = e.site(p, format!("{} handler", c.name));
+            let mut action = |n: usize| {
+                let Some(&v) = c.args.get(n) else { return SettlementAction::None };
+                let (action, g) = resolvers.handler(t, v, response);
+                if action.settles() && g != EventGuard::Always {
+                    reasons.push("conditional chain settlement".into())
+                }
+                action
+            };
+            let step = match c.name {
+                "finally" => ChainStepIr::Finally { on_finally: action(0) },
+                "catch" => ChainStepIr::Catch {
+                    on_rejected: action(0),
+                    rethrows: c.args.first().and_then(|v| t.closure(*v)).is_some_and(|id| p.function(id).throws > 0),
+                },
+                _ => ChainStepIr::Then { on_fulfilled: action(0), on_rejected: action(1), handles_rejection: c.args.len() > 1 },
+            };
+            chain.insert(c.result);
+            sites.push(site);
+            chain_steps.push(step);
+        } else if let Some(callee) = c.callee
+            && resolvers.action(t, callee).settles()
+        {
+            if !e.guards.is_empty() {
+                reasons.push("conditional direct settlement".into())
+            }
+            direct = resolvers.action(t, callee);
+        } else if c.target.is_none() && c.args.iter().any(|&v| resolvers.action(t, v).settles()) {
+            reasons.push("escaped resolver".into());
+        }
+    }
+    if let Some(w) = &writer {
+        if !ended || !w.has_finally_end || !w.pipe_receives_signal || !abort_link.as_ref().is_some_and(|a| a.aborts_on_premature_close) {
+            reasons.push("unproven abort or response finalization".into());
+        }
+    } else if !ended {
+        reasons.push("no paired response writer".into());
+    }
+    Some(ResponseCompletionCandidateIr {
+        path: site.path,
+        fn_name: order_flow::name(p, id).into(),
+        response_expr: t.label(response).into(),
+        resolve_name: t.label(resolvers.resolve).into(),
+        reject_name: resolvers.reject.map(|v| t.label(v).into()),
+        listener_count: listeners.len(),
+        listener_settlements: listeners,
+        chain_steps,
+        inner_job_direct_settle: direct,
+        abort_link,
+        writer,
+        blocking_reasons: reasons,
+        source_digests: order_flow::digests(p, &sites),
+        sites,
+    })
+}
+
+fn streaming(t: &Trace, i: usize, pipe: &Call, response: Value, controller: Option<Value>) -> StreamingWriterIr {
+    let p = t.p;
+    let event = &t.events[i];
+    let mut sites = vec![event.site(p, "pipe response body")];
+    let mut has_res_write = false;
+    let mut has_drain_wait = false;
+    let mut wakes = false;
+    if let Some(&sink) = pipe.args.first()
+        && let Kind::Call(k) = t.values[t.resolve(sink)]
+        && let Some(s) = t.events[k].call()
+        && matches!(s.binding, ResolvedTarget::Global { name: "WritableStream", constructor: true })
+        && let Some(write) = s.args.first().and_then(|&v| t.property(v, "write")).and_then(|v| t.closure(v))
+    {
+        let mut chunk = t.clone();
+        let run = chunk.run(write, None, &[]);
+        let mut drain = None;
+        let mut wake = vec![];
+        for (j, c) in chunk.calls(run.events) {
+            if c.receiver != Some(response) {
+                continue;
+            }
+            if c.name == "write" {
+                has_res_write = true;
+                sites.push(chunk.events[j].site(p, "write chunk"))
+            }
+            match listener(&chunk, c) {
+                Some(("drain", cb)) => drain = Some(cb),
+                Some(("close" | "abort", cb)) => wake.push(cb),
+                _ => {}
+            }
+        }
+        has_drain_wait = drain.is_some();
+        wakes = drain.is_some_and(|cb| wake.iter().any(|&v| chunk.same(cb, v)));
+    }
+    let signal = pipe.args.get(1).and_then(|&opts| t.property(opts, "signal"));
+    let pipe_receives_signal = signal
+        .zip(controller)
+        .is_some_and(|(v, controller)| matches!(t.values[t.resolve(v)], Kind::Field(_, "signal")) && t.depends_on(v, controller, i));
+    let has_finally_end =
+        t.calls(0..t.events.len()).any(|(j, c)| c.name == "end" && c.receiver == Some(response) && event.unwinds_through(p, &t.events[j]));
+    let flow = event.flow(p);
+    let handler = flow.blocks[event.block() as usize].unwind;
+    let abort_handling = if let Some(h) = handler
+        && flow.handlers.iter().any(|&(b, _)| b == h)
+    {
+        if let Term::Branch { then, .. } = flow.blocks[h as usize].term {
+            let proven = t.calls(i + 1..t.events.len()).any(|(j, c)| {
+                t.events[j].id() == event.id()
+                    && t.events[j].block() == h
+                    && c.target.is_some()
+                    && c.returned.is_some_and(|v| {
+                        t.choices(v).iter().any(|&alt| {
+                            matches!(t.values[t.resolve(alt)],Kind::Binary(BinOp::Eq|BinOp::StrictEq,a,b)
+                        if [a,b].iter().any(|&x|matches!(t.values[t.resolve(x)],Kind::Text("AbortError"))))
+                        })
+                    })
+            });
+            if proven && matches!(flow.blocks[then as usize].term, Term::Return(_)) {
+                AbortHandling::SwallowsAbortAndFulfills
+            } else {
+                AbortHandling::Uncertain
+            }
+        } else if matches!(flow.blocks[h as usize].term, Term::Throw(_)) {
+            AbortHandling::RethrowsAbort
+        } else {
+            AbortHandling::SwallowsAbortAndFulfills
+        }
+    } else {
+        AbortHandling::RethrowsAbort
+    };
+    let may_never_exit_reason = if has_drain_wait && !wakes {
+        Some("blocked drain waiter does not wake on close".into())
+    } else if !has_res_write {
+        Some("unproven response write target".into())
+    } else {
+        None
+    };
+    StreamingWriterIr {
+        has_pipe_to: true,
+        pipe_receives_signal,
+        has_res_write,
+        has_drain_wait,
+        drain_wakes_on_close_or_abort: wakes,
+        has_finally_end,
+        abort_handling,
+        may_never_exit_reason,
+        sites,
+    }
+}
+
 type BaseEntry<'a> = (&'a ResponseCompletionCandidateIr, Result<ResponseCompletionProof, String>);
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_response_completion::extract_program(head);
-    let base_ir = base.map(study_response_completion::extract_program);
+    let mut proofs = BTreeMap::new();
+    let mut cached = |candidate: &ResponseCompletionCandidateIr| {
+        let model = ResponseCompletionModel::from_candidate(candidate)?;
+        let result = proofs.entry(model).or_insert_with_key(prove);
+        result.clone()
+    };
+    let head_ir = extract(head);
+    let base_ir = base.map(extract);
 
     let mut base_by_key: BTreeMap<(String, String), BaseEntry<'_>> = BTreeMap::new();
     let mut base_by_fn: BTreeMap<String, BaseEntry<'_>> = BTreeMap::new();
 
-    let base_candidates = base_ir.as_ref().map(|ir| ir.candidates.as_slice()).unwrap_or(&[]);
+    let base_candidates = base_ir.as_deref().unwrap_or_default();
     for bc in base_candidates {
-        let res = prove_candidate(bc);
+        let res = cached(bc);
         base_by_key.insert((bc.path.clone(), bc.fn_name.clone()), (bc, res.clone()));
         base_by_fn.entry(bc.fn_name.clone()).or_insert((bc, res));
     }
@@ -602,14 +1012,14 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
     let mut cases = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
-    for (idx, cand) in head_ir.candidates.iter().take(MAX_CASES).enumerate() {
+    for (idx, cand) in head_ir.iter().enumerate() {
         let base_id = format!("response-completion:{}:{}", cand.path, cand.fn_name);
         let id = if seen_ids.insert(base_id.clone()) { base_id } else { format!("{base_id}#{idx}") };
         let title = format!("`{}` response-completion promise (`{}`)", cand.fn_name, cand.response_expr);
         let sites = collect_sites(&cand.sites);
         let base_match = base_by_key.get(&(cand.path.clone(), cand.fn_name.clone())).or_else(|| base_by_fn.get(&cand.fn_name));
 
-        match prove_candidate(cand) {
+        match cached(cand) {
             Ok(proof) => cases.push(build_proved_case(id, title, cand, &proof, sites, has_base, base_match)),
             Err(reason) => cases.push(build_unknown_case(id, title, cand, reason, sites)),
         }
@@ -631,6 +1041,39 @@ fn build_proved_case(
     let disconnect_total = proof.disconnect_idle_total + proof.disconnect_blocked_total;
     let disconnect_orphaned = proof.disconnect_idle_orphaned + proof.disconnect_blocked_orphaned;
     let status = if proof.has_bug() { StudyStatus::Witness } else { StudyStatus::ExhaustiveWithinScope };
+
+    if cand.writer.is_none() {
+        let mut observations = vec![format!("Finish and close settle {} of two terminal paths.", 2 - proof.orphaned_histories)];
+        let (diff, replays) = compute_diff_contrast(has_base, base_match, cand, proof);
+        observations.extend(replays);
+        let mut summary_metrics = vec![("Orphaned histories".into(), format!("{}/2", proof.orphaned_histories))];
+        if let Some(note) = diff {
+            summary_metrics.push(("Diff".into(), note));
+        }
+        let headline = if proof.has_bug() {
+            format!("{} leaves its completion promise pending when the stream closes before successful transmission.", cand.fn_name)
+        } else {
+            format!("{} settles its completion promise on both terminal paths.", cand.fn_name)
+        };
+        return StudyCase {
+            study: "response-completion".into(),
+            id,
+            title,
+            status,
+            headline,
+            sites,
+            source_digests: cand.source_digests.clone(),
+            scope: "One response, normal completion or premature close".into(),
+            assumptions: vec!["A premature close retires the successful completion event.".into()],
+            summary_metrics,
+            observations,
+            input: if proof.has_bug() { "close before successful transmission".into() } else { String::new() },
+            alternatives: vec![],
+            interactive: None,
+            coverage: "Both terminal histories checked".into(),
+            unknown_reason: None,
+        };
+    }
 
     let headline = if proof.has_bug() {
         if proof.has_uninvoked_resolver_callback {
@@ -871,13 +1314,7 @@ fn collect_sites(raw: &[CompletionSite]) -> Vec<StudySite> {
     for s in raw {
         let key = (s.path.clone(), s.line, s.column, s.label.clone());
         if seen.insert(key) {
-            out.push(StudySite {
-                path: s.path.clone(),
-                line: s.line,
-                column: s.column,
-                label: s.label.clone(),
-                excerpt: s.excerpt.clone(),
-            });
+            out.push(s.clone());
         }
     }
     out
@@ -890,7 +1327,6 @@ fn collect_sites(raw: &[CompletionSite]) -> Vec<StudySite> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_response_completion::{AbortLinkIr, StreamingWriterIr};
 
     fn dummy_site(label: &str) -> CompletionSite {
         CompletionSite { path: "src/handler.ts".to_string(), line: 10, column: 1, label: label.to_string(), excerpt: String::new() }
@@ -902,7 +1338,6 @@ mod tests {
             once: true,
             guard: EventGuard::Always,
             action: SettlementAction::Resolve,
-            site: dummy_site("finish"),
         }];
         listeners.extend(extra_listeners);
         ResponseCompletionCandidateIr {
@@ -919,7 +1354,6 @@ mod tests {
                 controller_var: "ac".to_string(),
                 close_guard: EventGuard::OnlyWhenNotEnded,
                 aborts_on_premature_close: true,
-                site: dummy_site("close-abort"),
             }),
             writer: Some(StreamingWriterIr {
                 has_pipe_to: true,
@@ -940,10 +1374,7 @@ mod tests {
 
     #[test]
     fn trpc_parent_proves_exact_94_of_157_orphaned_histories() {
-        let cand = base_candidate(
-            vec![ChainStepIr::Catch { on_rejected: SettlementAction::None, rethrows: false, site: dummy_site("catch") }],
-            vec![],
-        );
+        let cand = base_candidate(vec![ChainStepIr::Catch { on_rejected: SettlementAction::None, rethrows: false }], vec![]);
         let proof = prove_candidate(&cand).expect("must prove");
         assert_eq!(proof.total_histories, 157);
         assert_eq!(proof.finish_total, 63);
@@ -966,8 +1397,8 @@ mod tests {
     fn finally_resolve_and_closure_call_prove_zero_of_157() {
         let cand = base_candidate(
             vec![
-                ChainStepIr::Catch { on_rejected: SettlementAction::None, rethrows: false, site: dummy_site("catch") },
-                ChainStepIr::Finally { on_finally: SettlementAction::Resolve, site: dummy_site("finally") },
+                ChainStepIr::Catch { on_rejected: SettlementAction::None, rethrows: false },
+                ChainStepIr::Finally { on_finally: SettlementAction::Resolve },
             ],
             vec![],
         );
@@ -982,8 +1413,8 @@ mod tests {
     fn uninvoked_finally_arrow_and_catch_resolve_both_leave_94_pending() {
         let uninvoked = base_candidate(
             vec![
-                ChainStepIr::Catch { on_rejected: SettlementAction::None, rethrows: false, site: dummy_site("catch") },
-                ChainStepIr::Finally { on_finally: SettlementAction::UninvokedResolverRef, site: dummy_site("finally") },
+                ChainStepIr::Catch { on_rejected: SettlementAction::None, rethrows: false },
+                ChainStepIr::Finally { on_finally: SettlementAction::UninvokedResolverRef },
             ],
             vec![],
         );
@@ -993,8 +1424,8 @@ mod tests {
 
         let catch_only = base_candidate(
             vec![
-                ChainStepIr::Catch { on_rejected: SettlementAction::None, rethrows: false, site: dummy_site("catch1") },
-                ChainStepIr::Catch { on_rejected: SettlementAction::Resolve, rethrows: false, site: dummy_site("catch2") },
+                ChainStepIr::Catch { on_rejected: SettlementAction::None, rethrows: false },
+                ChainStepIr::Catch { on_rejected: SettlementAction::Resolve, rethrows: false },
             ],
             vec![],
         );
@@ -1006,13 +1437,12 @@ mod tests {
     #[test]
     fn close_listener_settling_on_premature_close_proves_zero() {
         let cand = base_candidate(
-            vec![ChainStepIr::Catch { on_rejected: SettlementAction::None, rethrows: false, site: dummy_site("catch") }],
+            vec![ChainStepIr::Catch { on_rejected: SettlementAction::None, rethrows: false }],
             vec![ListenerSettlementIr {
                 event_name: "close".to_string(),
                 once: true,
                 guard: EventGuard::Always,
                 action: SettlementAction::Resolve,
-                site: dummy_site("close"),
             }],
         );
         let proof = prove_candidate(&cand).expect("must prove");

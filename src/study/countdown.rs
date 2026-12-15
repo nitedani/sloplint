@@ -1,7 +1,6 @@
 //! Pure Rust Clamped Timer Countdown & Progress Prover (`--study countdown`).
 //!
-//! Operates 100% on the parser-free `CountdownProgramIr` produced by
-//! `src/front/study_countdown.rs`. For each extracted timer-chaining component:
+//! For each extracted timer-chaining component:
 //! 1. Validates bounds (`<= 16` functions, `<= 32` interval cells, `<= 256` states) and exact
 //!    IEEE-754 safe-integer cap arithmetic (`4 * H + 2 <= MAX_SAFE_INTEGER`).
 //! 2. Splits `D in [1, MAX_SAFE_INTEGER]` at clamp boundary `H` into disjoint interval cells and
@@ -14,15 +13,119 @@
 //!    for cycling deadlines vs clean `<= H` controls.
 //! 4. Contrasts `base..head` revisions under `--diff` with concrete witness replay.
 
-use crate::front::study_countdown::{
-    self, CapValue, ClampKind, ContinueCond, CountdownComponentIr, CountdownFnBody, CountdownSite, CreditExpr, MAX_FUNCTIONS,
-    MAX_INTERVAL_CELLS, MAX_SAFE_INTEGER, MAX_STATES,
-};
-use crate::model::Program;
+use super::order_flow::{self, Action, Call, Kind, Trace, Value};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{BinOp, FunctionId, Op, Program, Slot};
+use crate::program::places::Body;
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_CASES: usize = 64;
+pub const MAX_FUNCTIONS: usize = 16;
+pub const MAX_INTERVAL_CELLS: usize = 32;
+pub const MAX_STATES: usize = 256;
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+type CountdownSite = StudySite;
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CapValue {
+    /// Resolved positive safe integer cap H (in ms).
+    Known(u64),
+    /// Resolved to an invalid constant (non-integer, <= 0, NaN, Infinity, > MAX_SAFE_INTEGER).
+    Invalid { expr: String, reason: String },
+    /// Could not resolve to a compile-time constant.
+    Unresolved { expr: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ClampKind {
+    /// `min(remaining, H)` via `Math.min`, ternary, or guarded `if` clamp.
+    Min { inclusive_tie: bool },
+    /// Inverted clamp `max(remaining, H)` that schedules at least `H` even when `remaining < H`.
+    Max,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CreditExpr {
+    /// Credits the scheduled chunk (`elapsed += wait`, or recursive `remaining - wait`).
+    Chunk,
+    /// Credits the cap constant (`elapsed += H`, or recursive `remaining - H`).
+    Cap,
+    /// Credits a constant integer offset (`elapsed += k`).
+    Constant(i64),
+    /// Leaves elapsed/remaining unchanged before continuing.
+    None,
+    /// Unmodeled, non-integer, or wall-clock elapsed update.
+    Unmodeled(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContinueCond {
+    /// Continue while `elapsed_after < D` (equivalently `D - elapsed_after > 0`).
+    ElapsedLtDelay,
+    /// Continue while `elapsed_after <= D` (off-by-one: continues at `elapsed_after == D`).
+    ElapsedLeDelay,
+    /// Continue while `remaining_before > H` (equivalently `remaining_before > chunk`).
+    RemainingGtCap,
+    /// Continue while `remaining_before >= H` (tie at `remaining == H` schedules an extra chunk).
+    RemainingGeCap,
+    /// Unconditional continuation inside the timer callback.
+    Always,
+    /// Unmodeled continuation predicate.
+    Unmodeled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulerBodyIr {
+    pub resets_elapsed: bool,
+    pub reset_site: Option<CountdownSite>,
+    pub clears_timer: bool,
+    pub cap: CapValue,
+    pub cap_site: Option<CountdownSite>,
+    pub clamp_kind: ClampKind,
+    pub clamp_site: CountdownSite,
+    pub timer_site: CountdownSite,
+    pub credit: CreditExpr,
+    pub continue_cond: ContinueCond,
+    pub continue_target: Option<usize>,
+    pub continue_site: Option<CountdownSite>,
+    pub has_terminal_action: bool,
+    pub terminal_site: Option<CountdownSite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountdownFnBody {
+    /// Synchronous wrapper that optionally resets `elapsed = 0` / clears timer and delegates to `next_fn`.
+    Wrapper { resets_elapsed: bool, reset_site: Option<CountdownSite>, clears_timer: bool, next_fn: usize },
+    /// Scheduling helper that computes remaining/chunk, arms `setTimeout`, credits elapsed, and branches.
+    Scheduler(Box<SchedulerBodyIr>),
+    /// Function in the component whose body could not be modeled cleanly.
+    Opaque { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountdownFnIr {
+    pub name: String,
+    pub site: CountdownSite,
+    pub body: CountdownFnBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountdownComponentIr {
+    pub path: String,
+    pub container_name: String,
+    pub entry_fn: usize,
+    pub scheduler_fn: usize,
+    pub delay_var: Option<String>,
+    pub elapsed_var: Option<String>,
+    pub timer_var: Option<String>,
+    pub functions: Vec<CountdownFnIr>,
+    pub has_seconds_delay_source: bool,
+    pub entry_call_sites: Vec<CountdownSite>,
+    pub source_digests: Vec<(String, String)>,
+    pub unknown_reasons: Vec<String>,
+    pub function_count_exceeded: Option<usize>,
+}
+
 const MS_PER_DAY: u64 = 86_400_000;
 
 // ---------------------------------------------------------------------------
@@ -139,24 +242,290 @@ impl CountdownProof {
 // Entry Point
 // ---------------------------------------------------------------------------
 
+fn timer(c: &Call) -> bool {
+    matches!(c.binding, ResolvedTarget::Global { name: "setTimeout", constructor: false })
+}
+
+fn extract(p: &Program) -> Vec<CountdownComponentIr> {
+    let mut components = BTreeMap::new();
+    for id in order_flow::callers(p, "setTimeout").into_keys() {
+        let mut trace = Trace::lifecycle(p);
+        let run = trace.run(id, None, &[]);
+        for (i, c) in trace.calls(run.events.clone()).filter(|(_, c)| timer(c)) {
+            let Some(callback) = c.args.first().and_then(|&arg| trace.closure(arg)) else { continue };
+            let Some(&wait) = c.args.get(1) else { continue };
+            let Some(clamp) = clamp(&trace, i, wait) else { continue };
+            let mut tick = trace.clone();
+            let next = tick.run_until(callback, id);
+            for (edge, call) in tick.calls(next.events.clone()).filter(|(_, c)| c.target == Some(id)) {
+                if let Some(comp) = component(&tick, id, i, edge, call, &clamp) {
+                    // A reset wrapper and the scheduler can both reach the same callback cycle.
+                    let event = &tick.events[i];
+                    let site = event.site(p, "timer");
+                    let key = (callback, site.path, site.line, site.column, clamp.site.path.clone(), clamp.site.line, clamp.site.column);
+                    let entry = components.entry(key).or_insert_with(|| (event.depth(), comp.clone()));
+                    if event.depth() < entry.0 {
+                        *entry = (event.depth(), comp)
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    components.into_values().map(|(_, component)| component).collect()
+}
+
+struct Clamp {
+    remaining: Value,
+    cap: Value,
+    kind: ClampKind,
+    site: StudySite,
+}
+
+fn clamp(t: &Trace, i: usize, wait: Value) -> Option<Clamp> {
+    let wait = t.resolve(wait);
+    let known = |v| t.number(v).is_some() || t.constant(v).is_some();
+    let (a, b, kind, site) = match t.values[wait] {
+        Kind::Call(k) => {
+            let c = t.events[k].call()?;
+            if !matches!(t.values[c.receiver?], Kind::Global("Math")) {
+                return None;
+            }
+            let kind = match c.name {
+                "min" => ClampKind::Min { inclusive_tie: false },
+                "max" => ClampKind::Max,
+                _ => return None,
+            };
+            (*c.args.first()?, *c.args.get(1)?, kind, k)
+        }
+        Kind::Choice(a, b) => {
+            let (k, op) = t.events[..i].iter().enumerate().rev().find_map(|(k, e)| {
+                let Action::Branch { value, .. } = e.action else { return None };
+                let Kind::Binary(op @ (BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le), x, y) = t.values[t.resolve(value)] else {
+                    return None;
+                };
+                let same = |u, v| t.same(u, v) || t.cell(u) == t.cell(v);
+                ((same(x, a) && same(y, b)) || (same(x, b) && same(y, a))).then_some((k, op))
+            })?;
+            (a, b, ClampKind::Min { inclusive_tie: matches!(op, BinOp::Ge | BinOp::Le) }, k)
+        }
+        _ => return None,
+    };
+    let (remaining, cap) = if known(a) { (b, a) } else { (a, b) };
+    Some(Clamp { remaining, cap, kind, site: t.events[site].site(t.p, "clamped delay") })
+}
+
+fn component(t: &Trace, id: FunctionId, timer_at: usize, edge: usize, call: &Call, clamp: &Clamp) -> Option<CountdownComponentIr> {
+    let p = t.p;
+    let timer_event = &t.events[timer_at];
+    let wait = timer_event.call()?.args[1];
+    let timer_site = timer_event.site(p, "setTimeout");
+    let site = timer_event.root_site(p, "arm countdown");
+    let next_site = t.events[edge].site(p, "re-arm countdown");
+    let cap_decl = t.constant(clamp.cap);
+    let number = t.number(clamp.cap).or_else(|| cap_decl.as_ref().map(|x| x.0));
+    let cap = match number {
+        Some(n) if n.fract() == 0. && n > 0. && n <= MAX_SAFE_INTEGER as f64 => CapValue::Known(n as u64),
+        Some(n) => CapValue::Invalid { expr: n.to_string(), reason: format!("non-integer or out-of-range timer cap {n}") },
+        None => CapValue::Unresolved { expr: t.label(clamp.cap).into() },
+    };
+    let mut reasons = vec![];
+    if t.calls(0..edge).filter(|(_, c)| timer(c)).count() > 1 {
+        reasons.push("overlapping timers may update the same countdown".into());
+    }
+    let remaining = clamp.remaining;
+    let (delay, elapsed) = match t.values[t.resolve(remaining)] {
+        Kind::Binary(BinOp::Sub, d, e) => {
+            if let Kind::Call(k) = t.values[t.resolve(e)]
+                && t.events[k].call()?.name == "now"
+            {
+                reasons.push("wall-clock recurrence has no fixed elapsed-time credit".into());
+            }
+            (d, Some(t.cell(e)))
+        }
+        Kind::Binding(..) | Kind::Field(..) | Kind::Unknown => (remaining, None),
+        _ => return None,
+    };
+    let mut reset = None;
+    let credit = |delta| {
+        if t.same(delta, wait) {
+            CreditExpr::Chunk
+        } else if t.cell(delta) == t.cell(clamp.cap) || number.is_some() && t.number(delta) == number {
+            CreditExpr::Cap
+        } else if let Some(n) = t.number(delta)
+            && n.fract() == 0.
+        {
+            CreditExpr::Constant(n as i64)
+        } else {
+            CreditExpr::Unmodeled("unresolved timer credit".into())
+        }
+    };
+    let credit = if let Some(cell) = elapsed {
+        let mut update = CreditExpr::None;
+        for (i, _, v) in t.writes(0..edge).filter(|&(_, c, _)| c == cell) {
+            if t.number(v) == Some(0.) {
+                reset = Some(t.events[i].site(p, "reset elapsed time"));
+            } else if i > timer_at {
+                update = match t.values[t.resolve(v)] {
+                    Kind::Binary(BinOp::Add, a, b) if t.cell(a) == cell => credit(b),
+                    Kind::Binary(BinOp::Add, a, b) if t.cell(b) == cell => credit(a),
+                    _ => CreditExpr::Unmodeled("unresolved elapsed-time update".into()),
+                };
+            }
+        }
+        if let Kind::Binding(owner, local) = t.values[cell] {
+            let (file, function) = p.calls.functions[owner];
+            for other in p.functions_of(file) {
+                if t.events.iter().any(|e| e.id() == other) {
+                    continue;
+                }
+                let Some(b) = Body::Function(other).flow(p) else { continue };
+                for op in &b.ops {
+                    if let Op::StoreOuter { slot: Slot::Captured { function: f, local: l }, from } = *op
+                        && f == function
+                        && l == local
+                        && !b.ops.iter().any(|o| matches!(o,Op::Const{to,value:crate::model::Const::Number(0.)} if *to==from))
+                    {
+                        reasons.push("hidden external write to the elapsed accumulator".into());
+                    }
+                }
+            }
+        }
+        update
+    } else {
+        let Kind::Binding(owner, index) = t.values[t.resolve(remaining)] else { return None };
+        if owner != id {
+            return None;
+        }
+        let &arg = call.args.get(index as usize)?;
+        match t.values[t.resolve(arg)] {
+            Kind::Binary(BinOp::Sub, a, b) if t.same(a, remaining) => credit(b),
+            _ if t.same(arg, remaining) => CreditExpr::None,
+            Kind::Binding(f, _) if f != id && p.calls.targets[f].contains(&Some(id)) => CreditExpr::None,
+            _ => CreditExpr::Unmodeled("unresolved remaining delay on continuation".into()),
+        }
+    };
+    let cond = continuation(t, edge, delay, elapsed, clamp, wait);
+    let mut sites = vec![site.clone(), clamp.site.clone(), timer_site.clone(), next_site.clone()];
+    let cap_site = cap_decl.map(|x| x.1);
+    sites.extend(cap_site.clone());
+    sites.extend(reset.clone());
+    let sched = SchedulerBodyIr {
+        resets_elapsed: reset.is_some(),
+        reset_site: reset,
+        clears_timer: t.calls(0..edge).any(|(_, c)| c.name == "clearTimeout"),
+        cap,
+        cap_site,
+        clamp_kind: clamp.kind,
+        clamp_site: clamp.site.clone(),
+        timer_site,
+        credit,
+        continue_cond: cond,
+        continue_target: Some(0),
+        continue_site: Some(next_site),
+        has_terminal_action: cond != ContinueCond::Always,
+        terminal_site: None,
+    };
+    let parent = p.function(id).parent.map_or(id, |ix| p.functions_of(p.calls.functions[id].0).start + ix);
+    Some(CountdownComponentIr {
+        path: site.path.clone(),
+        container_name: order_flow::name(p, parent).into(),
+        entry_fn: 0,
+        scheduler_fn: 0,
+        delay_var: Some(t.label(delay).into()),
+        elapsed_var: elapsed.map(|e| t.label(e).into()),
+        timer_var: None,
+        functions: vec![CountdownFnIr { name: order_flow::name(p, id).into(), site, body: CountdownFnBody::Scheduler(Box::new(sched)) }],
+        has_seconds_delay_source: false,
+        entry_call_sites: vec![],
+        source_digests: order_flow::digests(p, &sites),
+        unknown_reasons: reasons,
+        function_count_exceeded: None,
+    })
+}
+fn continuation(t: &Trace, edge: usize, delay: Value, elapsed: Option<Value>, clamp: &Clamp, wait: Value) -> ContinueCond {
+    let guards = &t.events[edge].guards;
+    if guards.is_empty() {
+        return ContinueCond::Always;
+    }
+    for &(guard, holds) in guards.iter().rev() {
+        let Kind::Binary(op @ (BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le), a, b) = t.values[t.resolve(guard)] else { continue };
+        let (small, large) = if matches!(op, BinOp::Lt | BinOp::Le) == holds { (a, b) } else { (b, a) };
+        let tie = matches!(op, BinOp::Ge | BinOp::Le) == holds;
+        if let Some(cell) = elapsed {
+            let left = matches!(t.values[t.resolve(large)],Kind::Binary(BinOp::Sub,d,e) if t.same(d,delay) && t.cell(e)==cell);
+            if t.cell(small) == cell && t.same(large, delay) || left && t.number(small) == Some(0.) {
+                return if tie { ContinueCond::ElapsedLeDelay } else { ContinueCond::ElapsedLtDelay };
+            }
+        }
+        if t.same(large, clamp.remaining)
+            && (t.same(small, wait)
+                || t.cell(small) == t.cell(clamp.cap)
+                || t.number(small).is_some() && t.number(small) == t.number(clamp.cap))
+        {
+            return if tie { ContinueCond::RemainingGeCap } else { ContinueCond::RemainingGtCap };
+        }
+    }
+    ContinueCond::Unmodeled
+}
+
+type TimerKey = (CapValue, ClampKind, CreditExpr, ContinueCond, bool);
+
+fn cached(comp: &CountdownComponentIr, cache: &mut BTreeMap<TimerKey, CountdownProof>) -> Result<CountdownProof, String> {
+    let CountdownFnBody::Scheduler(s) = &comp.functions[0].body else { unreachable!() };
+    if !comp.unknown_reasons.is_empty() {
+        return prove_component(comp);
+    }
+    let key = (s.cap.clone(), s.clamp_kind, s.credit.clone(), s.continue_cond, s.resets_elapsed);
+    let Some(mut proof) = cache.get(&key).cloned() else {
+        let proof = prove_component(comp)?;
+        cache.insert(key, proof.clone());
+        return Ok(proof);
+    };
+    let name = &comp.functions[0].name;
+    let rename = |item: &mut Option<String>| {
+        if let Some(value) = item {
+            value.clone_from(name)
+        }
+    };
+    rename(&mut proof.reset_fn_name);
+    for cell in &mut proof.interval_cells {
+        if let IntervalCellKind::Cycles { repeat_fn, reset_via, .. } = &mut cell.kind {
+            repeat_fn.clone_from(name);
+            rename(reset_via);
+        }
+    }
+    if let Some(w) = &mut proof.shortest_witness {
+        rename(&mut w.repeat_fn);
+        rename(&mut w.reset_via);
+        for step in &mut w.trace {
+            step.fn_name.clone_from(name);
+            rename(&mut step.continued_to);
+            rename(&mut step.reset_via);
+        }
+    }
+    Ok(proof)
+}
+
 type BaseCompEntry<'a> = (&'a CountdownComponentIr, Result<CountdownProof, String>);
 
 /// Runs the `--study countdown` prover against `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_countdown::extract_program(head);
-    if head_ir.components.is_empty() {
+    let head_ir = extract(head);
+    let mut cache = BTreeMap::new();
+    if head_ir.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_countdown::extract_program);
+    let base_ir = base.map(extract);
     let mut base_by_full: BTreeMap<(String, String, String), BaseCompEntry<'_>> = BTreeMap::new();
     let mut base_by_sched: BTreeMap<(String, String), BaseCompEntry<'_>> = BTreeMap::new();
     let mut base_by_container: BTreeMap<(String, String), BaseCompEntry<'_>> = BTreeMap::new();
     let mut base_by_path: BTreeMap<String, Vec<BaseCompEntry<'_>>> = BTreeMap::new();
 
     if let Some(bir) = &base_ir {
-        for bc in &bir.components {
-            let res = prove_component(bc);
+        for bc in bir {
+            let res = cached(bc, &mut cache);
             let entry_name = fn_name(bc, bc.entry_fn);
             let sched_name = fn_name(bc, bc.scheduler_fn);
             base_by_full.insert((bc.path.clone(), entry_name, sched_name.clone()), (bc, res.clone()));
@@ -168,8 +537,8 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for comp in head_ir.components.iter().take(MAX_CASES) {
-        let proof_res = prove_component(comp);
+    for comp in &head_ir {
+        let proof_res = cached(comp, &mut cache);
         let entry_name = fn_name(comp, comp.entry_fn);
         let sched_name = fn_name(comp, comp.scheduler_fn);
         let base_match = base_by_full
@@ -691,7 +1060,7 @@ fn collect_case_sites(comp: &CountdownComponentIr) -> Vec<StudySite> {
     let mut seen = BTreeSet::new();
     let mut push = |s: &CountdownSite| {
         if seen.insert((s.path.clone(), s.line, s.column, s.label.clone())) {
-            sites.push(to_study_site(s));
+            sites.push(s.clone());
         }
     };
     for f in &comp.functions {
@@ -725,10 +1094,6 @@ fn collect_case_sites(comp: &CountdownComponentIr) -> Vec<StudySite> {
         push(call_site);
     }
     sites
-}
-
-fn to_study_site(s: &CountdownSite) -> StudySite {
-    StudySite { path: s.path.clone(), line: s.line, column: s.column, label: s.label.clone(), excerpt: s.excerpt.clone() }
 }
 
 fn build_unknown_case(id: String, title: String, comp: &CountdownComponentIr, reason: &str, sites: Vec<StudySite>) -> StudyCase {
@@ -1015,9 +1380,6 @@ fn compute_diff_contrast(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_countdown::{
-        CapValue, ClampKind, ContinueCond, CountdownComponentIr, CountdownFnBody, CountdownFnIr, CountdownSite, CreditExpr, SchedulerBodyIr,
-    };
 
     fn mk_site(label: &str) -> CountdownSite {
         CountdownSite { path: "src/timer.ts".to_string(), line: 10, column: 2, label: label.to_string(), excerpt: label.to_string() }

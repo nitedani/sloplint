@@ -1,27 +1,14 @@
-//! HTTP Response-Body Ownership & Cancellation Prover (`--study bodies`).
-//!
-//! 100% pure Rust state-machine solver over the parser-free `BodyProgramIr` supplied by
-//! `src/front/study_bodies.rs`. Starts at fulfilled `fetch(...)` `Response` values, tracks fresh
-//! response identities (`R0..R3`) across redirect loops, helper returns, destructuring, non-OK
-//! status throws, `Content-Length` / header pre-checks, and `ReadableStream` readers, and proves
-//! every exit path where an unread body is abandoned without draining or cancelling (or where a
-//! rejected cancellation masks the primary error).
+//! Track ownership of each fulfilled fetch through helpers, abrupt exits and redirect back edges.
 
-use crate::front::study_bodies::{
-    self, AliasKind, BodyFuncIr, BodyOp, BodyPred, BodyProgramIr, BodySpan, CallArg, FuncId, LoopKind, ParamShape,
-};
-use crate::model::Program;
+use super::order_flow::{self, Action, Call, Kind, Paths, Trace, Value as Id};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{BinOp, Program, Term, Test};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_CASES: usize = 32;
 const MAX_RESPONSES: usize = 4;
-const MAX_CALL_FRAMES: usize = 8;
-const MAX_TRACES: usize = 256;
-const MAX_EVENTS_PER_TRACE: usize = 32;
-const MAX_LOOP_ITERS: usize = 8;
-const MAX_STEPS_PER_TRACE: usize = 10_000;
+type BodySpan = StudySite;
 
 const CANCEL_HELPER_SNIPPET: &str = "try {\n  await response.body?.cancel()\n} catch {\n  // preserve the primary error or redirect hop\n}";
 
@@ -50,10 +37,6 @@ impl BodyState {
             Self::CancelRejected => "cancel_rejected",
             Self::AbsentBody => "absent_body",
         }
-    }
-
-    fn is_open_unconsumed(self) -> bool {
-        matches!(self, Self::Unread | Self::ReaderLocked { .. })
     }
 }
 
@@ -157,12 +140,8 @@ struct RespRecord {
     id: usize,
     is_redirect: bool,
     state: BodyState,
-    created_at: BodySpan,
     cancel_attempted: bool,
     cancel_rejected: bool,
-    lock_released_without_cancel: bool,
-    transferred_to_caller: bool,
-    opaque: bool,
     abandoned_at: Option<BodySpan>,
     abandoned_class: Option<ExitClass>,
     events: Vec<String>,
@@ -185,22 +164,13 @@ struct ObligationStats {
 }
 
 #[derive(Debug, Clone)]
-struct PipelineFeatures {
-    has_redirect_loop: bool,
-    has_status_check: bool,
-    has_header_size_check: bool,
-    has_chunk_size_check: bool,
-    has_body_null_check: bool,
-    source_digests: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone)]
 struct PipelineProof {
     entry_name: String,
     entry_path: String,
     entry_line: u32,
     entry_column: u32,
-    features: PipelineFeatures,
+    has_redirect_loop: bool,
+    source_digests: Vec<(String, String)>,
     traces: Vec<TraceResult>,
     traces_total: usize,
     traces_affected: usize,
@@ -215,867 +185,408 @@ struct PipelineProof {
 }
 
 // ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Release {
+    Abandoned,
+    Cancel { caught: bool },
+    Opaque,
+    Transferred,
+    Drained,
+    Absent,
+}
 
-/// Runs the `--study bodies` ownership prover against `head` (and optional `base` for `--diff`).
-pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_bodies::extract_program(head);
-    if head_ir.functions.is_empty() {
-        return Vec::new();
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Contract {
+    redirect: Option<Release>,
+    endings: BTreeMap<Ending, Release>,
+}
+
+struct Response<'a, 'p> {
+    t: &'a Trace<'p>,
+    fetch: usize,
+    value: Id,
+    readers: BTreeSet<Id>,
+    lengths: BTreeSet<Id>,
+    locations: BTreeSet<Id>,
+    reads: BTreeSet<Id>,
+}
+
+impl<'a, 'p> Response<'a, 'p> {
+    fn new(t: &'a Trace<'p>, fetch: usize, value: Id) -> Self {
+        let mut r = Self {
+            t,
+            fetch,
+            value,
+            readers: BTreeSet::new(),
+            lengths: BTreeSet::new(),
+            locations: BTreeSet::new(),
+            reads: BTreeSet::new(),
+        };
+        for (_, c) in t.calls(fetch + 1..t.events.len()) {
+            let Some(receiver) = c.receiver else { continue };
+            match c.name {
+                "getReader" if r.field(receiver, "body") => {
+                    r.readers.insert(c.result);
+                }
+                "read" if r.readers.contains(&receiver) => {
+                    r.reads.insert(c.result);
+                }
+                "get" if r.field(receiver, "headers") => {
+                    if let Some(&v) = c.args.first()
+                        && let Kind::Text(key) = t.values[t.resolve(v)]
+                    {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            r.lengths.insert(c.result);
+                        }
+                        if key.eq_ignore_ascii_case("location") {
+                            r.locations.insert(c.result);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        r
     }
 
-    let head_entries = find_pipeline_entries(&head_ir);
-    if head_entries.is_empty() {
-        return Vec::new();
+    fn is_response(&self, v: Id) -> bool {
+        self.t.choices(self.t.fulfilled(v)).into_iter().any(|v| self.t.same(v, self.value))
     }
 
-    let base_ir = base.map(study_bodies::extract_program);
-    let mut base_by_key: BTreeMap<(String, String), PipelineProof> = BTreeMap::new();
-    let mut base_by_path: BTreeMap<String, PipelineProof> = BTreeMap::new();
-    if let Some(bir) = &base_ir {
-        for bid in find_pipeline_entries(bir) {
-            let bproof = prove_pipeline(bir, bid);
-            base_by_key.insert((bproof.entry_path.clone(), bproof.entry_name.clone()), bproof.clone());
-            base_by_path.entry(bproof.entry_path.clone()).or_insert(bproof);
+    fn field(&self, v: Id, key: &str) -> bool {
+        matches!(self.t.values[self.t.resolve(v)],Kind::Field(base,k) if k==key && self.is_response(base))
+    }
+
+    fn depends(&self, v: Id, inputs: &BTreeSet<Id>) -> bool {
+        inputs.iter().any(|&source| self.t.depends_on(v, source, self.t.events.len()))
+    }
+
+    fn branch(&self, v: Id, ending: Ending, redirect: bool) -> Option<bool> {
+        let t = self.t;
+        let v = t.resolve(v);
+        if self.is_response(v) {
+            return Some(true);
+        }
+        if self.field(v, "ok") {
+            return Some(!redirect && ending != Ending::NonOkStatus);
+        }
+        if self.field(v, "body") {
+            return Some(redirect || ending != Ending::NoBody);
+        }
+        if self.locations.contains(&v) {
+            return Some(redirect);
+        }
+        if self.lengths.contains(&v) {
+            return Some(ending != Ending::NoBody);
+        }
+        match t.values[v] {
+            Kind::Field(base, "done") if self.reads.contains(&base) => Some(ending != Ending::OversizeChunk),
+            Kind::Not(a) => Some(!self.branch(a, ending, redirect)?),
+            Kind::Call(i) if t.events[i].call()?.name == "isNaN" && self.depends(v, &self.lengths) => Some(false),
+            Kind::Binary(op, a, b) => {
+                if self.depends(v, &self.lengths) || self.depends(v, &self.reads) {
+                    let exceeded =
+                        if self.depends(v, &self.lengths) { ending == Ending::OversizeHeader } else { ending == Ending::OversizeChunk };
+                    let left = self.depends(a, &self.lengths) || self.depends(a, &self.reads);
+                    return Some((matches!(op, BinOp::Ge | BinOp::Gt) == left) == exceeded);
+                }
+                let status = if redirect {
+                    302.
+                } else if ending == Ending::NonOkStatus {
+                    500.
+                } else {
+                    200.
+                };
+                let number = |x| if self.field(x, "status") { Some(status) } else { t.number(x) };
+                let (a, b) = (number(a)?, number(b)?);
+                Some(match op {
+                    BinOp::Lt => a < b,
+                    BinOp::Le => a <= b,
+                    BinOp::Gt => a > b,
+                    BinOp::Ge => a >= b,
+                    BinOp::Eq | BinOp::StrictEq => a == b,
+                    BinOp::NotEq | BinOp::StrictNotEq => a != b,
+                    _ => return None,
+                })
+            }
+            _ => t.bool_value(v),
         }
     }
 
-    let mut used_ids = BTreeSet::new();
-    let mut cases = Vec::new();
-    for entry_id in head_entries.into_iter().take(MAX_CASES) {
-        let proof = prove_pipeline(&head_ir, entry_id);
-        let base_match =
-            base_by_key.get(&(proof.entry_path.clone(), proof.entry_name.clone())).or_else(|| base_by_path.get(&proof.entry_path));
-        cases.push(build_case(&proof, base.is_some(), base_match, &mut used_ids));
+    fn effect(&self, i: usize, call: &Call) -> Option<Release> {
+        let t = self.t;
+        let receiver = call.receiver;
+        let response = receiver.is_some_and(|v| self.is_response(v));
+        let body = receiver.is_some_and(|v| self.field(v, "body"));
+        let reader = receiver.is_some_and(|v| self.readers.contains(&v));
+        if call.target.is_some() {
+            return None;
+        }
+        match call.name {
+            "text" | "json" | "arrayBuffer" | "blob" | "bytes" | "formData" if response => Some(Release::Drained),
+            "pipeTo" if body => Some(Release::Drained),
+            "tee" | "pipeThrough" if body => Some(Release::Opaque),
+            "clone" if response => Some(Release::Opaque),
+            "cancel" if body || reader => {
+                let e = &t.events[i];
+                let flow = e.flow(t.p);
+                let handler = flow.blocks[e.block() as usize].unwind;
+                let caught = reader
+                    || flow
+                        .handlers
+                        .iter()
+                        .any(|&(block, _)| Some(block) == handler && !matches!(flow.blocks[block as usize].term, Term::Throw(_)))
+                    || t.calls(i + 1..t.events.len())
+                        .any(|(_, c)| c.name == "catch" && c.receiver == Some(call.result) && !c.args.is_empty());
+                Some(Release::Cancel { caught })
+            }
+            _ if call.args.iter().any(|&v| self.is_response(v) || self.field(v, "body") || self.readers.contains(&t.resolve(v))) => {
+                Some(Release::Opaque)
+            }
+            _ => None,
+        }
     }
-    cases
+
+    fn outcome(&self, paths: &Paths, ending: Ending, redirect: bool) -> (Release, usize) {
+        let t = self.t;
+        if !redirect && ending == Ending::NoBody {
+            return (Release::Absent, self.fetch);
+        }
+        // A successful read may set a cleanup flag that the throwing path never writes.
+        let initial: BTreeMap<_, _> = t.writes(0..self.fetch).filter_map(|(_, cell, v)| Some((cell, t.bool_value(v)?))).collect();
+        let mut todo: Vec<_> = paths.next(paths.at(self.fetch), None).into_iter().map(|cursor| (cursor, initial.clone())).collect();
+        let mut seen = BTreeSet::new();
+        let mut best = None;
+        while let Some((cursor, mut flags)) = todo.pop() {
+            if !seen.insert((cursor, flags.clone())) {
+                continue;
+            }
+            let Some(i) = paths.event(cursor) else {
+                todo.extend(paths.next(cursor, None).into_iter().map(|next| (next, flags.clone())));
+                continue;
+            };
+            let e = &t.events[i];
+            let mut branch = None;
+            let effect = match &e.action {
+                Action::Write { cell, value } => {
+                    if let Some(flag) = t.bool_value(*value) {
+                        flags.insert(*cell, flag);
+                    }
+                    None
+                }
+                Action::Branch { value, .. } => {
+                    let condition = flags.get(value).copied().or_else(|| self.branch(*value, ending, redirect));
+                    let block = &e.flow(t.p).blocks[e.block() as usize];
+                    branch = if matches!(block.term, Term::Branch { test: Test::Nullish | Test::Null | Test::Undefined, .. }) {
+                        condition.map(|v| !v)
+                    } else {
+                        condition
+                    };
+                    if matches!(t.values[t.resolve(*value)],Kind::Field(base,"done") if self.reads.contains(&base)) && branch == Some(true)
+                    {
+                        Some(Release::Drained)
+                    } else {
+                        None
+                    }
+                }
+                Action::Call(_) if i == self.fetch => Some(Release::Abandoned),
+                Action::Call(call) => self.effect(i, call),
+                Action::Exit(v)
+                    if e.depth() == 0
+                        && v.is_some_and(|v| self.is_response(v) || self.field(v, "body") || self.readers.contains(&t.resolve(v))) =>
+                {
+                    Some(Release::Transferred)
+                }
+                _ => None,
+            };
+            let next = paths.next(cursor, branch);
+            let release = if let Some(action) = effect {
+                action
+            } else if next.is_empty() {
+                Release::Abandoned
+            } else {
+                todo.extend(next.into_iter().map(|cursor| (cursor, flags.clone())));
+                continue;
+            };
+            best = Some(best.map_or((release, i), |previous| std::cmp::min(previous, (release, i))));
+        }
+        best.unwrap_or((Release::Opaque, self.fetch))
+    }
+
+    fn contract(&self, paths: &Paths) -> (Contract, BTreeMap<Option<Ending>, StudySite>) {
+        let t = self.t;
+        let mut endings = BTreeSet::from([Ending::DrainedOk]);
+        let mut redirect = false;
+        for e in &t.events[self.fetch + 1..] {
+            let Action::Branch { value, .. } = e.action else { continue };
+            if self.field(value, "ok") {
+                endings.insert(Ending::NonOkStatus);
+            }
+            if self.field(value, "body") {
+                endings.insert(Ending::NoBody);
+            }
+            if let Kind::Binary(_, a, b) = t.values[t.resolve(value)] {
+                if self.field(a, "status") || self.field(b, "status") {
+                    if !self.locations.is_empty() {
+                        redirect = true;
+                    } else {
+                        endings.insert(Ending::NonOkStatus);
+                    }
+                }
+                if self.depends(value, &self.lengths) {
+                    endings.insert(Ending::OversizeHeader);
+                }
+                if self.depends(value, &self.reads) {
+                    endings.insert(Ending::OversizeChunk);
+                }
+            }
+        }
+        let mut sites = BTreeMap::new();
+        let mut classify = |ending: Option<Ending>| {
+            let (action, i) = self.outcome(paths, ending.unwrap_or(Ending::DrainedOk), ending.is_none());
+            sites.insert(ending, t.events[i].site(t.p, "response ownership"));
+            action
+        };
+        let redirect = redirect.then(|| classify(None));
+        let endings = endings.into_iter().map(|end| (end, classify(Some(end)))).collect();
+        (Contract { redirect, endings }, sites)
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Pipeline entry discovery & feature analysis
-// ---------------------------------------------------------------------------
-
-fn find_pipeline_entries(ir: &BodyProgramIr) -> Vec<FuncId> {
-    let by_id: BTreeMap<FuncId, &BodyFuncIr> = ir.functions.iter().map(|f| (f.id, f)).collect();
-
-    // A function is a response producer if it calls `fetch` directly or calls another producer
-    // that returns a response.
-    let mut is_producer: BTreeSet<FuncId> = ir.functions.iter().filter(|f| f.direct_fetch).map(|f| f.id).collect();
-    let mut called_producers: BTreeSet<FuncId> = BTreeSet::new();
-
-    for _ in 0..8 {
-        let mut changed = false;
-        for f in &ir.functions {
-            let callees = collect_direct_callees(&f.ops);
-            for callee in callees {
-                if let Some(cf) = by_id.get(&callee)
-                    && cf.returns_response
-                    && is_producer.contains(&callee)
-                {
-                    called_producers.insert(callee);
-                    if is_producer.insert(f.id) {
-                        changed = true;
+fn pipelines(p: &Program) -> Vec<PipelineProof> {
+    let mut cache = BTreeMap::new();
+    let mut out = vec![];
+    for (id, parents) in order_flow::callers(p, "fetch") {
+        let mut t = Trace::lifecycle(p);
+        let run = t.run(id, None, &[]);
+        let paths = Paths::new(&t, id);
+        for (i, c) in t.calls(run.events.clone()) {
+            if !matches!(c.binding, ResolvedTarget::Global { name: "fetch", constructor: false }) {
+                continue;
+            }
+            let r = Response::new(&t, i, c.result);
+            if !parents.is_empty() && run.result.is_some_and(|v| r.is_response(v)) {
+                continue;
+            }
+            if t.calls(0..i)
+                .any(|(_, caller)| caller.end > i && caller.target.is_some() && !caller.returned.is_some_and(|v| r.is_response(v)))
+            {
+                continue;
+            }
+            let (contract, sites) = r.contract(&paths);
+            let entry = t.events[i].root_site(p, "response acquired");
+            let mut proof = cache.entry(contract.clone()).or_insert_with(|| prove_pipeline(&contract, &entry)).clone();
+            proof.entry_name = order_flow::name(p, id).into();
+            proof.entry_path = entry.path.clone();
+            proof.entry_line = entry.line;
+            proof.entry_column = entry.column;
+            let mut files = BTreeSet::new();
+            let evidence: Vec<_> =
+                t.events.iter().filter(|e| files.insert(p.calls.functions[e.id()].0)).map(|e| e.site(p, "pipeline")).collect();
+            proof.source_digests = order_flow::digests(p, &evidence);
+            for tr in &mut proof.traces {
+                for rec in &mut tr.responses {
+                    let key = (!rec.is_redirect).then_some(tr.config.ending);
+                    if rec.abandoned_at.is_some() {
+                        rec.abandoned_at = Some(sites[&key].clone())
                     }
                 }
             }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // Pipeline entries are producers whose returned Response is NOT consumed by another producer in
-    // the program (so internal fetch helpers are analyzed through their callers, while standalone
-    // helpers with no callers are analyzed directly).
-    let mut entries: Vec<FuncId> = ir
-        .functions
-        .iter()
-        .filter(|f| is_producer.contains(&f.id) && (!f.returns_response || !called_producers.contains(&f.id)))
-        .map(|f| f.id)
-        .collect();
-
-    if entries.is_empty() {
-        entries = ir.functions.iter().filter(|f| is_producer.contains(&f.id)).map(|f| f.id).collect();
-    }
-    entries.sort_by(|a, b| {
-        let fa = by_id[a];
-        let fb = by_id[b];
-        fa.path.cmp(&fb.path).then_with(|| fa.line.cmp(&fb.line)).then_with(|| fa.name.cmp(&fb.name))
-    });
-    entries
-}
-
-fn collect_direct_callees(ops: &[BodyOp]) -> Vec<FuncId> {
-    let mut out = Vec::new();
-    for op in ops {
-        match op {
-            BodyOp::Call { callee, .. } => out.push(*callee),
-            BodyOp::If { then_ops, else_ops, .. } => {
-                out.extend(collect_direct_callees(then_ops));
-                out.extend(collect_direct_callees(else_ops));
+            if let Some((site, _)) = &mut proof.first_opaque {
+                *site = entry;
             }
-            BodyOp::Loop { body, .. } => out.extend(collect_direct_callees(body)),
-            BodyOp::Try { try_ops, catch_ops, finally_ops, .. } => {
-                out.extend(collect_direct_callees(try_ops));
-                if let Some(c) = catch_ops {
-                    out.extend(collect_direct_callees(c));
-                }
-                if let Some(f) = finally_ops {
-                    out.extend(collect_direct_callees(f));
-                }
-            }
-            _ => {}
+            out.push(proof);
         }
     }
     out
 }
 
-fn inspect_pipeline_features(by_id: &BTreeMap<FuncId, &BodyFuncIr>, entry_id: FuncId) -> PipelineFeatures {
-    let mut visited = BTreeSet::new();
-    let mut queue = vec![(entry_id, 0usize)];
-    let mut features = PipelineFeatures {
-        has_redirect_loop: false,
-        has_status_check: false,
-        has_header_size_check: false,
-        has_chunk_size_check: false,
-        has_body_null_check: false,
-        source_digests: Vec::new(),
-    };
-    let mut digests: BTreeMap<String, String> = BTreeMap::new();
-
-    while let Some((fid, depth)) = queue.pop() {
-        if depth > MAX_CALL_FRAMES || !visited.insert(fid) {
-            continue;
-        }
-        let Some(func) = by_id.get(&fid) else { continue };
-        digests.insert(func.path.clone(), func.source_digest.clone());
-        scan_ops_features(&func.ops, false, &mut features, &mut queue, depth);
-    }
-
-    features.source_digests = digests.into_iter().collect();
-    features
+pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
+    let previous = base.map(pipelines).unwrap_or_default();
+    let mut ids = BTreeSet::new();
+    pipelines(head)
+        .into_iter()
+        .map(|proof| {
+            let old = previous
+                .iter()
+                .filter(|b| b.entry_path == proof.entry_path)
+                .min_by_key(|b| (b.entry_name != proof.entry_name, b.entry_line.abs_diff(proof.entry_line)));
+            build_case(&proof, base.is_some(), old, &mut ids)
+        })
+        .collect()
 }
 
-fn scan_ops_features(ops: &[BodyOp], in_loop: bool, features: &mut PipelineFeatures, queue: &mut Vec<(FuncId, usize)>, depth: usize) {
-    for op in ops {
-        match op {
-            BodyOp::Call { callee, .. } => queue.push((*callee, depth + 1)),
-            BodyOp::ReaderRead { .. } => features.has_chunk_size_check = true,
-            BodyOp::Loop { kind, cond, body, .. } => {
-                if matches!(kind, LoopKind::RedirectFor | LoopKind::RedirectWhile) || matches!(cond, Some(BodyPred::ResponseRedirect(_))) {
-                    features.has_redirect_loop = true;
-                }
-                if matches!(kind, LoopKind::ReaderLoop) {
-                    features.has_chunk_size_check = true;
-                }
-                scan_ops_features(body, true, features, queue, depth);
+fn simulate(contract: &Contract, entry: &StudySite, config: TraceConfig) -> TraceResult {
+    let mut tr =
+        TraceResult { config, responses: vec![], abandoned_count: 0, primary_error_masked: false, opaque_block: None, obligations: vec![] };
+    for id in 0..=config.redirects {
+        let is_redirect = id < config.redirects;
+        let release = if is_redirect { contract.redirect.unwrap() } else { contract.endings[&config.ending] };
+        let class = if is_redirect {
+            ExitClass::RedirectDiscarded
+        } else {
+            match config.ending {
+                Ending::NonOkStatus => ExitClass::StatusRejected,
+                Ending::OversizeHeader => ExitClass::HeaderLimitRejected,
+                Ending::OversizeChunk => ExitClass::ChunkLimitRejected,
+                _ => ExitClass::EarlyReturnAbandoned,
             }
-            BodyOp::If { pred, then_ops, else_ops, .. } => {
-                match pred {
-                    BodyPred::ResponseRedirect(_) if in_loop => features.has_redirect_loop = true,
-                    BodyPred::ResponseNotOk(_) | BodyPred::ResponseOk(_) => features.has_status_check = true,
-                    BodyPred::ContentLengthPresent(_) | BodyPred::ContentLengthExceeded(_) => {
-                        features.has_header_size_check = true;
-                    }
-                    BodyPred::ChunkSizeExceeded => features.has_chunk_size_check = true,
-                    BodyPred::BodyAbsent(_) | BodyPred::BodyPresent(_) => features.has_body_null_check = true,
-                    _ => {}
-                }
-                scan_ops_features(then_ops, in_loop, features, queue, depth);
-                scan_ops_features(else_ops, in_loop, features, queue, depth);
-            }
-            BodyOp::Try { try_ops, catch_ops, finally_ops, .. } => {
-                scan_ops_features(try_ops, in_loop, features, queue, depth);
-                if let Some(c) = catch_ops {
-                    scan_ops_features(c, in_loop, features, queue, depth);
-                }
-                if let Some(f) = finally_ops {
-                    scan_ops_features(f, in_loop, features, queue, depth);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Bounded ownership state-machine interpreter
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ValueRef {
-    Resp(usize),
-    Body(usize),
-    Reader(usize),
-    BoolFlag(bool),
-}
-
-impl ValueRef {
-    fn resp_id(self) -> Option<usize> {
-        match self {
-            Self::Resp(id) | Self::Body(id) | Self::Reader(id) => Some(id),
-            Self::BoolFlag(_) => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ErrorKind {
-    NonOkStatus,
-    HeaderSizeLimit,
-    ChunkSizeLimit,
-    OpaqueRedirect,
-    Generic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveError {
-    Primary(ErrorKind),
-    CancelRejection,
-}
-
-#[derive(Debug, Clone)]
-enum Control {
-    Normal,
-    Continue(BodySpan),
-    Break,
-    Return(Vec<ValueRef>, BodySpan),
-    Throw(ActiveError, BodySpan),
-}
-
-struct TraceVm<'a> {
-    by_id: &'a BTreeMap<FuncId, &'a BodyFuncIr>,
-    config: TraceConfig,
-    frames: Vec<BTreeMap<String, ValueRef>>,
-    responses: Vec<RespRecord>,
-    redirects_remaining: usize,
-    reader_reads: usize,
-    chunk_done: bool,
-    chunk_oversize: bool,
-    steps: usize,
-    events_emitted: usize,
-    primary_error_masked: bool,
-    opaque_block: Option<(BodySpan, String)>,
-}
-
-impl<'a> TraceVm<'a> {
-    fn new(by_id: &'a BTreeMap<FuncId, &'a BodyFuncIr>, config: TraceConfig) -> Self {
-        Self {
-            by_id,
-            config,
-            frames: Vec::new(),
-            responses: Vec::new(),
-            redirects_remaining: config.redirects,
-            reader_reads: 0,
-            chunk_done: false,
-            chunk_oversize: false,
-            steps: 0,
-            events_emitted: 0,
-            primary_error_masked: false,
-            opaque_block: None,
-        }
-    }
-
-    fn run_entry(mut self, entry: &BodyFuncIr) -> TraceResult {
-        self.frames.push(BTreeMap::new());
-        let final_ctrl = self.exec_ops(&entry.ops, None);
-        self.frames.pop();
-
-        let fallback_span = BodySpan { path: entry.path.clone(), line: entry.line, column: entry.column, excerpt: entry.name.clone() };
-
-        let mut transferred_resps: Vec<usize> = Vec::new();
-        let mut exit_span = fallback_span;
-        let mut exit_err: Option<ErrorKind> = None;
-
-        match final_ctrl {
-            Control::Return(vals, span) => {
-                exit_span = span;
-                if entry.returns_response {
-                    for id in vals.into_iter().filter_map(ValueRef::resp_id) {
-                        transferred_resps.push(id);
-                    }
-                }
-            }
-            Control::Throw(ActiveError::Primary(ek), span) => {
-                exit_span = span;
-                exit_err = Some(ek);
-            }
-            Control::Throw(ActiveError::CancelRejection, span) => {
-                exit_span = span;
-                self.primary_error_masked = true;
-            }
-            Control::Normal | Control::Break | Control::Continue(_) => {}
-        }
-
-        for id in transferred_resps {
-            if let Some(rec) = self.responses.get_mut(id) {
-                rec.transferred_to_caller = true;
-                rec.events.push("returned to caller (ownership transferred)".to_string());
-            }
-        }
-
-        // Check every response for unconsumed/uncancelled abandonment at exit.
-        for rec in &mut self.responses {
-            if rec.transferred_to_caller || rec.opaque {
-                continue;
-            }
-            if rec.abandoned_at.is_none() && rec.state.is_open_unconsumed() {
-                rec.abandoned_at = Some(exit_span.clone());
-                rec.abandoned_class = Some(classify_abandonment(rec, exit_err, self.config.ending));
-                rec.events.push(format!("abandoned unread ({})", rec.abandoned_class.unwrap().id()));
-            }
-        }
-
-        // Compute per-response cancellation obligations for this trace.
-        let mut obligations = Vec::new();
-        let mut abandoned_count = 0usize;
-        for rec in &self.responses {
-            if rec.transferred_to_caller || rec.opaque || rec.state == BodyState::AbsentBody {
-                continue;
-            }
-            let unattempted = !rec.cancel_attempted && rec.state != BodyState::Drained;
-            if rec.abandoned_at.is_some() {
-                abandoned_count += 1;
-            }
-            if rec.is_redirect {
-                obligations.push((ExitClass::RedirectDiscarded, unattempted));
-            } else if matches!(exit_err, Some(ErrorKind::NonOkStatus)) || self.config.ending == Ending::NonOkStatus {
-                obligations.push((ExitClass::StatusRejected, unattempted));
-            } else if matches!(exit_err, Some(ErrorKind::HeaderSizeLimit)) || self.config.ending == Ending::OversizeHeader {
-                obligations.push((ExitClass::HeaderLimitRejected, unattempted));
-            } else if unattempted {
-                let cls = rec.abandoned_class.unwrap_or(if self.config.ending == Ending::OversizeChunk {
-                    ExitClass::ChunkLimitRejected
-                } else {
-                    ExitClass::EarlyReturnAbandoned
-                });
-                obligations.push((cls, true));
-            }
-        }
-
-        TraceResult {
-            config: self.config,
-            responses: self.responses,
-            abandoned_count,
-            primary_error_masked: self.primary_error_masked,
-            opaque_block: self.opaque_block,
-            obligations,
-        }
-    }
-
-    fn exec_ops(&mut self, ops: &[BodyOp], err_hint: Option<ErrorKind>) -> Control {
-        for op in ops {
-            self.steps += 1;
-            if self.steps > MAX_STEPS_PER_TRACE {
-                return Control::Normal;
-            }
-            let ctrl = self.exec_op(op, err_hint);
-            if !matches!(ctrl, Control::Normal) {
-                return ctrl;
-            }
-        }
-        Control::Normal
-    }
-
-    fn exec_op(&mut self, op: &BodyOp, err_hint: Option<ErrorKind>) -> Control {
-        match op {
-            BodyOp::Fetch { target, is_custom_fetch, custom_fetch_name, span, .. } => {
-                if *is_custom_fetch && self.opaque_block.is_none() {
-                    let name = custom_fetch_name.as_deref().unwrap_or("customFetch");
-                    self.opaque_block =
-                        Some((span.clone(), format!("custom fetch implementation `{name}` has an unmodeled response contract")));
-                }
-                if let Some(var) = target {
-                    self.check_overwrite_abandon(var, span);
-                }
-                if self.responses.len() >= MAX_RESPONSES {
-                    return Control::Normal;
-                }
-                let id = self.responses.len();
-                let is_redirect = self.redirects_remaining > 0;
-                if is_redirect {
-                    self.redirects_remaining -= 1;
-                }
-                let state = if !is_redirect && self.config.ending == Ending::NoBody { BodyState::AbsentBody } else { BodyState::Unread };
-                let label = if is_redirect { "3xx redirect" } else { self.config.ending.label() };
-                let mut rec = RespRecord {
-                    id,
-                    is_redirect,
-                    state,
-                    created_at: span.clone(),
-                    cancel_attempted: false,
-                    cancel_rejected: false,
-                    lock_released_without_cancel: false,
-                    transferred_to_caller: false,
-                    opaque: *is_custom_fetch,
-                    abandoned_at: None,
-                    abandoned_class: None,
-                    events: vec![format!("R{id} fetched ({label})")],
-                };
-                if target.is_none() && state == BodyState::Unread && !*is_custom_fetch {
-                    rec.abandoned_at = Some(span.clone());
-                    rec.abandoned_class = Some(ExitClass::EarlyReturnAbandoned);
-                    rec.events.push("return value discarded without owner".to_string());
-                }
-                self.responses.push(rec);
-                if let Some(var) = target {
-                    self.bind(var, ValueRef::Resp(id));
-                }
-                Control::Normal
-            }
-            BodyOp::Alias { target, source, kind, .. } => {
-                if let Some(val) = self.lookup(source)
-                    && let Some(id) = val.resp_id()
-                {
-                    let mapped = match kind {
-                        AliasKind::Body => ValueRef::Body(id),
-                        AliasKind::Response | AliasKind::HeaderLocation | AliasKind::HeaderContentLength => ValueRef::Resp(id),
-                    };
-                    self.bind(target, mapped);
-                }
-                Control::Normal
-            }
-            BodyOp::SetFlag { var, value } => {
-                self.bind(var, ValueRef::BoolFlag(*value));
-                Control::Normal
-            }
-            BodyOp::ConsumeBody { var, method, .. } => {
-                if let Some(id) = self.lookup(var).and_then(ValueRef::resp_id)
-                    && let Some(rec) = self.responses.get_mut(id)
-                    && rec.state != BodyState::AbsentBody
-                {
-                    rec.state = BodyState::Drained;
-                    if self.events_emitted < MAX_EVENTS_PER_TRACE {
-                        self.events_emitted += 1;
-                        rec.events.push(format!(".{method}() drained body"));
-                    }
-                }
-                Control::Normal
-            }
-            BodyOp::Cancel { var, on_reader, swallows_rejection, span } => {
-                let Some(id) = self.lookup(var).and_then(ValueRef::resp_id) else {
-                    return Control::Normal;
-                };
-                let Some(rec) = self.responses.get_mut(id) else {
-                    return Control::Normal;
-                };
-                if matches!(rec.state, BodyState::AbsentBody | BodyState::Drained | BodyState::CancelFulfilled) {
-                    return Control::Normal;
-                }
-                rec.cancel_attempted = true;
-                let reject_unread = self.config.cancel_outcome == CancelOutcome::Rejects && rec.state == BodyState::Unread;
-                if reject_unread {
-                    rec.state = BodyState::CancelRejected;
-                    rec.cancel_rejected = true;
-                    if self.events_emitted < MAX_EVENTS_PER_TRACE {
-                        self.events_emitted += 1;
-                        let suffix = if *swallows_rejection { " (caught)" } else { " (unhandled!)" };
-                        rec.events.push(format!("body.cancel() rejected{suffix}"));
-                    }
-                    if !*swallows_rejection {
-                        return Control::Throw(ActiveError::CancelRejection, span.clone());
-                    }
-                } else {
-                    rec.state = BodyState::CancelFulfilled;
-                    if self.events_emitted < MAX_EVENTS_PER_TRACE {
-                        self.events_emitted += 1;
-                        let who = if *on_reader { "reader.cancel()" } else { "body.cancel()" };
-                        rec.events.push(format!("{who} fulfilled"));
-                    }
-                }
-                Control::Normal
-            }
-            BodyOp::AcquireReader { reader_var, source_var, .. } => {
-                if let Some(id) = self.lookup(source_var).and_then(ValueRef::resp_id)
-                    && let Some(rec) = self.responses.get_mut(id)
-                {
-                    if rec.state == BodyState::Unread {
-                        rec.state = BodyState::ReaderLocked { disturbed: false };
-                    }
-                    if self.events_emitted < MAX_EVENTS_PER_TRACE {
-                        self.events_emitted += 1;
-                        rec.events.push("body.getReader() locked".to_string());
-                    }
-                    if let Some(rv) = reader_var {
-                        self.bind(rv, ValueRef::Reader(id));
-                    }
-                }
-                Control::Normal
-            }
-            BodyOp::ReleaseReaderLock { reader_var, .. } => {
-                if let Some(id) = self.lookup(reader_var).and_then(ValueRef::resp_id)
-                    && let Some(rec) = self.responses.get_mut(id)
-                    && matches!(rec.state, BodyState::ReaderLocked { .. })
-                {
-                    // Releasing the lock without draining to EOF or cancelling leaves the stream open.
-                    rec.state = BodyState::Unread;
-                    rec.lock_released_without_cancel = true;
-                    if self.events_emitted < MAX_EVENTS_PER_TRACE {
-                        self.events_emitted += 1;
-                        rec.events.push("reader.releaseLock() without cancel (body still unread)".to_string());
-                    }
-                }
-                Control::Normal
-            }
-            BodyOp::ReaderRead { reader_var, .. } => {
-                if let Some(id) = self.lookup(reader_var).and_then(ValueRef::resp_id)
-                    && let Some(rec) = self.responses.get_mut(id)
-                {
-                    self.reader_reads += 1;
-                    match self.config.ending {
-                        Ending::OversizeChunk if self.reader_reads == 1 => {
-                            rec.state = BodyState::ReaderLocked { disturbed: true };
-                            self.chunk_done = false;
-                            self.chunk_oversize = true;
-                            if self.events_emitted < MAX_EVENTS_PER_TRACE {
-                                self.events_emitted += 1;
-                                rec.events.push("reader.read() received oversize chunk".to_string());
-                            }
-                        }
-                        _ if self.reader_reads == 1 => {
-                            rec.state = BodyState::ReaderLocked { disturbed: true };
-                            self.chunk_done = false;
-                            self.chunk_oversize = false;
-                            if self.events_emitted < MAX_EVENTS_PER_TRACE {
-                                self.events_emitted += 1;
-                                rec.events.push("reader.read() chunk 1".to_string());
-                            }
-                        }
-                        _ => {
-                            rec.state = BodyState::Drained;
-                            self.chunk_done = true;
-                            self.chunk_oversize = false;
-                            if self.events_emitted < MAX_EVENTS_PER_TRACE {
-                                self.events_emitted += 1;
-                                rec.events.push("reader.read() EOF (drained)".to_string());
-                            }
-                        }
-                    }
-                }
-                Control::Normal
-            }
-            BodyOp::OpaqueStreamOp { var, kind, span } => {
-                if let Some(id) = self.lookup(var).and_then(ValueRef::resp_id)
-                    && let Some(rec) = self.responses.get_mut(id)
-                {
-                    rec.opaque = true;
-                    if self.opaque_block.is_none() {
-                        self.opaque_block = Some((span.clone(), kind.describe()));
-                    }
-                    if self.events_emitted < MAX_EVENTS_PER_TRACE {
-                        self.events_emitted += 1;
-                        rec.events.push(format!("opaque: {}", kind.describe()));
-                    }
-                }
-                Control::Normal
-            }
-            BodyOp::Call { callee, target_var, args, .. } => {
-                if self.frames.len() >= MAX_CALL_FRAMES {
-                    return Control::Normal;
-                }
-                let Some(callee_fn) = self.by_id.get(callee).copied() else {
-                    return Control::Normal;
-                };
-                let mut child_frame = BTreeMap::new();
-                for arg in args {
-                    match arg {
-                        CallArg::Positional { index, var } => {
-                            if let Some(val) = self.lookup(var)
-                                && let Some(ParamShape::Ident(param_name)) = callee_fn.params.get(*index)
-                            {
-                                child_frame.insert(param_name.clone(), val);
-                            }
-                        }
-                        CallArg::ObjectProp { index, key, var } => {
-                            if let Some(val) = self.lookup(var)
-                                && let Some(ParamShape::ObjectDestructure(props)) = callee_fn.params.get(*index)
-                            {
-                                for (prop_key, local_name) in props {
-                                    if prop_key == key {
-                                        child_frame.insert(local_name.clone(), val);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                self.frames.push(child_frame);
-                let res = self.exec_ops(&callee_fn.ops, err_hint);
-                self.frames.pop();
-                match res {
-                    Control::Return(vals, _) => {
-                        if let (Some(dst), Some(&v)) = (target_var, vals.first()) {
-                            self.bind(dst, v);
-                        }
-                        Control::Normal
-                    }
-                    Control::Throw(err, s) => Control::Throw(err, s),
-                    Control::Normal | Control::Break | Control::Continue(_) => Control::Normal,
-                }
-            }
-            BodyOp::If { pred, then_ops, else_ops, .. } => {
-                let (take_then, branch_hint) = self.eval_pred(pred, then_ops, else_ops, err_hint);
-                if take_then { self.exec_ops(then_ops, branch_hint) } else { self.exec_ops(else_ops, err_hint) }
-            }
-            BodyOp::Loop { kind, cond, body, span } => self.exec_loop(*kind, cond.as_ref(), body, span, err_hint),
-            BodyOp::Try { try_ops, catch_ops, finally_ops, swallows_error, .. } => {
-                let mut res = self.exec_ops(try_ops, err_hint);
-                if let Control::Throw(err, throw_span) = res.clone()
-                    && let Some(c_ops) = catch_ops
-                {
-                    let catch_res = self.exec_ops(c_ops, err_hint);
-                    res = match catch_res {
-                        Control::Normal if *swallows_error => Control::Normal,
-                        Control::Normal => Control::Normal,
-                        Control::Throw(new_err, s) => {
-                            let merged = match (err, new_err) {
-                                (ActiveError::CancelRejection, _) => ActiveError::CancelRejection,
-                                (ActiveError::Primary(pk), ActiveError::Primary(ErrorKind::Generic)) => ActiveError::Primary(pk),
-                                (_, other) => other,
-                            };
-                            Control::Throw(merged, s)
-                        }
-                        other => other,
-                    };
-                    let _ = throw_span;
-                }
-                if let Some(f_ops) = finally_ops {
-                    let had_primary = matches!(res, Control::Throw(ActiveError::Primary(_), _));
-                    let fin_res = self.exec_ops(f_ops, err_hint);
-                    match fin_res {
-                        Control::Throw(ActiveError::CancelRejection, s) => {
-                            if had_primary {
-                                self.primary_error_masked = true;
-                            }
-                            return Control::Throw(ActiveError::CancelRejection, s);
-                        }
-                        Control::Throw(e, s) => return Control::Throw(e, s),
-                        Control::Return(v, s) => return Control::Return(v, s),
-                        Control::Normal | Control::Break | Control::Continue(_) => {}
-                    }
-                }
-                res
-            }
-            BodyOp::Continue { span } => Control::Continue(span.clone()),
-            BodyOp::Break { .. } => Control::Break,
-            BodyOp::Return { vars, span } => {
-                let vals = vars.iter().filter_map(|v| self.lookup(v)).collect();
-                Control::Return(vals, span.clone())
-            }
-            BodyOp::Throw { span } => {
-                let kind = err_hint.unwrap_or(ErrorKind::Generic);
-                Control::Throw(ActiveError::Primary(kind), span.clone())
-            }
-        }
-    }
-
-    fn exec_loop(
-        &mut self,
-        kind: LoopKind,
-        cond: Option<&BodyPred>,
-        body: &[BodyOp],
-        loop_span: &BodySpan,
-        err_hint: Option<ErrorKind>,
-    ) -> Control {
-        let max_iters = match kind {
-            LoopKind::General => 1,
-            LoopKind::ReaderLoop => 4,
-            LoopKind::RedirectFor | LoopKind::RedirectWhile => MAX_LOOP_ITERS,
         };
-        for _ in 0..max_iters {
-            if let Some(c) = cond {
-                let (take, _) = self.eval_pred(c, body, &[], err_hint);
-                if !take {
-                    break;
-                }
+        let cancel_attempted = matches!(release, Release::Cancel { .. });
+        let cancel_rejected = cancel_attempted && config.cancel_outcome == CancelOutcome::Rejects;
+        let abandoned = release == Release::Abandoned;
+        let state = match release {
+            Release::Drained => BodyState::Drained,
+            Release::Cancel { .. } if cancel_rejected => BodyState::CancelRejected,
+            Release::Cancel { .. } => BodyState::CancelFulfilled,
+            Release::Absent => BodyState::AbsentBody,
+            Release::Opaque => {
+                tr.opaque_block = Some((entry.clone(), "unresolved response ownership transfer".into()));
+                BodyState::Unread
             }
-            let before_count = self.responses.len();
-            match self.exec_ops(body, err_hint) {
-                Control::Normal => {
-                    if matches!(kind, LoopKind::RedirectFor) {
-                        self.abandon_iter_responses(before_count, loop_span);
-                    }
-                    if matches!(kind, LoopKind::ReaderLoop) && self.chunk_done {
-                        break;
-                    }
-                }
-                Control::Continue(cont_span) => {
-                    self.abandon_iter_responses(before_count, &cont_span);
-                }
-                Control::Break => break,
-                Control::Return(v, s) => return Control::Return(v, s),
-                Control::Throw(e, s) => return Control::Throw(e, s),
-            }
-        }
-        Control::Normal
-    }
-
-    fn abandon_iter_responses(&mut self, from_id: usize, span: &BodySpan) {
-        for rec in self.responses.iter_mut().skip(from_id) {
-            if rec.opaque || rec.abandoned_at.is_some() {
-                continue;
-            }
-            if rec.state.is_open_unconsumed() {
-                let cls = if rec.is_redirect { ExitClass::RedirectDiscarded } else { ExitClass::EarlyReturnAbandoned };
-                rec.abandoned_at = Some(span.clone());
-                rec.abandoned_class = Some(cls);
-                rec.events.push(format!("abandoned at loop back-edge ({})", cls.id()));
-            }
-        }
-    }
-
-    fn check_overwrite_abandon(&mut self, var: &str, span: &BodySpan) {
-        let Some(old_id) = self.lookup(var).and_then(ValueRef::resp_id) else { return };
-        // Check if any OTHER binding in any frame still owns `old_id`.
-        let still_held_elsewhere = self.frames.iter().enumerate().any(|(fi, frame)| {
-            let is_top = fi + 1 == self.frames.len();
-            frame.iter().any(|(k, v)| v.resp_id() == Some(old_id) && (!is_top || k != var))
+            _ => BodyState::Unread,
+        };
+        let mut events = vec!["fetch fulfilled".into()];
+        events.push(match release {
+            Release::Transferred => "returned to caller".into(),
+            Release::Opaque => "opaque ownership transfer".into(),
+            Release::Abandoned => format!("abandoned unread ({})", class.id()),
+            _ => state.label().into(),
         });
-        if still_held_elsewhere {
-            return;
+        if abandoned {
+            tr.abandoned_count += 1
         }
-        if let Some(rec) = self.responses.get_mut(old_id)
-            && !rec.opaque
-            && rec.abandoned_at.is_none()
-            && rec.state.is_open_unconsumed()
+        if abandoned
+            || !matches!(release, Release::Absent | Release::Opaque | Release::Transferred)
+                && matches!(class, ExitClass::RedirectDiscarded | ExitClass::StatusRejected | ExitClass::HeaderLimitRejected)
         {
-            let cls = if rec.is_redirect { ExitClass::RedirectDiscarded } else { ExitClass::EarlyReturnAbandoned };
-            rec.abandoned_at = Some(span.clone());
-            rec.abandoned_class = Some(cls);
-            rec.events.push(format!("overwritten without cancel ({})", cls.id()));
+            tr.obligations.push((class, abandoned));
+        }
+        tr.responses.push(RespRecord {
+            id,
+            is_redirect,
+            state,
+            cancel_attempted,
+            cancel_rejected,
+            abandoned_at: abandoned.then(|| entry.clone()),
+            abandoned_class: abandoned.then_some(class),
+            events,
+        });
+        if cancel_rejected && release == (Release::Cancel { caught: false }) && class != ExitClass::EarlyReturnAbandoned {
+            tr.primary_error_masked = true;
+            break;
         }
     }
-
-    fn eval_pred(
-        &self,
-        pred: &BodyPred,
-        then_ops: &[BodyOp],
-        else_ops: &[BodyOp],
-        cur_hint: Option<ErrorKind>,
-    ) -> (bool, Option<ErrorKind>) {
-        match pred {
-            BodyPred::ResponseRedirect(var) => {
-                let is_redir =
-                    self.lookup(var).and_then(ValueRef::resp_id).and_then(|id| self.responses.get(id)).is_some_and(|r| r.is_redirect);
-                (is_redir, cur_hint)
-            }
-            BodyPred::ResponseOpaqueRedirect(_) => (false, Some(ErrorKind::OpaqueRedirect)),
-            BodyPred::ResponseNotOk(var) => {
-                let is_final =
-                    self.lookup(var).and_then(ValueRef::resp_id).and_then(|id| self.responses.get(id)).is_some_and(|r| !r.is_redirect);
-                (is_final && self.config.ending == Ending::NonOkStatus, Some(ErrorKind::NonOkStatus))
-            }
-            BodyPred::ResponseOk(var) => {
-                let is_redir =
-                    self.lookup(var).and_then(ValueRef::resp_id).and_then(|id| self.responses.get(id)).is_some_and(|r| r.is_redirect);
-                (is_redir || self.config.ending != Ending::NonOkStatus, cur_hint)
-            }
-            BodyPred::ContentLengthPresent(var) => {
-                let is_final =
-                    self.lookup(var).and_then(ValueRef::resp_id).and_then(|id| self.responses.get(id)).is_some_and(|r| !r.is_redirect);
-                let present = is_final && matches!(self.config.ending, Ending::OversizeHeader | Ending::DrainedOk | Ending::OversizeChunk);
-                (present, cur_hint)
-            }
-            BodyPred::ContentLengthExceeded(var) => {
-                let is_final =
-                    self.lookup(var).and_then(ValueRef::resp_id).and_then(|id| self.responses.get(id)).is_some_and(|r| !r.is_redirect);
-                (is_final && self.config.ending == Ending::OversizeHeader, Some(ErrorKind::HeaderSizeLimit))
-            }
-            BodyPred::BodyAbsent(var) => {
-                let absent = self
-                    .lookup(var)
-                    .and_then(ValueRef::resp_id)
-                    .and_then(|id| self.responses.get(id))
-                    .is_some_and(|r| r.state == BodyState::AbsentBody);
-                (absent, cur_hint)
-            }
-            BodyPred::BodyPresent(var) => {
-                let present = self
-                    .lookup(var)
-                    .and_then(ValueRef::resp_id)
-                    .and_then(|id| self.responses.get(id))
-                    .is_some_and(|r| r.state != BodyState::AbsentBody);
-                (present, cur_hint)
-            }
-            BodyPred::ChunkDone => (self.chunk_done, cur_hint),
-            BodyPred::ChunkSizeExceeded => (self.chunk_oversize, Some(ErrorKind::ChunkSizeLimit)),
-            BodyPred::FlagFalse(var) => (matches!(self.lookup(var), Some(ValueRef::BoolFlag(false))), cur_hint),
-            BodyPred::FlagTrue(var) => (matches!(self.lookup(var), Some(ValueRef::BoolFlag(true))), cur_hint),
-            BodyPred::Other => {
-                // Take the non-throwing branch for unrelated runtime/config checks.
-                let then_throws = matches!(then_ops.last(), Some(BodyOp::Throw { .. }));
-                let else_throws = matches!(else_ops.last(), Some(BodyOp::Throw { .. }));
-                if then_throws && !else_throws { (false, cur_hint) } else { (true, cur_hint) }
-            }
-        }
-    }
-
-    fn bind(&mut self, name: &str, val: ValueRef) {
-        if let Some(frame) = self.frames.last_mut() {
-            frame.insert(name.to_string(), val);
-        }
-    }
-
-    fn lookup(&self, name: &str) -> Option<ValueRef> {
-        self.frames.last().and_then(|f| f.get(name).copied())
-    }
+    tr
 }
 
-fn classify_abandonment(rec: &RespRecord, exit_err: Option<ErrorKind>, ending: Ending) -> ExitClass {
-    if rec.is_redirect {
-        return ExitClass::RedirectDiscarded;
-    }
-    match exit_err {
-        Some(ErrorKind::NonOkStatus) => ExitClass::StatusRejected,
-        Some(ErrorKind::HeaderSizeLimit) => ExitClass::HeaderLimitRejected,
-        Some(ErrorKind::ChunkSizeLimit) => ExitClass::ChunkLimitRejected,
-        _ if rec.lock_released_without_cancel => ExitClass::ChunkLimitRejected,
-        _ => match ending {
-            Ending::NonOkStatus => ExitClass::StatusRejected,
-            Ending::OversizeHeader => ExitClass::HeaderLimitRejected,
-            Ending::OversizeChunk => ExitClass::ChunkLimitRejected,
-            Ending::DrainedOk | Ending::NoBody => ExitClass::EarlyReturnAbandoned,
-        },
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Pipeline prover (executes the bounded trace matrix)
-// ---------------------------------------------------------------------------
-
-fn prove_pipeline(ir: &BodyProgramIr, entry_id: FuncId) -> PipelineProof {
-    let by_id: BTreeMap<FuncId, &BodyFuncIr> = ir.functions.iter().map(|f| (f.id, f)).collect();
-    let entry = by_id[&entry_id];
-    let features = inspect_pipeline_features(&by_id, entry_id);
-
-    let redirect_counts: Vec<usize> = if features.has_redirect_loop { vec![0, 1, 2, 3] } else { vec![0] };
-    let mut endings = Vec::new();
-    if features.has_status_check {
-        endings.push(Ending::NonOkStatus);
-    }
-    if features.has_header_size_check {
-        endings.push(Ending::OversizeHeader);
-    }
-    endings.push(Ending::DrainedOk);
-    if features.has_chunk_size_check {
-        endings.push(Ending::OversizeChunk);
-    }
-    if features.has_body_null_check {
-        endings.push(Ending::NoBody);
-    }
-    let outcomes = [CancelOutcome::Succeeds, CancelOutcome::Rejects];
-
-    let mut traces = Vec::new();
-    'outer: for &redirects in &redirect_counts {
-        for &ending in &endings {
-            for &cancel_outcome in &outcomes {
-                if traces.len() >= MAX_TRACES {
-                    break 'outer;
-                }
-                let cfg = TraceConfig { redirects, ending, cancel_outcome };
-                let vm = TraceVm::new(&by_id, cfg);
-                traces.push(vm.run_entry(entry));
+fn prove_pipeline(contract: &Contract, entry: &StudySite) -> PipelineProof {
+    let mut traces = vec![];
+    let has_redirect_loop = contract.redirect.is_some();
+    for redirects in 0..if has_redirect_loop { MAX_RESPONSES } else { 1 } {
+        for &ending in contract.endings.keys() {
+            for cancel_outcome in [CancelOutcome::Succeeds, CancelOutcome::Rejects] {
+                traces.push(simulate(contract, entry, TraceConfig { redirects, ending, cancel_outcome }));
             }
         }
     }
@@ -1129,11 +640,12 @@ fn prove_pipeline(ir: &BodyProgramIr, entry_id: FuncId) -> PipelineProof {
     };
 
     PipelineProof {
-        entry_name: entry.name.clone(),
+        entry_name: String::new(),
         entry_path: entry.path.clone(),
         entry_line: entry.line,
         entry_column: entry.column,
-        features,
+        has_redirect_loop,
+        source_digests: vec![],
         traces_total: traces.len(),
         traces,
         traces_affected,
@@ -1281,11 +793,11 @@ fn build_case(proof: &PipelineProof, has_base: bool, base_match: Option<&Pipelin
     let alternatives = build_alternatives(proof, shortest_witness);
     let interactive = build_interactive_payload(proof);
 
-    let redirect_bound = if proof.features.has_redirect_loop { "0..=3 redirects (up to 4 response identities)" } else { "0 redirects" };
-    let scope = format!("{redirect_bound} · up to {MAX_CALL_FRAMES} call frames · {} traces", proof.traces_total);
+    let redirect_bound = if proof.has_redirect_loop { "0..=3 redirects (up to 4 response identities)" } else { "0 redirects" };
+    let scope = format!("{redirect_bound} · {} traces", proof.traces_total);
     let coverage = format!(
-        "bounded exhaustive across {} traces ({} obligations checked, max {} responses, max {} stream events/trace)",
-        proof.traces_total, proof.obligations_required, MAX_RESPONSES, MAX_EVENTS_PER_TRACE
+        "bounded exhaustive across {} traces ({} obligations checked, max {} responses)",
+        proof.traces_total, proof.obligations_required, MAX_RESPONSES
     );
 
     StudyCase {
@@ -1300,7 +812,7 @@ fn build_case(proof: &PipelineProof, has_base: bool, base_match: Option<&Pipelin
                 .to_string(),
             "Cancel rejections are injected on unread bodies to verify primary-error preservation.".to_string(),
         ],
-        source_digests: proof.features.source_digests.clone(),
+        source_digests: proof.source_digests.clone(),
         sites,
         summary_metrics,
         input,
