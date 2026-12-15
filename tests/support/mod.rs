@@ -104,6 +104,7 @@ pub fn run_proof_study(dir: &Path, engine: &str, diff: Option<&str>) -> serde_js
         "parity" => slopzero::study::parity::run(&head_program, base_ref),
         "wake" => slopzero::study::wake::run(&head_program, base_ref),
         "memo" => slopzero::study::memo::run(&head_program, base_ref),
+        "metric-quoting" => slopzero::study::metric_quoting::run(&head_program, base_ref),
         "fields" => slopzero::study::fields::run(&head_program, base_ref),
         "replay" => slopzero::study::replay::run(&head_program, base_ref),
         "buffers" => slopzero::study::buffers::run(&head_program, base_ref),

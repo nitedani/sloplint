@@ -59,6 +59,7 @@ pub mod study_leases;
 pub mod study_limits;
 pub mod study_logical_clock;
 pub mod study_memo;
+pub(crate) mod study_metric_quoting;
 pub mod study_namespace_default;
 pub mod study_negotiation;
 pub mod study_once;

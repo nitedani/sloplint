@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 506 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 507 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 176 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 177 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 40 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -608,6 +608,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `namespace-default-substitution` | P1 | shape | correctness | A generated `System.register` setter assigning `mod.default \|\| mod` or `mod.default ?? mod` without a subsequent copy loop restoring `default`, replacing explicit own falsy or nullish `default` exports with the namespace object |
 | `orphaned-response-completion` | P1 | shape | async | An HTTP/streaming response handler whose outer completion promise only resolves on `finish`, leaving premature client disconnects permanently pending after the inner writer swallows `AbortError` |
 | `post-flush-cursor-skip` | P1 | shape | correctness | A job scheduler that clears its main queue and resets its flush cursor to `0` instead of `-1` before invoking post-flush callbacks, protecting empty slot `0` so synchronous pre-drains skip job `0` and binary insertion misorders queued jobs |
+| `quoted-metric-description-loss` | P1 | local | correctness | A `Server-Timing` header whose quoted `desc` parameter loses data when the description contains a double quote or backslash |
 | `reentrant-once-callback` | P1 | local | lifecycle | A one-shot callback that only stops in `finally`, letting synchronous reentrant triggers invoke it twice |
 | `reentrant-reviver-path-pollution` | P1 | shape | correctness | A deferred JSON/wire-protocol reviver invoking a nested parser sharing its outer deferred queue and writing back via a multi-segment path setter without placeholder identity or own-property prototype-key guards, permitting writes to `Object.prototype` or `String.prototype` |
 | `replacement-template-drift` | P1 | shape | correctness | Passing a serialized value as a string replacement argument to `String.prototype.replace`/`replaceAll` triggers ECMAScript `GetSubstitution` (`$$`, `$&`, `$'`, `` $` ``) and corrupts configured inputs |

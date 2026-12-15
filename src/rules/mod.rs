@@ -601,6 +601,7 @@ pub static RULES: &[&Rule] = &[
     &flow_value::PROTOTYPE_CHAIN_LOOKUP,
     &front::local::prototype_pollution_key::RULE,
     &pure_forwarder::RULE,
+    &proofs::QUOTED_METRIC_DESCRIPTION_LOSS,
     &front::local::race_timer_leak::RULE,
     &front::local::raw_sql::RULE,
     &front::local::pack_react::REACT_BROKEN_OR_DEPRECATED_API,

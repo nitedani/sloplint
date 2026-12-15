@@ -698,3 +698,14 @@ proof_rule!(
     "a deferred JSON/wire-protocol reviver invokes a nested parser sharing its outer deferred queue and writes back through a multi-segment path setter without placeholder identity or own-property prototype-key isolation, allowing reachable writes to Object.prototype or String.prototype",
     "isolate nested metadata parsing from the outer deferred queue (use plain JSON.parse or a reentrancy depth guard), verify own-property placeholder identity (`slot === entry`) before writing, and require Object.hasOwn plus __proto__/constructor/prototype guards in the path setter"
 );
+
+proof_rule!(
+    QUOTED_METRIC_DESCRIPTION_LOSS,
+    "quoted-metric-description-loss",
+    P1,
+    Correctness,
+    Local,
+    study::metric_quoting::run,
+    "a quoted Server-Timing description loses data when parsed as an HTTP quoted string",
+    "escape every backslash and double quote in the description before surrounding it with double quotes"
+);
