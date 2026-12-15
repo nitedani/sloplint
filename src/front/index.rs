@@ -7,6 +7,7 @@ use oxc_ast::ast::{Comment, Declaration, ExportDefaultDeclarationKind, Expressio
 use oxc_semantic::{NodeId, Scoping, Semantic, SymbolId};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 /// The view `Cx::index` gives of the tables its file builds once.
 #[derive(Clone, Copy)]
@@ -21,7 +22,7 @@ pub struct Index<'c> {
 pub struct Tables {
     owners: Owners,
     exported: BTreeMap<SymbolId, Vec<String>>,
-    prose: OnceCell<Vec<String>>,
+    prose: OnceCell<Vec<Option<String>>>,
 }
 
 impl Tables {
@@ -63,19 +64,48 @@ impl<'c> Index<'c> {
     /// Each comment with its text with slopzero rule ids blanked out: naming `compat-shim` in a
     /// directive is not a compatibility shim.
     pub fn prose(self) -> impl Iterator<Item = (&'c Comment, &'c str)> {
-        let prose = self.tables.prose.get_or_init(|| {
-            self.comments
-                .iter()
-                .map(|c| {
-                    let mut text = c.content_span().source_text(self.text).to_string();
-                    for rule in crate::rules::RULES {
-                        text = text.replace(rule.id, "");
-                    }
-                    text
-                })
-                .collect()
+        let body = |c: &Comment| c.content_span().source_text(self.text);
+        let prose = self.tables.prose.get_or_init(|| self.comments.iter().map(|c| blank_rule_ids(body(c))).collect());
+        self.comments.iter().zip(prose).map(move |(c, text)| (c, text.as_deref().unwrap_or_else(|| body(c))))
+    }
+}
+
+/// Most IDs have a hyphen. Index them by the byte after it and check single words separately.
+#[derive(Default)]
+struct RuleIds {
+    words: Vec<&'static str>,
+    hyphenated: BTreeMap<u8, Vec<(&'static str, usize)>>,
+}
+
+fn blank_rule_ids(text: &str) -> Option<String> {
+    static IDS: LazyLock<RuleIds> = LazyLock::new(|| {
+        let mut ids = RuleIds::default();
+        for rule in crate::rules::RULES {
+            let id = rule.id;
+            if let Some(i) = id.find('-') {
+                ids.hyphenated.entry(id.as_bytes()[i + 1]).or_default().push((id, i));
+            } else {
+                ids.words.push(id);
+            }
+        }
+        ids
+    });
+    // Removals can expose another ID. Visit matches in registry order, once per ID.
+    let mut result = None;
+    let mut previous = None;
+    loop {
+        let body = result.as_deref().unwrap_or(text);
+        let pending = |id| previous.is_none_or(|last| id > last);
+        let words = IDS.words.iter().copied().filter(|&id| pending(id) && body.contains(id));
+        let hyphenated = body.match_indices('-').filter_map(|(i, _)| {
+            let group = IDS.hyphenated.get(body.as_bytes().get(i + 1)?)?;
+            group.iter().find_map(|&(id, offset)| {
+                (pending(id) && body[..i].ends_with(&id[..offset]) && body[i..].starts_with(&id[offset..])).then_some(id)
+            })
         });
-        self.comments.iter().zip(prose.iter().map(String::as_str))
+        let Some(id) = words.chain(hyphenated).min() else { return result };
+        result = Some(body.replace(id, ""));
+        previous = Some(id);
     }
 }
 
@@ -189,6 +219,21 @@ mod tests {
         export namespace Tools { export const x = 1 }\n\
         // the `unused-export` rule\n\
         console.info(globalThis, Mode, Tools)\n";
+
+    #[test]
+    fn prose_blanks_ids_in_registry_order_and_keeps_the_reason() {
+        for marker in ["slopzero-ignore", "zeroslop-ignore", "sloplint-ignore", "eslint-disable"] {
+            let text = format!("{marker} compat-shim, unused-export: keep compat-shim for v1");
+            assert_eq!(super::blank_rule_ids(&text), Some(format!("{marker} , : keep  for v1")));
+        }
+        assert_eq!(super::blank_rule_ids("π: near-duplicate-type and tangle.").as_deref(), Some("π: -type and ."));
+    }
+
+    #[test]
+    fn ordinary_prose_needs_no_replacement_buffer() {
+        assert_eq!(super::blank_rule_ids("Offsets are in bytes, even for UTF-16 input."), None);
+        assert_eq!(super::blank_rule_ids("A non-empty string ending in -"), None);
+    }
 
     #[test]
     fn index_answers_owner_symbol_export_global_and_prose() {
