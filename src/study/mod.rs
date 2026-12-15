@@ -9,6 +9,7 @@ pub mod clocks;
 pub mod consumer;
 pub mod countdown;
 pub mod drain;
+pub mod export_order;
 pub mod fields;
 pub mod hydration;
 pub mod invalidation;
@@ -67,6 +68,9 @@ pub enum StudyKind {
     Removal,
     Countdown,
     Invalidation,
+    #[serde(rename = "export-order")]
+    #[value(name = "export-order")]
+    ExportOrder,
     All,
 }
 
@@ -100,6 +104,7 @@ impl StudyKind {
             Self::Removal => "removal",
             Self::Countdown => "countdown",
             Self::Invalidation => "invalidation",
+            Self::ExportOrder => "export-order",
             Self::All => "all",
         }
     }
@@ -216,6 +221,7 @@ pub fn run(
         StudyKind::Removal => removal::run(head, base),
         StudyKind::Countdown => countdown::run(head, base),
         StudyKind::Invalidation => invalidation::run(head, base),
+        StudyKind::ExportOrder => export_order::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -244,6 +250,7 @@ pub fn run(
             all.extend(removal::run(head, base));
             all.extend(countdown::run(head, base));
             all.extend(invalidation::run(head, base));
+            all.extend(export_order::run(head, base));
             all
         }
     };
