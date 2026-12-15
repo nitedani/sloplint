@@ -1,4 +1,4 @@
-//! Synchronous calls, storage versions and the guards that reach each handoff.
+//! Call paths, storage versions and the guards that reach each handoff.
 
 use super::StudySite;
 use crate::flow::{
@@ -60,6 +60,17 @@ pub(super) fn methods(p: &Program, (file, index): Class) -> impl Iterator<Item =
     p.functions_of(file).filter(move |&id| p.function(id).class.as_ref() == Some(&p.files[file].types[index].name))
 }
 
+fn annotated_class(p: &Program, file: FileId, ty: &str) -> Option<Class> {
+    let facts = &p.files[file];
+    let import = facts.member_reads.iter().find(|r| r.receiver.name == ty).and_then(|r| r.receiver.import.clone()).or_else(|| {
+        facts.imports.iter().enumerate().find_map(|(i, import)| {
+            let crate::model::Uses::Names(names) = &import.uses else { return None };
+            names.iter().any(|n| n.name == ty).then(|| (i, ty.to_owned()))
+        })
+    });
+    p.linker().type_decl(file, &TypeRef { name: ty.into(), import })
+}
+
 fn method(p: &Program, mut class: Class, key: &str) -> Option<FunctionId> {
     let mut seen = BTreeSet::new();
     while seen.insert(class) {
@@ -71,7 +82,7 @@ fn method(p: &Program, mut class: Class, key: &str) -> Option<FunctionId> {
     None
 }
 
-fn declaring_class(p: &Program, id: FunctionId) -> Option<Class> {
+pub(super) fn declaring_class(p: &Program, id: FunctionId) -> Option<Class> {
     let file = p.calls.functions[id].0;
     let class = p.function(id).class.as_ref()?;
     p.linker().type_decl(file, &TypeRef { name: class.clone(), import: None })
@@ -86,6 +97,11 @@ pub(super) enum Kind<'p> {
     Read { cell: Value, source: Value, base: Option<Value>, at: usize },
     Bool(bool),
     One,
+    Zero,
+    Array(Option<usize>),
+    Indexed(Value, Value),
+    Element(Value),
+    Spread(Value),
     Text(&'p str),
     Not(Value),
     BitNot(Value),
@@ -105,6 +121,8 @@ pub(super) struct Call<'p> {
     pub new: bool,
     pub result: Value,
     pub end: usize,
+    pub returned: Option<Value>,
+    pub binding: ResolvedTarget<'p>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +130,9 @@ pub(super) enum Action<'p> {
     Call(Call<'p>),
     Write { cell: Value, value: Value },
     Suspend,
+    Await(Value),
+    Delete(Value),
+    Branch { value: Value, then: BlockId, otherwise: BlockId },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,14 +150,35 @@ pub(super) struct Event<'p> {
 }
 
 impl<'p> Event<'p> {
+    pub fn block(&self) -> BlockId {
+        self.path.last().unwrap().block
+    }
+
+    pub fn root_block(&self) -> BlockId {
+        self.path[0].block
+    }
+
+    pub fn depth(&self) -> usize {
+        self.path.len() - 1
+    }
+
     pub fn id(&self) -> FunctionId {
         self.path.last().unwrap().id
     }
 
     pub fn site(&self, p: &Program, label: impl Into<String>) -> StudySite {
-        let point = self.path.last().unwrap();
+        Self::point_site(self.path.last().unwrap(), p, label)
+    }
+
+    pub fn root_site(&self, p: &Program, label: impl Into<String>) -> StudySite {
+        Self::point_site(&self.path[0], p, label)
+    }
+
+    fn point_site(point: &Point, p: &Program, label: impl Into<String>) -> StudySite {
         let path = p.function_path(point.id);
-        let span = Body::Function(point.id).flow(p).unwrap().spans[point.at as usize];
+        let body = Body::Function(point.id).flow(p).unwrap();
+        let block = &body.blocks[point.block as usize];
+        let span = if point.at == block.ops.end { block.span } else { body.spans[point.at as usize] };
         let text = p.snapshot.text(path).expect("lowered source");
         let excerpt = text
             .get(span.start as usize..span.end as usize)
@@ -186,6 +228,8 @@ pub(super) struct Trace<'p> {
     outer: BTreeMap<Place, Value>,
     versions: BTreeMap<Value, Value>,
     active: BTreeSet<FunctionId>,
+    expand_async: bool,
+    elements: BTreeMap<Value, Vec<Value>>,
     path: Vec<Point>,
     guards: Vec<(Value, bool)>,
 }
@@ -204,9 +248,33 @@ impl<'p> Trace<'p> {
             outer: BTreeMap::new(),
             versions: BTreeMap::new(),
             active: BTreeSet::new(),
+            expand_async: false,
+            elements: BTreeMap::new(),
             path: vec![],
             guards: vec![],
         }
+    }
+
+    // Protocols that reason about joins need the callee body and the promise returned to the caller.
+    pub fn expanded(p: &'p Program) -> Self {
+        Self { expand_async: true, ..Self::new(p) }
+    }
+
+    pub fn instance(&mut self, class: Class) -> Value {
+        let v = self.fresh(Kind::Unknown);
+        self.classes.insert(v, class);
+        v
+    }
+
+    pub fn elements(&self, v: Value) -> &[Value] {
+        self.elements.get(&self.resolve(v)).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn awaits(&self, range: Range<usize>) -> impl Iterator<Item = (usize, Value)> + '_ {
+        range.filter_map(|i| match self.events[i].action {
+            Action::Await(v) => Some((i, v)),
+            _ => None,
+        })
     }
 
     fn fresh(&mut self, kind: Kind<'p>) -> Value {
@@ -270,6 +338,15 @@ impl<'p> Trace<'p> {
         }
         let v = self.fresh(Kind::Field(base, key));
         self.fields.insert((base, key), v);
+        if self.expand_async
+            && let Some(&class) = self.classes.get(&base)
+            && let Some(ctor) = method(self.p, class, "constructor")
+            && let Some(param) = self.p.function(ctor).params.iter().find(|p| p.name.as_deref() == Some(key))
+            && let Some(ty) = &param.type_text
+            && let Some(field_class) = annotated_class(self.p, self.p.calls.functions[ctor].0, ty)
+        {
+            self.classes.insert(v, field_class);
+        }
         v
     }
 
@@ -338,7 +415,7 @@ impl<'p> Trace<'p> {
         let mut locals = Vec::with_capacity(body.locals.len());
         for i in 0..body.locals.len() as Local {
             let cell = self.fresh(Kind::Binding(id, i));
-            if body.locals[i as usize].captured || i < body.this() {
+            if body.locals[i as usize].captured || i <= body.this() {
                 self.bindings.insert((id, i), cell);
             }
             let arg = if i < body.this() {
@@ -351,14 +428,20 @@ impl<'p> Trace<'p> {
             let v = arg.unwrap_or(cell);
             if arg.is_none()
                 && let Some(ty) = cx.function.params.get(i as usize).and_then(|param| param.type_text.as_ref())
-                && let Some(class) = self.p.linker().type_decl(cx.file, &TypeRef { name: ty.clone(), import: None })
+                && let Some(class) = annotated_class(self.p, cx.file, ty)
             {
                 self.classes.insert(v, class);
             }
-            if v != cell && body.locals[i as usize].captured {
+            if v != cell && (body.locals[i as usize].captured || i == body.this()) {
                 self.versions.insert(cell, v);
             }
             locals.push(v);
+        }
+        if receiver.is_none()
+            && self.expand_async
+            && let Some(class) = declaring_class(self.p, id)
+        {
+            self.classes.insert(locals[body.this() as usize], class);
         }
         let entry = locals.clone();
         let mut defs = BTreeMap::new();
@@ -373,7 +456,7 @@ impl<'p> Trace<'p> {
                 let point = Point { id, block, at };
                 self.path.push(point);
                 let before = self.guards.len();
-                if matches!(op, Op::Call { .. } | Op::Store { .. } | Op::StoreOuter { .. })
+                if matches!(op, Op::Call { .. } | Op::Store { .. } | Op::StoreOuter { .. } | Op::Delete { .. } | Op::Await { .. })
                     || op.defines().is_some_and(|l| body.locals[l as usize].captured)
                 {
                     for g in observe::guards(&cx, at) {
@@ -391,6 +474,8 @@ impl<'p> Trace<'p> {
                                     v = locals[to as usize];
                                 }
                             }
+                            Test::Nullish | Test::Null | Test::Undefined if self.expand_async => holds = !holds,
+                            Test::In { key } => v = self.fresh(Kind::Binary(BinOp::In, locals[key as usize], v)),
                             Test::Eq { other, .. } => v = self.fresh(Kind::Binary(BinOp::Eq, v, locals[other as usize])),
                             _ => {}
                         }
@@ -421,6 +506,19 @@ impl<'p> Trace<'p> {
                 self.guards.truncate(before);
                 self.path.pop();
             }
+            if self.expand_async
+                && let Term::Branch { on, ref test, then, otherwise } = body.blocks[block as usize].term
+            {
+                let mut value = locals[on as usize];
+                if let Test::Call(i) = *test
+                    && let Op::Call { to, .. } = body.ops[i as usize]
+                {
+                    value = locals[to as usize];
+                }
+                self.path.push(Point { id, block, at: body.blocks[block as usize].ops.end });
+                self.emit(Action::Branch { value, then, otherwise });
+                self.path.pop();
+            }
             if let Term::Return(Some(l)) = body.blocks[block as usize].term {
                 let v = locals[l as usize];
                 result = Some(match result {
@@ -437,6 +535,10 @@ impl<'p> Trace<'p> {
         let get = |l: Local| locals[l as usize];
         let kind = match cx.body.ops[at as usize] {
             Op::Const { value: Const::Bool(v), .. } => Kind::Bool(v),
+            Op::Const { value: Const::Number(0.0), .. } => Kind::Zero,
+            Op::Alloc { to, kind: crate::model::AllocKind::Array } if self.expand_async => {
+                Kind::Array(cx.body.array_lengths.get(&to).copied())
+            }
             Op::Const { value: Const::Number(1.0), .. } => Kind::One,
             Op::Const { value: Const::String(a), .. } => Kind::Text(cx.atom(a)),
             Op::Closure { function, .. } => Kind::Closure(self.p.functions_of(cx.file).start + function),
@@ -465,12 +567,38 @@ impl<'p> Trace<'p> {
                 self.write(cell, get(from));
                 return None;
             }
+            Op::Load { base, key: Key::Dynamic(k), .. } => Kind::Indexed(self.resolve(get(base)), get(k)),
+            Op::Store { base, key: Key::Dynamic(k), from } => {
+                let cell = self.fresh(Kind::Indexed(self.resolve(get(base)), get(k)));
+                self.write(cell, get(from));
+                return None;
+            }
+            Op::Delete { base, key: Key::Dynamic(k), .. } => {
+                let cell = self.fresh(Kind::Indexed(self.resolve(get(base)), get(k)));
+                self.emit(Action::Delete(cell));
+                return None;
+            }
+            Op::Store { base, key: Key::Index(_), from } if self.expand_async => {
+                self.elements.entry(self.resolve(get(base))).or_default().push(get(from));
+                return None;
+            }
             Op::Load { base, key: Key::Index(0), .. } => {
                 let Kind::Call(i) = self.values[self.resolve(get(base))] else { return None };
                 let init = self.closure(*self.events[i].call()?.args.first()?)?;
                 return self.invoke(init, None, &[]);
             }
-            Op::Iterate { of, .. } => return self.members.get(&self.resolve(get(of))).copied(),
+            Op::Spread { from, shallow: false, .. } if self.expand_async => Kind::Spread(get(from)),
+            Op::Iterate { of, .. } => {
+                let collection = self.resolve(get(of));
+                if !self.expand_async || self.members.contains_key(&collection) {
+                    return self.members.get(&collection).copied();
+                }
+                Kind::Element(collection)
+            }
+            Op::Await { of, .. } if self.expand_async => {
+                self.emit(Action::Await(get(of)));
+                return Some(get(of));
+            }
             Op::Call { .. } => return self.call(cx, at, locals),
             Op::Await { .. } | Op::Yield { .. } => {
                 self.emit(Action::Suspend);
@@ -484,7 +612,7 @@ impl<'p> Trace<'p> {
     fn call(&mut self, cx: &Cx<'p>, at: u32, locals: &[Value]) -> Option<Value> {
         let Op::Call { ref callee, this, ref args, new, .. } = cx.body.ops[at as usize] else { unreachable!() };
         let get = |l: Local| locals[l as usize];
-        let receiver = this.map(|v| self.resolve(get(v)));
+        let mut receiver = this.map(|v| self.resolve(get(v)));
         let args: Vec<_> = args.iter().map(|a| get(a.value)).collect();
         let called = match *callee {
             CalleeRef::Value(l) => Some(get(l)),
@@ -500,15 +628,35 @@ impl<'p> Trace<'p> {
             CalleeRef::Value(v) => self.label(get(v)),
         };
         let binding = observe::target(cx, at);
-        let class = if new { called.map(|c| self.resolve(c)) } else { receiver }.and_then(|v| self.classes.get(&v).copied());
+        let mut class = if new { called.map(|c| self.resolve(c)) } else { receiver }.and_then(|v| self.classes.get(&v).copied());
+        if self.expand_async && receiver.is_some_and(|v| matches!(self.values[v], Kind::Global("super"))) {
+            receiver = Some(get(cx.body.this()));
+            class = declaring_class(self.p, cx.id)
+                .and_then(|(file, index)| self.p.linker().type_decl(file, self.p.files[file].types[index].extends.first()?));
+        }
         // An inherited method can call an override on the concrete receiver.
         let target = class.and_then(|c| method(self.p, c, if new { "constructor" } else { key })).or_else(|| match binding {
             ResolvedTarget::Function(id) => Some(id),
             ResolvedTarget::Unknown(_) => called.and_then(|v| self.closure(v)),
             _ => None,
         });
+        let target = target.or_else(|| {
+            let field = self.fields.get(&(receiver?, key))?;
+            self.closure(*self.versions.get(field)?)
+        });
         let result = self.fresh(Kind::Call(self.events.len()));
-        let index = self.emit(Action::Call(Call { name: key, receiver, callee: called, args: args.clone(), target, new, result, end: 0 }));
+        let index = self.emit(Action::Call(Call {
+            name: key,
+            receiver,
+            callee: called,
+            args: args.clone(),
+            target,
+            new,
+            result,
+            end: 0,
+            returned: None,
+            binding,
+        }));
         if let Some(base) = if new { Some(result) } else { receiver }
             && let Some(class) = class.or_else(|| target.and_then(|id| declaring_class(self.p, id)))
         {
@@ -516,11 +664,16 @@ impl<'p> Trace<'p> {
         }
         let mut returned = None;
         if let Some(id) = target {
-            if self.p.function(id).is_async {
+            if self.p.function(id).is_async && !self.expand_async {
                 self.emit(Action::Suspend);
             } else {
                 returned = self.invoke(id, if new { Some(result) } else { receiver }, &args);
             }
+        } else if self.expand_async
+            && matches!(binding, ResolvedTarget::Global { name: "Promise", constructor: true })
+            && let Some(init) = args.first().and_then(|v| self.closure(*v))
+        {
+            self.invoke(init, None, &[]);
         } else if let (Some(base), Some(&arg)) = (receiver, args.first()) {
             match key {
                 "add" | "push" => {
@@ -537,8 +690,9 @@ impl<'p> Trace<'p> {
         let end = self.events.len();
         if let Action::Call(c) = &mut self.events[index].action {
             c.end = end;
+            c.returned = returned;
         }
-        Some(returned.unwrap_or(result))
+        if new || target.is_some_and(|id| self.p.function(id).is_async) { Some(result) } else { Some(returned.unwrap_or(result)) }
     }
 }
 
@@ -589,7 +743,7 @@ impl Trace<'_> {
                 continue;
             }
             match self.values[v] {
-                Kind::Field(base, _) | Kind::Not(base) => pending.push(base),
+                Kind::Field(base, _) | Kind::Element(base) | Kind::Spread(base) | Kind::Not(base) => pending.push(base),
                 Kind::Read { cell: address, source, base, at } => {
                     if at < range.start {
                         continue;
@@ -600,7 +754,7 @@ impl Trace<'_> {
                     pending.extend(base);
                     pending.push(source);
                 }
-                Kind::Binary(_, a, b) | Kind::Choice(a, b) => pending.extend([a, b]),
+                Kind::Binary(_, a, b) | Kind::Indexed(a, b) | Kind::Choice(a, b) => pending.extend([a, b]),
                 Kind::Call(i) => {
                     if let Some(call) = self.events[i].call() {
                         pending.extend(&call.args);
@@ -622,7 +776,7 @@ impl Trace<'_> {
 
     pub fn deferred(&self, range: Range<usize>) -> bool {
         self.events[range].iter().any(|e| match &e.action {
-            Action::Suspend => true,
+            Action::Suspend | Action::Await(_) => true,
             Action::Call(c) if c.target.is_none() => {
                 matches!(c.name, "then" | "queueMicrotask" | "setTimeout" | "setInterval" | "setImmediate" | "requestAnimationFrame")
             }

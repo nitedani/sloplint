@@ -1,6 +1,5 @@
 //! Pure Rust Stream Backpressure & Premature-Write Prover (`--study drain`).
 //!
-//! Operates 100% on the parser-free `DrainProgramIr` produced by `src/front/study_drain.rs`.
 //! For each extracted streaming write loop:
 //! 1. Builds the bounded product graph over `(control point, [SinkState; k])` via BFS
 //!    (capped at 4,096 states, 4 sinks, 8 helper frames) to find the shortest reachable
@@ -12,15 +11,135 @@
 //!    shortest concrete witness (`H = 1`, `[1, 1]`).
 //! 3. Contrasts `base..head` revisions under `--diff`.
 
-use crate::front::study_drain::{
-    self, CfgEdge, DrainCfg, DrainLoopIr, DrainSite, DrainWaitKind, MAX_HELPER_FRAMES, MAX_SINKS, MAX_STATES, SourceBound,
-    WriteDisciplineSummary,
-};
-use crate::model::Program;
+use super::order_flow::{self, Action, Kind, Trace, Value};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{BlockId, FlowBody, FunctionId, Op, Program};
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-const MAX_CASES: usize = 64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    ReadableStreamReader,
+    AsyncIterable,
+    SyncIterable,
+    PullLoop,
+}
+
+impl SourceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadableStreamReader => "ReadableStream reader",
+            Self::AsyncIterable => "async iterable",
+            Self::SyncIterable => "iterable",
+            Self::PullLoop => "pull loop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SourceBound {
+    Unbounded,
+    StaticBounded(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SinkIr {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DrainWaitKind {
+    /// Awaits a `'drain'` event on the same sink (optionally raced only against reject-only failure monitors).
+    CertifiedDrain { raced_with_error: bool, helper_frames: usize },
+    /// Registers a `'drain'` listener or calls a drain helper without awaiting its completion.
+    UnawaitedDrain { reason: String },
+    /// Awaits `'drain'` on a different emitter than the sink written to.
+    WrongEmitter { actual_receiver: String, expected_receiver: String },
+    /// Awaits an event other than `'drain'` on the sink.
+    WrongEvent { event_name: String },
+    /// Races `'drain'` against a normally-resolving timer or non-rejecting branch.
+    TimerRace { timer_kind: String },
+    /// Could not prove or refute drain semantics statically.
+    Unknown { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WriteReturnKind {
+    Ignored,
+    Checked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CfgEdge {
+    PullChunk { next: usize, exit: usize },
+    Write { sink_idx: usize, return_kind: WriteReturnKind, next: usize },
+    BranchOnWriteResult { sink_idx: usize, on_false: usize, on_true: usize },
+    DrainWait { sink_idx: usize, kind: DrainWaitKind, next: usize },
+    OptionalFlush { sink_idx: usize, next: usize },
+    SinkTerminate { sink_idx: usize, next: usize },
+    Jump { next: usize },
+    Exit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DrainCfg {
+    pub entry: usize,
+    pub edges: Vec<CfgEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainLoopIr {
+    pub path: String,
+    pub fn_name: String,
+    pub loop_index: usize,
+    pub source_kind: SourceKind,
+    pub source_bound: SourceBound,
+    pub sinks: Vec<SinkIr>,
+    pub primary_sink_idx: usize,
+    pub loop_site: StudySite,
+    pub write_site: StudySite,
+    pub drain_site: Option<StudySite>,
+    pub extra_sites: Vec<StudySite>,
+    pub has_optional_flush: bool,
+    pub max_helper_frames: usize,
+    pub cfg: DrainCfg,
+    pub discipline: WriteDisciplineSummary,
+    pub source_digests: Vec<(String, String)>,
+    pub unknown_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteDisciplineSummary {
+    IgnoredReturn,
+    CheckedAndAwaitsDrainSameSink { raced_with_error: bool, helper_frames: usize },
+    CheckedWithoutDrainWait(String),
+    Unknown(String),
+}
+
+impl WriteDisciplineSummary {
+    pub fn label(&self) -> String {
+        match self {
+            Self::IgnoredReturn => "discards .write() return value".to_string(),
+            Self::CheckedAndAwaitsDrainSameSink { raced_with_error: true, helper_frames } if *helper_frames > 0 => {
+                format!("checks .write() and awaits same-sink 'drain' raced against failure ({helper_frames}-frame helper)")
+            }
+            Self::CheckedAndAwaitsDrainSameSink { raced_with_error: true, .. } => {
+                "checks .write() and awaits same-sink 'drain' raced against failure".to_string()
+            }
+            Self::CheckedAndAwaitsDrainSameSink { raced_with_error: false, helper_frames } if *helper_frames > 0 => {
+                format!("checks .write() and awaits same-sink 'drain' ({helper_frames}-frame helper)")
+            }
+            Self::CheckedAndAwaitsDrainSameSink { raced_with_error: false, .. } => {
+                "checks .write() and awaits same-sink 'drain'".to_string()
+            }
+            Self::CheckedWithoutDrainWait(detail) => format!("checks .write() without certified drain wait ({detail})"),
+            Self::Unknown(reason) => format!("unknown ({reason})"),
+        }
+    }
+}
+pub const MAX_STATES: usize = 4_096;
+pub const MAX_SINKS: usize = 4;
+pub const MAX_HELPER_FRAMES: usize = 8;
 const MAX_SEQ_LEN: usize = 6;
 const HIGH_WATER_MARKS: [usize; 3] = [1, 2, 3];
 const MAX_STEPS_PER_SIM: usize = 256;
@@ -55,7 +174,7 @@ struct GraphEdge {
 struct ProductGraphResult {
     states_explored: usize,
     premature_write_sink: Option<usize>,
-    premature_write_site: Option<DrainSite>,
+
     unbounded_growth_scc: bool,
 }
 
@@ -82,7 +201,7 @@ fn analyze_product_graph(loop_ir: &DrainLoopIr) -> Result<ProductGraphResult, St
     queue.push_back((0, start));
 
     let mut premature_write_sink: Option<usize> = None;
-    let mut premature_write_site: Option<DrainSite> = None;
+
     let mut hit_state_cap = false;
 
     while let Some((sid, st)) = queue.pop_front() {
@@ -103,12 +222,11 @@ fn analyze_product_graph(loop_ir: &DrainLoopIr) -> Result<ProductGraphResult, St
                     nexts.push((ProductState { node: *exit, sinks: st.sinks, iter_rem: None }, false, None));
                 }
             },
-            CfgEdge::Write { sink_idx, next, site, .. } => {
+            CfgEdge::Write { sink_idx, next, .. } => {
                 let s = *sink_idx;
                 let was_blocked = st.sinks[s] == SinkState::Blocked;
                 if was_blocked && premature_write_sink.is_none() {
                     premature_write_sink = Some(s);
-                    premature_write_site = Some(site.clone());
                 }
                 if !was_blocked {
                     // Case 1: write succeeds below H (returns true -> stays Ready).
@@ -187,7 +305,7 @@ fn analyze_product_graph(loop_ir: &DrainLoopIr) -> Result<ProductGraphResult, St
 
     let unbounded_growth_scc = matches!(loop_ir.source_bound, SourceBound::Unbounded) && has_blocked_write_scc(&adj);
 
-    Ok(ProductGraphResult { states_explored: state_ids.len(), premature_write_sink, premature_write_site, unbounded_growth_scc })
+    Ok(ProductGraphResult { states_explored: state_ids.len(), premature_write_sink, unbounded_growth_scc })
 }
 
 /// Computes Tarjan's SCCs in `O(V + E)` and returns `true` iff any strongly connected component
@@ -269,8 +387,7 @@ pub struct ConcreteWitness {
     pub chunks: Vec<usize>,
     pub premature_writes: usize,
     pub peak_queued_bytes: usize,
-    pub sink_name: String,
-    pub description: String,
+    pub sink_idx: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,11 +495,7 @@ pub fn prove_loop(loop_ir: &DrainLoopIr) -> Result<DrainProof, String> {
     let mut peak_queued_bytes = 0usize;
 
     let mut shortest_witness: Option<ConcreteWitness> = None;
-    let witness_sink_name = pg
-        .premature_write_sink
-        .and_then(|idx| loop_ir.sinks.get(idx))
-        .or_else(|| loop_ir.sinks.get(loop_ir.primary_sink_idx))
-        .map_or_else(|| "sink".to_string(), |s| s.name.clone());
+    let sink_idx = pg.premature_write_sink.unwrap_or(loop_ir.primary_sink_idx);
 
     let mut seq = Vec::with_capacity(MAX_SEQ_LEN);
     for n in 1..=MAX_SEQ_LEN {
@@ -415,17 +528,12 @@ pub fn prove_loop(loop_ir: &DrainLoopIr) -> Result<DrainProof, String> {
                         Some(best) => (seq.len(), h, seq.as_slice()) < (best.chunks.len(), best.high_water_mark, best.chunks.as_slice()),
                     };
                     if is_shorter {
-                        let desc = format!(
-                            "H = {h}, chunks = {seq:?} ({} bytes total): `{witness_sink_name}.write()` returns `false` on chunk 1, then executes {slow_bad} premature write(s) before `'drain'` (peak {slow_peak} bytes)",
-                            total_bytes,
-                        );
                         shortest_witness = Some(ConcreteWitness {
                             high_water_mark: h,
                             chunks: seq.clone(),
                             premature_writes: slow_bad,
                             peak_queued_bytes: slow_peak,
-                            sink_name: witness_sink_name.clone(),
-                            description: desc,
+                            sink_idx,
                         });
                     }
                 }
@@ -443,16 +551,8 @@ pub fn prove_loop(loop_ir: &DrainLoopIr) -> Result<DrainProof, String> {
 
     // If BFS detected a premature write that wasn't triggered by static bound 1, keep consistency.
     if pg.premature_write_sink.is_some() && shortest_witness.is_none() {
-        let desc =
-            format!("product graph reached a premature `{witness_sink_name}.write()` while `Blocked` without an intervening `'drain'`");
-        shortest_witness = Some(ConcreteWitness {
-            high_water_mark: 1,
-            chunks: vec![1, 1],
-            premature_writes: 1,
-            peak_queued_bytes: 2,
-            sink_name: witness_sink_name,
-            description: desc,
-        });
+        shortest_witness =
+            Some(ConcreteWitness { high_water_mark: 1, chunks: vec![1, 1], premature_writes: 1, peak_queued_bytes: 2, sink_idx });
     }
 
     Ok(DrainProof {
@@ -470,6 +570,348 @@ pub fn prove_loop(loop_ir: &DrainLoopIr) -> Result<DrainProof, String> {
     })
 }
 
+fn cached_proof(proofs: &mut BTreeMap<(SourceBound, DrainCfg), DrainProof>, lp: &DrainLoopIr) -> Result<DrainProof, String> {
+    if lp.unknown_reason.is_some() || lp.sinks.len() > MAX_SINKS {
+        return prove_loop(lp);
+    }
+    let key = (lp.source_bound, lp.cfg.clone());
+    if let Some(proof) = proofs.get(&key) {
+        return Ok(proof.clone());
+    }
+    let proof = prove_loop(lp)?;
+    proofs.insert(key, proof.clone());
+    Ok(proof)
+}
+
+fn extract_program(p: &Program) -> Vec<DrainLoopIr> {
+    let mut loops = vec![];
+    for (id, body) in order_flow::functions(p) {
+        if !body.order.iter().any(|&(_, head)| head) || !body.ops.iter().any(|op| matches!(op, Op::Call { .. })) {
+            continue;
+        }
+        let edges: Vec<Vec<_>> = (0..body.blocks.len()).map(|b| body.successors(b as BlockId).map(|id| id as usize).collect()).collect();
+        let mut t = Trace::expanded(p);
+        t.run(id, None, &[]);
+        for component in crate::graph::scc(&edges) {
+            if component.len() == 1 && !edges[component[0]].contains(&component[0]) {
+                continue;
+            }
+            let blocks: BTreeSet<_> = component.iter().map(|&i| i as BlockId).collect();
+            let writes: Vec<_> = t
+                .calls(0..t.events.len())
+                .filter_map(|(i, c)| {
+                    let sink = c.receiver?;
+                    (blocks.contains(&t.events[i].root_block())
+                        && c.name == "write"
+                        && !c.args.is_empty()
+                        && c.target.is_none()
+                        && stream(&t, sink))
+                    .then_some((i, sink))
+                })
+                .collect();
+            if !writes.is_empty() {
+                loops.push(loop_model(&t, id, body, &blocks, &writes, loops.len()));
+            }
+        }
+    }
+    loops
+}
+
+fn stream(t: &Trace, sink: Value) -> bool {
+    if let Kind::Call(i) = t.values[sink]
+        && t.events[i].call().is_some_and(|c| matches!(c.name, "getWriter" | "alloc" | "allocUnsafe" | "from"))
+    {
+        return false;
+    }
+    if let Kind::Binding(id, local) = t.values[sink]
+        && let Some(ty) = t.p.function(id).params.get(local as usize).and_then(|param| param.type_text.as_deref())
+    {
+        let name = ty.split('<').next().unwrap().rsplit('.').next().unwrap();
+        if matches!(
+            name,
+            "Writable"
+                | "ServerResponse"
+                | "ClientRequest"
+                | "Socket"
+                | "WriteStream"
+                | "Duplex"
+                | "Transform"
+                | "PassThrough"
+                | "WritableStream"
+                | "Http2ServerResponse"
+                | "Http2Stream"
+        ) {
+            return true;
+        }
+    }
+    t.calls(0..t.events.len()).any(|(_, c)| {
+        c.receiver == Some(sink) && matches!(c.name, "end" | "writeHead" | "destroy" | "cork" | "uncork" | "pipe" | "flush")
+            || c.args.iter().any(|&v| matches!(t.values[t.resolve(v)], Kind::Text("drain")))
+                && (c.receiver == Some(sink) || c.args.first().is_some_and(|&a| t.same(a, sink)))
+    }) || t.values.iter().any(|kind| matches!(kind,Kind::Field(base,"writableNeedDrain") if *base==sink))
+}
+
+fn loop_model(
+    t: &Trace,
+    id: FunctionId,
+    body: &FlowBody,
+    blocks: &BTreeSet<BlockId>,
+    writes: &[(usize, Value)],
+    loop_index: usize,
+) -> DrainLoopIr {
+    let p = t.p;
+    let (first, _) = writes[0];
+    let last = t.events.iter().rposition(|e| blocks.contains(&e.root_block())).unwrap() + 1;
+    let mut sinks = vec![];
+    let mut edges = vec![CfgEdge::PullChunk { next: 1, exit: 0 }];
+    let mut frames = 0;
+    let mut reason = None;
+    let mut discipline = WriteDisciplineSummary::IgnoredReturn;
+    let mut drain_site = None;
+    let mut has_optional_flush = false;
+    for &(at, sink) in writes {
+        let c = t.events[at].call().unwrap();
+        let index = sinks.iter().position(|&s| s == sink).unwrap_or_else(|| {
+            sinks.push(sink);
+            sinks.len() - 1
+        });
+        let stop = writes.iter().find(|&&(i, s)| i > at && s == sink).map_or(last, |&(i, _)| i);
+        if c.args.iter().skip(1).any(|&v| t.closure(v).is_some()) {
+            reason = Some("custom callback services the write".into());
+        }
+        let response = backpressure(t, blocks, at, stop, sink);
+        let checked = response.is_some();
+        let return_kind = if checked { WriteReturnKind::Checked } else { WriteReturnKind::Ignored };
+        edges.push(CfgEdge::Write { sink_idx: index, return_kind, next: edges.len() + 1 });
+        if t.calls(at + 1..stop).any(|(_, c)| c.receiver == Some(sink) && c.name == "flush") {
+            has_optional_flush = true;
+            edges.push(CfgEdge::OptionalFlush { sink_idx: index, next: edges.len() + 1 });
+        }
+        frames = frames.max(t.events[at].depth());
+        let Some((i, wait)) = response else { continue };
+        let branch = edges.len();
+        if let Some(kind) = wait {
+            frames = frames.max(t.events[i].depth());
+            discipline = match &kind {
+                DrainWaitKind::CertifiedDrain { raced_with_error, helper_frames } => {
+                    WriteDisciplineSummary::CheckedAndAwaitsDrainSameSink {
+                        raced_with_error: *raced_with_error,
+                        helper_frames: *helper_frames,
+                    }
+                }
+                DrainWaitKind::Unknown { reason } => WriteDisciplineSummary::Unknown(reason.clone()),
+                _ => WriteDisciplineSummary::CheckedWithoutDrainWait("is checked without waiting for the same sink".into()),
+            };
+            drain_site = Some(t.events[i].site(p, "Backpressure wait"));
+            edges.push(CfgEdge::BranchOnWriteResult { sink_idx: index, on_false: branch + 1, on_true: branch + 2 });
+            edges.push(CfgEdge::DrainWait { sink_idx: index, kind, next: branch + 2 });
+        } else {
+            edges.push(CfgEdge::BranchOnWriteResult { sink_idx: index, on_false: usize::MAX, on_true: branch + 1 });
+        }
+    }
+    if frames > MAX_HELPER_FRAMES {
+        reason = Some(format!("exceeds {MAX_HELPER_FRAMES} helper frames"));
+    }
+    edges.push(CfgEdge::Jump { next: 0 });
+    let exit = edges.len();
+    edges.push(CfgEdge::Exit);
+    edges[0] = CfgEdge::PullChunk { next: 1, exit };
+    for edge in &mut edges {
+        if let CfgEdge::BranchOnWriteResult { on_false, .. } = edge
+            && *on_false == usize::MAX
+        {
+            *on_false = exit;
+        }
+    }
+    let source = t.events.iter().find_map(|e| {
+        if e.depth() != 0
+            || !blocks.contains(&e.block())
+            || !matches!(body.blocks[e.block() as usize].term, crate::model::Term::Branch { test: crate::model::Test::More, .. })
+        {
+            return None;
+        }
+        if let Action::Branch { value, .. } = e.action { Some(t.resolve(value)) } else { None }
+    });
+    let source_bound = match source.map(|v| t.values[v]) {
+        Some(Kind::Array(Some(n))) => SourceBound::StaticBounded(n),
+        _ => SourceBound::Unbounded,
+    };
+    let source_kind = if t.calls(0..first).any(|(_, c)| c.name == "read") {
+        SourceKind::ReadableStreamReader
+    } else if t.calls(0..first).any(|(_, c)| c.name == "next") || t.awaits(0..first).any(|(_, v)| matches!(t.values[v], Kind::Element(_))) {
+        SourceKind::AsyncIterable
+    } else if source.is_some() {
+        SourceKind::SyncIterable
+    } else {
+        SourceKind::PullLoop
+    };
+    let write_site = t.events[first].site(p, "Write chunk");
+    let loop_site = t.events[first].root_site(p, "Repeating write");
+    let extra_sites: Vec<_> = writes.iter().skip(1).map(|&(i, _)| t.events[i].site(p, "Write chunk")).collect();
+    let mut sites = vec![loop_site.clone(), write_site.clone()];
+    sites.extend(drain_site.iter().cloned());
+    sites.extend(extra_sites.iter().cloned());
+    DrainLoopIr {
+        path: p.function_path(id).to_string(),
+        fn_name: order_flow::name(p, id).into(),
+        loop_index,
+        source_kind,
+        source_bound,
+        sinks: sinks.into_iter().map(|s| SinkIr { name: t.label(s).into() }).collect(),
+        primary_sink_idx: 0,
+        loop_site,
+        write_site,
+        drain_site,
+        extra_sites,
+        has_optional_flush,
+        max_helper_frames: frames,
+        cfg: DrainCfg { entry: 0, edges },
+        discipline,
+        source_digests: order_flow::digests(p, &sites),
+        unknown_reason: reason,
+    }
+}
+
+fn backpressure(t: &Trace, blocks: &BTreeSet<BlockId>, at: usize, stop: usize, sink: Value) -> Option<(usize, Option<DrainWaitKind>)> {
+    let write = t.events[at].call().unwrap();
+    let need = |v| matches!(t.values[t.cell(v)],Kind::Field(base,"writableNeedDrain") if base==sink);
+    let joined = |i: usize| {
+        t.calls(0..i)
+            .filter(|(_, c)| c.end > i && c.target.is_some_and(|id| t.p.function(id).is_async))
+            .all(|(_, c)| t.awaits(c.end..stop).any(|(_, v)| t.same(v, c.result)))
+    };
+    // A refusal may leave the loop immediately, or force service before the next write.
+    let mut on_false = None;
+    for (i, event) in t.events[..stop].iter().enumerate() {
+        let Action::Branch { value, then, otherwise } = event.action else { continue };
+        let blocked = if need(value) {
+            then
+        } else if t.same(value, write.result) {
+            otherwise
+        } else {
+            continue;
+        };
+        if event.depth() == 0 && blocks.contains(&event.block()) && !blocks.contains(&blocked) {
+            return Some((at, None));
+        }
+        if i > at {
+            on_false = Some((event.id(), blocked));
+        }
+    }
+    let mut fallback = None;
+    for (i, v) in t.awaits(at + 1..stop) {
+        let event = &t.events[i];
+        if !joined(i) || t.same(v, write.result) {
+            continue;
+        }
+        if let Some((id, block)) = on_false
+            && event.id() == id
+            && event.block() != block
+        {
+            continue;
+        }
+        let Kind::Call(call) = t.values[t.resolve(v)] else { continue };
+        if call <= at {
+            continue;
+        }
+        if let Some(kind) = wait_kind(t, call, sink) {
+            return Some((call, Some(kind)));
+        }
+        let c = t.events[call].call().unwrap();
+        if c.target.is_none() && c.args.iter().any(|&a| t.same(a, sink)) {
+            fallback = Some((call, Some(DrainWaitKind::Unknown { reason: "unresolved external wait".into() })));
+        }
+    }
+    if on_false.is_some() && fallback.is_none() {
+        fallback = Some((at, Some(DrainWaitKind::UnawaitedDrain { reason: "no awaited service on the blocked path".into() })));
+    }
+    fallback
+}
+
+fn wait_kind(t: &Trace, i: usize, sink: Value) -> Option<DrainWaitKind> {
+    let c = t.events[i].call()?;
+    let frames = t.events[i].depth();
+    if c.name == "finally"
+        && let Kind::Call(inner) = t.values[c.receiver?]
+    {
+        return wait_kind(t, inner, sink);
+    }
+    if c.target.is_some()
+        && let Some(ret) = c.returned
+        && let Kind::Call(inner) = t.values[t.resolve(ret)]
+    {
+        return wait_kind(t, inner, sink);
+    }
+    if c.name == "race" && matches!(t.values[c.receiver?], Kind::Global("Promise")) {
+        let mut drain = None;
+        let mut competing = false;
+        for &v in t.elements(*c.args.first()?) {
+            let Kind::Call(arm) = t.values[t.resolve(v)] else { return None };
+            match wait_kind(t, arm, sink) {
+                Some(DrainWaitKind::CertifiedDrain { helper_frames, .. }) => drain = Some(helper_frames),
+                _ if reject_only(t, arm) => {}
+                _ => competing = true,
+            }
+        }
+        let helper_frames = drain?;
+        if competing {
+            return Some(DrainWaitKind::TimerRace { timer_kind: "competing resolution".into() });
+        }
+        return Some(DrainWaitKind::CertifiedDrain { raced_with_error: true, helper_frames });
+    }
+    let (emitter, event) = match c.binding {
+        ResolvedTarget::Imported { module: "node:events" | "events", name: "once", .. } => (*c.args.first()?, *c.args.get(1)?),
+        ResolvedTarget::Global { name: "Promise", constructor: true } => {
+            let init = t.closure(*c.args.first()?)?;
+            let (_, listener) = t
+                .calls(i + 1..c.end)
+                .find(|(_, l)| matches!(l.name, "on" | "once" | "addListener") && l.args.get(1).is_some_and(|&cb| resolves(t, init, cb)))?;
+            if t.calls(i + 1..c.end).any(|(_, other)| {
+                matches!(other.binding, ResolvedTarget::Global { name: "setTimeout" | "setImmediate" | "queueMicrotask", .. })
+                    && other.args.first().is_some_and(|&cb| resolves(t, init, cb))
+            }) {
+                return Some(DrainWaitKind::TimerRace { timer_kind: "competing resolution".into() });
+            }
+            (listener.receiver?, *listener.args.first()?)
+        }
+        _ => return None,
+    };
+    Some(if !t.same(emitter, sink) {
+        DrainWaitKind::WrongEmitter { actual_receiver: t.label(emitter).into(), expected_receiver: t.label(sink).into() }
+    } else {
+        match t.values[t.resolve(event)] {
+            Kind::Text("drain") => DrainWaitKind::CertifiedDrain { raced_with_error: false, helper_frames: frames },
+            Kind::Text(name) => DrainWaitKind::WrongEvent { event_name: name.into() },
+            _ => DrainWaitKind::Unknown { reason: "dynamic event name".into() },
+        }
+    })
+}
+
+fn resolves(t: &Trace, init: FunctionId, cb: Value) -> bool {
+    let is_resolve = |v| matches!(t.values[t.resolve(v)],Kind::Binding(f,0) if f==init);
+    if is_resolve(cb) {
+        return true;
+    }
+    let Some(id) = t.closure(cb) else { return false };
+    let mut trace = t.clone();
+    let run = trace.run(id, None, &[]);
+    trace.calls(run.events).any(|(_, c)| c.callee.is_some_and(|v| matches!(trace.values[trace.resolve(v)],Kind::Binding(f,0) if f==init)))
+}
+
+fn reject_only(t: &Trace, at: usize) -> bool {
+    let c = t.events[at].call().unwrap();
+    if !matches!(c.binding, ResolvedTarget::Global { name: "Promise", constructor: true }) {
+        return false;
+    }
+    let Some(init) = c.args.first().and_then(|&v| t.closure(v)) else {
+        return false;
+    };
+    let Some(body) = crate::program::places::Body::Function(init).flow(t.p) else {
+        return false;
+    };
+    body.params >= 2 && !body.locals[0].captured && !body.ops.iter().any(|op| op.uses().contains(&0))
+}
+
 // ---------------------------------------------------------------------------
 // Public Study Entry Point & StudyCase Builder
 // ---------------------------------------------------------------------------
@@ -478,19 +920,20 @@ type BaseLoopEntry<'a> = (&'a DrainLoopIr, Result<DrainProof, String>);
 
 /// Runs `--study drain` against `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_drain::extract_program(head);
-    if head_ir.loops.is_empty() {
+    let mut proofs = BTreeMap::new();
+    let head_ir = extract_program(head);
+    if head_ir.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_drain::extract_program);
+    let base_ir = base.map(extract_program);
     let mut base_by_fn_sink: BTreeMap<(String, String, String), BaseLoopEntry<'_>> = BTreeMap::new();
     let mut base_by_fn: BTreeMap<(String, String), BaseLoopEntry<'_>> = BTreeMap::new();
     let mut base_by_idx: BTreeMap<(String, usize), BaseLoopEntry<'_>> = BTreeMap::new();
 
     if let Some(ref b_ir) = base_ir {
-        for bl in &b_ir.loops {
-            let res = prove_loop(bl);
+        for bl in b_ir {
+            let res = cached_proof(&mut proofs, bl);
             let sink_name = bl.sinks.get(bl.primary_sink_idx).map_or_else(String::new, |s| s.name.clone());
             base_by_fn_sink.insert((bl.path.clone(), bl.fn_name.clone(), sink_name), (bl, res.clone()));
             base_by_fn.entry((bl.path.clone(), bl.fn_name.clone())).or_insert((bl, res.clone()));
@@ -500,8 +943,8 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for lp in head_ir.loops.iter().take(MAX_CASES) {
-        let proof_res = prove_loop(lp);
+    for lp in head_ir.iter() {
+        let proof_res = cached_proof(&mut proofs, lp);
         let sink_name = lp.sinks.get(lp.primary_sink_idx).map_or_else(String::new, |s| s.name.clone());
         let base_match = base_by_fn_sink
             .get(&(lp.path.clone(), lp.fn_name.clone(), sink_name))
@@ -527,12 +970,12 @@ fn build_case(
         suffix += 1;
     }
 
-    let mut sites = vec![to_study_site(&lp.loop_site), to_study_site(&lp.write_site)];
+    let mut sites = vec![lp.loop_site.clone(), lp.write_site.clone()];
     if let Some(ds) = &lp.drain_site {
-        sites.push(to_study_site(ds));
+        sites.push(ds.clone());
     }
     for extra in &lp.extra_sites {
-        sites.push(to_study_site(extra));
+        sites.push(extra.clone());
     }
 
     let primary_sink = lp.sinks.get(lp.primary_sink_idx).map_or("sink", |s| s.name.as_str());
@@ -637,7 +1080,11 @@ fn build_proved_case(
 
     let mut observations = Vec::new();
     if let Some(w) = &proof.shortest_witness {
-        observations.push(format!("Shortest witness: {}.", w.description));
+        let sink = &lp.sinks[w.sink_idx].name;
+        observations.push(format!(
+            "Shortest witness: H = {}, chunks = {:?} ({} bytes total): `{sink}.write()` returns `false` on chunk 1, then executes {} premature write(s) before 'drain' (peak {} bytes).",
+            w.high_water_mark, w.chunks, w.chunks.iter().sum::<usize>(), w.premature_writes, w.peak_queued_bytes,
+        ));
     }
     observations.push(format!(
         "Finite chunk matrix: {}/{} slow-sink runs stall ({} premature writes, peak {} bytes), {}/{} slow never-blocked controls clean, {}/{} fast-sink runs clean.",
@@ -757,10 +1204,6 @@ fn compute_diff_note(
     }
 }
 
-fn to_study_site(site: &DrainSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 // ---------------------------------------------------------------------------
 // Pure-Rust Unit Tests
 // ---------------------------------------------------------------------------
@@ -768,10 +1211,9 @@ fn to_study_site(site: &DrainSite) -> StudySite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_drain::{SinkIr, SourceKind, WriteReturnKind};
 
-    fn mk_site(label: &str) -> DrainSite {
-        DrainSite { path: "src/stream.ts".to_string(), line: 10, column: 4, label: label.to_string(), excerpt: label.to_string() }
+    fn mk_site(label: &str) -> StudySite {
+        StudySite { path: "src/stream.ts".to_string(), line: 10, column: 4, label: label.to_string(), excerpt: label.to_string() }
     }
 
     fn mk_loop(wait: Option<DrainWaitKind>, bound: SourceBound) -> DrainLoopIr {
@@ -781,12 +1223,11 @@ mod tests {
                 sink_idx: 0,
                 return_kind: if wait.is_some() { WriteReturnKind::Checked } else { WriteReturnKind::Ignored },
                 next: 2,
-                site: mk_site("sink.write(chunk)"),
             },
         ];
         if let Some(kind) = wait {
             edges.push(CfgEdge::BranchOnWriteResult { sink_idx: 0, on_false: 3, on_true: 4 });
-            edges.push(CfgEdge::DrainWait { sink_idx: 0, kind, next: 4, site: mk_site("waitForDrain") });
+            edges.push(CfgEdge::DrainWait { sink_idx: 0, kind, next: 4 });
         }
         edges.push(CfgEdge::Jump { next: 0 });
         let exit_node = edges.len();
@@ -796,12 +1237,12 @@ mod tests {
         }
         DrainLoopIr {
             path: "src/stream.ts".to_string(),
-            source_digest: "fnv1a:0000000000000000".to_string(),
+
             fn_name: "pipeStream".to_string(),
             loop_index: 0,
             source_kind: SourceKind::ReadableStreamReader,
             source_bound: bound,
-            sinks: vec![SinkIr { name: "writable".to_string(), evidence: vec!["type `Writable`".to_string()] }],
+            sinks: vec![SinkIr { name: "writable".to_string() }],
             primary_sink_idx: 0,
             loop_site: mk_site("while (true)"),
             write_site: mk_site("writable.write(chunk)"),

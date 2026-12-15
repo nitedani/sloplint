@@ -1,17 +1,14 @@
 //! Pure Rust Stale Removal Identity & Observation Prover (`--study removal`).
 //!
-//! Operates 100% on the parser-free `RemovalProgramIr` extracted by
-//! `src/front/study_removal.rs`. For each keyed handle-registry class or closure
+//! For each keyed handle-registry class or closure
 //! with a verified add/remove subscriber protocol, explores reference handle histories
 //! via bounded BFS (`<= 2` keys, `<= 6` calls, `<= 6` handles, `<= 4,096` states) in
 //! call-count order (ties broken by key then handle), comparing every legal `remove(h)`
 //! call's ordered effects (`destroy`, `delete`, `notify`) against the identity contract
 //! (effects occur iff `map[key] === h`).
 
-use crate::front::study_removal::{
-    self, EffectTarget, GuardExpr, HandleRegistryIr, RemovalEffectIr, RemovalEffectKind, RemovalSite, StoreBackingKind,
-};
-use crate::model::Program;
+use super::order_flow::{self, Action, Kind, Run, Trace, Value};
+use crate::model::{FunctionId, Op, Program};
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -19,7 +16,115 @@ pub const MAX_KEYS: usize = 2;
 pub const MAX_CALLS: usize = 6;
 pub const MAX_HANDLES: usize = 6;
 pub const MAX_STATES: usize = 4_096;
-const MAX_CASES: usize = 64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreBackingKind {
+    Map,
+    RecordObject,
+    WeakMap,
+}
+
+impl StoreBackingKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Map => "Map",
+            Self::RecordObject => "Record object",
+            Self::WeakMap => "WeakMap",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GuardExpr {
+    True,
+    /// `current !== undefined` / `if (current)` / `store.has(key)` / `key in store`
+    SlotPresent,
+    /// `current === handle` / `handle === current` / `Object.is(current, handle)`
+    IdentityMatch,
+    Not(Box<GuardExpr>),
+    And(Box<GuardExpr>, Box<GuardExpr>),
+    Or(Box<GuardExpr>, Box<GuardExpr>),
+    Unmodeled(String),
+}
+
+impl GuardExpr {
+    pub fn is_true(&self) -> bool {
+        matches!(self, Self::True)
+    }
+
+    pub fn first_unmodeled(&self) -> Option<&str> {
+        match self {
+            Self::Unmodeled(msg) => Some(msg.as_str()),
+            Self::Not(inner) => inner.first_unmodeled(),
+            Self::And(a, b) | Self::Or(a, b) => a.first_unmodeled().or_else(|| b.first_unmodeled()),
+            Self::True | Self::SlotPresent | Self::IdentityMatch => None,
+        }
+    }
+
+    pub fn display(&self) -> String {
+        match self {
+            Self::True => "unconditional".to_string(),
+            Self::SlotPresent => "slot_present".to_string(),
+            Self::IdentityMatch => "current === handle".to_string(),
+            Self::Not(inner) => format!("!({})", inner.display()),
+            Self::And(a, b) => format!("{} && {}", a.display(), b.display()),
+            Self::Or(a, b) => format!("({} || {})", a.display(), b.display()),
+            Self::Unmodeled(s) => format!("unmodeled({s})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectTarget {
+    /// The handle argument passed into `remove(handle)`.
+    HandleArg,
+    /// The slot handle looked up via `store.get(handle.key)`.
+    CurrentSlot,
+}
+
+impl EffectTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HandleArg => "arg",
+            Self::CurrentSlot => "current",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemovalEffectKind {
+    Destroy { method_name: String, receiver: EffectTarget },
+    StoreDelete,
+    Notify { notifier: String, event_tag: String, payload_target: EffectTarget },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalEffectIr {
+    pub kind: RemovalEffectKind,
+    pub guard: GuardExpr,
+    pub site: StudySite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveMethodIr {
+    pub method_name: String,
+    pub effects: Vec<RemovalEffectIr>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandleRegistryIr {
+    pub path: String,
+    pub registry_name: String,
+    pub store_name: String,
+    pub store_kind: StoreBackingKind,
+    pub key_field: String,
+    pub build_method: Option<String>,
+    pub remove_method: RemoveMethodIr,
+    /// Positive add/remove subscriber protocol evidence: `(notifier, add_tag, remove_tag)`.
+    pub subscriber_protocol: Option<(String, String, String)>,
+    /// Soundness blockers forcing `StudyStatus::Unknown`.
+    pub blocking_reasons: Vec<String>,
+    pub source_digests: Vec<(String, String)>,
+    pub extra_sites: Vec<StudySite>,
+}
 
 // ---------------------------------------------------------------------------
 // Bounded Handle-History BFS Prover
@@ -188,7 +293,7 @@ fn format_target(target_kind: EffectTarget, live_slot: Option<usize>, arg: usize
     }
 }
 
-pub fn prove_registry(reg: &HandleRegistryIr) -> Result<RemovalProof, String> {
+fn validate(reg: &HandleRegistryIr) -> Result<(), String> {
     if !reg.blocking_reasons.is_empty() {
         return Err(reg.blocking_reasons.join("; "));
     }
@@ -210,6 +315,11 @@ pub fn prove_registry(reg: &HandleRegistryIr) -> Result<RemovalProof, String> {
         }
     }
 
+    Ok(())
+}
+
+pub fn prove_registry(reg: &HandleRegistryIr) -> Result<RemovalProof, String> {
+    validate(reg)?;
     let mut queue = VecDeque::from([BfsState { live: [None; MAX_KEYS], handle_keys: Vec::new(), trace: Vec::new() }]);
 
     let mut states_explored = 0usize;
@@ -360,6 +470,319 @@ fn replay_witness(reg: &HandleRegistryIr, witness: &RemovalWitness) -> Result<Ef
     eval_removal_effects(&reg.remove_method.effects, witness.live_before, witness.target_handle, witness.target_key)
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Effect {
+    Destroy,
+    Delete,
+    Notify,
+}
+
+fn cached_proof(proofs: &mut BTreeMap<Vec<(Effect, GuardExpr)>, RemovalProof>, reg: &HandleRegistryIr) -> Result<RemovalProof, String> {
+    validate(reg)?;
+    let key = reg
+        .remove_method
+        .effects
+        .iter()
+        .map(|eff| {
+            let kind = match eff.kind {
+                RemovalEffectKind::Destroy { .. } => Effect::Destroy,
+                RemovalEffectKind::StoreDelete => Effect::Delete,
+                RemovalEffectKind::Notify { .. } => Effect::Notify,
+            };
+            (kind, eff.guard.clone())
+        })
+        .collect();
+    if let Some(proof) = proofs.get(&key) {
+        let mut proof = proof.clone();
+        for witness in [&mut proof.shortest_witness, &mut proof.first_wrong_delete_witness].into_iter().flatten() {
+            let eval = replay_witness(reg, witness)?;
+            witness.fired_effects = eval.fired_effects;
+            witness.expected_effects = eval.expected_effects;
+        }
+        return Ok(proof);
+    }
+    let proof = prove_registry(reg)?;
+    proofs.insert(key, proof.clone());
+    Ok(proof)
+}
+
+fn extract_program(p: &Program) -> Vec<HandleRegistryIr> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (id, body) in order_flow::functions(p) {
+        let f = p.function(id);
+        if f.is_async || f.is_generator || !body.ops.iter().any(|op| matches!(op, Op::Call { .. } | Op::Delete { .. } | Op::Load { .. })) {
+            continue;
+        }
+        let class = order_flow::declaring_class(p, id);
+        if class.is_none() && f.parent.is_none() {
+            continue;
+        }
+        groups.entry((p.calls.functions[id].0, class, f.parent)).or_default().push(id);
+    }
+    let mut registries = vec![];
+    for ((file, class, parent), ids) in groups {
+        if ids.len() < 2 {
+            continue;
+        }
+        let mut t = Trace::expanded(p);
+        let receiver = class.map(|c| t.instance(c));
+        let registry_name = if let Some((file, index)) = class {
+            &p.files[file].types[index].name
+        } else {
+            order_flow::name(p, p.functions_of(file).start + parent.unwrap())
+        };
+        let runs: Vec<_> = ids.iter().map(|&id| (id, t.run(id, receiver, &[]))).collect();
+        for (remove, run) in &runs {
+            for at in run.events.clone() {
+                if let Some(reg) = registry(&t, &runs, registry_name, *remove, run, at) {
+                    registries.push(reg);
+                }
+            }
+        }
+    }
+    registries
+}
+
+fn registration(t: &Trace, build: &Run, store: Value, field: &str) -> Option<(usize, Value)> {
+    let result = build.result?;
+    build.events.clone().find_map(|i| {
+        let (key, value) = match &t.events[i].action {
+            Action::Call(c) if c.receiver == Some(store) && c.name == "set" && c.target.is_none() => (*c.args.first()?, *c.args.get(1)?),
+            Action::Write { cell, value } => {
+                let Kind::Indexed(base, key) = t.values[*cell] else { return None };
+                if base != store {
+                    return None;
+                }
+                (key, *value)
+            }
+            _ => return None,
+        };
+        let value = t.resolve(value);
+        let allocated = match t.values[value] {
+            Kind::Call(call) => t.events[call].call()?.new,
+            Kind::Unknown => {
+                t.writes(build.events.clone()).any(|(_, cell, _)| matches!(t.values[cell], Kind::Field(base,_) if base == value))
+            }
+            _ => false,
+        };
+        let keyed = matches!(t.values[t.cell(key)],Kind::Field(base,k) if base==value && k==field)
+            || t.writes(build.events.clone())
+                .any(|(_, cell, v)| matches!(t.values[cell],Kind::Field(base,k) if base==value && k==field) && t.same(v, key));
+        (allocated && keyed && t.choices(result).iter().any(|&v| t.same(v, value))).then_some((i, value))
+    })
+}
+
+fn registry(
+    t: &Trace,
+    runs: &[(FunctionId, Run)],
+    registry_name: &str,
+    remove: FunctionId,
+    run: &Run,
+    at: usize,
+) -> Option<HandleRegistryIr> {
+    let p = t.p;
+    let (store, key, mut kind) = match &t.events[at].action {
+        Action::Call(c) if c.name == "delete" && c.target.is_none() => {
+            let (Some(store), Some(&key)) = (c.receiver, c.args.first()) else { return None };
+            (store, key, StoreBackingKind::Map)
+        }
+        Action::Delete(cell) => {
+            let Kind::Indexed(store, key) = t.values[*cell] else { return None };
+            (store, key, StoreBackingKind::RecordObject)
+        }
+        _ => return None,
+    };
+    let Kind::Field(handle, field) = t.values[t.cell(key)] else { return None };
+    if !matches!(t.values[handle],Kind::Binding(f,l) if f == remove && (l as usize) < p.function(f).params.len()) {
+        return None;
+    }
+    let slot = Slot { store, handle, field };
+    let (build, insert, fresh, build_run) = runs.iter().find_map(|(id, run)| {
+        let (insert, fresh) = registration(t, run, store, field)?;
+        Some((*id, insert, fresh, run))
+    })?;
+    let (added, notifier, add_tag) =
+        t.calls(insert + 1..build_run.events.end).find_map(|(i, c)| notification(t, c, fresh).map(|tag| (i, c, tag)))?;
+    let mut effects = vec![];
+    let mut sites = vec![
+        t.events[at].root_site(p, "Remove keyed registration"),
+        t.events[insert].site(p, "Register fresh handle"),
+        t.events[added].site(p, "Notify registration"),
+    ];
+    let mut protocol = None;
+    let mut reasons = vec![];
+    for i in run.events.clone() {
+        let event = &t.events[i];
+        let effect = if i == at {
+            RemovalEffectKind::StoreDelete
+        } else if let Some(c) = event.call() {
+            if let Some(target) = c.receiver.and_then(|v| slot.target(t, v))
+                && c.args.is_empty()
+            {
+                if t.calls(i + 1..c.end).any(|(_, call)| {
+                    call.target == Some(remove) || call.name == order_flow::name(p, remove) || call.receiver == Some(store)
+                }) {
+                    reasons.push("destructor may reentrantly change the registration".into());
+                }
+                RemovalEffectKind::Destroy { method_name: c.name.into(), receiver: target }
+            } else if c.name == notifier.name
+                && c.receiver == notifier.receiver
+                && c.target == notifier.target
+                && let Some((payload_target, tag)) = c.args.iter().flat_map(|&v| payload(t, v)).find_map(|v| {
+                    let target = slot.target(t, v)?;
+                    Some((target, notification(t, c, v)?))
+                })
+                && tag != add_tag
+            {
+                protocol = Some((c.name.into(), add_tag.into(), tag.into()));
+                RemovalEffectKind::Notify { notifier: c.name.into(), event_tag: tag.into(), payload_target }
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let guard = event.guards.iter().fold(GuardExpr::True, |prev, &(v, holds)| {
+            let mut g = slot.guard(t, v);
+            if !holds {
+                g = GuardExpr::Not(Box::new(g));
+            }
+            if prev.is_true() { g } else { GuardExpr::And(Box::new(prev), Box::new(g)) }
+        });
+        let site = event.site(p, effect_label(&effect));
+        sites.push(site.clone());
+        effects.push(RemovalEffectIr { kind: effect, guard, site });
+    }
+    if runs.iter().any(|(_, r)| r.result.is_some_and(|v| t.same(v, store)))
+        || t.calls(0..t.events.len()).any(|(_, c)| c.target.is_none() && c.args.iter().any(|&v| t.same(v, store)))
+    {
+        reasons.push("backing store escapes the registry".into());
+    }
+    if let Some(&class) = t.classes.get(&fresh) {
+        for method in order_flow::methods(p, class).filter(|&id| order_flow::name(p, id) != "constructor") {
+            let mut check = Trace::new(p);
+            let this = check.instance(class);
+            let test = check.run(method, Some(this), &[]);
+            if check
+                .writes(test.events.clone())
+                .any(|(_, cell, _)| matches!(check.values[cell], Kind::Field(base,k) if base==this && k==field))
+            {
+                reasons.push("handle key is mutated after construction".into());
+            }
+        }
+    }
+    // Class field initializers can leave only the key type as evidence of a weak store.
+    if let Kind::Call(i) = t.values[store] {
+        if matches!(t.events[i].call()?.binding, crate::flow::observe::ResolvedTarget::Global {name:"WeakMap", constructor:true}) {
+            kind = StoreBackingKind::WeakMap;
+        }
+    } else if kind == StoreBackingKind::Map && t.writes(build_run.events.clone()).any(|(_,cell,v)| {
+        matches!(t.values[cell],Kind::Field(base,k) if base==fresh && k==field)
+            && matches!(t.values[t.resolve(v)],Kind::Binding(f,l) if f==build && p.function(f).params.get(l as usize).and_then(|param|param.type_text.as_deref())==Some("object"))
+    }) {
+        reasons.push("object-key lifetime is unknown for a possible WeakMap".into());
+    }
+    Some(HandleRegistryIr {
+        path: p.function_path(remove).to_string(),
+        registry_name: registry_name.into(),
+        store_name: t.label(store).into(),
+        store_kind: kind,
+        key_field: field.into(),
+        build_method: Some(order_flow::name(p, build).into()),
+        remove_method: RemoveMethodIr { method_name: order_flow::name(p, remove).into(), effects },
+        subscriber_protocol: protocol,
+        blocking_reasons: reasons,
+        source_digests: order_flow::digests(p, &sites),
+        extra_sites: sites,
+    })
+}
+
+fn payload<'a>(t: &'a Trace, v: Value) -> impl Iterator<Item = Value> + 'a {
+    let v = t.resolve(v);
+    std::iter::once(v).chain(
+        t.writes(0..t.events.len())
+            .filter_map(move |(_, cell, value)| matches!(t.values[cell],Kind::Field(base,_) if base == v).then_some(t.resolve(value))),
+    )
+}
+
+fn notification<'p>(t: &Trace<'p>, c: &order_flow::Call, handle: Value) -> Option<&'p str> {
+    let values: Vec<_> = c.args.iter().flat_map(|&v| payload(t, v)).collect();
+    if !values.iter().any(|&v| t.same(v, handle)) {
+        return None;
+    }
+    values.into_iter().find_map(|v| match t.values[v] {
+        Kind::Text(s) => Some(s),
+        _ => None,
+    })
+}
+
+struct Slot<'p> {
+    store: Value,
+    handle: Value,
+    field: &'p str,
+}
+
+impl Slot<'_> {
+    fn lookup(&self, t: &Trace, v: Value) -> bool {
+        let key = match t.values[t.resolve(v)] {
+            Kind::Indexed(store, key) if store == self.store => key,
+            Kind::Call(i) => {
+                let c = t.events[i].call().unwrap();
+                if c.receiver != Some(self.store) || !matches!(c.name, "get" | "has") || c.args.is_empty() {
+                    return false;
+                }
+                c.args[0]
+            }
+            _ => return false,
+        };
+        matches!(t.values[t.cell(key)],Kind::Field(base,k) if base == self.handle && k == self.field)
+    }
+
+    fn target(&self, t: &Trace, v: Value) -> Option<EffectTarget> {
+        if t.same(v, self.handle) {
+            Some(EffectTarget::HandleArg)
+        } else if self.lookup(t, v) {
+            Some(EffectTarget::CurrentSlot)
+        } else {
+            None
+        }
+    }
+
+    fn guard(&self, t: &Trace, v: Value) -> GuardExpr {
+        use crate::model::BinOp;
+        if self.lookup(t, v) {
+            return GuardExpr::SlotPresent;
+        }
+        let (a, b) = match t.values[t.resolve(v)] {
+            Kind::Binary(BinOp::Eq | BinOp::StrictEq, a, b) => (a, b),
+            Kind::Binary(BinOp::In, key, base)
+                if t.resolve(base) == self.store && matches!(t.values[t.cell(key)],Kind::Field(h,k) if h==self.handle && k==self.field) =>
+            {
+                return GuardExpr::SlotPresent;
+            }
+            Kind::Call(i) => {
+                let c = t.events[i].call().unwrap();
+                if c.name != "is" || c.args.len() != 2 || !c.receiver.is_some_and(|v| matches!(t.values[v], Kind::Global("Object"))) {
+                    return GuardExpr::Unmodeled(c.name.into());
+                }
+                (c.args[0], c.args[1])
+            }
+            _ => return GuardExpr::Unmodeled(t.label(v).into()),
+        };
+        if (self.lookup(t, a) && t.same(b, self.handle)) || (self.lookup(t, b) && t.same(a, self.handle)) {
+            return GuardExpr::IdentityMatch;
+        }
+        if let (Kind::Field(x, k), Kind::Field(y, l)) = (t.values[t.cell(a)], t.values[t.cell(b)])
+            && k == l
+            && k != self.field
+            && ((self.lookup(t, x) && t.same(y, self.handle)) || (self.lookup(t, y) && t.same(x, self.handle)))
+        {
+            return GuardExpr::IdentityMatch;
+        }
+        GuardExpr::Unmodeled("unresolved handle identity".into())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Top-Level Study Entry Point & `--diff` Contrast
 // ---------------------------------------------------------------------------
@@ -367,16 +790,17 @@ fn replay_witness(reg: &HandleRegistryIr, witness: &RemovalWitness) -> Result<Ef
 type BaseRegistryEntry<'a> = (&'a HandleRegistryIr, Result<RemovalProof, String>);
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_removal::extract_program(head);
-    let base_ir = base.map(study_removal::extract_program);
+    let mut proofs = BTreeMap::new();
+    let head_ir = extract_program(head);
+    let base_ir = base.map(extract_program);
 
     let mut base_by_full: BTreeMap<(String, String, String), BaseRegistryEntry<'_>> = BTreeMap::new();
     let mut base_by_class: BTreeMap<(String, String), BaseRegistryEntry<'_>> = BTreeMap::new();
     let mut base_by_name: BTreeMap<(String, String), BaseRegistryEntry<'_>> = BTreeMap::new();
 
     if let Some(ref b_ir) = base_ir {
-        for br in &b_ir.registries {
-            let res = prove_registry(br);
+        for br in b_ir {
+            let res = cached_proof(&mut proofs, br);
             base_by_full.insert((br.path.clone(), br.registry_name.clone(), br.remove_method.method_name.clone()), (br, res.clone()));
             base_by_class.entry((br.path.clone(), br.registry_name.clone())).or_insert((br, res.clone()));
             base_by_name.entry((br.registry_name.clone(), br.remove_method.method_name.clone())).or_insert((br, res));
@@ -385,12 +809,12 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for reg in head_ir.registries.iter().take(MAX_CASES) {
+    for reg in head_ir.iter() {
         let base_match = base_by_full
             .get(&(reg.path.clone(), reg.registry_name.clone(), reg.remove_method.method_name.clone()))
             .or_else(|| base_by_class.get(&(reg.path.clone(), reg.registry_name.clone())))
             .or_else(|| base_by_name.get(&(reg.registry_name.clone(), reg.remove_method.method_name.clone())));
-        cases.push(build_case(reg, base.is_some(), base_match, &mut used_ids));
+        cases.push(build_case(cached_proof(&mut proofs, reg), reg, base.is_some(), base_match, &mut used_ids));
     }
 
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
@@ -398,6 +822,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 }
 
 fn build_case(
+    result: Result<RemovalProof, String>,
     reg: &HandleRegistryIr,
     has_base: bool,
     base_match: Option<&BaseRegistryEntry<'_>>,
@@ -414,7 +839,7 @@ fn build_case(
     let title = format!("Stale removal identity: `{}.{}` (`{}`)", reg.registry_name, reg.remove_method.method_name, reg.store_name);
     let sites = collect_sites(reg);
 
-    match prove_registry(reg) {
+    match result {
         Err(reason) => build_unknown_case(id, title, reg, reason, sites),
         Ok(proof) => build_proved_case(id, title, reg, &proof, has_base, base_match, sites),
     }
@@ -430,7 +855,7 @@ fn build_proved_case(
     sites: Vec<StudySite>,
 ) -> StudyCase {
     let status = if proof.has_bug() { StudyStatus::Witness } else { StudyStatus::ExhaustiveWithinScope };
-    let build_name = reg.build_method.as_ref().map_or("build", |b| b.method_name.as_str());
+    let build_name = reg.build_method.as_deref().unwrap_or("build");
     let remove_name = reg.remove_method.method_name.as_str();
     let (diff_note, replay_note) = compute_diff_contrast(has_base, base_match, reg, proof, build_name, remove_name);
 
@@ -734,7 +1159,7 @@ fn effect_label(kind: &RemovalEffectKind) -> String {
 fn collect_sites(reg: &HandleRegistryIr) -> Vec<StudySite> {
     let mut sites = Vec::new();
     for s in &reg.extra_sites {
-        let converted = to_study_site(s);
+        let converted = s.clone();
         if !sites.iter().any(|x: &StudySite| {
             x.path == converted.path && x.line == converted.line && x.column == converted.column && x.label == converted.label
         }) {
@@ -744,10 +1169,6 @@ fn collect_sites(reg: &HandleRegistryIr) -> Vec<StudySite> {
     sites
 }
 
-fn to_study_site(site: &RemovalSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 // ---------------------------------------------------------------------------
 // Unit Tests (Pure Rust BFS Prover Verification)
 // ---------------------------------------------------------------------------
@@ -755,10 +1176,9 @@ fn to_study_site(site: &RemovalSite) -> StudySite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_removal::{AddMethodIr, BuildMethodIr, NotifyEventIr, RemoveMethodIr};
 
-    fn mk_site(label: &str) -> RemovalSite {
-        RemovalSite { path: "src/cache.ts".to_string(), line: 10, column: 2, label: label.to_string(), excerpt: label.to_string() }
+    fn mk_site(label: &str) -> StudySite {
+        StudySite { path: "src/cache.ts".to_string(), line: 10, column: 2, label: label.to_string(), excerpt: label.to_string() }
     }
 
     fn mk_registry(destroy_guard: GuardExpr, delete_guard: GuardExpr, notify_guard: GuardExpr) -> HandleRegistryIr {
@@ -768,31 +1188,9 @@ mod tests {
             store_name: "this.#store".to_string(),
             store_kind: StoreBackingKind::Map,
             key_field: "hash".to_string(),
-            build_method: Some(BuildMethodIr {
-                method_name: "build".to_string(),
-                allocates_fresh: true,
-                calls_add_or_sets: true,
-                key_bound_to_handle: true,
-                constructed_class: Some("Entry".to_string()),
-                site: mk_site("build"),
-            }),
-            add_method: Some(AddMethodIr {
-                method_name: "add".to_string(),
-                guarded_absent: true,
-                notify: Some(NotifyEventIr {
-                    notifier: "notify".to_string(),
-                    event_tag: Some("added".to_string()),
-                    payload_carries_handle: true,
-                    payload_target: Some(EffectTarget::HandleArg),
-                    site: mk_site("notify added"),
-                }),
-                site: mk_site("add"),
-            }),
+            build_method: Some("build".into()),
             remove_method: RemoveMethodIr {
                 method_name: "remove".to_string(),
-                handle_param: "entry".to_string(),
-                lookup_var: Some("current".to_string()),
-                key_field: "hash".to_string(),
                 effects: vec![
                     RemovalEffectIr {
                         kind: RemovalEffectKind::Destroy { method_name: "destroy".to_string(), receiver: EffectTarget::HandleArg },
@@ -810,8 +1208,6 @@ mod tests {
                         site: mk_site("notify removed"),
                     },
                 ],
-                unmodeled_effects: Vec::new(),
-                site: mk_site("remove"),
             },
             subscriber_protocol: Some(("notify".to_string(), "added".to_string(), "removed".to_string())),
             blocking_reasons: Vec::new(),

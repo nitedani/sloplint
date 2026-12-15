@@ -6,12 +6,83 @@
 //! concurrent readiness permutations (2 leaders × 3! external completions) with
 //! 12 serial and 12 empty-queue controls.
 
-use crate::front::study_publication::{self, BatchWaitKind, CallerGateKind, FallbackRouteKind, PublicationProtocolIr, PublicationSite};
-use crate::model::Program;
+use super::order_flow::{self, Action, Kind, Trace, Value};
+use crate::model::{FunctionId, Op, Program};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-const MAX_CASES: usize = 32;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BatchWaitKind {
+    /// `await Promise.all(...)` / `await Promise.allSettled(...)` followed by registry writes.
+    AllSettledBeforePublish,
+    /// `for (const item of batch) { await ...; publish(item) }` sequential per-item prepare+publish.
+    PerItemSequential,
+}
+
+impl BatchWaitKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllSettledBeforePublish => "Promise.all batch wait before registry publish",
+            Self::PerItemSequential => "per-item sequential await and registry publish",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerGateKind {
+    /// `if (obj.queue.length)` / `if (obj.queue.length > 0)` / `if (obj.queue.size > 0)` / queue-only helper.
+    QueueLengthOnly,
+    /// `if (obj.queue.length || obj.barrierField)` or helper checking both queue and barrier.
+    QueueOrBarrier { barrier_field: String },
+    /// Unconditional `await obj.drain()` before primary lookup.
+    UnconditionalAwait,
+}
+
+impl CallerGateKind {
+    pub fn label(&self) -> String {
+        match self {
+            Self::QueueLengthOnly => "queue length only (skips drain when queue is already drained)".to_string(),
+            Self::QueueOrBarrier { barrier_field } => format!("queue length OR in-flight barrier ({barrier_field})"),
+            Self::UnconditionalAwait => "unconditional await on drain method".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackRouteKind {
+    /// Missed primary lookup leads to an async transport/fetch step followed by a second registry lookup.
+    AsyncTransportWithSecondLookup { transport_site: StudySite, fallback_lookup_site: StudySite, wrapper_site: Option<StudySite> },
+    /// Missed primary lookup leads directly to an original-resource fallback without a second registry lookup.
+    DirectFallbackWithoutSecondLookup { fallback_site: StudySite },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationProtocolIr {
+    pub key: String,
+    pub coordinator_name: String,
+    pub coordinator_path: String,
+    pub queue_field: String,
+    pub drain_method: String,
+    pub registry_name: String,
+    pub batch_wait: BatchWaitKind,
+    pub callee_barrier_field: Option<String>,
+    pub caller_checks_matching_barrier: bool,
+    pub callee_publishes_barrier: bool,
+    pub callee_joins_inflight: bool,
+    pub callee_chains_batches: bool,
+    pub caller_name: String,
+    pub caller_gate: CallerGateKind,
+    pub primary_lookup_method: String,
+    pub later_unconditional_wait: bool,
+    pub fallback_route: FallbackRouteKind,
+    pub drain_site: StudySite,
+    pub publish_site: StudySite,
+    pub barrier_site: Option<StudySite>,
+    pub caller_gate_site: StudySite,
+    pub primary_lookup_site: StudySite,
+    pub source_digests: Vec<(String, String)>,
+    pub unknown_reason: Option<String>,
+}
 const MAX_KEYS: usize = 4;
 const MAX_READERS: usize = 3;
 const MAX_BATCHES: usize = 2;
@@ -47,7 +118,7 @@ enum ReaderPhase {
     DoneEmptyClean,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ProtocolModel {
     batch_wait: BatchWaitKind,
     has_second_lookup: bool,
@@ -61,16 +132,12 @@ struct ProtocolModel {
 
 impl ProtocolModel {
     fn from_ir(proto: &PublicationProtocolIr) -> Self {
-        let caller_checks_matching_barrier = match (&proto.caller_gate, &proto.callee_barrier_field) {
-            (CallerGateKind::QueueOrBarrier { barrier_field }, Some(callee_bf)) => barrier_field == callee_bf,
-            _ => false,
-        };
         let caller_unconditional_wait = matches!(proto.caller_gate, CallerGateKind::UnconditionalAwait);
         let has_second_lookup = matches!(proto.fallback_route, FallbackRouteKind::AsyncTransportWithSecondLookup { .. });
         Self {
             batch_wait: proto.batch_wait,
             has_second_lookup,
-            caller_checks_matching_barrier,
+            caller_checks_matching_barrier: proto.caller_checks_matching_barrier,
             caller_unconditional_wait,
             callee_publishes_barrier: proto.callee_publishes_barrier,
             callee_joins_inflight: proto.callee_joins_inflight,
@@ -653,23 +720,186 @@ fn prove_model(model: &ProtocolModel) -> PublicationProof {
     }
 }
 
+fn extract_program(p: &Program) -> Vec<PublicationProtocolIr> {
+    let mut protocols = vec![];
+    for (id, body) in order_flow::functions(p) {
+        if !body.ops.iter().any(|op| matches!(op, Op::Await { .. })) || p.function(id).calls.len() < 2 {
+            continue;
+        }
+        let mut t = Trace::expanded(p);
+        let run = t.run(id, None, &[]);
+        for (joined, promise) in t.awaits(run.events.clone()) {
+            let Kind::Call(gate) = t.values[t.resolve(promise)] else { continue };
+            let c = t.events[gate].call().unwrap();
+            if t.events[joined].depth() != 0 || c.target.is_none() || c.end > joined {
+                continue;
+            }
+            if let Some(proto) = protocol(&t, id, gate, joined) {
+                protocols.push(proto);
+            }
+        }
+    }
+    protocols
+}
+
+fn transfer(t: &Trace, at: usize) -> Option<Value> {
+    match &t.events[at].action {
+        Action::Call(c)
+            if c.target.is_none()
+                && (c.name == "clear" || c.name == "splice" && c.args.first().is_some_and(|&a| matches!(t.values[a], Kind::Zero))) =>
+        {
+            c.receiver
+        }
+        Action::Write { cell, value } => match (t.values[*cell], t.values[*value]) {
+            (Kind::Field(base, "length"), Kind::Zero) => Some(base),
+            (_, Kind::Array(Some(0))) => Some(*cell),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn protocol(t: &Trace, id: FunctionId, gate: usize, joined: usize) -> Option<PublicationProtocolIr> {
+    let p = t.p;
+    let drain = t.events[gate].call()?;
+    let coordinator = drain.target?;
+    let (take, queue) = (gate + 1..drain.end).find_map(|i| Some((i, transfer(t, i)?)))?;
+    let (wait, work) = t.awaits(take + 1..drain.end).find(|&(i, v)| t.depends_on(v, queue, i))?;
+    let stores: Vec<_> = t
+        .calls(wait + 1..drain.end)
+        .filter_map(|(i, c)| (c.target.is_none() && matches!(c.name, "set" | "add") && !c.args.is_empty()).then_some((i, c.receiver?)))
+        .collect();
+    let lookup = |c: &order_flow::Call| {
+        c.target.is_none() && matches!(c.name, "get" | "has") && stores.iter().any(|&(_, store)| c.receiver == Some(store))
+    };
+    let end = t.events.len();
+    let (primary, read) = t.calls(joined + 1..end).find(|(_, c)| lookup(c))?;
+    let &(publish, store) = stores.iter().find(|&&(_, store)| read.receiver == Some(store))?;
+    let miss = (primary + 1..end).find(|&i| matches!(t.events[i].action,Action::Branch{value,..} if t.same(value,read.result)))?;
+    let (fallback, _) = t.calls(miss + 1..end).find(|(i, c)| {
+        !lookup(c)
+            && c.receiver != Some(read.result)
+            && c.callee != Some(read.result)
+            && !t.events[*i].guards.iter().any(|&(v, holds)| holds && t.same(v, read.result))
+    })?;
+    let later = t.calls(fallback + 1..end).find(|(_, c)| lookup(c));
+    let fallback_route = if let Some((second, _)) = later
+        && let Some((transport, _)) = t.awaits(fallback + 1..second).next()
+    {
+        FallbackRouteKind::AsyncTransportWithSecondLookup {
+            transport_site: t.events[transport].site(p, "Await fallback transport"),
+            fallback_lookup_site: t.events[second].site(p, "Retry published lookup"),
+            wrapper_site: Some(t.events[fallback].site(p, "Fallback after miss")),
+        }
+    } else {
+        FallbackRouteKind::DirectFallbackWithoutSecondLookup { fallback_site: t.events[fallback].site(p, "Fallback after miss") }
+    };
+    let barrier = t.writes(take + 1..drain.end).find(|&(_, cell, v)| {
+        if !matches!(t.values[cell], Kind::Field(..)) && !matches!(t.values[queue], Kind::Unknown) {
+            return false;
+        }
+        let mut value = t.resolve(v);
+        while let Kind::Call(i) = t.values[value] {
+            let call = t.events[i].call().unwrap();
+            if i < publish && call.end > publish {
+                return true;
+            }
+            if call.name != "finally" {
+                break;
+            }
+            let Some(recv) = call.receiver else { break };
+            value = recv;
+        }
+        false
+    });
+    let gates: Vec<_> = (0..gate)
+        .filter_map(|i| {
+            let event = &t.events[i];
+            let Action::Branch { value, then, otherwise } = event.action else { return None };
+            (event.id() == id && [then, otherwise].contains(&t.events[gate].block())).then_some(value)
+        })
+        .collect();
+    let checks_queue =
+        gates.iter().any(|&v| t.depends_on(v, queue, gate)) || t.events[gate].guards.iter().any(|&(v, _)| t.depends_on(v, queue, gate));
+    let other = gates.iter().find(|&&v| !t.depends_on(v, queue, gate));
+    let caller_gate = if !checks_queue {
+        if !gates.is_empty() || !t.events[gate].guards.is_empty() {
+            return None;
+        }
+        CallerGateKind::UnconditionalAwait
+    } else if let Some(&v) = other {
+        CallerGateKind::QueueOrBarrier { barrier_field: t.label(v).into() }
+    } else {
+        CallerGateKind::QueueLengthOnly
+    };
+    let joins = barrier.is_some_and(|(write, cell, _)| {
+        t.awaits(gate + 1..drain.end)
+            .any(|(i, v)| t.cell(v) == cell && (i < take || i > write && t.events[i].guards.len() <= t.events[gate].guards.len()))
+            || drain.returned.is_some_and(|v| t.cell(v) == cell)
+    });
+    let chains = barrier.is_some_and(|(_, cell, _)| t.awaits(gate + 1..publish).any(|(_, v)| t.cell(v) == cell));
+    let later_unconditional_wait =
+        barrier.is_some_and(|(_, cell, _)| t.awaits(joined + 1..primary).any(|(i, v)| t.cell(v) == cell && t.events[i].guards.is_empty()));
+    let wait_event = &t.events[wait];
+    let body = crate::program::places::Body::Function(wait_event.id()).flow(p)?;
+    let recovers = body.blocks[wait_event.block() as usize].unwind.is_some_and(|handler| {
+        body.handlers.iter().any(|&(block, _)| block == handler)
+            && !matches!(body.blocks[handler as usize].term, crate::model::Term::Throw(_))
+    });
+    let batch_wait = match t.values[t.resolve(work)] {
+        Kind::Call(i) if t.events[i].call().is_some_and(|c| matches!(c.name, "all" | "allSettled")) => {
+            BatchWaitKind::AllSettledBeforePublish
+        }
+        _ => BatchWaitKind::PerItemSequential,
+    };
+    let mut proto = PublicationProtocolIr {
+        key: format!("{}:{}:{}", p.function_path(id), p.function(id).anchor, p.function(coordinator).anchor),
+        coordinator_name: p.function(coordinator).class.clone().unwrap_or_else(|| order_flow::name(p, coordinator).into()),
+        coordinator_path: p.function_path(coordinator).to_string(),
+        queue_field: t.label(queue).into(),
+        drain_method: order_flow::name(p, coordinator).into(),
+        registry_name: t.label(store).into(),
+        batch_wait,
+        callee_barrier_field: barrier.map(|(_, cell, _)| t.label(cell).into()),
+        caller_checks_matching_barrier: barrier.is_some_and(|(_, cell, _)| gates.iter().any(|&v| t.cell(v) == cell)),
+        callee_publishes_barrier: barrier.is_some(),
+        callee_joins_inflight: joins,
+        callee_chains_batches: chains,
+        caller_name: order_flow::name(p, id).into(),
+        caller_gate,
+        primary_lookup_method: read.name.into(),
+        later_unconditional_wait,
+        fallback_route,
+        drain_site: t.events[take].site(p, "Take pending work"),
+        publish_site: t.events[publish].site(p, "Publish after await"),
+        barrier_site: barrier.map(|(i, _, _)| t.events[i].site(p, "Publish in-flight barrier")),
+        caller_gate_site: t.events[gate].site(p, "Await registration"),
+        primary_lookup_site: t.events[primary].site(p, "Primary lookup"),
+        source_digests: vec![],
+        unknown_reason: recovers.then(|| "unknown rejection recovery before publication".into()),
+    };
+    proto.source_digests = order_flow::digests(p, &collect_sites(&proto));
+    Some(proto)
+}
+
 // ---------------------------------------------------------------------------
 // Public Entry Point & StudyCase Builder
 // ---------------------------------------------------------------------------
 
 /// Runs the `--study publication` prover against `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_publication::extract_program(head);
-    if head_ir.protocols.is_empty() {
+    let mut proofs = BTreeMap::new();
+    let head_ir = extract_program(head);
+    if head_ir.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_publication::extract_program);
+    let base_ir = base.map(extract_program);
     let mut base_by_key: BTreeMap<String, (&PublicationProtocolIr, Option<PublicationProof>)> = BTreeMap::new();
     let mut base_by_drain: BTreeMap<(String, String), (&PublicationProtocolIr, Option<PublicationProof>)> = BTreeMap::new();
     if let Some(bir) = &base_ir {
-        for bp in &bir.protocols {
-            let bp_proof = if bp.unknown_reason.is_none() { Some(prove_model(&ProtocolModel::from_ir(bp))) } else { None };
+        for bp in bir {
+            let bp_proof = if bp.unknown_reason.is_none() { Some(cached_proof(&mut proofs, ProtocolModel::from_ir(bp))) } else { None };
             base_by_key.insert(bp.key.clone(), (bp, bp_proof.clone()));
             base_by_drain.insert((bp.coordinator_path.clone(), bp.drain_method.clone()), (bp, bp_proof));
         }
@@ -677,16 +907,17 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for proto in head_ir.protocols.iter().take(MAX_CASES) {
-        let proof = if proto.unknown_reason.is_none() { Some(prove_model(&ProtocolModel::from_ir(proto))) } else { None };
+    for proto in head_ir.iter() {
+        let proof = if proto.unknown_reason.is_none() { Some(cached_proof(&mut proofs, ProtocolModel::from_ir(proto))) } else { None };
         let base_match =
             base_by_key.get(&proto.key).or_else(|| base_by_drain.get(&(proto.coordinator_path.clone(), proto.drain_method.clone())));
-        cases.push(build_case(proto, proof.as_ref(), base.is_some(), base_match, &mut used_ids));
+        cases.push(build_case(&mut proofs, proto, proof.as_ref(), base.is_some(), base_match, &mut used_ids));
     }
     cases
 }
 
 fn build_case(
+    proofs: &mut BTreeMap<ProtocolModel, PublicationProof>,
     proto: &PublicationProtocolIr,
     proof: Option<&PublicationProof>,
     has_base: bool,
@@ -756,7 +987,7 @@ fn build_case(
 
     let input = format_witness_input(proto, proof);
     let observations = build_observations(proto, proof, diff_note.as_deref());
-    let alternatives = build_alternatives(proto);
+    let alternatives = build_alternatives(proofs, proto);
     let coverage = format!(
         "Exhaustive over {TOTAL_ORDERS} concurrent readiness orders, {TOTAL_ORDERS} serial controls, {TOTAL_ORDERS} empty-queue controls, and {} deduplicated BFS states",
         proof.bfs_states
@@ -812,30 +1043,25 @@ fn build_unknown_case(
 }
 
 fn collect_sites(proto: &PublicationProtocolIr) -> Vec<StudySite> {
-    let mut sites = vec![to_study_site(&proto.drain_site), to_study_site(&proto.publish_site)];
+    let mut sites = vec![proto.drain_site.clone(), proto.publish_site.clone()];
     if let Some(bs) = &proto.barrier_site {
-        sites.push(to_study_site(bs));
+        sites.push(bs.clone());
     }
-    sites.push(to_study_site(&proto.caller_gate_site));
-    sites.push(to_study_site(&proto.primary_lookup_site));
+    sites.push(proto.caller_gate_site.clone());
+    sites.push(proto.primary_lookup_site.clone());
     match &proto.fallback_route {
         FallbackRouteKind::AsyncTransportWithSecondLookup { transport_site, fallback_lookup_site, wrapper_site, .. } => {
-            sites.push(to_study_site(transport_site));
-            sites.push(to_study_site(fallback_lookup_site));
+            sites.push(transport_site.clone());
+            sites.push(fallback_lookup_site.clone());
             if let Some(ws) = wrapper_site {
-                sites.push(to_study_site(ws));
+                sites.push(ws.clone());
             }
         }
         FallbackRouteKind::DirectFallbackWithoutSecondLookup { fallback_site } => {
-            sites.push(to_study_site(fallback_site));
+            sites.push(fallback_site.clone());
         }
-        FallbackRouteKind::None => {}
     }
     sites
-}
-
-fn to_study_site(site: &PublicationSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
 }
 
 fn format_event_name(ev: usize, follower: usize) -> String {
@@ -944,45 +1170,61 @@ fn build_observations(proto: &PublicationProtocolIr, proof: &PublicationProof, d
     obs
 }
 
-fn build_alternatives(proto: &PublicationProtocolIr) -> Vec<StudyAlternative> {
+fn cached_proof(proofs: &mut BTreeMap<ProtocolModel, PublicationProof>, model: ProtocolModel) -> PublicationProof {
+    proofs.entry(model.clone()).or_insert_with(|| prove_model(&model)).clone()
+}
+
+fn build_alternatives(proofs: &mut BTreeMap<ProtocolModel, PublicationProof>, proto: &PublicationProtocolIr) -> Vec<StudyAlternative> {
     let base = ProtocolModel::from_ir(proto);
 
-    let unbarriered = prove_model(&ProtocolModel {
-        caller_checks_matching_barrier: false,
-        caller_unconditional_wait: false,
-        callee_publishes_barrier: false,
-        callee_joins_inflight: false,
-        callee_chains_batches: false,
-        later_unconditional_wait: false,
-        ..base.clone()
-    });
-    let caller_only = prove_model(&ProtocolModel {
-        caller_checks_matching_barrier: true,
-        caller_unconditional_wait: false,
-        callee_publishes_barrier: false,
-        callee_joins_inflight: false,
-        callee_chains_batches: false,
-        later_unconditional_wait: false,
-        ..base.clone()
-    });
-    let callee_only = prove_model(&ProtocolModel {
-        caller_checks_matching_barrier: false,
-        caller_unconditional_wait: false,
-        callee_publishes_barrier: true,
-        callee_joins_inflight: true,
-        callee_chains_batches: true,
-        later_unconditional_wait: false,
-        ..base.clone()
-    });
-    let complete_pair = prove_model(&ProtocolModel {
-        caller_checks_matching_barrier: true,
-        caller_unconditional_wait: false,
-        callee_publishes_barrier: true,
-        callee_joins_inflight: true,
-        callee_chains_batches: true,
-        later_unconditional_wait: false,
-        ..base
-    });
+    let unbarriered = cached_proof(
+        proofs,
+        ProtocolModel {
+            caller_checks_matching_barrier: false,
+            caller_unconditional_wait: false,
+            callee_publishes_barrier: false,
+            callee_joins_inflight: false,
+            callee_chains_batches: false,
+            later_unconditional_wait: false,
+            ..base.clone()
+        },
+    );
+    let caller_only = cached_proof(
+        proofs,
+        ProtocolModel {
+            caller_checks_matching_barrier: true,
+            caller_unconditional_wait: false,
+            callee_publishes_barrier: false,
+            callee_joins_inflight: false,
+            callee_chains_batches: false,
+            later_unconditional_wait: false,
+            ..base.clone()
+        },
+    );
+    let callee_only = cached_proof(
+        proofs,
+        ProtocolModel {
+            caller_checks_matching_barrier: false,
+            caller_unconditional_wait: false,
+            callee_publishes_barrier: true,
+            callee_joins_inflight: true,
+            callee_chains_batches: true,
+            later_unconditional_wait: false,
+            ..base.clone()
+        },
+    );
+    let complete_pair = cached_proof(
+        proofs,
+        ProtocolModel {
+            caller_checks_matching_barrier: true,
+            caller_unconditional_wait: false,
+            callee_publishes_barrier: true,
+            callee_joins_inflight: true,
+            callee_chains_batches: true,
+            later_unconditional_wait: false,
+            ..base
+        },
+    );
 
     vec![
         StudyAlternative {
