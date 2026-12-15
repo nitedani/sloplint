@@ -8,15 +8,181 @@
 //! lookup, separating 1-based display coordinates, 0-based generated coordinates, and
 //! original source coordinates.
 
-use crate::front::study_sourcemaps::{
-    self, AdvertisedOffsetIr, CmpOp, CoordExpr, ExplicitSourceMapIr, MAX_COMPOSED_MAPS, MAX_SEGMENTS_PER_MAP, PrefixPieceIr, SourcemapSite,
-    StackRewriterIr, WrapperEvaluatorIr,
-};
+use super::word_flow;
 use crate::model::Program;
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_CASES: usize = 32;
+pub const MAX_COMPOSED_MAPS: usize = 4;
+pub const MAX_SEGMENTS_PER_MAP: usize = 4_096;
+pub const MAX_GENERATED_BYTES: usize = 65_536;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EvalSinkKind {
+    /// `new AsyncFunction(...params, body)`: V8/ECMAScript wrapper adds 2 header lines.
+    AsyncFunction,
+    /// `new Function(...params, body)`: V8/ECMAScript wrapper adds 2 header lines.
+    Function,
+    /// `vm.runInThisContext` / `vm.runInNewContext` / `vm.runInContext` / `new vm.Script`: 0 host lines.
+    VmScript,
+    /// `vm.compileFunction`: 0 host lines.
+    VmCompileFunction,
+    /// Direct `eval(wrapped)`: 0 host lines.
+    DirectEval,
+    /// Pure source-wrapping helper paired with an offset/rewriter: 0 host lines.
+    SourceWrapper,
+}
+
+impl EvalSinkKind {
+    pub fn host_extra_lines(self) -> usize {
+        match self {
+            Self::AsyncFunction | Self::Function => 2,
+            Self::VmScript | Self::VmCompileFunction | Self::DirectEval | Self::SourceWrapper => 0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AsyncFunction => "new AsyncFunction",
+            Self::Function => "new Function",
+            Self::VmScript => "vm.Script / vm.runInContext",
+            Self::VmCompileFunction => "vm.compileFunction",
+            Self::DirectEval => "eval",
+            Self::SourceWrapper => "source wrapper",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixPieceIr {
+    Literal { value: String, site: StudySite },
+    Dynamic { reason: String, site: StudySite },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdvertisedOffsetIr {
+    Const { value: i64, from_calibration: bool, site: StudySite },
+    Unmodeled { reason: String, site: StudySite },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CmpOp {
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CoordExpr {
+    Input(crate::model::FunctionId, crate::model::Local),
+    Field(String),
+    StackLine,
+    StackCol,
+    Const(i64),
+    Add(Box<CoordExpr>, Box<CoordExpr>),
+    Sub(Box<CoordExpr>, Box<CoordExpr>),
+    Max(Box<CoordExpr>, Box<CoordExpr>),
+    Min(Box<CoordExpr>, Box<CoordExpr>),
+    Cond { lhs: Box<CoordExpr>, op: CmpOp, rhs: Box<CoordExpr>, then_branch: Box<CoordExpr>, else_branch: Box<CoordExpr> },
+    Opaque(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LookupApiKind {
+    /// ECMA-426 / `originalPositionFor`: 1-based generated line, 0-based generated column.
+    OriginalPositionFor,
+    /// Node `SourceMap.prototype.findEntry`: 0-based generated line, 0-based generated column.
+    FindEntry,
+    /// Custom segment lookup helper with known 0-based or 1-based coordinate conventions.
+    CustomSegmentLookup { line_one_based: bool, col_one_based: bool },
+}
+
+impl LookupApiKind {
+    pub fn line_one_based(self) -> bool {
+        match self {
+            Self::OriginalPositionFor => true,
+            Self::FindEntry => false,
+            Self::CustomSegmentLookup { line_one_based, .. } => line_one_based,
+        }
+    }
+
+    pub fn col_one_based(self) -> bool {
+        match self {
+            Self::OriginalPositionFor | Self::FindEntry => false,
+            Self::CustomSegmentLookup { col_one_based, .. } => col_one_based,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OriginalPositionFor => "originalPositionFor (1-based line, 0-based col)",
+            Self::FindEntry => "findEntry (0-based line, 0-based col)",
+            Self::CustomSegmentLookup { line_one_based, col_one_based } => match (line_one_based, col_one_based) {
+                (true, false) => "segment lookup (1-based line, 0-based col)",
+                (false, false) => "segment lookup (0-based line, 0-based col)",
+                (true, true) => "segment lookup (1-based line, 1-based col)",
+                (false, true) => "segment lookup (0-based line, 1-based col)",
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExplicitSegmentIr {
+    pub gen_line: usize,
+    pub gen_col: usize,
+    pub source_idx: usize,
+    pub orig_line: usize,
+    pub orig_col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExplicitSourceMapIr {
+    Vlq { sources: Vec<String>, mappings: String },
+    Segments { sources: Vec<String>, segments: Vec<ExplicitSegmentIr> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrapperEvaluatorIr {
+    pub key: String,
+    pub path: String,
+    pub source_digest: String,
+    pub name: String,
+    pub sink_kind: EvalSinkKind,
+    pub prefix_pieces: Vec<PrefixPieceIr>,
+    pub has_explicit_prefix: bool,
+    pub advertised_line_offset: Option<AdvertisedOffsetIr>,
+    pub advertised_col_offset: Option<AdvertisedOffsetIr>,
+    pub explicit_maps: Vec<ExplicitSourceMapIr>,
+    pub eval_site: StudySite,
+    pub calibration_site: Option<StudySite>,
+    pub opaque_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackRewriterIr {
+    pub key: String,
+    pub path: String,
+    pub source_digest: String,
+    pub name: String,
+    pub lookup_kind: LookupApiKind,
+    pub line_expr: CoordExpr,
+    pub col_expr: CoordExpr,
+    pub linked_evaluator_paths: Vec<String>,
+    pub explicit_maps: Vec<ExplicitSourceMapIr>,
+    pub rewriter_site: StudySite,
+    pub lookup_site: StudySite,
+    pub offset_site: Option<StudySite>,
+    pub opaque_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourcemapProgramIr {
+    pub evaluators: Vec<WrapperEvaluatorIr>,
+    pub rewriters: Vec<StackRewriterIr>,
+}
 const CHECKED_LINES: [usize; 4] = [0, 1, 2, 7];
 
 // ---------------------------------------------------------------------------
@@ -290,6 +456,7 @@ fn build_contract_map(cols: &[usize]) -> SourceMapTable {
 
 fn eval_coord(expr: &CoordExpr, stack_line: i64, stack_col: i64) -> Result<i64, String> {
     match expr {
+        CoordExpr::Input(..) | CoordExpr::Field(_) => Err("unbound source coordinate".into()),
         CoordExpr::StackLine => Ok(stack_line),
         CoordExpr::StackCol => Ok(stack_col),
         CoordExpr::Const(v) => Ok(*v),
@@ -401,6 +568,9 @@ fn compute_prefix_offset(pieces: &[PrefixPieceIr]) -> Result<(OffsetPair, String
         match piece {
             PrefixPieceIr::Literal { value, .. } => {
                 composed = composed.compose(OffsetPair::of_str(value));
+                if joined.len().saturating_add(value.len()) > MAX_GENERATED_BYTES {
+                    return Err(format!("wrapper prefix exceeds {MAX_GENERATED_BYTES} bytes"));
+                }
                 joined.push_str(value);
             }
             PrefixPieceIr::Dynamic { reason, .. } => return Err(reason.clone()),
@@ -690,20 +860,21 @@ fn shared_dir_depth(a: &str, b: &str) -> usize {
 }
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_sourcemaps::extract_program(head);
+    let mut cache = Cache::new();
+    let head_ir = word_flow::sourcemaps(head);
     let (head_pairs, unpaired_evals, unpaired_rewriters) = pair_candidates(&head_ir.evaluators, &head_ir.rewriters);
     if head_pairs.is_empty() && unpaired_evals.is_empty() && unpaired_rewriters.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_sourcemaps::extract_program);
+    let base_ir = base.map(word_flow::sourcemaps);
     let mut base_by_pair_key: BTreeMap<String, Result<SourcemapProof, String>> = BTreeMap::new();
     let mut base_by_paths: BTreeMap<(String, String), Vec<Result<SourcemapProof, String>>> = BTreeMap::new();
     let mut base_all_proofs: Vec<Result<SourcemapProof, String>> = Vec::new();
     if let Some(ref bir) = base_ir {
         let (bpairs, _, _) = pair_candidates(&bir.evaluators, &bir.rewriters);
         for p in bpairs {
-            let res = prove_pair(p.eval, p.rewriter);
+            let res = cached(&mut cache, &p);
             base_by_pair_key.insert(p.pair_key.clone(), res.clone());
             base_by_paths.entry((p.eval.path.clone(), p.rewriter.path.clone())).or_default().push(res.clone());
             base_all_proofs.push(res);
@@ -713,7 +884,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
     let mut cases = Vec::new();
     let mut ordinal = 1usize;
 
-    for pair in head_pairs.iter().take(MAX_CASES) {
+    for pair in head_pairs.iter() {
         let base_match = base_by_pair_key
             .get(&pair.pair_key)
             .or_else(|| {
@@ -722,22 +893,16 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
                     .and_then(|v| if v.len() == 1 { v.first() } else { None })
             })
             .or_else(|| if head_pairs.len() == 1 && base_all_proofs.len() == 1 { base_all_proofs.first() } else { None });
-        cases.push(build_pair_case(ordinal, pair, base.is_some(), base_match));
+        cases.push(build_pair_case(&mut cache, ordinal, pair, base.is_some(), base_match));
         ordinal += 1;
     }
 
     for ev in unpaired_evals {
-        if cases.len() >= MAX_CASES {
-            break;
-        }
         cases.push(build_unpaired_eval_case(ordinal, ev));
         ordinal += 1;
     }
 
     for rw in unpaired_rewriters {
-        if cases.len() >= MAX_CASES {
-            break;
-        }
         cases.push(build_unpaired_rewriter_case(ordinal, rw));
         ordinal += 1;
     }
@@ -745,7 +910,40 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
     cases
 }
 
+type Cache = BTreeMap<(EvalSinkKind, String, Option<i64>, LookupApiKind, CoordExpr, CoordExpr, Vec<ExplicitSourceMapIr>), SourcemapProof>;
+
+fn cached(cache: &mut Cache, pair: &PairedCandidate) -> Result<SourcemapProof, String> {
+    let (ev, rw) = (pair.eval, pair.rewriter);
+    if ev.opaque_reason.is_some()
+        || rw.opaque_reason.is_some()
+        || matches!(ev.advertised_line_offset, Some(AdvertisedOffsetIr::Unmodeled { .. }))
+        || ev.advertised_col_offset.is_some()
+    {
+        return prove_pair(ev, rw);
+    }
+    let advertised = match ev.advertised_line_offset {
+        Some(AdvertisedOffsetIr::Const { value, .. }) => Some(value),
+        _ => None,
+    };
+    let key = (
+        ev.sink_kind,
+        compute_prefix_offset(&ev.prefix_pieces)?.1,
+        advertised,
+        rw.lookup_kind,
+        rw.line_expr.clone(),
+        rw.col_expr.clone(),
+        ev.explicit_maps.iter().chain(&rw.explicit_maps).cloned().collect(),
+    );
+    if let Some(proof) = cache.get(&key) {
+        return Ok(proof.clone());
+    }
+    let proof = prove_pair(ev, rw)?;
+    cache.insert(key, proof.clone());
+    Ok(proof)
+}
+
 fn build_pair_case(
+    cache: &mut Cache,
     ordinal: usize,
     pair: &PairedCandidate<'_>,
     has_base: bool,
@@ -761,22 +959,22 @@ fn build_pair_case(
     source_digests.sort();
     source_digests.dedup();
 
-    let mut sites = vec![to_study_site(&pair.eval.eval_site)];
+    let mut sites = vec![pair.eval.eval_site.clone()];
     for piece in &pair.eval.prefix_pieces {
         match piece {
-            PrefixPieceIr::Literal { site, .. } | PrefixPieceIr::Dynamic { site, .. } => sites.push(to_study_site(site)),
+            PrefixPieceIr::Literal { site, .. } | PrefixPieceIr::Dynamic { site, .. } => sites.push(site.clone()),
         }
     }
     if let Some(cs) = &pair.eval.calibration_site {
-        sites.push(to_study_site(cs));
+        sites.push(cs.clone());
     }
-    sites.push(to_study_site(&pair.rewriter.rewriter_site));
-    sites.push(to_study_site(&pair.rewriter.lookup_site));
+    sites.push(pair.rewriter.rewriter_site.clone());
+    sites.push(pair.rewriter.lookup_site.clone());
     if let Some(os) = &pair.rewriter.offset_site {
-        sites.push(to_study_site(os));
+        sites.push(os.clone());
     }
 
-    let proof = match prove_pair(pair.eval, pair.rewriter) {
+    let proof = match cached(cache, pair) {
         Ok(p) => p,
         Err(reason) => {
             return StudyCase {
@@ -932,14 +1130,14 @@ fn build_unpaired_eval_case(ordinal: usize, eval: &WrapperEvaluatorIr) -> StudyC
             _ => None,
         })
         .unwrap_or_else(|| "unpaired module-evaluation wrapper: no paired stack-frame source-map rewriter found in scope".to_string());
-    let mut sites = vec![to_study_site(&eval.eval_site)];
+    let mut sites = vec![eval.eval_site.clone()];
     for piece in &eval.prefix_pieces {
         match piece {
-            PrefixPieceIr::Literal { site, .. } | PrefixPieceIr::Dynamic { site, .. } => sites.push(to_study_site(site)),
+            PrefixPieceIr::Literal { site, .. } | PrefixPieceIr::Dynamic { site, .. } => sites.push(site.clone()),
         }
     }
     if let Some(cs) = &eval.calibration_site {
-        sites.push(to_study_site(cs));
+        sites.push(cs.clone());
     }
     StudyCase {
         study: "sourcemaps".to_string(),
@@ -966,9 +1164,9 @@ fn build_unpaired_rewriter_case(ordinal: usize, rw: &StackRewriterIr) -> StudyCa
         .opaque_reason
         .clone()
         .unwrap_or_else(|| "unpaired stack-frame source-map rewriter: no paired module-evaluation wrapper found in scope".to_string());
-    let mut sites = vec![to_study_site(&rw.rewriter_site), to_study_site(&rw.lookup_site)];
+    let mut sites = vec![rw.rewriter_site.clone(), rw.lookup_site.clone()];
     if let Some(os) = &rw.offset_site {
-        sites.push(to_study_site(os));
+        sites.push(os.clone());
     }
     StudyCase {
         study: "sourcemaps".to_string(),
@@ -1140,10 +1338,6 @@ fn escape_preview(s: &str) -> String {
     out
 }
 
-fn to_study_site(site: &SourcemapSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 // ---------------------------------------------------------------------------
 // Unit Tests (UTF-16 Monoid, CRLF, VLQ, Contract Remap Proofs)
 // ---------------------------------------------------------------------------
@@ -1151,10 +1345,9 @@ fn to_study_site(site: &SourcemapSite) -> StudySite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_sourcemaps::{EvalSinkKind, LookupApiKind};
 
-    fn dummy_site(label: &str) -> SourcemapSite {
-        SourcemapSite { path: "src/mod.ts".to_string(), line: 1, column: 1, label: label.to_string(), excerpt: String::new() }
+    fn dummy_site(label: &str) -> StudySite {
+        StudySite { path: "src/mod.ts".to_string(), line: 1, column: 1, label: label.to_string(), excerpt: String::new() }
     }
 
     #[test]

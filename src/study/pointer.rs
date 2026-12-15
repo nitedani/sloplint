@@ -1,6 +1,5 @@
 //! Pure-Rust Exact Node-Identity Local JSON Pointer Prover (`json-pointer-resolution-bug`).
 //!
-//! Operates 100% on the parser-free `PointerProgramIr` produced by `src/front/study_pointer.rs`.
 //! Evaluates extracted local `#/...` JSON Pointer resolvers against finite exact-node-identity
 //! JSON trees across 6 query families (`576` in-scope decisions: direct definition `32`,
 //! top-level property `32`, definition containing a property `128`, nested property `128`,
@@ -13,10 +12,7 @@
 //! a missing node. Emits `StudyStatus::Witness` with the shortest-fragment-first counterexample
 //! only on mathematically proved bugs; `ExhaustiveWithinScope` and `Unknown` remain silent in CLI.
 
-use crate::front::study_pointer::{
-    self, EmptyTokenMode, EscapeDecodeMode, MAX_QUERIES, MAX_TOKENS, MAX_TREE_NODES, PointerResolverIr, PointerSite, TerminalContract,
-    TraversalMode,
-};
+use super::word_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
@@ -25,7 +21,158 @@ pub const DIALECT_DEFS_KEYS: [&str; 2] = ["$defs", "definitions"];
 pub const KEY_NAMES: [&str; 4] = ["a", "/", "~", "~1"];
 pub const IN_SCOPE_DECISIONS: u64 = 576;
 
-const MAX_CASES: usize = 64;
+pub const MAX_TOKENS: usize = 8;
+pub const MAX_TREE_NODES: usize = 64;
+pub const MAX_QUERIES: usize = 4_096;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrefixHandling {
+    /// Strips leading `#` (`ref.slice(1)` / `ref.replace(/^#/, "")`), then validates `""` or `"/..."`.
+    StripHash,
+    /// Strips leading `#/` (`ref.slice(2)` / `ref.replace(/^#\//, "")`), handling `"#"` separately.
+    StripHashSlash,
+    /// Accepts raw pointer with optional `#` prefix.
+    StripHashOptional,
+}
+
+impl PrefixHandling {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StripHash => "strip-hash",
+            Self::StripHashSlash => "strip-hash-slash",
+            Self::StripHashOptional => "strip-hash-optional",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EmptyTokenMode {
+    /// Filters out empty tokens (`.filter(Boolean)`, `.filter(s => s.length > 0)`, `if (!seg) continue`).
+    FilterEmpty,
+    /// Preserves interior and trailing empty tokens per RFC 6901.
+    PreserveEmpty,
+}
+
+impl EmptyTokenMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FilterEmpty => "filter-empty",
+            Self::PreserveEmpty => "preserve-empty",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EscapeDecodeMode {
+    /// RFC 6901 order: global `~1` -> `/` before global `~0` -> `~` (or single-pass regex/scanner).
+    Rfc6901,
+    /// Reversed order: `~0` -> `~` before `~1` -> `/`, turning `~01` into `/` instead of `~1`.
+    ReversedOrder,
+    /// Decodes `~1`/`~0` on the pointer string before splitting on `/`.
+    DecodeBeforeSplit,
+    /// Performs no RFC 6901 `~1`/`~0` unescaping on segments.
+    Missing,
+    /// Decodes only `~1` -> `/` and omits `~0` -> `~`.
+    OnlySlash,
+    /// Decodes only `~0` -> `~` and omits `~1` -> `/`.
+    OnlyTilde,
+    /// Uses non-global `.replace("~1", "/")` or `.replace(/~1/, "/")` (only replaces first escape).
+    NonGlobal,
+}
+
+impl EscapeDecodeMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rfc6901 => "rfc6901 (~1 then ~0, global)",
+            Self::ReversedOrder => "reversed (~0 before ~1)",
+            Self::DecodeBeforeSplit => "decode-before-split",
+            Self::Missing => "missing-decode",
+            Self::OnlySlash => "only-slash (~1 only)",
+            Self::OnlyTilde => "only-tilde (~0 only)",
+            Self::NonGlobal => "non-global-replace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TraversalMode {
+    /// Loops over every reference token from root.
+    FullLoop {
+        /// False when a truthiness check (`if (!cur)` / `if (!next)`) rejects `false` Boolean leaves.
+        accepts_falsy_leaf: bool,
+        /// True when own-property lookup (`Object.hasOwn`, `hasOwnProperty.call`, `in`) guards each step.
+        checks_own_property: bool,
+    },
+    /// Fixed single-hop lookup (`segments[0]`, `segments[1]`), ignoring remaining tokens.
+    FixedDefLookup {
+        /// True when truthiness (`if (!defs[name])`) rejects `false` Boolean leaves.
+        rejects_falsy_leaf: bool,
+        /// True when `segments[0]` is restricted to `"$defs"` / `"definitions"`.
+        restricts_to_defs_key: bool,
+    },
+}
+
+impl TraversalMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FullLoop { accepts_falsy_leaf: true, checks_own_property: true } => "full-loop-own-property",
+            Self::FullLoop { accepts_falsy_leaf: true, checks_own_property: false } => "full-loop-indexed",
+            Self::FullLoop { accepts_falsy_leaf: false, .. } => "full-loop-falsy-reject",
+            Self::FixedDefLookup { rejects_falsy_leaf: true, .. } => "fixed-def-lookup-falsy-reject",
+            Self::FixedDefLookup { rejects_falsy_leaf: false, .. } => "fixed-def-lookup",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TerminalContract {
+    /// JSON Schema `$ref` resolver: valid targets are non-array objects or booleans.
+    JsonSchema { validates_schema_terminal: bool, rejects_boolean_terminal: bool },
+    /// Generic RFC 6901 JSON Pointer resolver: any JSON value (including scalars) is valid.
+    AnyJsonValue,
+}
+
+impl TerminalContract {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::JsonSchema { validates_schema_terminal: true, rejects_boolean_terminal: false } => "json-schema-validated",
+            Self::JsonSchema { rejects_boolean_terminal: true, .. } => "json-schema-rejects-boolean",
+            Self::JsonSchema { validates_schema_terminal: false, .. } => "json-schema-unvalidated",
+            Self::AnyJsonValue => "any-json-value",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerEvidence {
+    pub path: String,
+    pub fn_name: String,
+    pub reads_dollar_ref: bool,
+    pub converts_result: bool,
+    pub caches_by_ref: bool,
+    pub site: StudySite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PointerResolverIr {
+    pub path: String,
+    pub source_digest: String,
+    pub fn_name: String,
+    pub site: StudySite,
+    pub decode_site: Option<StudySite>,
+    pub traversal_site: Option<StudySite>,
+    pub terminal_site: Option<StudySite>,
+    pub caller: Option<CallerEvidence>,
+    pub prefix: PrefixHandling,
+    pub empty_tokens: EmptyTokenMode,
+    pub decode: EscapeDecodeMode,
+    pub traversal: TraversalMode,
+    pub terminal: TerminalContract,
+    /// True when the resolver explicitly documents an RFC 6901 empty-key contract so filtering out
+    /// empty tokens is an in-contract failure.
+    pub explicit_empty_key_contract: bool,
+    /// Non-empty when a soundness blocker prevents an exact proof (`StudyStatus::Unknown`).
+    pub unknown_reasons: Vec<String>,
+}
 
 // ---------------------------------------------------------------------------
 // Exact Node-Identity JSON Tree
@@ -575,10 +722,6 @@ fn render_outcome(tree: &JsonTree, outcome: ResolveOutcome) -> String {
 // Formatting & StudyCase Builder
 // ---------------------------------------------------------------------------
 
-fn to_study_site(site: &PointerSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 fn collect_sites(ir: &PointerResolverIr) -> Vec<StudySite> {
     let mut raw = Vec::new();
     raw.push(ir.site.clone());
@@ -598,7 +741,7 @@ fn collect_sites(ir: &PointerResolverIr) -> Vec<StudySite> {
     let mut out = Vec::new();
     for site in raw {
         if seen.insert((site.path.clone(), site.line, site.column), ()).is_none() {
-            out.push(to_study_site(&site));
+            out.push(site.clone());
         }
     }
     out
@@ -642,7 +785,22 @@ fn witness_headline(ir: &PointerResolverIr, proof: &PointerProof, w: &PointerWit
     }
 }
 
-fn build_case(ir: &PointerResolverIr, base_ir: Option<&PointerResolverIr>, id: String) -> StudyCase {
+type Cache = BTreeMap<(EmptyTokenMode, EscapeDecodeMode, TraversalMode, TerminalContract), PointerProof>;
+
+fn cached(cache: &mut Cache, ir: &PointerResolverIr) -> Result<PointerProof, String> {
+    if let Some(reason) = ir.unknown_reasons.first() {
+        return Err(reason.clone());
+    }
+    let key = (ir.empty_tokens, ir.decode, ir.traversal, ir.terminal);
+    if let Some(proof) = cache.get(&key) {
+        return Ok(proof.clone());
+    }
+    let proof = prove_resolver(ir)?;
+    cache.insert(key, proof.clone());
+    Ok(proof)
+}
+
+fn build_case(cache: &mut Cache, ir: &PointerResolverIr, base_ir: Option<&PointerResolverIr>, id: String) -> StudyCase {
     let sites = collect_sites(ir);
     let source_digests = vec![(ir.path.clone(), ir.source_digest.clone())];
     let scope = format!(
@@ -655,7 +813,7 @@ fn build_case(ir: &PointerResolverIr, base_ir: Option<&PointerResolverIr>, id: S
         "RFC 6901 §3–§4 requires splitting on `/` before unescaping `~1` -> `/` then `~0` -> `~`".to_string(),
     ];
 
-    match prove_resolver(ir) {
+    match cached(cache, ir) {
         Err(reason) => StudyCase {
             study: "pointer".to_string(),
             id,
@@ -722,7 +880,7 @@ fn build_case(ir: &PointerResolverIr, base_ir: Option<&PointerResolverIr>, id: S
             }
 
             if let Some(base) = base_ir {
-                match prove_resolver(base) {
+                match cached(cache, base) {
                     Ok(base_proof) => {
                         observations.push(format!(
                             "Base-to-head diff: {} -> {} wrong in-scope decisions (empty-token extension {} -> {}).",
@@ -918,21 +1076,22 @@ fn build_case(ir: &PointerResolverIr, base_ir: Option<&PointerResolverIr>, id: S
 /// Runs the exact local JSON Pointer resolution prover over `program` (with optional `before`
 /// program for `--diff` comparison).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_pointer::extract_program(program);
+    let mut cache = Cache::new();
+    let head_ir = word_flow::pointer(program);
     let base_map: BTreeMap<(String, String), PointerResolverIr> = before
-        .map(study_pointer::extract_program)
-        .map(|ir| ir.resolvers.into_iter().map(|r| ((r.path.clone(), r.fn_name.clone()), r)).collect())
+        .map(word_flow::pointer)
+        .map(|ir| ir.into_iter().map(|r| ((r.path.clone(), r.fn_name.clone()), r)).collect())
         .unwrap_or_default();
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for ir in head_ir.resolvers.iter().take(MAX_CASES) {
+    for ir in head_ir.iter() {
         let base_id = format!("pointer:{}:{}", ir.path, ir.fn_name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
         let id = if *count == 1 { base_id } else { format!("{base_id}#{count}") };
         let base_ir = base_map.get(&(ir.path.clone(), ir.fn_name.clone()));
-        cases.push(build_case(ir, base_ir, id));
+        cases.push(build_case(&mut cache, ir, base_ir, id));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases
@@ -941,7 +1100,6 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_pointer::PrefixHandling;
 
     fn sample_ir(
         empty_tokens: EmptyTokenMode,
@@ -953,7 +1111,7 @@ mod tests {
             path: "src/schema.ts".to_string(),
             source_digest: "fnv1a:0000000000000000".to_string(),
             fn_name: "resolveRef".to_string(),
-            site: PointerSite {
+            site: StudySite {
                 path: "src/schema.ts".to_string(),
                 line: 1,
                 column: 1,

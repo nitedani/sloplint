@@ -6,15 +6,115 @@
 //! the 48-shape enumerable-symbol matrix and 240 clean controls (`48` ordinary-string paths,
 //! `48` non-enumerable symbol paths, and `144` `JSON.stringify` projections).
 
-use crate::front::study_redaction::{
-    self, CopyStrategy, FormatterKind, OpaqueBlocker, RedactionPairIr, RedactionSite, RedactorModel, VisitedCacheKind,
-};
+use super::word_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_CASES: usize = 32;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FormatterKind {
+    UtilInspect,
+    ConsoleLog,
+    StdoutInspect,
+    SymbolKeys,
+    JsonStringify,
+}
+
+impl FormatterKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UtilInspect => "util.inspect",
+            Self::ConsoleLog => "console.log",
+            Self::SymbolKeys => "own symbol properties",
+            Self::StdoutInspect => "process.stdout.write(util.inspect(...))",
+            Self::JsonStringify => "JSON.stringify",
+        }
+    }
+
+    pub fn prints_enum_symbols(self) -> bool {
+        !matches!(self, Self::JsonStringify)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatterSinkIr {
+    pub kind: FormatterKind,
+    pub show_hidden: bool,
+    pub depth: Option<usize>,
+    pub site: StudySite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CopyStrategy {
+    PreservesSymbols {
+        identity_when_unchanged: bool,
+        plain_preserves_enum_symbols: bool,
+        non_plain_preserves_enum_symbols: bool,
+        non_plain_preserves_non_enum_symbols: bool,
+    },
+    InPlaceMutation,
+    FreshStringOnly {
+        identity_when_unchanged: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VisitedCacheKind {
+    None,
+    ContextKeyed,
+    IdentityOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OpaqueBlockerKind {
+    CustomInspectHook,
+    OpaqueProxy,
+    UnresolvedInspectDepth,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueBlocker {
+    pub kind: OpaqueBlockerKind,
+    pub site: StudySite,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RedactorModel {
+    pub walks_string_keys: bool,
+    pub walks_enum_symbols: bool,
+    pub filters_enum_symbols: bool,
+    pub strips_symbols: bool,
+    pub copy_strategy: CopyStrategy,
+    pub omits_matched: bool,
+    pub case_insensitive: bool,
+    pub supports_dotted_paths: bool,
+    pub visited_cache: VisitedCacheKind,
+    pub traversal_op: String,
+    pub clone_op: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionPairIr {
+    pub id_key: String,
+    pub redactor_path: String,
+    pub redactor_name: String,
+    pub redactor_digest: String,
+    pub sink_path: String,
+    pub consumer_name: String,
+    pub sink_digest: String,
+    pub model: RedactorModel,
+    pub primary_sink: FormatterSinkIr,
+    pub has_json_sibling: bool,
+    pub json_sibling_site: Option<StudySite>,
+    pub redactor_decl_site: StudySite,
+    pub traversal_site: StudySite,
+    pub symbol_traversal_site: Option<StudySite>,
+    pub clone_site: Option<StudySite>,
+    pub policy_site: Option<StudySite>,
+    pub opaque_blocker: Option<OpaqueBlocker>,
+}
 const MAX_NODES: usize = 32;
 const MAX_EDGES: usize = 128;
 const MAX_DEPTH: usize = 6;
@@ -260,32 +360,25 @@ impl RedactionProof {
 
 /// Runs the `--study redaction` prover against `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_pairs = study_redaction::extract_program(head);
-    let base_pairs = base.map(study_redaction::extract_program).unwrap_or_default();
+    let mut cache = Cache::new();
+    let head_pairs = word_flow::redaction(head);
+    let base_pairs = base.map(word_flow::redaction).unwrap_or_default();
 
     let mut base_by_key: BTreeMap<&str, (&RedactionPairIr, Option<RedactionProof>)> = BTreeMap::new();
     let mut base_by_paths: BTreeMap<(&str, &str), (&RedactionPairIr, Option<RedactionProof>)> = BTreeMap::new();
     for bp in &base_pairs {
-        let proof = if bp.opaque_blocker.is_some() {
-            None
-        } else {
-            Some(prove_pair(&bp.model, bp.primary_sink.kind, bp.primary_sink.show_hidden, bp.primary_sink.depth))
-        };
+        let proof = if bp.opaque_blocker.is_some() { None } else { Some(cached(&mut cache, &bp.model, &bp.primary_sink)) };
         base_by_key.insert(bp.id_key.as_str(), (bp, proof.clone()));
         base_by_paths.insert((bp.redactor_path.as_str(), bp.sink_path.as_str()), (bp, proof));
     }
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for pair in head_pairs.iter().take(MAX_CASES) {
-        let proof = if pair.opaque_blocker.is_some() {
-            None
-        } else {
-            Some(prove_pair(&pair.model, pair.primary_sink.kind, pair.primary_sink.show_hidden, pair.primary_sink.depth))
-        };
+    for pair in head_pairs.iter() {
+        let proof = if pair.opaque_blocker.is_some() { None } else { Some(cached(&mut cache, &pair.model, &pair.primary_sink)) };
         let base_match =
             base_by_key.get(pair.id_key.as_str()).or_else(|| base_by_paths.get(&(pair.redactor_path.as_str(), pair.sink_path.as_str())));
-        cases.push(build_case(pair, proof.as_ref(), base.is_some(), base_match, &mut used_ids));
+        cases.push(build_case(&mut cache, pair, proof.as_ref(), base.is_some(), base_match, &mut used_ids));
     }
     cases
 }
@@ -814,7 +907,7 @@ fn format_inner(
                     stack.pop();
                     format!("{{{}}}", entries.join(","))
                 }
-                FormatterKind::UtilInspect | FormatterKind::ConsoleLog | FormatterKind::StdoutInspect => {
+                FormatterKind::UtilInspect | FormatterKind::ConsoleLog | FormatterKind::StdoutInspect | FormatterKind::SymbolKeys => {
                     for prop in &obj.props {
                         if !prop.enumerable && !show_hidden {
                             continue;
@@ -852,7 +945,17 @@ fn first_diff_offset(a: &str, b: &str) -> Option<usize> {
 // StudyCase builder & diff contrast
 // ---------------------------------------------------------------------------
 
+type Cache = BTreeMap<(RedactorModel, FormatterKind, bool, Option<usize>), RedactionProof>;
+
+fn cached(cache: &mut Cache, model: &RedactorModel, sink: &FormatterSinkIr) -> RedactionProof {
+    cache
+        .entry((model.clone(), sink.kind, sink.show_hidden, sink.depth))
+        .or_insert_with(|| prove_pair(model, sink.kind, sink.show_hidden, sink.depth))
+        .clone()
+}
+
 fn build_case(
+    cache: &mut Cache,
     pair: &RedactionPairIr,
     proof: Option<&RedactionProof>,
     has_base: bool,
@@ -867,16 +970,16 @@ fn build_case(
         suffix += 1;
     }
 
-    let mut sites = vec![to_study_site(&pair.traversal_site)];
+    let mut sites = vec![pair.traversal_site.clone()];
     if let Some(sym_site) = &pair.symbol_traversal_site {
-        sites.push(to_study_site(sym_site));
+        sites.push(sym_site.clone());
     }
     if let Some(clone_site) = &pair.clone_site {
-        sites.push(to_study_site(clone_site));
+        sites.push(clone_site.clone());
     }
-    sites.push(to_study_site(&pair.primary_sink.site));
+    sites.push(pair.primary_sink.site.clone());
     if let Some(json_site) = &pair.json_sibling_site {
-        sites.push(to_study_site(json_site));
+        sites.push(json_site.clone());
     }
 
     let mut digest_map = BTreeMap::new();
@@ -889,7 +992,7 @@ fn build_case(
     }
     let Some(proof) = proof else {
         let fallback_blocker = OpaqueBlocker {
-            kind: study_redaction::OpaqueBlockerKind::OpaqueProxy,
+            kind: OpaqueBlockerKind::OpaqueProxy,
             site: pair.primary_sink.site.clone(),
             detail: "formatter traversal contract could not be statically resolved".to_string(),
         };
@@ -990,7 +1093,7 @@ fn build_case(
         observations.push(format!("Diff contrast vs base: {note}."));
     }
 
-    let alternatives = build_alternatives(pair, proof);
+    let alternatives = build_alternatives(cache, pair, proof);
     let interactive = build_interactive(pair, proof);
 
     StudyCase {
@@ -1029,7 +1132,7 @@ fn build_unknown_case(
     mut sites: Vec<StudySite>,
     source_digests: Vec<(String, String)>,
 ) -> StudyCase {
-    sites.push(to_study_site(&blocker.site));
+    sites.push(blocker.site.clone());
     let fmt_label = pair.primary_sink.kind.label();
     StudyCase {
         study: "redaction".to_string(),
@@ -1060,7 +1163,7 @@ fn build_unknown_case(
     }
 }
 
-fn build_alternatives(pair: &RedactionPairIr, proof: &RedactionProof) -> Vec<StudyAlternative> {
+fn build_alternatives(cache: &mut Cache, pair: &RedactionPairIr, proof: &RedactionProof) -> Vec<StudyAlternative> {
     let fmt_label = pair.primary_sink.kind.label();
     let mut alts = vec![StudyAlternative {
         id: "current".to_string(),
@@ -1085,7 +1188,7 @@ fn build_alternatives(pair: &RedactionPairIr, proof: &RedactionProof) -> Vec<Stu
 
     if proof.enum_sym_exposed > 0 {
         let repaired_model = RedactorModel { walks_enum_symbols: true, filters_enum_symbols: true, ..pair.model.clone() };
-        let repaired = prove_pair(&repaired_model, pair.primary_sink.kind, pair.primary_sink.show_hidden, pair.primary_sink.depth);
+        let repaired = cached(cache, &repaired_model, &pair.primary_sink);
         alts.push(StudyAlternative {
             id: "walk-enum-symbols".to_string(),
             label: "Traverse enumerable Symbol keys".to_string(),
@@ -1205,10 +1308,6 @@ fn compute_diff_note(
     } else {
         Some(format!("unchanged: {h}/48 enumerable-symbol shapes exposed in both base and head"))
     }
-}
-
-fn to_study_site(site: &RedactionSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
 }
 
 #[cfg(test)]
