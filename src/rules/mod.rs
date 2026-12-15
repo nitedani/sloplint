@@ -658,6 +658,7 @@ pub static RULES: &[&Rule] = &[
     &proofs::SOURCEMAP_WRAPPER_OFFSET_DRIFT,
     &front::local::pack_bindings::SPARSE_ARRAY_HOLE,
     &speculative_option::RULE,
+    &proofs::SPENT_THROTTLE_HANDLE,
     &front::local::mined_rules::SPREAD_CONCAT_THEN_ITERATE,
     &proofs::SQL_DROPPED_LIMIT_ZERO,
     &proofs::SQL_UPSERT_CONFLICT_TRUNCATION,

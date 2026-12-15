@@ -1,4 +1,4 @@
-//! Bridges the 48 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 49 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -664,4 +664,15 @@ proof_rule!(
     study::namespace_default::run,
     "a generated System.register setter assigns `mod.default || mod` or `mod.default ?? mod` without a subsequent copy loop restoring `default`, silently replacing explicit own falsy or nullish `default` exports with the entire namespace object",
     "test property presence (`\"default\" in mod ? mod[\"default\"] : mod`) instead of truthiness (`||`) or nullishness (`??`) when assigning the imported default slot"
+);
+
+proof_rule!(
+    SPENT_THROTTLE_HANDLE,
+    "spent-throttle-handle",
+    P1,
+    Async,
+    Shape,
+    study::spent_throttle::run,
+    "a trailing-delivery one-shot timer throttle re-enters its wrapper on exact deadline delivery without clearing the spent timer handle first (or clears it only after re-entry), stranding buffered updates with zero live timers while work remains open",
+    "clear the stored timer handle before re-entering the throttle wrapper in the setTimeout callback (or use an inclusive `now - last >= ms` elapsed check)"
 );

@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 50 whole-program offline proof engines, and 502 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 51 whole-program offline proof engines, and 503 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
@@ -44,7 +44,7 @@ The standalone HTML report includes an offline **Patch** view with a cycle-break
 
 ## Whole-program offline proof engines
 
-All 50 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
+All 51 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
 
 | Rule | What it proves offline |
 |---|---|
@@ -98,6 +98,7 @@ All 50 deterministic whole-program proof engines run **automatically on every `s
 | `schema-length-unit-drift` | Exhausts 24,024 finite Unicode decisions (`364` words × `11` limits × `3` checks × `{runtime, compiled}`) to prove UTF-16 `.length` vs JSON Schema Unicode scalar drift and consolidates repaired checks via a dual-oracle 2,376-trace equivalence prover |
 | `post-flush-cursor-skip` | Exhausts all 2,652 finite scheduler histories (lengths 1–4 × ID permutations × pre-job masks across idle, running, and post-flush phases with and without explicit pre-drain) to prove when resetting a cleared queue's cursor to `0` instead of `-1` protects empty slot `0` and skips pre-drains or misorders queued jobs |
 | `namespace-default-substitution` | Re-parses generated `System.register` setter templates and exhausts all 134 finite setter-delivery histories per branch (268 across selected + enumerate branches) to prove when `mod.default \|\| mod` or `mod.default ?? mod` replaces explicit own falsy/nullish `default` exports without a restoring property-copy loop |
+| `spent-throttle-handle` | Exhausts all 468 finite timer schedules (1–4 updates over `{0, 1, W-1, W, W+1}` gaps × 3 delivery delays) to prove when a trailing-delivery one-shot throttle re-enters without clearing its spent handle first and strands buffered updates with zero live timers |
 
 ## How slopzero compares
 
@@ -131,4 +132,4 @@ Add [the review workflow](.github/workflows/slopzero.yml) to your default branch
 
 For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [502 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [503 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

@@ -45,6 +45,7 @@ pub mod schema;
 pub mod scopes;
 pub mod semaphore;
 pub mod sourcemaps;
+pub mod spent_throttle;
 pub mod subscribe_gap;
 pub mod thenable_slot;
 pub mod upsert;

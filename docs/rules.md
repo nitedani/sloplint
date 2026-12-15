@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 502 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 503 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -10,7 +10,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 |---|---|---|
 | correctness | 173 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
-| async | 39 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| async | 40 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
@@ -616,6 +616,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `schema-length-unit-drift` | P1 | shape | correctness | String schema runtime or compiled length validators measuring UTF-16 `.length` instead of RFC 8259 / JSON Schema 2020-12 Unicode scalar values (`minLength`/`maxLength`) |
 | `shadowed-conditional-export` | P2 | shape | contracts | `package.json#exports` placing `default` ahead of narrower conditions such as `types` or regenerating them out of order |
 | `sourcemap-wrapper-offset-drift` | P1 | local | correctness | Stack-frame remapping misapplying wrapper-prefix UTF-16 line or column offsets across wrapped lines |
+| `spent-throttle-handle` | P1 | shape | async | Trailing-delivery one-shot timer throttle re-entering its wrapper at exact deadline without clearing the spent timer handle first (or clearing it only after re-entry), stranding buffered updates with zero live timers while work remains open |
 | `sql-dropped-limit-zero` | P1 | local | correctness | A truthiness check dropping `LIMIT 0` in SQL query builders, returning unbounded rows instead of an empty set |
 | `sql-upsert-conflict-truncation` | P1 | local | correctness | Chained SQL upsert conflict clauses overwriting or dropping earlier conflict actions |
 | `ssr-hydration-marker-mismatch` | P1 | local | correctness | SSR hydration comment-marker scanning miscounting nested comment boundaries |
