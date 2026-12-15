@@ -74,7 +74,6 @@ pub mod study_replay;
 pub mod study_response_completion;
 pub mod study_restart;
 pub mod study_retry_input;
-pub mod study_reviver_pollution;
 pub mod study_route_match;
 pub mod study_same_value;
 pub mod study_schema;
