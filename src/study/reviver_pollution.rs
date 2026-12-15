@@ -24,6 +24,7 @@ use crate::model::{
 };
 use crate::program::places::{Body, Place, Root, Selector};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MIN_SUBPATH_LEN: usize = 2;
@@ -110,6 +111,10 @@ struct ModuleEnv {
     closures: BTreeMap<Place, FunctionId>,
     null_proto: BTreeSet<Place>,
     maps: BTreeSet<Place>,
+    key_pred_cache: RefCell<BTreeMap<(FunctionId, String), EvalOutcome>>,
+    non_null_obj_cache: RefCell<BTreeMap<FunctionId, bool>>,
+    own_prop_cache: RefCell<BTreeMap<FunctionId, bool>>,
+    in_progress: RefCell<BTreeSet<FunctionId>>,
 }
 
 struct CallIndex {
@@ -815,6 +820,22 @@ fn eval_key_predicate(program: &Program, env: &ModuleEnv, fn_id: FunctionId, key
     if depth >= MAX_HELPER_FRAMES {
         return EvalOutcome::Unknown;
     }
+    if let Some(&cached) = env.key_pred_cache.borrow().get(&(fn_id, key.to_string())) {
+        return cached;
+    }
+    if !env.in_progress.borrow_mut().insert(fn_id) {
+        return EvalOutcome::Unknown;
+    }
+    let result = eval_key_predicate_uncached(program, env, fn_id, key, depth);
+    env.in_progress.borrow_mut().remove(&fn_id);
+    env.key_pred_cache.borrow_mut().insert((fn_id, key.to_string()), result);
+    result
+}
+
+fn eval_key_predicate_uncached(program: &Program, env: &ModuleEnv, fn_id: FunctionId, key: &str, depth: usize) -> EvalOutcome {
+    if depth >= MAX_HELPER_FRAMES {
+        return EvalOutcome::Unknown;
+    }
     let Some(info) = BodyInfo::new(program, env, Body::Function(fn_id)) else {
         return EvalOutcome::Unknown;
     };
@@ -949,6 +970,22 @@ fn helper_checks_non_null_object(program: &Program, env: &ModuleEnv, fn_id: Func
     if depth >= MAX_HELPER_FRAMES {
         return false;
     }
+    if let Some(&cached) = env.non_null_obj_cache.borrow().get(&fn_id) {
+        return cached;
+    }
+    if !env.in_progress.borrow_mut().insert(fn_id) {
+        return false;
+    }
+    let result = helper_checks_non_null_object_uncached(program, env, fn_id, depth);
+    env.in_progress.borrow_mut().remove(&fn_id);
+    env.non_null_obj_cache.borrow_mut().insert(fn_id, result);
+    result
+}
+
+fn helper_checks_non_null_object_uncached(program: &Program, env: &ModuleEnv, fn_id: FunctionId, depth: usize) -> bool {
+    if depth >= MAX_HELPER_FRAMES {
+        return false;
+    }
     let Some(info) = BodyInfo::new(program, env, Body::Function(fn_id)) else { return false };
     if info.body.params == 0 {
         return false;
@@ -980,6 +1017,22 @@ fn helper_checks_non_null_object(program: &Program, env: &ModuleEnv, fn_id: Func
 }
 
 fn helper_checks_own_prop(program: &Program, env: &ModuleEnv, fn_id: FunctionId, depth: usize) -> bool {
+    if depth >= MAX_HELPER_FRAMES {
+        return false;
+    }
+    if let Some(&cached) = env.own_prop_cache.borrow().get(&fn_id) {
+        return cached;
+    }
+    if !env.in_progress.borrow_mut().insert(fn_id) {
+        return false;
+    }
+    let result = helper_checks_own_prop_uncached(program, env, fn_id, depth);
+    env.in_progress.borrow_mut().remove(&fn_id);
+    env.own_prop_cache.borrow_mut().insert(fn_id, result);
+    result
+}
+
+fn helper_checks_own_prop_uncached(program: &Program, env: &ModuleEnv, fn_id: FunctionId, depth: usize) -> bool {
     if depth >= MAX_HELPER_FRAMES {
         return false;
     }

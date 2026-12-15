@@ -112,6 +112,7 @@ pub(super) struct Trace<'p> {
     fields: BTreeMap<(Value, &'p str), Value>,
     outer: BTreeMap<Place, Value>,
     active: BTreeSet<FunctionId>,
+    visits: usize,
 }
 
 impl<'p> Trace<'p> {
@@ -135,6 +136,7 @@ impl<'p> Trace<'p> {
             fields: BTreeMap::new(),
             outer: BTreeMap::new(),
             active: BTreeSet::new(),
+            visits: 0,
         };
         tr.invoke(root, UNKNOWN, &[], UNKNOWN);
         tr
@@ -315,10 +317,11 @@ impl<'p> Trace<'p> {
         if body.opaque || body.order.is_empty() || self.active.contains(&id) {
             return None;
         }
-        if self.active.len() >= 32 {
+        if self.active.len() >= 16 || self.visits >= 96 {
             self.incomplete = true;
             return None;
         }
+        self.visits += 1;
         self.active.insert(id);
         let at = Origin::function(self.p, id);
         let mut locals = vec![UNKNOWN; body.locals.len()];

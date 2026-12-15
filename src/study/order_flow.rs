@@ -422,6 +422,7 @@ pub(super) struct Trace<'p> {
     elements: BTreeMap<Value, Vec<Value>>,
     path: Vec<Point>,
     guards: Vec<(Value, bool)>,
+    visits: usize,
 }
 
 impl<'p> Trace<'p> {
@@ -445,6 +446,7 @@ impl<'p> Trace<'p> {
             elements: BTreeMap::new(),
             path: vec![],
             guards: vec![],
+            visits: 0,
         }
     }
 
@@ -694,10 +696,20 @@ impl<'p> Trace<'p> {
 
     fn invoke(&mut self, id: FunctionId, receiver: Option<Value>, args: &[Value]) -> Option<Value> {
         let cx = Cx::new(self.p, &self.p.summaries, id)?;
-        if cx.body.opaque || (cx.function.is_generator && !(self.iteration && self.path.is_empty())) || !self.active.insert(id) {
+        if self.active.is_empty() {
+            self.visits = 0;
+        }
+        if cx.body.opaque
+            || (cx.function.is_generator && !(self.iteration && self.path.is_empty()))
+            || self.active.len() >= 12
+            || self.visits >= 96
+            || self.events.len() >= 4096
+            || !self.active.insert(id)
+        {
             self.incomplete = true;
             return None;
         }
+        self.visits += 1;
         let body = cx.body;
         let mut locals = Vec::with_capacity(body.locals.len());
         for i in 0..body.locals.len() as Local {

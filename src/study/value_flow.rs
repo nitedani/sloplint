@@ -179,6 +179,7 @@ struct Trace<'p> {
     streams: Vec<Stream>,
     resolutions: Vec<(Id, Id, Id)>,
     bigints: BTreeSet<Id>,
+    visits: usize,
 }
 
 fn relevant(body: &FlowBody, atoms: &[String], calls: &[crate::model::Call], demand: Demand) -> bool {
@@ -405,6 +406,7 @@ impl<'p> Trace<'p> {
             streams: vec![],
             resolutions: vec![],
             bigints: BTreeSet::new(),
+            visits: 0,
         };
         let at = Origin { body: Body::Module(0), span: Span::default() };
         tr.node(at, ALWAYS, Value::Unknown);
@@ -551,11 +553,18 @@ impl<'p> Trace<'p> {
         if body.opaque
             || body.order.is_empty()
             || self.stack.contains(&owner)
-            || self.stack.len() >= 16
+            || self.stack.len() >= 12
             || !self.demand.accepts(p.files[file].kind)
         {
             return UNKNOWN;
         }
+        if self.stack.is_empty() {
+            self.visits = 0;
+        }
+        if self.visits >= 96 {
+            return UNKNOWN;
+        }
+        self.visits += 1;
         self.stack.push(owner);
         let mut locals = vec![UNKNOWN; body.locals.len()];
         let cx = if let Body::Function(id) = owner {

@@ -241,6 +241,7 @@ struct Trace<'p> {
     out: Observations,
     calls: Vec<Site>,
     dependencies: BTreeSet<FileId>,
+    visits: usize,
 }
 
 fn span(program: &Program, site: Site) -> crate::finding::Span {
@@ -299,6 +300,7 @@ impl<'p> Trace<'p> {
             out: Observations::default(),
             calls: vec![],
             dependencies: BTreeSet::new(),
+            visits: 0,
         }
     }
 }
@@ -515,15 +517,20 @@ impl Trace<'_> {
         let file = owner.file(p);
         let facts = &p.files[file];
         let Some(body) = owner.flow(p) else { return Value::Unknown };
-        if body.opaque || !self.demand.accepts(facts) || self.stack.contains(&owner) || self.stack.len() >= 16 {
+        if body.opaque || !self.demand.accepts(facts) || self.stack.contains(&owner) || self.stack.len() >= 12 {
             return Value::Unknown;
         }
         if self.stack.is_empty() {
+            self.visits = 0;
             self.dependencies.clear();
             self.out.routes.ambiguous = false;
             self.out.markers.pending.clear();
             self.out.markers.origins.clear();
         }
+        if self.visits >= 96 {
+            return Value::Unknown;
+        }
+        self.visits += 1;
         self.stack.push(owner);
         if matches!(self.demand, Demand::Route | Demand::Hydration | Demand::Negotiation | Demand::Fields | Demand::Schema | Demand::Lines)
         {
