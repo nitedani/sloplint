@@ -381,6 +381,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::control_flow_as_table::RULE,
     &front::local::pack_react::CONTROLLED_INPUT_WITHOUT_HANDLER,
     &proofs::CRASH_UNSAFE_PERSISTENCE,
+    &proofs::CYCLIC_NEXT_HOP_RECONSTRUCTION,
     &data_clump::RULE,
     &front::local::pillar2_bugs::DATE_MONTH_ZERO_INDEXED_BUG,
     &front::local::mined_rules::DATE_UTC_TWO_DIGIT_YEAR,

@@ -40,6 +40,7 @@ pub mod study_buffers;
 pub mod study_captured_constant;
 pub mod study_chunks;
 pub mod study_countdown;
+pub mod study_cyclic_next_hop;
 pub mod study_drain;
 pub mod study_elapsed;
 pub mod study_equality_match;

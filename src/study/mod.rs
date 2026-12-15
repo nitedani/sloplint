@@ -9,6 +9,7 @@ pub mod ci;
 pub mod clocks;
 pub mod consumer;
 pub mod countdown;
+pub mod cyclic_next_hop;
 pub mod drain;
 pub mod elapsed;
 pub mod equality_match;

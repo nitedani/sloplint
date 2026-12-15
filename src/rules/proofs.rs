@@ -1,4 +1,4 @@
-//! Bridges the 44 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 45 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -620,4 +620,15 @@ proof_rule!(
     study::captured_constant::run,
     "a compiler or bundler constant-to-source emitter outputs bare shadowable global identifiers (`undefined`, `NaN`, `Infinity`, `-Infinity`) or wrong-sign infinities into an expression replacement, letting local bindings capture the injected value",
     "emit capture-free primitive expressions (`void 0`, `0/0`, `1/0`, `-1/0`), grouped where required for precedence or ASI safety, instead of bare global identifiers"
+);
+
+proof_rule!(
+    CYCLIC_NEXT_HOP_RECONSTRUCTION,
+    "cyclic-next-hop-reconstruction",
+    P1,
+    Correctness,
+    Local,
+    study::cyclic_next_hop::run,
+    "all-pairs Floyd-Warshall binary64 relaxation installs a cyclic next-hop table that passes `dist[i][i] < 0` and loops forever in stateless reconstruction, or reverses tree-stack expansion into disconnected routes",
+    "store immutable path-witness tree nodes during relaxation, push `(right, left)` onto an explicit LIFO stack so left expands first, and erase closed suffixes on repeated vertices"
 );

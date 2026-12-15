@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 497 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 498 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 168 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 169 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 39 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -588,6 +588,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `clamped-timer-reset-cycle` | P1 | local | async | A clamped `setTimeout` countdown that resets or miscomputes remaining delay across chunks and never reaches the deadline |
 | `concurrent-scope-ownership-leak` | P1 | shape | lifecycle | Out-of-order concurrent scope entry and exit that corrupts the predecessor chain or hides cleanup leaks |
 | `crash-unsafe-persistence` | P1 | shape | errors | Direct in-place writes or broken renames that lose persisted state when a crash truncates the write mid-save |
+| `cyclic-next-hop-reconstruction` | P1 | local | correctness | All-pairs Floyd-Warshall binary64 relaxation installing a cyclic next-hop table that passes `dist[i][i] < 0` and loops forever in stateless reconstruction, or reversing tree-stack push order into disconnected routes |
 | `destructuring-elision-slot-shift` | P1 | local | correctness | Array-destructuring binding pruning that drops a comma and shifts every later destructured slot |
 | `dst-elapsed-time-drift` | P1 | local | correctness | Elapsed-time units (ms, seconds, minutes, hours) added on a projected wall-clock Date or mis-scaled, overshooting across DST transitions |
 | `exhausted-retry-input` | P1 | shape | correctness | A retried transaction or suspended collection update consuming an outer `Iterable` inside its callback, losing one-shot generator input after rollback |
