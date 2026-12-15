@@ -1,6 +1,6 @@
 //! Deterministic virtual filesystem and byte-prefix crash/recovery simulator for `--study restart`.
 
-use crate::front::study_restart::{RecoveryMode, StoreShape};
+use super::{RecoveryMode, StoreShape};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;

@@ -1,19 +1,18 @@
 //! React Strict Mode Effect Replay Destination Prover (`--study replay`).
 //!
-//! 100% pure Rust over `ReplayEffectIr` extracted by `src/front/study_replay.rs`.
 //! Simulates React 18 development Strict Mode (`setup -> cleanup -> setup`) against an
 //! immutable render closure and mutable router location/match chain across the 48-mount
 //! matrix (3 base prefixes x 2 relative children x 2 modes x {relative, absolute} x {Strict, Plain}).
 
-use crate::front::study_replay::{self, RelativeOption, ReplaceOption, ReplayEffectIr, TargetKind};
-use crate::model::Program;
+use super::order_flow::{self, Action, Call, Kind, Run, Trace, Value as Id};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{BinOp, FunctionId, Program};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const BASE_PREFIXES: [&str; 3] = ["/", "/a", "/a/c"];
 const RELATIVE_CHILDREN: [&str; 2] = ["b", "d"];
-const MAX_CASES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolutionMode {
@@ -124,27 +123,349 @@ pub struct ReplayProof {
     pub canonical_witness: Option<MountRun>,
 }
 
-/// Runs the `--study replay` Strict Mode effect replay prover against `head` (and optional `base`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetKind {
+    /// Absolute path literal (e.g. `"/dashboard"` or `` `/users/${id}` ``) — invariant under replay.
+    AbsoluteLiteral(String),
+    /// Derived in render body via `useResolvedPath` / `resolvePath` / `resolveTo` / `createPath` / `useHref`.
+    ResolvedAtRender { resolver: String, serialized_with_create_path: bool },
+    /// Relative string literal (e.g. `"b"`, `"./child"`, `"../next"`) passed raw into the effect.
+    RelativeLiteral(String),
+    /// Dynamic prop, parameter, or unresolved local value (e.g. `to` in `<Navigate to={to} />`).
+    UnresolvedDynamic(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RelativeOption {
+    DefaultRoute,
+    Route,
+    Path,
+    Dynamic(String),
+}
+
+impl RelativeOption {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::DefaultRoute => "route (default)",
+            Self::Route => "route",
+            Self::Path => "path",
+            Self::Dynamic(expr) => expr.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReplaceOption {
+    Absent,
+    True,
+    False,
+    Dynamic(String),
+}
+
+struct ReplayEffectIr {
+    component_name: String,
+    path: String,
+    source_digests: Vec<(String, String)>,
+    effect_hook: String,
+    nav_source: &'static str,
+    nav_callee: String,
+    target_expr: String,
+    target_kind: TargetKind,
+    relative: RelativeOption,
+    replace: ReplaceOption,
+    state_expr: Option<String>,
+    cleanup_has_rollback: bool,
+    ref_guard: Option<String>,
+    is_async_deferred: bool,
+    sites: Vec<StudySite>,
+}
+
+fn hook(name: &str) -> bool {
+    matches!(name, "useEffect" | "useLayoutEffect" | "useIsomorphicLayoutEffect")
+}
+
+fn react(t: &Trace, call: &Call) -> bool {
+    matches!(call.binding, ResolvedTarget::Imported { module: "react", .. } | ResolvedTarget::Global { .. })
+        || call.receiver.is_some_and(|v| matches!(t.kind(v), Kind::Global("React")))
+        || call.api() == Some("useIsomorphicLayoutEffect")
+}
+
+fn router_api<'p>(t: &Trace<'p>, call: &Call<'p>) -> Option<&'p str> {
+    match call.binding {
+        ResolvedTarget::Imported { module, .. }
+            if !matches!(module, "react-router-dom" | "react-router" | "@remix-run/react" | "@tanstack/react-router") =>
+        {
+            None
+        }
+        ResolvedTarget::Method { .. } => None,
+        ResolvedTarget::Unknown(_) if call.callee.is_some_and(|v| t.module_binding(t.cell(v)).is_some()) => Some(call.name),
+        _ => call.api(),
+    }
+}
+
+fn navigation(t: &Trace, call: &Call) -> Option<&'static str> {
+    let (source, method) = match (call.receiver, call.callee) {
+        (Some(base), _) if call.name == "navigate" => (base, true),
+        (None, Some(v)) => match t.kind(v) {
+            Kind::Field(base, "navigate") => (base, true),
+            _ => (v, false),
+        },
+        _ => return None,
+    };
+    if let Some((_, origin)) = t.origin(source) {
+        return match router_api(t, origin) {
+            Some("useNavigate") if !method => Some("useNavigate()"),
+            Some("useRouter") if method => Some("useNavigate()"),
+            _ if method && react(t, origin) && origin.api() == Some("useContext") => Some("context"),
+            _ => None,
+        };
+    }
+    match t.kind(source) {
+        Kind::Binding(id, local)
+            if (local as usize) < t.p.function(id).params.len() && (method || t.label(t.resolve(source)) == "navigate") =>
+        {
+            Some("prop/param")
+        }
+        Kind::Field(_, "router" | "navigator") if method => Some("prop/param"),
+        _ => None,
+    }
+}
+
+fn expression(t: &Trace, v: Id) -> String {
+    match t.kind(v) {
+        Kind::Text(s) => format!("{s:?}"),
+        Kind::Bool(b) => b.to_string(),
+        _ => t.label(v).into(),
+    }
+}
+
+fn destination(t: &Trace, mut v: Id, render_end: usize, memo: &BTreeMap<Id, Id>) -> (TargetKind, Option<StudySite>) {
+    let mut serialized = false;
+    let mut seen = BTreeSet::new();
+    while seen.insert(t.resolve(v)) {
+        match t.kind(v) {
+            Kind::Text(path) if path.starts_with('/') => return (TargetKind::AbsoluteLiteral(path.into()), None),
+            Kind::Text(path) => return (TargetKind::RelativeLiteral(path.into()), None),
+            Kind::Binary(BinOp::Add, mut left, _) => {
+                while let Kind::Binary(BinOp::Add, prefix, _) = t.kind(left) {
+                    left = prefix;
+                }
+                if let Kind::Text(prefix) = t.kind(left)
+                    && prefix.starts_with('/')
+                {
+                    return (TargetKind::AbsoluteLiteral(format!("{prefix}…")), None);
+                }
+                break;
+            }
+            Kind::Object if let Some(value) = t.property(v, "pathname") => v = value,
+            Kind::Field(base, "pathname") => v = base,
+            Kind::Call(i) if i < render_end => {
+                let call = t.events[i].call().unwrap();
+                if let Some(&value) = memo.get(&call.result) {
+                    v = value;
+                    continue;
+                }
+                match router_api(t, call) {
+                    Some("createPath") if !call.args.is_empty() => {
+                        v = call.args[0];
+                        serialized = true;
+                    }
+                    Some(api @ ("useResolvedPath" | "resolvePath" | "resolveTo" | "useHref")) => {
+                        let site = t.events[i].site(t.p, format!("render-time resolution via `{api}`"));
+                        let resolver = if serialized { format!("{api} + createPath") } else { api.into() };
+                        return (TargetKind::ResolvedAtRender { resolver, serialized_with_create_path: serialized }, Some(site));
+                    }
+                    _ => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    (TargetKind::UnresolvedDynamic(expression(t, v)), None)
+}
+
+fn ref_guard(t: &Trace, setup: &Run) -> Option<String> {
+    t.events[setup.events.clone()].iter().find_map(|e| {
+        let Action::Branch { mut value, .. } = e.action else { return None };
+        if let Kind::Not(inner) = t.kind(value) {
+            value = inner;
+        }
+        let Kind::Read { cell, base: Some(base), .. } = t.values[value] else { return None };
+        (matches!(t.values[cell], Kind::Field(_, "current")) && t.writes(setup.events.clone()).any(|(_, k, _)| k == cell))
+            .then(|| t.label(base).to_owned())
+    })
+}
+
+struct Setup<'a> {
+    root: FunctionId,
+    hook: &'a str,
+    site: StudySite,
+    render_end: usize,
+    memo: &'a BTreeMap<Id, Id>,
+    guard: Option<String>,
+    rollback: bool,
+}
+
+impl Setup<'_> {
+    fn navigation(&self, effect: &Trace, i: usize, c: &Call, deferred: bool) -> Option<ReplayEffectIr> {
+        let nav_source = navigation(effect, c)?;
+        let &to = c.args.first()?;
+        if effect.number(to).is_some() {
+            return None;
+        }
+        let (target_kind, resolve_site) = destination(effect, to, self.render_end, self.memo);
+        let option = |key| c.args.get(1).and_then(|&v| effect.property(v, key));
+        let relative = match option("relative") {
+            None => RelativeOption::DefaultRoute,
+            Some(v) => match effect.kind(v) {
+                Kind::Text("path") => RelativeOption::Path,
+                Kind::Text("route") => RelativeOption::Route,
+                _ => RelativeOption::Dynamic(expression(effect, v)),
+            },
+        };
+        let replace = match option("replace") {
+            None => ReplaceOption::Absent,
+            Some(v) => match effect.bool_value(v) {
+                Some(true) => ReplaceOption::True,
+                Some(false) => ReplaceOption::False,
+                None => ReplaceOption::Dynamic(expression(effect, v)),
+            },
+        };
+        let nav_callee = c.receiver.map_or_else(|| c.name.into(), |v| format!("{}.navigate", effect.label(v)));
+        let mut sites = vec![self.site.clone(), effect.events[i].site(effect.p, format!("navigation call `{nav_callee}(...)`"))];
+        sites.extend(resolve_site);
+        Some(ReplayEffectIr {
+            component_name: order_flow::name(effect.p, self.root).into(),
+            path: sites[0].path.clone(),
+            source_digests: order_flow::digests(effect.p, &sites),
+            effect_hook: self.hook.into(),
+            nav_source,
+            nav_callee,
+            target_expr: expression(effect, to),
+            target_kind,
+            relative,
+            replace,
+            state_expr: option("state").map(|v| expression(effect, v)),
+            cleanup_has_rollback: self.rollback,
+            ref_guard: self.guard.clone(),
+            is_async_deferred: deferred,
+            sites,
+        })
+    }
+}
+
+fn collect_effect(t: &Trace, root: FunctionId, index: usize, memo: &BTreeMap<Id, Id>, effects: &mut Vec<ReplayEffectIr>) {
+    let Some(call) = t.events[index].call() else { return };
+    let Some(api) = call.api().filter(|name| hook(name) && react(t, call)) else { return };
+    let Some(callback) = call.args.first().and_then(|v| t.closure(*v)) else { return };
+    let mut effect = t.clone();
+    let setup = effect.run(callback, None, &[]);
+    let guard = ref_guard(&effect, &setup);
+    let rollback = setup.result.and_then(|v| effect.closure(v)).is_some_and(|cleanup| {
+        let run = effect.run(cleanup, None, &[]);
+        effect
+            .calls(run.events)
+            .any(|(_, c)| navigation(&effect, c).is_some() || matches!(c.name, "abort" | "back" | "go" | "cancel" | "clearTimeout"))
+    });
+    let mut runs = vec![(setup.events.clone(), t.p.function(callback).is_async)];
+    for i in setup.events {
+        let Some(c) = effect.events[i].call() else { continue };
+        if c.target.is_none()
+            && matches!(c.name, "setTimeout" | "then" | "queueMicrotask" | "requestAnimationFrame")
+            && let Some(cb) = c.args.first().and_then(|v| effect.closure(*v))
+        {
+            runs.push((effect.run(cb, None, &[]).events, true));
+        }
+    }
+    let setup = Setup {
+        root,
+        hook: api,
+        site: t.events[index].root_site(t.p, format!("{api} effect")),
+        render_end: t.events.len(),
+        memo,
+        guard,
+        rollback,
+    };
+    for (range, deferred) in runs {
+        effects.extend(
+            effect
+                .calls(range.clone())
+                .filter_map(|(i, c)| setup.navigation(&effect, i, c, deferred || effect.awaits(range.start..i).next().is_some())),
+        );
+    }
+}
+
+fn extract_program(p: &Program) -> Vec<ReplayEffectIr> {
+    let mut effects = Vec::new();
+    let seeds = order_flow::api_users(p, hook).collect();
+    for (root, parents) in order_flow::callers_of(p, seeds) {
+        if !parents.is_empty() && p.function(root).exported_as.is_empty() {
+            continue;
+        }
+        let mut t = Trace::lifecycle(p);
+        let render = t.run(root, None, &[]);
+        let mut memo = BTreeMap::new();
+        for index in render.events.clone() {
+            let Some(call) = t.events[index].call() else { continue };
+            if react(&t, call)
+                && call.api() == Some("useMemo")
+                && let Some(cb) = call.args.first().and_then(|v| t.closure(*v))
+            {
+                let result = call.result;
+                if let Some(value) = t.run(cb, None, &[]).result {
+                    memo.insert(result, value);
+                }
+            }
+        }
+        for index in render.events {
+            collect_effect(&t, root, index, &memo, &mut effects);
+        }
+    }
+    effects
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Contract<'a> {
+    Absolute(&'a str),
+    Relative(&'a str),
+    Resolved,
+    Dynamic,
+}
+
+impl ReplayEffectIr {
+    fn contract(&self) -> Option<Contract<'_>> {
+        if self.ref_guard.is_some() || self.is_async_deferred || self.cleanup_has_rollback {
+            return None;
+        }
+        Some(match &self.target_kind {
+            TargetKind::AbsoluteLiteral(path) => Contract::Absolute(path),
+            TargetKind::ResolvedAtRender { .. } => Contract::Resolved,
+            TargetKind::UnresolvedDynamic(_) => Contract::Dynamic,
+            TargetKind::RelativeLiteral(lit) => Contract::Relative(lit),
+        })
+    }
+}
+
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_effects = study_replay::extract_program(head);
-    let base_effects = base.map(study_replay::extract_program).unwrap_or_default();
-
-    let mut base_by_id: BTreeMap<&str, (&ReplayEffectIr, Option<ReplayProof>)> = BTreeMap::new();
-    let mut base_by_comp: BTreeMap<(&str, &str), (&ReplayEffectIr, Option<ReplayProof>)> = BTreeMap::new();
-    for be in &base_effects {
-        let proof = prove_effect(be);
-        base_by_id.insert(be.id_key.as_str(), (be, proof.clone()));
-        base_by_comp.insert((be.path.as_str(), be.component_name.as_str()), (be, proof));
+    let head_effects = extract_program(head);
+    let base_effects = base.map(extract_program).unwrap_or_default();
+    let mut proofs = BTreeMap::new();
+    for model in head_effects.iter().chain(&base_effects).filter_map(ReplayEffectIr::contract) {
+        proofs.entry(model).or_insert_with(|| prove_effect(model));
     }
-
+    let proof = |e| proofs.get(&ReplayEffectIr::contract(e)?)?.as_ref();
+    let mut previous = BTreeMap::new();
+    for e in &base_effects {
+        previous.entry((&e.path, &e.component_name)).or_insert_with(std::collections::VecDeque::new).push_back(proof(e));
+    }
     let mut used_ids = BTreeSet::new();
-    let mut cases = Vec::new();
-    for effect in head_effects.iter().take(MAX_CASES) {
-        let base_match =
-            base_by_id.get(effect.id_key.as_str()).or_else(|| base_by_comp.get(&(effect.path.as_str(), effect.component_name.as_str())));
-        cases.push(build_case(effect, base.is_some(), base_match, &mut used_ids));
-    }
-    cases
+    head_effects
+        .iter()
+        .map(|e| {
+            let before = previous.get_mut(&(&e.path, &e.component_name)).and_then(|v| v.pop_front()).flatten();
+            build_case(e, proof(e), base.is_some(), before, &mut used_ids)
+        })
+        .collect()
 }
 
 /// Simulates a single mount (Plain: `setup`; Strict Mode: `setup -> cleanup -> setup`).
@@ -290,15 +611,12 @@ fn summarize_runs(runs: Vec<MountRun>) -> ReplayProof {
     }
 }
 
-fn prove_effect(effect: &ReplayEffectIr) -> Option<ReplayProof> {
-    if effect.ref_guard.is_some() || effect.is_async_deferred || effect.cleanup_has_rollback {
-        return None;
-    }
-    match &effect.target_kind {
-        TargetKind::AbsoluteLiteral(path) => Some(prove_matrix(true, Some(path.as_str()))),
-        TargetKind::ResolvedAtRender { .. } => Some(prove_matrix(true, None)),
-        TargetKind::UnresolvedDynamic(_) => Some(prove_matrix(false, None)),
-        TargetKind::RelativeLiteral(lit) => {
+fn prove_effect(model: Contract) -> Option<ReplayProof> {
+    match model {
+        Contract::Absolute(path) => Some(prove_matrix(true, Some(path))),
+        Contract::Resolved => Some(prove_matrix(true, None)),
+        Contract::Dynamic => Some(prove_matrix(false, None)),
+        Contract::Relative(lit) => {
             let proof = prove_relative_literal(lit, false);
             if proof.strict_relative_drifted == 0 && lit.contains("..") {
                 // Parent traversal (`../next`) depends on multi-segment route definitions outside single-segment model.
@@ -365,11 +683,13 @@ fn build_segment_matches(pathname: &str) -> Vec<RouteMatch> {
 
 fn build_case(
     effect: &ReplayEffectIr,
+    proof: Option<&ReplayProof>,
     has_base: bool,
-    base_match: Option<&(&ReplayEffectIr, Option<ReplayProof>)>,
+    base_match: Option<&ReplayProof>,
     used_ids: &mut BTreeSet<String>,
 ) -> StudyCase {
-    let base_id = format!("replay:{}:{:05}:{:04}", effect.path, effect.navigate_site.line, effect.navigate_site.column);
+    let anchor = if effect.path == effect.sites[1].path { &effect.sites[1] } else { &effect.sites[0] };
+    let base_id = format!("replay:{}:{:05}:{:04}", effect.path, anchor.line, anchor.column);
     let mut id = base_id.clone();
     let mut suffix = 2usize;
     while !used_ids.insert(id.clone()) {
@@ -377,11 +697,10 @@ fn build_case(
         suffix += 1;
     }
 
-    let proof = prove_effect(effect);
-    let sites = collect_sites(effect);
+    let sites = effect.sites.clone();
     let repair_code = synthesize_render_resolution(effect);
-    let alternatives = build_alternatives(effect, proof.as_ref(), &repair_code);
-    let title = format!("Strict Mode effect replay in {} ({}:{})", effect.component_name, effect.path, effect.navigate_site.line);
+    let alternatives = build_alternatives(effect, proof, &repair_code);
+    let title = format!("Strict Mode effect replay in {} ({}:{})", effect.component_name, effect.path, anchor.line);
     let scope = "React 18 development Strict Mode (setup -> cleanup -> setup) · 48-mount matrix (3 bases x 2 children x 2 modes x {relative, absolute} x {Strict, Plain})".to_string();
     let assumptions = vec![
         "Immutable render closure shared across Mount 1 setup and Mount 2 Strict Mode replay.".to_string(),
@@ -390,7 +709,7 @@ fn build_case(
         format!(
             "Navigation via `{}` ({}) inside `{}` (relative option: {}).",
             effect.nav_callee,
-            effect.nav_source.as_str(),
+            effect.nav_source,
             effect.effect_hook.as_str(),
             effect.relative.as_str()
         ),
@@ -406,7 +725,7 @@ fn build_case(
             status: StudyStatus::Unknown,
             scope,
             assumptions,
-            source_digests: vec![(effect.path.clone(), effect.source_digest.clone())],
+            source_digests: effect.source_digests.clone(),
             sites,
             summary_metrics: vec![
                 ("Component".to_string(), effect.component_name.clone()),
@@ -424,8 +743,8 @@ fn build_case(
     };
 
     let status = if proof.strict_relative_drifted > 0 { StudyStatus::Witness } else { StudyStatus::ExhaustiveWithinScope };
-    let diff_note = build_diff_note(has_base, base_match, &proof);
-    let headline = build_headline(effect, &proof, diff_note.as_ref());
+    let diff_note = build_diff_note(has_base, base_match, proof);
+    let headline = build_headline(effect, proof, diff_note.as_ref());
 
     let mut summary_metrics = vec![
         ("Strict Mode relative drift".to_string(), format!("{} / {}", proof.strict_relative_drifted, proof.strict_relative_total)),
@@ -437,8 +756,8 @@ fn build_case(
         summary_metrics.push(("Diff vs base".to_string(), dn.metric.clone()));
     }
 
-    let (input, observations) = build_observations(effect, &proof, diff_note.as_ref());
-    let interactive = build_interactive(effect, &proof, &repair_code);
+    let (input, observations) = build_observations(effect, proof, diff_note.as_ref());
+    let interactive = build_interactive(effect, proof, &repair_code);
     let coverage = if status == StudyStatus::Witness {
         format!(
             "exhaustive over {} simulated mounts: {}/{} relative Strict Mode mounts drift; {}/{} controls pass",
@@ -459,7 +778,7 @@ fn build_case(
         status,
         scope,
         assumptions,
-        source_digests: vec![(effect.path.clone(), effect.source_digest.clone())],
+        source_digests: effect.source_digests.clone(),
         sites,
         summary_metrics,
         input,
@@ -469,35 +788,6 @@ fn build_case(
         coverage,
         unknown_reason: None,
     }
-}
-
-fn collect_sites(effect: &ReplayEffectIr) -> Vec<StudySite> {
-    let mut sites = vec![
-        StudySite {
-            path: effect.effect_site.path.clone(),
-            line: effect.effect_site.line,
-            column: effect.effect_site.column,
-            label: effect.effect_site.label.clone(),
-            excerpt: effect.effect_site.excerpt.clone(),
-        },
-        StudySite {
-            path: effect.navigate_site.path.clone(),
-            line: effect.navigate_site.line,
-            column: effect.navigate_site.column,
-            label: effect.navigate_site.label.clone(),
-            excerpt: effect.navigate_site.excerpt.clone(),
-        },
-    ];
-    if let Some(rs) = &effect.resolve_site {
-        sites.push(StudySite {
-            path: rs.path.clone(),
-            line: rs.line,
-            column: rs.column,
-            label: rs.label.clone(),
-            excerpt: rs.excerpt.clone(),
-        });
-    }
-    sites
 }
 
 fn unknown_reason(effect: &ReplayEffectIr) -> String {
@@ -543,15 +833,11 @@ struct DiffNote {
     observation: String,
 }
 
-fn build_diff_note(
-    has_base: bool,
-    base_match: Option<&(&ReplayEffectIr, Option<ReplayProof>)>,
-    head_proof: &ReplayProof,
-) -> Option<DiffNote> {
+fn build_diff_note(has_base: bool, base_match: Option<&ReplayProof>, head_proof: &ReplayProof) -> Option<DiffNote> {
     if !has_base {
         return None;
     }
-    let Some((_, Some(base_proof))) = base_match else {
+    let Some(base_proof) = base_match else {
         if head_proof.strict_relative_drifted > 0 {
             return Some(DiffNote {
                 is_regression: true,
@@ -788,7 +1074,7 @@ fn build_alternatives(effect: &ReplayEffectIr, proof: Option<&ReplayProof>, repa
                 witness_line,
                 format!("{}/{} controls still pass, masking the bug outside Strict Mode", p.controls_passed, p.controls_total),
             ],
-            code: Some(effect.navigate_site.excerpt.clone()),
+            code: Some(effect.sites[1].excerpt.clone()),
             highlight: Some("Mount 2 resolves relative to Mount 1's mutated router location".to_string()),
             breaks: true,
         });

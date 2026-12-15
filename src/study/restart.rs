@@ -3,8 +3,8 @@
 #[path = "file_image.rs"]
 pub mod file_image;
 
-use crate::front::study_restart::{self, PersistencePair, RecoveryMode, WriteStrategy};
-use crate::model::Program;
+use super::order_flow::{self, Action, Call, Kind, Trace, Value};
+use crate::model::{BinOp, FileId, FunctionId, Program, Term};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use file_image::{ModeSimulation, RestartCut, simulate_atomic_temp_rename, simulate_broken_rename, simulate_direct_write};
 use serde::Serialize;
@@ -25,9 +25,375 @@ struct RestartInteractive {
     modes: Vec<RestartModeSpec>,
 }
 
+const READ_METHODS: &[&str] = &[
+    "readFile",
+    "readFileSync",
+    "readText",
+    "readTextSync",
+    "readTextFile",
+    "readTextFileSync",
+    "readJson",
+    "readJsonSync",
+    "readJSON",
+    "readJSONSync",
+];
+const DIRECT_JSON_READ_METHODS: &[&str] = &["readJson", "readJsonSync", "readJSON", "readJSONSync"];
+const WRITE_METHODS: &[&str] = &[
+    "writeFile",
+    "writeFileSync",
+    "writeText",
+    "writeTextSync",
+    "writeTextFile",
+    "writeTextFileSync",
+    "writeJson",
+    "writeJsonSync",
+    "writeJSON",
+    "writeJSONSync",
+    "outputJson",
+    "outputJsonSync",
+    "outputFile",
+    "outputFileSync",
+    "write",
+];
+const DIRECT_JSON_WRITE_METHODS: &[&str] = &["writeJson", "writeJsonSync", "writeJSON", "writeJSONSync", "outputJson", "outputJsonSync"];
+const RENAME_METHODS: &[&str] = &["rename", "renameSync", "move", "moveSync"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecoveryMode {
+    /// Invalid JSON is caught and silently replaced with an empty default (`[]`, `{}`, `{ projects: [] }`).
+    SilentEmpty,
+    /// Invalid JSON throws (no catch around parse, or catch only handles `ENOENT` and rethrows).
+    StrictThrow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum WriteStrategy {
+    /// Writes serialized JSON directly to the destination path.
+    DirectWrite,
+    /// Writes to a sibling temporary path and atomically replaces the exact destination via `rename`.
+    AtomicTempRename,
+    /// Uses temp+`rename` when available, with a direct-write fallback branch when `rename` is absent.
+    AtomicWithDirectFallback { guard_expr: String },
+    /// Writes to a temp path and renames, but the rename source or destination does not match the target.
+    BrokenRename { rename_dest: String, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StoreShape {
+    /// Object with a primary record array field, e.g. `{"projects":["/a"]}`.
+    ObjectArrayField { field: String },
+    /// Top-level JSON array, e.g. `["/a"]`.
+    Array,
+    /// Top-level JSON object map, e.g. `{"/a":true}`.
+    ObjectMap,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Location {
+    Literal(String),
+    Parameter(String),
+    Module(FileId, String),
+    Derived(String),
+}
+
+impl Location {
+    fn display(&self) -> &str {
+        match self {
+            Self::Literal(s) | Self::Parameter(s) | Self::Module(_, s) | Self::Derived(s) => s,
+        }
+    }
+}
+
+fn location(t: &Trace, v: Value) -> Option<Location> {
+    Some(match t.kind(v) {
+        Kind::Text(s) => Location::Literal(s.into()),
+        Kind::Binding(id, local) if (local as usize) < t.p.function(id).params.len() => Location::Parameter(t.label(t.resolve(v)).into()),
+        Kind::Unknown => {
+            let (file, name) = t.module_binding(t.resolve(v))?;
+            Location::Module(file, name.into())
+        }
+        Kind::Field(base, key) => Location::Derived(format!("{}.{key}", t.label(base))),
+        Kind::Binary(BinOp::Add, a, b) => Location::Derived(format!("{}{}", location(t, a)?.display(), location(t, b)?.display())),
+        Kind::Call(i) => {
+            let c = t.events[i].call()?;
+            let args = c.args.iter().map(|&v| Some(location(t, v)?.display().to_owned())).collect::<Option<Vec<_>>>()?;
+            Location::Derived(format!("{}({})", c.name, args.join(", ")))
+        }
+        _ => return None,
+    })
+}
+
+#[derive(Clone)]
+struct ReaderInfo {
+    function_name: String,
+    target: Location,
+    recovery: RecoveryMode,
+    fallback_excerpt: Option<String>,
+    shape: StoreShape,
+    site: StudySite,
+}
+
+#[derive(Clone)]
+struct WriterInfo {
+    function_name: String,
+    target: Location,
+    strategy: WriteStrategy,
+    site: StudySite,
+}
+
+struct PersistencePair {
+    key: String,
+    file_path: String,
+    source_digests: Vec<(String, String)>,
+    store_name: String,
+    reader: ReaderInfo,
+    writer: WriterInfo,
+    mutator: Option<StudySite>,
+}
+
+fn global(t: &Trace, c: &Call, name: &str) -> bool {
+    c.receiver.is_some_and(|v| matches!(t.kind(v), Kind::Global(g) if g == name))
+}
+
+fn shape(t: &Trace, value: Value) -> Option<StoreShape> {
+    match t.kind(value) {
+        Kind::Array(_) => Some(StoreShape::Array),
+        Kind::Object => {
+            for (_, cell, v) in t.writes(0..t.events.len()) {
+                if let Kind::Field(base, key) = t.values[cell]
+                    && t.same(base, value)
+                    && matches!(t.kind(v), Kind::Array(_))
+                {
+                    return Some(StoreShape::ObjectArrayField { field: key.into() });
+                }
+            }
+            Some(StoreShape::ObjectMap)
+        }
+        _ => None,
+    }
+}
+
+fn recovery(t: &Trace, at: usize) -> Option<(StoreShape, String)> {
+    let source = &t.events[at];
+    if let Some(handler) = source.handler(t.p, "SyntaxError") {
+        let mut fallback = None;
+        for e in t.events.iter().filter(|e| handler(e)) {
+            if matches!(e.flow(t.p).blocks[e.block() as usize].term, Term::Throw(_)) {
+                return None;
+            }
+            if let Action::Exit(Some(v)) | Action::Write { value: v, .. } = e.action
+                && let Some(s) = shape(t, v)
+            {
+                fallback = Some((s, e.site(t.p, "").excerpt));
+            }
+        }
+        return fallback.or_else(|| Some((StoreShape::Array, "catch".into())));
+    }
+    for (i, call) in t.calls(at + 1..t.events.len()) {
+        if call.api() == Some("catch") && call.receiver.is_some_and(|v| t.depends_on(v, source.call().unwrap().result, i)) {
+            let callback = t.closure(*call.args.first()?)?;
+            let mut chain = t.clone();
+            let run = chain.run(callback, None, &[]);
+            if chain.events[run.events].iter().any(|e| matches!(e.flow(t.p).blocks[e.block() as usize].term, Term::Throw(_))) {
+                return None;
+            }
+            return Some((shape(&chain, run.result?)?, t.events[i].site(t.p, "").excerpt));
+        }
+    }
+    None
+}
+
+fn read(t: &Trace, i: usize, call: &Call, name: &str) -> Option<ReaderInfo> {
+    let api = call.api()?;
+    let (path, direct) = if READ_METHODS.contains(&api) {
+        (*call.args.first()?, DIRECT_JSON_READ_METHODS.contains(&api))
+    } else if matches!(api, "json" | "text") {
+        let (_, open) = t.origin(call.receiver?)?;
+        if open.name != "file" || !global(t, open, "Bun") {
+            return None;
+        }
+        (*open.args.first()?, api == "json")
+    } else {
+        return None;
+    };
+    let parse = if direct {
+        i
+    } else {
+        t.calls(i + 1..t.events.len())
+            .find(|(j, c)| c.name == "parse" && global(t, c, "JSON") && c.args.first().is_some_and(|&v| t.depends_on(v, call.result, *j)))?
+            .0
+    };
+    let (recovery, shape, fallback_excerpt) = match recovery(t, parse) {
+        Some((shape, excerpt)) => (RecoveryMode::SilentEmpty, shape, Some(excerpt)),
+        None => (RecoveryMode::StrictThrow, StoreShape::Array, None),
+    };
+    Some(ReaderInfo {
+        function_name: name.into(),
+        target: location(t, path)?,
+        recovery,
+        fallback_excerpt,
+        shape,
+        site: t.events[i].site(t.p, ""),
+    })
+}
+
+fn json_write(t: &Trace, i: usize, c: &Call) -> bool {
+    let Some(api) = c.api() else { return false };
+    if !WRITE_METHODS.contains(&api) || (api == "write" && !global(t, c, "Bun")) || c.args.len() < 2 {
+        return false;
+    }
+    DIRECT_JSON_WRITE_METHODS.contains(&api)
+        || t.calls(0..i)
+            .any(|(_, encode)| encode.name == "stringify" && global(t, encode, "JSON") && t.depends_on(c.args[1], encode.result, i))
+}
+
+fn writes(t: &Trace, name: &str) -> Vec<WriterInfo> {
+    let mut pending: BTreeMap<_, _> =
+        t.calls(0..t.events.len()).filter(|&(i, c)| json_write(t, i, c)).map(|(i, c)| (i, c.args[0])).collect();
+    let mut writers = Vec::new();
+    let writer = |i: usize, target, strategy| WriterInfo { function_name: name.into(), target, strategy, site: t.events[i].site(t.p, "") };
+    for (i, rename) in t.calls(0..t.events.len()) {
+        if !rename.api().is_some_and(|api| RENAME_METHODS.contains(&api)) {
+            continue;
+        }
+        let [src, dst, ..] = rename.args[..] else { continue };
+        let Some((&write, &temp)) = pending
+            .range(..i)
+            .rev()
+            .find(|&(_, &v)| t.same(v, src))
+            .or_else(|| (pending.len() == 1).then(|| pending.range(..i).next()).flatten())
+        else {
+            continue;
+        };
+        let same = |a, b| t.same(a, b) || location(t, a).is_some_and(|x| Some(x) == location(t, b));
+        let mut target = dst;
+        let mut prefix = temp;
+        while let Kind::Binary(BinOp::Add, left, _) = t.kind(prefix) {
+            target = left;
+            if same(target, dst) {
+                break;
+            }
+            prefix = left;
+        }
+        let Some(path) = location(t, target) else { continue };
+        pending.remove(&write);
+        if !same(temp, src) || same(temp, dst) || !same(target, dst) {
+            let rename_dest = location(t, dst).map_or_else(|| t.label(dst).into(), |d| d.display().to_owned());
+            let reason = format!("rename does not move the written temporary file to `{}`", path.display());
+            writers.push(writer(write, path, WriteStrategy::BrokenRename { rename_dest, reason }));
+        } else if let Some((&fallback, _)) = pending.iter().find(|&(_, &v)| same(v, dst)) {
+            pending.remove(&fallback);
+            let guard_expr = t.events[i]
+                .guards
+                .iter()
+                .find_map(|&(v, _)| {
+                    let Kind::Field(receiver, key) = t.kind(v) else { return None };
+                    Some(format!("{}.{key}", t.label(receiver)))
+                })
+                .unwrap_or_else(|| rename.name.into());
+            writers.push(writer(fallback, path, WriteStrategy::AtomicWithDirectFallback { guard_expr }));
+        } else {
+            writers.push(writer(write, path, WriteStrategy::AtomicTempRename));
+        }
+    }
+    for (i, v) in pending {
+        if let Some(path) = location(t, v) {
+            writers.push(writer(i, path, WriteStrategy::DirectWrite));
+        }
+    }
+    writers
+}
+
+#[derive(Default)]
+struct Store {
+    readers: Vec<ReaderInfo>,
+    writers: Vec<WriterInfo>,
+}
+
+impl Store {
+    fn pair(&self, p: &Program, file: FileId, root: Option<FunctionId>, pairs: &mut Vec<PersistencePair>) {
+        let path = &p.files[file].path;
+        let unique = root.is_none() && self.readers.len() == 1 && self.writers.len() == 1;
+        for reader in &self.readers {
+            for writer in &self.writers {
+                if reader.target != writer.target
+                    && !(unique && matches!((&reader.target, &writer.target), (Location::Parameter(_), Location::Parameter(_))))
+                {
+                    continue;
+                }
+                let store_name = if reader.function_name == writer.function_name {
+                    reader.function_name.clone()
+                } else {
+                    format!("{}/{}", reader.function_name, writer.function_name)
+                };
+                let mut digests = order_flow::digests(p, &[reader.site.clone(), writer.site.clone()]);
+                if !digests.iter().any(|(file, _)| file == path.as_str()) {
+                    digests.push((path.to_string(), order_flow::digest(p, path)));
+                }
+                pairs.push(PersistencePair {
+                    key: format!("{path}::{store_name}::{}", reader.target.display()),
+                    file_path: path.to_string(),
+                    source_digests: digests,
+                    store_name,
+                    reader: reader.clone(),
+                    writer: writer.clone(),
+                    mutator: root.map(|id| {
+                        order_flow::site(p, file, p.function(id).span, format!("mutator `{}` (read-modify-write)", order_flow::name(p, id)))
+                    }),
+                });
+            }
+        }
+    }
+}
+
+fn extract_program(p: &Program) -> Vec<PersistencePair> {
+    let seeds = order_flow::api_users(p, |api| READ_METHODS.contains(&api) || (api != "write" && WRITE_METHODS.contains(&api)))
+        .chain(order_flow::global_users(p, "Bun"))
+        .collect();
+    let mut modules = BTreeMap::new();
+    let mut pairs = Vec::new();
+    for (root, parents) in order_flow::callers_of(p, seeds) {
+        if !parents.is_empty() && p.function(root).exported_as.is_empty() {
+            continue;
+        }
+        let file = p.calls.functions[root].0;
+        let name = order_flow::name(p, root);
+        if [".generated.ts", ".generated.js", ".g.ts"].iter().any(|suffix| p.files[file].path.as_str().ends_with(suffix)) {
+            continue;
+        }
+        let mut trace = Trace::lifecycle(p);
+        let run = trace.run(root, None, &[]);
+        let readers = trace.calls(run.events).filter_map(|(i, c)| read(&trace, i, c, name)).collect::<Vec<_>>();
+        let writers = writes(&trace, name);
+        if !readers.is_empty() && !writers.is_empty() {
+            Store { readers, writers }.pair(p, file, Some(root), &mut pairs);
+        } else {
+            let module = modules.entry((file, p.function(root).class.as_deref())).or_insert_with(Store::default);
+            module.readers.extend(readers);
+            module.writers.extend(writers);
+        }
+    }
+    for ((file, _), store) in modules {
+        store.pair(p, file, None, &mut pairs);
+    }
+    let endpoints = |pair: &PersistencePair| {
+        let key = |s: &StudySite| (s.path.clone(), s.line, s.column);
+        (key(&pair.reader.site), key(&pair.writer.site))
+    };
+    let linked: BTreeSet<_> = pairs.iter().filter(|pair| pair.mutator.is_some()).map(endpoints).collect();
+    pairs.retain(|pair| pair.mutator.is_some() || !linked.contains(&endpoints(pair)));
+    pairs
+}
+
+#[derive(Default)]
+struct Simulations {
+    writes: BTreeMap<(StoreShape, RecoveryMode), (ModeSimulation, ModeSimulation)>,
+    broken: BTreeMap<(StoreShape, RecoveryMode, String), ModeSimulation>,
+}
+
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_pairs = study_restart::extract_program(head);
-    let base_pairs = base.map(study_restart::extract_program).unwrap_or_default();
+    let head_pairs = extract_program(head);
+    let base_pairs = base.map(extract_program).unwrap_or_default();
 
     let mut base_by_key: BTreeMap<&str, &PersistencePair> = BTreeMap::new();
     let mut base_by_store: BTreeMap<(&str, &str), &PersistencePair> = BTreeMap::new();
@@ -40,6 +406,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids: BTreeSet<String> = BTreeSet::new();
     let mut cases = Vec::new();
+    let mut cache = Simulations::default();
     for pair in &head_pairs {
         let base_pair = base_by_key
             .get(pair.key.as_str())
@@ -47,54 +414,63 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
             .or_else(|| base_by_reader.get(&(pair.file_path.as_str(), pair.reader.function_name.as_str())))
             .copied();
 
-        if let Some(case) = evaluate_pair(pair, base_pair, &mut used_ids) {
+        if let Some(case) = evaluate_pair(pair, base_pair, &mut used_ids, &mut cache) {
             cases.push(case);
         }
     }
     cases
 }
 
-fn evaluate_pair(pair: &PersistencePair, base_pair: Option<&PersistencePair>, used_ids: &mut BTreeSet<String>) -> Option<StudyCase> {
+fn evaluate_pair(
+    pair: &PersistencePair,
+    base_pair: Option<&PersistencePair>,
+    used_ids: &mut BTreeSet<String>,
+    cache: &mut Simulations,
+) -> Option<StudyCase> {
     let should_emit = match &pair.writer.strategy {
         WriteStrategy::DirectWrite => {
             pair.reader.recovery == RecoveryMode::SilentEmpty
-                || base_pair.is_some_and(|bp| matches!(bp.writer.strategy, WriteStrategy::AtomicTempRename { .. }))
+                || base_pair.is_some_and(|bp| matches!(bp.writer.strategy, WriteStrategy::AtomicTempRename))
         }
         WriteStrategy::AtomicWithDirectFallback { .. } => true,
         WriteStrategy::BrokenRename { .. } => true,
-        WriteStrategy::AtomicTempRename { .. } => {
-            base_pair.is_some_and(|bp| !matches!(bp.writer.strategy, WriteStrategy::AtomicTempRename { .. }))
-        }
+        WriteStrategy::AtomicTempRename => base_pair.is_some_and(|bp| !matches!(bp.writer.strategy, WriteStrategy::AtomicTempRename)),
     };
     if !should_emit {
         return None;
     }
 
-    let direct_sim = simulate_direct_write(&pair.reader.shape, pair.reader.recovery);
-    let atomic_sim = simulate_atomic_temp_rename(&pair.reader.shape, pair.reader.recovery);
+    let shape = &pair.reader.shape;
+    let recovery = pair.reader.recovery;
+    let (direct_sim, atomic_sim) = cache
+        .writes
+        .entry((shape.clone(), recovery))
+        .or_insert_with(|| (simulate_direct_write(shape, recovery), simulate_atomic_temp_rename(shape, recovery)));
     let broken_sim = match &pair.writer.strategy {
-        WriteStrategy::BrokenRename { rename_dest, .. } => {
-            Some(simulate_broken_rename(&pair.reader.shape, pair.reader.recovery, rename_dest))
-        }
+        WriteStrategy::BrokenRename { rename_dest, .. } => Some(
+            &*cache
+                .broken
+                .entry((shape.clone(), recovery, rename_dest.clone()))
+                .or_insert_with(|| simulate_broken_rename(shape, recovery, rename_dest)),
+        ),
         _ => None,
     };
-
     let n = direct_sim.total_bytes;
     let id = unique_id(pair, used_ids);
     let title = format!("{} · {}", pair.store_name, pair.file_path);
 
-    let (status, headline) = build_status_and_headline(pair, base_pair, &direct_sim, &atomic_sim);
+    let (status, headline) = build_status_and_headline(pair, base_pair, direct_sim, atomic_sim);
     let sites = build_sites(pair);
-    let summary_metrics = build_metrics(pair, base_pair, &direct_sim, &atomic_sim, broken_sim.as_ref());
-    let observations = build_observations(pair, base_pair, &direct_sim, &atomic_sim, broken_sim.as_ref());
-    let alternatives = build_alternatives(pair, &direct_sim, &atomic_sim, broken_sim.as_ref());
-    let interactive = build_interactive(pair, &direct_sim, &atomic_sim, broken_sim.as_ref());
+    let summary_metrics = build_metrics(pair, base_pair, direct_sim, atomic_sim, broken_sim);
+    let observations = build_observations(pair, base_pair, direct_sim, atomic_sim, broken_sim);
+    let alternatives = build_alternatives(pair, direct_sim, atomic_sim, broken_sim);
+    let interactive = build_interactive(pair, direct_sim, atomic_sim, broken_sim);
 
-    let mut source_digests = vec![(pair.file_path.clone(), pair.source_digest.clone())];
-    if let Some(bp) = base_pair
-        && bp.source_digest != pair.source_digest
-    {
-        source_digests.push((format!("{} (base)", bp.file_path), bp.source_digest.clone()));
+    let mut source_digests = pair.source_digests.clone();
+    if let Some(bp) = base_pair {
+        for (path, digest) in bp.source_digests.iter().filter(|entry| !pair.source_digests.contains(entry)) {
+            source_digests.push((format!("{path} (base)"), digest.clone()));
+        }
     }
 
     Some(StudyCase {
@@ -167,10 +543,10 @@ fn build_status_and_headline(
             StudyStatus::Witness,
             format!(
                 "Atomic rename targets `{rename_dest}` instead of `{}`, failing atomic preservation and losing \"/b\" on reopen",
-                pair.reader.target_display
+                pair.reader.target.display()
             ),
         ),
-        WriteStrategy::AtomicTempRename { .. } => {
+        WriteStrategy::AtomicTempRename => {
             let base_label = base_pair.map_or("base direct write", |bp| strategy_short(&bp.writer.strategy));
             (
                 StudyStatus::ExhaustiveWithinScope,
@@ -193,39 +569,15 @@ fn build_sites(pair: &PersistencePair) -> Vec<StudySite> {
     };
     let writer_label = match &pair.writer.strategy {
         WriteStrategy::DirectWrite => format!("writer `{}` (direct write)", pair.writer.function_name),
-        WriteStrategy::AtomicTempRename { .. } => format!("writer `{}` (atomic temp + rename)", pair.writer.function_name),
+        WriteStrategy::AtomicTempRename => format!("writer `{}` (atomic temp + rename)", pair.writer.function_name),
         WriteStrategy::AtomicWithDirectFallback { .. } => {
             format!("writer `{}` (atomic temp + rename with direct fallback)", pair.writer.function_name)
         }
         WriteStrategy::BrokenRename { .. } => format!("writer `{}` (broken rename destination)", pair.writer.function_name),
     };
-    let mut sites = vec![
-        StudySite {
-            path: pair.reader.site.path.clone(),
-            line: pair.reader.site.line,
-            column: pair.reader.site.column,
-            label: reader_label,
-            excerpt: pair.reader.site.excerpt.clone(),
-        },
-        StudySite {
-            path: pair.writer.site.path.clone(),
-            line: pair.writer.site.line,
-            column: pair.writer.site.column,
-            label: writer_label,
-            excerpt: pair.writer.site.excerpt.clone(),
-        },
-    ];
-    if let Some(m) = &pair.mutator
-        && (m.site.line != pair.reader.site.line || m.site.line != pair.writer.site.line)
-    {
-        sites.push(StudySite {
-            path: m.site.path.clone(),
-            line: m.site.line,
-            column: m.site.column,
-            label: format!("mutator `{}` (read-modify-write)", m.function_name),
-            excerpt: m.site.excerpt.clone(),
-        });
-    }
+    let mut sites =
+        vec![StudySite { label: reader_label, ..pair.reader.site.clone() }, StudySite { label: writer_label, ..pair.writer.site.clone() }];
+    sites.extend(pair.mutator.clone());
     sites
 }
 
@@ -335,7 +687,7 @@ fn build_alternatives(
             label: "Broken rename destination".to_owned(),
             summary: reason.clone(),
             outcome: vec![
-                format!("rename writes to {rename_dest}, leaving target `{}` stale", pair.reader.target_display),
+                format!("rename writes to {rename_dest}, leaving target `{}` stale", pair.reader.target.display()),
                 format!("After completed Save(\"/b\"): reopen [\"/a\"] -> permanently loses \"/b\" ({} failed cut)", b_sim.bad_prefixes),
             ],
             code: Some(pair.writer.site.excerpt.clone()),
@@ -414,7 +766,7 @@ fn build_interactive(
                 cuts: atomic.cuts.clone(),
             });
         }
-        WriteStrategy::AtomicTempRename { .. } => {
+        WriteStrategy::AtomicTempRename => {
             modes.push(RestartModeSpec {
                 id: "direct".to_owned(),
                 label: "Direct write".to_owned(),
@@ -449,7 +801,7 @@ fn build_interactive(
 fn strategy_short(strategy: &WriteStrategy) -> &'static str {
     match strategy {
         WriteStrategy::DirectWrite => "direct write",
-        WriteStrategy::AtomicTempRename { .. } => "atomic temp + rename",
+        WriteStrategy::AtomicTempRename => "atomic temp + rename",
         WriteStrategy::AtomicWithDirectFallback { .. } => "atomic temp + rename with direct fallback",
         WriteStrategy::BrokenRename { .. } => "broken rename destination",
     }

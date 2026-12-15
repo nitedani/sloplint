@@ -148,7 +148,6 @@ pub fn facts(path: &RepoPath, text: &str, policy: &Policy) -> Option<Module> {
         generated_encoder: Default::default(),
         retry_snapshot: Default::default(),
         length_unit: Default::default(),
-        abort_compositions: Vec::new(),
         issue_paths: Vec::new(),
     });
     let mut top_level = BTreeMap::<_, Vec<_>>::new();

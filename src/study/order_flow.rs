@@ -102,6 +102,20 @@ pub(super) fn site(p: &Program, file: FileId, span: Span, label: impl Into<Strin
     StudySite { path: path.to_string(), line: span.line, column: span.column, excerpt, label: label.into() }
 }
 
+// Seed traces from the imported API name even when the local binding has an alias.
+pub(super) fn api_users<'p>(p: &'p Program, matches: impl Fn(&str) -> bool + 'p) -> impl Iterator<Item = FunctionId> + 'p {
+    functions(p).filter_map(move |(id, _)| {
+        p.function(id)
+            .calls
+            .iter()
+            .any(|call| match &call.callee {
+                crate::model::Callee::Import { name, .. } => matches(name),
+                _ => matches(&call.name),
+            })
+            .then_some(id)
+    })
+}
+
 pub(super) fn method_users<'p>(p: &'p Program, names: &'p [&str]) -> impl Iterator<Item = FunctionId> + 'p {
     functions(p).filter_map(move |(id, body)| {
         let facts = &p.files[p.calls.functions[id].0];
@@ -206,6 +220,18 @@ pub(super) struct Call<'p> {
     pub end: usize,
     pub returned: Option<Value>,
     pub binding: ResolvedTarget<'p>,
+}
+
+impl<'p> Call<'p> {
+    pub fn api(&self) -> Option<&'p str> {
+        if self.target.is_some() {
+            return None;
+        }
+        match self.binding {
+            ResolvedTarget::Imported { name, .. } | ResolvedTarget::Global { name, .. } | ResolvedTarget::Method { name, .. } => Some(name),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -331,6 +357,33 @@ impl<'p> Event<'p> {
         if let Action::Call(c) = &self.action { Some(c) } else { None }
     }
 
+    // A caller can catch an exception raised by a helper in another module.
+    pub fn handler<'a>(&'a self, p: &Program, error: &str) -> Option<impl Fn(&Self) -> bool + 'a> {
+        let (depth, point, handler) = self.path.iter().enumerate().rev().find_map(|(depth, point)| {
+            let flow = Body::Function(point.id).flow(p)?;
+            Some((depth, point, flow.blocks[point.block as usize].unwind?))
+        })?;
+        let body = Body::Function(point.id).flow(p)?;
+        let mut pending = vec![handler];
+        let mut blocks = BTreeSet::new();
+        while let Some(block) = pending.pop() {
+            if !blocks.insert(block) {
+                continue;
+            }
+            if let Term::Branch { on, test: Test::InstanceOf(local), then, .. } = body.blocks[block as usize].term {
+                let check = Initializer { p, file: p.calls.functions[point.id].0, body, local };
+                if check.global() == Some(error) && matches!(check.at(on).op(), Some(Op::Catch { .. })) {
+                    pending.push(then);
+                    continue;
+                }
+            }
+            pending.extend(body.successors(block));
+        }
+        Some(move |event: &Self| {
+            event.depth() == depth && event.id() == point.id && event.path[..depth] == self.path[..depth] && blocks.contains(&event.block())
+        })
+    }
+
     // Lowering duplicates finally blocks on the normal and exceptional continuations.
     pub fn unwinds_through(&self, p: &Program, cleanup: &Self) -> bool {
         let Some((cut, stop)) = self.path.iter().zip(&cleanup.path).find(|(a, b)| a != b) else { return false };
@@ -365,6 +418,7 @@ pub(super) struct Trace<'p> {
     expand_async: bool,
     lifecycle: bool,
     iteration: bool,
+    for_each: bool,
     elements: BTreeMap<Value, Vec<Value>>,
     path: Vec<Point>,
     guards: Vec<(Value, bool)>,
@@ -387,6 +441,7 @@ impl<'p> Trace<'p> {
             expand_async: false,
             lifecycle: false,
             iteration: false,
+            for_each: false,
             elements: BTreeMap::new(),
             path: vec![],
             guards: vec![],
@@ -406,6 +461,20 @@ impl<'p> Trace<'p> {
     // A generator body only runs when the consumer explicitly drives it.
     pub fn iterating(p: &'p Program) -> Self {
         Self { iteration: true, ..Self::lifecycle(p) }
+    }
+
+    // Model one synchronous callback even when the collection comes from a parameter.
+    pub fn for_each(p: &'p Program) -> Self {
+        Self { for_each: true, ..Self::lifecycle(p) }
+    }
+
+    pub fn kind(&self, value: Value) -> Kind<'p> {
+        self.values[self.resolve(value)]
+    }
+
+    pub fn origin(&self, value: Value) -> Option<(usize, &Call<'p>)> {
+        let Kind::Call(i) = self.kind(value) else { return None };
+        Some((i, self.events[i].call()?))
     }
 
     pub fn parameter(&self, id: FunctionId, index: Local) -> Option<Value> {
@@ -789,6 +858,21 @@ impl<'p> Trace<'p> {
             Op::Const { value: Const::String(a), .. } => Kind::Text(cx.atom(a)),
             Op::Closure { function, .. } => Kind::Closure(self.p.functions_of(cx.file).start + function),
             Op::Copy { from, .. } | Op::Assert { from, .. } => return Some(get(from)),
+            Op::Concat { ref parts, .. } if self.lifecycle => {
+                let mut value = None;
+                for part in parts {
+                    let piece = match *part {
+                        crate::model::Piece::Hole(local) => get(local),
+                        crate::model::Piece::Text(atom) => self.fresh(Kind::Text(cx.atom(atom))),
+                    };
+                    value = Some(match value {
+                        None => piece,
+                        Some(left) => self.fresh(Kind::Binary(BinOp::Add, left, piece)),
+                    });
+                }
+                return value.or_else(|| Some(self.fresh(Kind::Text(""))));
+            }
+            Op::Unary { op: UnOp::Neg, a, .. } if self.lifecycle => Kind::Number(-self.number(get(a))?),
             Op::Unary { op: UnOp::Not, a, .. } => Kind::Not(get(a)),
             Op::Unary { op: UnOp::BitNot, a, .. } => Kind::BitNot(get(a)),
             Op::Binary { op, a, b, .. } => Kind::Binary(op, get(a), get(b)),
@@ -946,8 +1030,11 @@ impl<'p> Trace<'p> {
                     self.members.insert(base, self.resolve(arg));
                 }
                 "forEach" => {
-                    if let (Some(&item), Some(id)) = (self.members.get(&base), self.closure(arg)) {
-                        self.invoke(id, None, &[item]);
+                    if let Some(id) = self.closure(arg) {
+                        let item = self.members.get(&base).copied().or_else(|| self.for_each.then(|| self.fresh(Kind::Element(base))));
+                        if let Some(item) = item {
+                            self.invoke(id, None, &[item]);
+                        }
                     }
                 }
                 _ => {}
