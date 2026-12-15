@@ -842,6 +842,17 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 false,
             ));
         }
+        if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-issue-path", .. }))
+            && !crate::front::rewrite::issue_path::verify_composed_patch(cx.program, patch)
+        {
+            return Some((
+                started.elapsed(),
+                Err(Blocker::Regression("issue path symbolic and concrete equivalence proof failed on candidate patch".into())),
+                reg_paths,
+                None,
+                false,
+            ));
+        }
         if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-length-unit", .. }))
             && !crate::front::rewrite::length_unit::verify_composed_patch(cx.program, patch)
         {
@@ -1607,6 +1618,11 @@ fn check_selection(
     {
         return Err(Blocker::Regression("retry snapshot 800-trace symbolic equivalence proof failed on composed patch".into()));
     }
+    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-issue-path", .. }))
+        && !crate::front::rewrite::issue_path::verify_composed_patch(cx.program, &patch)
+    {
+        return Err(Blocker::Regression("issue path symbolic and concrete equivalence proof failed on composed patch".into()));
+    }
     if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-length-unit", .. }))
         && !crate::front::rewrite::length_unit::verify_composed_patch(cx.program, &patch)
     {
@@ -1745,6 +1761,12 @@ fn compose_mixed_endstate(
         {
             selected
                 .retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-retry-snapshot", .. }));
+            continue;
+        }
+        if ordered.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-issue-path", .. }))
+            && !crate::front::rewrite::issue_path::verify_composed_patch(cx.program, &patch)
+        {
+            selected.retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-issue-path", .. }));
             continue;
         }
         if ordered.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-length-unit", .. }))

@@ -64,6 +64,10 @@ pub use generated_encoder::*;
 mod retry_snapshot;
 pub use retry_snapshot::*;
 
+#[path = "model/issue_path.rs"]
+mod issue_path;
+pub use issue_path::*;
+
 #[path = "model/length_unit.rs"]
 mod length_unit;
 pub use length_unit::*;
@@ -386,6 +390,7 @@ pub struct SourceFacts {
     pub retry_snapshot: RetrySnapshotFacts,
     /// Schema Unicode scalar vs UTF-16 length validators, compiled templates, and JSON Schema contracts.
     pub length_unit: LengthUnitFacts,
+    pub issue_paths: Vec<IssueWalk>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

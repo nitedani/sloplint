@@ -1308,7 +1308,7 @@ fn choose_fresh_binding(source: &str, base: &str) -> Option<String> {
     None
 }
 
-fn compute_import_insert(path: &RepoPath, text: &str, import_line: &str, nl: &str) -> Option<(u32, String)> {
+pub(super) fn compute_import_insert(path: &RepoPath, text: &str, import_line: &str, nl: &str) -> Option<(u32, String)> {
     with_semantic(path, text, |ast, _| {
         let mut last_import_end: Option<u32> = None;
         for stmt in &ast.body {
@@ -1347,7 +1347,7 @@ fn coalesce_edits(mut edits: Vec<(u32, u32, String)>) -> Option<Vec<(u32, u32, S
     Some(out)
 }
 
-fn relative_specifier(from: &RepoPath, to: &RepoPath, style: &str) -> String {
+pub(super) fn relative_specifier(from: &RepoPath, to: &RepoPath, style: &str) -> String {
     let mut a: Vec<_> = from.as_str().split('/').collect();
     a.pop();
     let b: Vec<_> = to.as_str().split('/').collect();
@@ -1374,7 +1374,7 @@ fn relative_specifier(from: &RepoPath, to: &RepoPath, style: &str) -> String {
     path
 }
 
-fn relative_specifier_points_to(from_path: &RepoPath, specifier: &str, target_path: &RepoPath) -> bool {
+pub(super) fn relative_specifier_points_to(from_path: &RepoPath, specifier: &str, target_path: &RepoPath) -> bool {
     if !specifier.starts_with('.') {
         return false;
     }

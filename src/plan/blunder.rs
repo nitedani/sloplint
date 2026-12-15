@@ -412,6 +412,7 @@ fn check_rewritten_file(
                 | "consolidate-regexp-language"
                 | "consolidate-index-policy"
                 | "consolidate-import-emission"
+                | "consolidate-issue-path"
                 | "consolidate-generated-encoder",
             ..
         }

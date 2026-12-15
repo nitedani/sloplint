@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 503 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 504 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 173 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 174 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 40 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -613,6 +613,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `route-hook-pathname-mismatch` | P1 | shape | correctness | Route selection and active-state hooks percent-decoding pathnames inconsistently or splitting `%2F` |
 | `same-value-zero-folding` | P1 | local | correctness | A constant-value `Set` evaluator canonicalizing `-0` to `+0` via `SameValueZero` without tagging every numeric insertion path and restoring `-0` on singleton readback |
 | `schema-allof-false-accept` | P1 | shape | contracts | JSON Schema `allOf` closed×open composition falsely accepting properties rejected by the combined schema |
+| `inherited-error-node` | P1 | local | correctness | An inherited function is mistaken for a child error node and throws before the mapper runs |
 | `schema-length-unit-drift` | P1 | shape | correctness | String schema runtime or compiled length validators measuring UTF-16 `.length` instead of RFC 8259 / JSON Schema 2020-12 Unicode scalar values (`minLength`/`maxLength`) |
 | `shadowed-conditional-export` | P2 | shape | contracts | `package.json#exports` placing `default` ahead of narrower conditions such as `types` or regenerating them out of order |
 | `sourcemap-wrapper-offset-drift` | P1 | local | correctness | Stack-frame remapping misapplying wrapper-prefix UTF-16 line or column offsets across wrapped lines |

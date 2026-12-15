@@ -14,6 +14,7 @@ pub mod expr_prune;
 pub mod generated_encoder;
 pub mod import_emission;
 pub mod index_policy;
+pub mod issue_path;
 pub mod length_unit;
 pub mod listener_dispatch;
 pub mod literal_catalog;

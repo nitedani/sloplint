@@ -46,6 +46,7 @@ pub(crate) mod index_policy;
 mod inlined_slice_complexity;
 mod interface_churn;
 mod internal_mock;
+pub mod issue_path;
 mod layer_inversion;
 mod leaky_seam;
 pub mod length_unit;
@@ -494,6 +495,7 @@ pub static RULES: &[&Rule] = &[
     &flow_taint::INCOMPLETE_URL_HOST_CHECK,
     &front::typecheck::INCONSISTENT_RETURN,
     &front::typecheck::INDEX_MEMBERSHIP,
+    &issue_path::INHERITED_ERROR_NODE,
     &inlined_slice_complexity::RULE,
     &interface_churn::RULE,
     &internal_mock::RULE,

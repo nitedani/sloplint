@@ -16,6 +16,7 @@ mod generated_encoder;
 mod import_emission;
 mod index;
 mod index_policy;
+mod issue_path;
 mod length_unit;
 pub mod library;
 mod listener_dispatch;
@@ -200,6 +201,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             generated_encoder: Default::default(),
             retry_snapshot: Default::default(),
             length_unit: Default::default(),
+            issue_paths: Vec::new(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -311,6 +313,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         response_encoding: response_encoding::extract(cx, &module.bindings),
         generated_encoder: generated_encoder::extract(cx, &module.bindings),
         retry_snapshot: retry_snapshot::extract(cx),
+        issue_paths: issue_path::extract(cx),
         length_unit: length_unit::extract(cx, &module.bindings),
         decls,
         functions,

@@ -656,6 +656,12 @@ fn select_fixes(program: &Program, plan: &plan::Plan, reported: &[Reported], fil
             if needs_retry_snapshot_proof && !crate::front::rewrite::retry_snapshot::verify_composed_patch(program, &patch) {
                 continue;
             }
+            let needs_issue_path_proof = move_ids
+                .iter()
+                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-issue-path", .. }));
+            if needs_issue_path_proof && !crate::front::rewrite::issue_path::verify_composed_patch(program, &patch) {
+                continue;
+            }
             let needs_length_unit_proof = move_ids
                 .iter()
                 .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-length-unit", .. }));
