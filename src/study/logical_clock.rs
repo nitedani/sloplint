@@ -1,7 +1,6 @@
 //! Pure-Rust O(1)-Run-Summarized Logical-Clock ID Collision Prover (`logical-clock-id-reuse`).
 //!
-//! Operates 100% on the parser-free `LogicalClockProgramIr` produced by
-//! `src/front/study_logical_clock.rs`. Exhausts the exact 132-history clock domain for any
+//! Exhausts the exact 132-history clock domain for any
 //! extracted bit-packed logical-clock ID generator (`M = 2^b`, `1 <= b <= 13`, default `4,096`):
 //! - prefix lengths `{0, 1, M-1, M, M+1, 2M-1, 2M}` at relative time `0`,
 //! - suffix lengths `{1, M-1, M, M+1, 2M, 2M+1}` at offsets `{-1, +1, +2}`,
@@ -18,18 +17,142 @@
 //! - `StudyStatus::ExhaustiveWithinScope` when all 132 histories emit strictly unique IDs,
 //! - `StudyStatus::Unknown` on extraction or soundness blockers (silent in default CLI).
 
-use crate::front::study_logical_clock::{
-    self, BackwardAction, BitLayout, CarryPolicy, ForwardAction, IncrementTiming, InitialClockKind, LogicalClockGeneratorIr,
-    LogicalClockSite,
-};
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InitialClockKind {
+    /// Logical timestamp initialized from the clock source at construction (`t = 0`).
+    FromClockRead,
+    /// Logical timestamp initialized to a sentinel (e.g. `-1` or `0`) before the first call.
+    SentinelBeforeFirstCall,
+}
+
+impl InitialClockKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FromClockRead => "initialized from clock read",
+            Self::SentinelBeforeFirstCall => "sentinel before first call",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BackwardAction {
+    /// Backward/borrowed clock (`now < t`) clamps or skips the sequence-exhaustion carry check.
+    ClampSkipCarry,
+    /// Backward/borrowed clock (`now < t`) still checks sequence exhaustion and carries into `t + 1`.
+    CheckCarry,
+    /// Backward clock (`now < t`) throws an error instead of emitting an ID.
+    ThrowError,
+    /// Backward clock unconditionally resets logical time backwards to `now`.
+    ResetClockBackward,
+    /// Backward clock waits in a loop until the clock advances.
+    WaitSpin,
+}
+
+impl BackwardAction {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ClampSkipCarry => "clamp-skip-carry",
+            Self::CheckCarry => "check-carry",
+            Self::ThrowError => "throw-error",
+            Self::ResetClockBackward => "reset-clock-backward",
+            Self::WaitSpin => "wait-spin",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ForwardAction {
+    /// Advancing clock (`now > t`) updates `t = now` and resets sequence to `reset_to`.
+    ResetSequence { reset_to: i64 },
+    /// Advancing clock updates `t = now` without resetting sequence.
+    KeepSequence,
+}
+
+impl ForwardAction {
+    pub fn label(self) -> String {
+        match self {
+            Self::ResetSequence { reset_to } => format!("reset sequence to {reset_to}"),
+            Self::KeepSequence => "keep sequence".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CarryPolicy {
+    /// When `sequence >= threshold`, advances logical clock by `advance_delta` and resets sequence to `reset_to`.
+    Threshold { threshold: i64, advance_delta: i64, reset_to: i64 },
+    /// Pre-increment masked modulo `M`: when wrapped sequence equals `0`, advances logical clock by `advance_delta`.
+    MaskedWrapZero { advance_delta: i64 },
+    /// No sequence-exhaustion carry check on same-tick calls.
+    None,
+}
+
+impl CarryPolicy {
+    pub fn label(self) -> String {
+        match self {
+            Self::Threshold { threshold, advance_delta, reset_to } => {
+                format!("sequence >= {threshold} -> t += {advance_delta}, seq = {reset_to}")
+            }
+            Self::MaskedWrapZero { advance_delta } => format!("(seq + 1) & (M - 1) === 0 -> t += {advance_delta}"),
+            Self::None => "no carry check".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IncrementTiming {
+    /// Emits current `sequence` and post-increments `sequence++`.
+    PostEmit,
+    /// Increments `sequence` inside the non-advancing clock branch before packing.
+    PreEmitInBranch,
+    /// Increments `sequence` before the clock comparison branches.
+    PreEmitBeforeBranch,
+}
+
+impl IncrementTiming {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PostEmit => "post-increment",
+            Self::PreEmitInBranch => "pre-increment in branch",
+            Self::PreEmitBeforeBranch => "pre-increment before branch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitLayout {
+    pub sequence_bits: u32,
+    pub sequence_modulus: i64,
+    pub machine_bits: Option<u32>,
+    pub machine_shift: Option<u32>,
+    pub timestamp_shift: u32,
+    pub uses_bigint: bool,
+    pub packer_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogicalClockGeneratorIr {
+    pub path: String,
+    pub generator_name: String,
+    pub source_digests: Vec<(String, String)>,
+    pub layout: BitLayout,
+    pub initial_sequence: i64,
+    pub initial_clock: InitialClockKind,
+    pub backward_action: BackwardAction,
+    pub forward_action: ForwardAction,
+    pub carry_policy: CarryPolicy,
+    pub increment_timing: IncrementTiming,
+    pub sites: Vec<StudySite>,
+    pub unknown_reasons: Vec<String>,
+}
+
 pub const MAX_SEQUENCE_BITS: u32 = 13;
 pub const EXPECTED_HISTORIES: usize = 132;
-const MAX_CASES: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Proof Result Types
@@ -104,7 +227,7 @@ impl LogicalClockProof {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ClockModel {
     pub sequence_bits: u32,
     pub sequence_modulus: i64,
@@ -438,14 +561,16 @@ pub fn simulate_history_o1(model: &ClockModel, prefix_len: u64, offset: i64, suf
     None
 }
 
-/// Exhausts the exact 132-history clock domain for one extracted generator IR.
-pub fn prove_generator(generator: &LogicalClockGeneratorIr) -> Result<LogicalClockProof, String> {
+type ProofCache = BTreeMap<ClockModel, Result<LogicalClockProof, String>>;
+
+/// Check site-specific blockers before sharing the proof across equivalent generators.
+fn prove_generator(generator: &LogicalClockGeneratorIr, cache: &mut ProofCache) -> Result<LogicalClockProof, String> {
     if let Some(reason) = generator.unknown_reasons.first() {
         return Err(reason.clone());
     }
     validate_layout(&generator.layout)?;
     let model = ClockModel::from_ir(generator);
-    prove_model(&model)
+    cache.entry(model).or_insert_with(|| prove_model(&model)).clone()
 }
 
 fn validate_layout(layout: &BitLayout) -> Result<(), String> {
@@ -623,29 +748,31 @@ fn format_usize(n: usize) -> String {
     format_u64(n as u64)
 }
 
-fn to_study_site(site: &LogicalClockSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
-fn build_case(generator: &LogicalClockGeneratorIr, base_gen: Option<&LogicalClockGeneratorIr>, id: String) -> StudyCase {
+fn build_case(
+    generator: &LogicalClockGeneratorIr,
+    base_gen: Option<&LogicalClockGeneratorIr>,
+    id: String,
+    cache: &mut ProofCache,
+) -> StudyCase {
     let m = generator.layout.sequence_modulus.max(1);
     let scope = format!(
         "132 clock histories for M = {} (2^{} sequence bits): 42 behind initial time (offset -1), 84 ahead (+1, +2), 6 held (offset 0), up to 4M + 1 = {} calls per history",
         format_i64(m),
         generator.layout.sequence_bits,
-        format_i64(4 * m + 1),
+        format_i64(m.saturating_mul(4).saturating_add(1)),
     );
     let assumptions = vec![
         "single generator instance with fixed machine/worker ID across witness calls (machine = 0)".to_string(),
         "disjoint BigInt bitfields make packed-ID equality exact equality of (logical timestamp, sequence mod M)".to_string(),
         "physical clock readings may hold at T, step backward to T-1, or advance to T+1 / T+2".to_string(),
         "no external reset mutates logical timestamp or sequence between calls".to_string(),
+        "instance fields begin at the normalized clock reading and sequence reset value".to_string(),
     ];
-    let sites: Vec<StudySite> = generator.sites.iter().map(to_study_site).collect();
+    let sites: Vec<StudySite> = generator.sites.clone();
 
-    let base_proof = base_gen.and_then(|bg| prove_generator(bg).ok());
+    let base_proof = base_gen.and_then(|bg| prove_generator(bg, cache).ok());
 
-    match prove_generator(generator) {
+    match prove_generator(generator, cache) {
         Err(reason) => {
             let interactive = serde_json::json!({
                 "status": "unknown",
@@ -915,15 +1042,16 @@ fn build_case(generator: &LogicalClockGeneratorIr, base_gen: Option<&LogicalCloc
 /// Runs the logical-clock ID collision prover over `program` (with optional `before` program for
 /// `--diff` comparison).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_logical_clock::extract_program(program);
+    let head_ir = super::value_flow::clocks(program);
     let base_map: BTreeMap<(String, String), LogicalClockGeneratorIr> = before
-        .map(study_logical_clock::extract_program)
-        .map(|ir| ir.generators.into_iter().map(|g| ((g.path.clone(), g.generator_name.clone()), g)).collect())
+        .map(super::value_flow::clocks)
+        .map(|ir| ir.into_iter().map(|g| ((g.path.clone(), g.generator_name.clone()), g)).collect())
         .unwrap_or_default();
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for generator in head_ir.generators.iter().take(MAX_CASES) {
+    let mut cache = ProofCache::new();
+    for generator in &head_ir {
         let base_id = format!("logical-clock:{}:{}", generator.path, generator.generator_name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
@@ -934,7 +1062,7 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
             format!("{base_id}:L{line}")
         };
         let base_gen = base_map.get(&(generator.path.clone(), generator.generator_name.clone()));
-        cases.push(build_case(generator, base_gen, id));
+        cases.push(build_case(generator, base_gen, id, &mut cache));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases

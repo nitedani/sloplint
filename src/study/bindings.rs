@@ -1,21 +1,152 @@
 //! Exhaustive arity 2..=6 tree-shaker array-destructuring binding elision prover (`--study bindings`).
 //!
-//! 100% pure Rust over `BindingEditorSite` facts and synthetic reparse verification supplied by
-//! `src/front/study_bindings.rs`. Exhaustively checks all `114` nonempty proper array-destructuring
+//! Exhaustively checks all `114` nonempty proper array-destructuring
 //! removal subsets across arities `2..=6` (`300` surviving bindings, `99` subsets with later
 //! survivors, `15` suffix-only controls) plus `114` object-pattern controls.
 
-use crate::front::study_bindings::{self, BindingCoord, BindingEditorSite, CommaDeletionRule, EditorOpKind, SubsetReplayResult};
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommaDeletionRule {
+    /// Deletes the trailing comma unconditionally (e.g. `s.remove(node.start, node.end + 1)`
+    /// without guarding `ArrayPattern`).
+    DeletesCommaUnconditionally,
+    /// Preserves the trailing comma for `ArrayPattern` elements while removing it cleanly for
+    /// `ObjectPattern` properties / `VariableDeclaration`.
+    PreservesArrayComma,
+    /// Editor uses an opaque replacement string or unmodeled range arithmetic that cannot be
+    /// statically resolved to exact comma bounds.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorOpKind {
+    Remove,
+    Overwrite,
+    SliceConcat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingEditorSite {
+    pub id_key: String,
+    pub path: String,
+    pub line: u32,
+    pub column: u32,
+    pub function_name: String,
+    pub helper_name: Option<String>,
+    pub op_kind: EditorOpKind,
+    pub rule: CommaDeletionRule,
+    pub object_deletes_comma: bool,
+    pub handles_array_pattern: bool,
+    pub handles_object_pattern: bool,
+    pub edit_snippet: String,
+    pub guard_snippet: Option<String>,
+    pub unknown_reason: Option<String>,
+    pub source_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindingCoord {
+    Slot(usize),
+    Key(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurvivingBindingCheck {
+    pub name: String,
+    pub original: BindingCoord,
+    pub after: Option<BindingCoord>,
+    pub misbound: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubsetReplayResult {
+    pub arity: usize,
+    pub removed_mask: u8,
+    pub is_object: bool,
+    pub deletes_comma: bool,
+    pub original_source: String,
+    pub edited_source: String,
+    pub reparse_ok: bool,
+    pub parse_error: Option<String>,
+    pub surviving: Vec<SurvivingBindingCheck>,
+    pub misbound_count: usize,
+}
+
+pub fn replay_destructuring_subset(arity: usize, removed_mask: u8, deletes_comma: bool, is_object: bool) -> SubsetReplayResult {
+    let names: Vec<String> = (0..arity).map(|i| format!("B{i}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    replay_destructuring_with_names(&name_refs, "src", removed_mask, deletes_comma, is_object)
+}
+
+pub fn replay_destructuring_with_names(
+    names: &[&str],
+    callee: &str,
+    removed_mask: u8,
+    deletes_comma: bool,
+    is_object: bool,
+) -> SubsetReplayResult {
+    let arity = names.len();
+    let original_source = build_fixture_source(names, callee, is_object);
+    // A surviving array element's index equals the number of preceding commas.
+    let reparse_ok = !is_object || deletes_comma || removed_mask == 0;
+    let parse_error = (!reparse_ok).then(|| "object patterns cannot contain elisions".into());
+    let mut edited_source = String::from(if is_object { "const { " } else { "const [" });
+    let mut surviving = vec![];
+    let mut slot = 0;
+    for (i, &name) in names.iter().enumerate() {
+        let removed = removed_mask & (1 << i) != 0;
+        if !removed {
+            let original = if is_object {
+                edited_source.push_str(&format!("k{i}: "));
+                BindingCoord::Key(format!("k{i}"))
+            } else {
+                BindingCoord::Slot(i)
+            };
+            edited_source.push_str(name);
+            let after = reparse_ok.then(|| if is_object { original.clone() } else { BindingCoord::Slot(slot) });
+            let misbound = after.as_ref() != Some(&original);
+            surviving.push(SurvivingBindingCheck { name: name.into(), original, after, misbound });
+        }
+        if !removed || !deletes_comma {
+            edited_source.push(',');
+            slot += 1;
+        }
+        edited_source.push(' ');
+    }
+    edited_source.push(if is_object { '}' } else { ']' });
+    edited_source.push_str(&format!(" = {callee}()"));
+    let misbound_count = surviving.iter().filter(|s| s.misbound).count();
+    SubsetReplayResult {
+        arity,
+        removed_mask,
+        is_object,
+        deletes_comma,
+        original_source,
+        edited_source,
+        reparse_ok,
+        parse_error,
+        surviving,
+        misbound_count,
+    }
+}
+
+fn build_fixture_source(names: &[&str], callee: &str, is_object: bool) -> String {
+    if is_object {
+        let props: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("k{i}: {n}")).collect();
+        format!("const {{ {}, }} = {callee}()", props.join(", "))
+    } else {
+        format!("const [{}, ] = {callee}()", names.join(", "))
+    }
+}
+
 const MIN_ARITY: usize = 2;
 const MAX_ARITY: usize = 6;
-const MAX_CASES: usize = 32;
 
-const NUXT_FIX_SNIPPET: &str = "const end = toRemove.type === 'VariableDeclaration' || toRemove.type === 'Property' ? toRemove.end + 1 : toRemove.end\nmagicString.remove(toRemove.start, end)";
+const PRESERVE_ELISION_SNIPPET: &str = "const end = toRemove.type === 'VariableDeclaration' || toRemove.type === 'Property' ? toRemove.end + 1 : toRemove.end\nmagicString.remove(toRemove.start, end)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindingsProof {
@@ -36,8 +167,8 @@ pub struct BindingsProof {
 
 /// Runs the `--study bindings` prover against `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_sites = study_bindings::extract_program(head);
-    let base_sites = base.map(study_bindings::extract_program).unwrap_or_default();
+    let head_sites = super::value_flow::editors(head);
+    let base_sites = base.map(super::value_flow::editors).unwrap_or_default();
 
     let mut cache: BTreeMap<(bool, bool, bool), BindingsProof> = BTreeMap::new();
     let mut prove_cached = |handles_array: bool, array_deletes_comma: bool, object_deletes_comma: bool| -> BindingsProof {
@@ -57,7 +188,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for site in head_sites.iter().take(MAX_CASES) {
+    for site in &head_sites {
         let proof = proof_for_site(site, &mut prove_cached);
         let base_match = base_by_id.get(site.id_key.as_str()).or_else(|| base_by_path.get(site.path.as_str()));
         cases.push(build_case(site, proof.as_ref(), base.is_some(), base_match, &mut used_ids));
@@ -105,7 +236,7 @@ pub fn prove_editor_policy(handles_array: bool, array_deletes_comma: bool, objec
             surviving_bindings_total += surviving_in_subset;
 
             if handles_array {
-                let res = study_bindings::replay_destructuring_subset(arity, removed_mask, array_deletes_comma, false);
+                let res = replay_destructuring_subset(arity, removed_mask, array_deletes_comma, false);
                 if res.misbound_count > 0 {
                     surviving_bindings_misbound += res.misbound_count;
                     if !suffix_only {
@@ -122,15 +253,15 @@ pub fn prove_editor_policy(handles_array: bool, array_deletes_comma: bool, objec
             }
 
             object_controls_total += 1;
-            let obj_res = study_bindings::replay_destructuring_subset(arity, removed_mask, object_deletes_comma, true);
+            let obj_res = replay_destructuring_subset(arity, removed_mask, object_deletes_comma, true);
             if obj_res.reparse_ok && obj_res.misbound_count == 0 {
                 object_controls_ok += 1;
             }
         }
     }
 
-    let pair_broken = study_bindings::replay_destructuring_with_names(&["First", "Second"], "usePair", 0b01, true, false);
-    let pair_repaired = study_bindings::replay_destructuring_with_names(&["First", "Second"], "usePair", 0b01, false, false);
+    let pair_broken = replay_destructuring_with_names(&["First", "Second"], "usePair", 0b01, true, false);
+    let pair_repaired = replay_destructuring_with_names(&["First", "Second"], "usePair", 0b01, false, false);
     let pair_original = pair_broken.original_source.clone();
 
     BindingsProof {
@@ -278,7 +409,7 @@ fn build_case(
             "This transform operates only on ObjectPattern properties; ArrayPattern elements are never deleted by this site.".to_string(),
         );
         observations.push(format!(
-            "All {}/{} ObjectPattern removal subsets reparsed cleanly with unchanged property-key bindings.",
+            "All {}/{} ObjectPattern removal subsets retained valid syntax with unchanged property-key bindings.",
             proof.object_controls_ok, proof.object_controls_total
         ));
     } else if has_object_bug {
@@ -318,7 +449,7 @@ fn build_case(
         assumptions: vec![
             "Constant-width destructuring declarations with trailing commas (`const [B0, B1, ...] = src()`).".to_string(),
             "Half-open UTF-8 byte ranges applied in source order without overlapping edits.".to_string(),
-            "Surviving bindings are checked by reparsing the emitted JavaScript and comparing slot indices / property keys.".to_string(),
+            "Array slots are counted from retained commas. Object bindings retain their keys and do not allow elisions.".to_string(),
         ],
         source_digests: vec![(site.path.clone(), site.source_digest.clone())],
         sites,
@@ -426,7 +557,7 @@ fn build_alternatives(proof: &BindingsProof, has_array_bug: bool) -> Vec<StudyAl
                 format!("Emitted: {}", proof.pair_repaired.edited_source),
                 format!("Second stays at {repaired_second} (0/300 bindings misbound; 114/114 object controls ok)"),
             ],
-            code: Some(NUXT_FIX_SNIPPET.to_string()),
+            code: Some(PRESERVE_ELISION_SNIPPET.to_string()),
             highlight: Some("0/300 misbound".to_string()),
             breaks: false,
         },
@@ -520,5 +651,38 @@ mod tests {
         assert_eq!(fixed.surviving_bindings_misbound, 0);
         assert_eq!(fixed.suffix_only_ok, 15);
         assert_eq!(fixed.object_controls_ok, 114);
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_replay_proves_nuxt_2_slot_shift_and_repair() {
+        let broken = replay_destructuring_with_names(&["First", "Second"], "usePair", 0b01, true, false);
+        assert!(broken.reparse_ok);
+        assert_eq!(broken.original_source, "const [First, Second, ] = usePair()");
+        assert_eq!(broken.edited_source, "const [ Second, ] = usePair()");
+        assert_eq!(broken.misbound_count, 1);
+        assert_eq!(broken.surviving[0].name, "Second");
+        assert_eq!(broken.surviving[0].original, BindingCoord::Slot(1));
+        assert_eq!(broken.surviving[0].after, Some(BindingCoord::Slot(0)));
+        assert!(broken.surviving[0].misbound);
+
+        let repaired = replay_destructuring_with_names(&["First", "Second"], "usePair", 0b01, false, false);
+        assert!(repaired.reparse_ok);
+        assert_eq!(repaired.edited_source, "const [, Second, ] = usePair()");
+        assert_eq!(repaired.misbound_count, 0);
+        assert_eq!(repaired.surviving[0].after, Some(BindingCoord::Slot(1)));
+
+        let obj_ok = replay_destructuring_subset(2, 0b01, true, true);
+        assert!(obj_ok.reparse_ok);
+        assert_eq!(obj_ok.misbound_count, 0);
+        assert_eq!(obj_ok.surviving[0].after, Some(BindingCoord::Key("k1".to_string())));
+
+        let obj_bad_no_comma = replay_destructuring_subset(2, 0b01, false, true);
+        assert!(!obj_bad_no_comma.reparse_ok);
+        assert_eq!(obj_bad_no_comma.misbound_count, 1);
     }
 }

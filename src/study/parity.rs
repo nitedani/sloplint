@@ -6,13 +6,88 @@
 //! nonempty error matrix, tracks empty-stderr differences separately, and synthesizes +
 //! self-verifies a unified online line-selector helper matching the fallback contract.
 
-use crate::front::study_parity::{
-    AccumMode, ExitRule, LineRule, PairExtraction, ParityPair, ReturnShape, SplitMode, StreamReducerIr, extract_program,
-};
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AccumMode {
+    /// Appends each write followed by `'\n'` (e.g. `buf += `${line}\n`` or `lines.push(line)` joined by `'\n'`).
+    AppendWithNewline,
+    /// Appends raw chunks without inserting a separator (e.g. `buf += chunk` or `chunks.join('')`).
+    AppendRaw,
+    /// Replaces the tracked variable on every write (e.g. `said = line`).
+    OverwriteLast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SplitMode {
+    /// Splits on `'\n'` only (leaves trailing `'\r'` unless trimmed).
+    Lf,
+    /// Splits on `/\r?\n/` (or replaces `\r\n` before splitting).
+    CrLf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LineRule {
+    FirstNonBlankLine,
+    LastNonBlankLine,
+    FullTrimmed,
+    ConstantFallback(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExitRule {
+    pub exit_code: i32,
+    pub rule: LineRule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StreamReducerIr {
+    pub accum_mode: AccumMode,
+    pub split_mode: SplitMode,
+    pub trims_input: bool,
+    pub trims_selected_line: bool,
+    pub filters_blank_lines: bool,
+    pub exit_rules: Vec<ExitRule>,
+    pub default_rule: LineRule,
+    pub empty_fallback: Option<String>,
+    pub is_child_process: bool,
+}
+
+impl StreamReducerIr {
+    pub fn rule_for_exit(&self, exit_code: i32) -> &LineRule {
+        self.exit_rules.iter().find(|r| r.exit_code == exit_code).map_or(&self.default_rule, |r| &r.rule)
+    }
+
+    pub fn handles_crlf(&self) -> bool {
+        self.split_mode == SplitMode::CrLf || self.trims_selected_line
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReturnShape {
+    TaggedObject { discriminant: Option<(String, String)>, payload_key: String },
+    PlainString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairExtraction {
+    Ready { fallback: Box<StreamReducerIr>, fast: Box<StreamReducerIr>, return_shape: ReturnShape },
+    Unknown { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParityPair {
+    pub fast_name: String,
+    pub fallback_name: String,
+    pub fast_site: StudySite,
+    pub fallback_site: StudySite,
+    pub guard_site: StudySite,
+    pub source_digests: Vec<(String, String)>,
+    pub extraction: PairExtraction,
+}
 
 const MAX_STATES: usize = 20_000;
 const MAX_RAW_TAIL_CHARS: usize = 48;
@@ -30,13 +105,14 @@ pub const DEFAULT_EXIT_CODES: &[i32] = &[1, 2];
 
 /// Runs `--study parity` against `head` (and optional `base` for `--diff` regression detection).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_pairs = extract_program(head);
+    let mut cache = ProofCache::new();
+    let head_pairs = super::value_flow::pairs(head);
     let base_map: BTreeMap<String, BaseOutcome> = base
         .map(|b| {
-            extract_program(b)
+            super::value_flow::pairs(b)
                 .into_iter()
                 .map(|pair| {
-                    let outcome = summarize_base(&pair);
+                    let outcome = summarize_base(&pair, &mut cache);
                     (pair_match_key(&pair), outcome)
                 })
                 .collect()
@@ -47,7 +123,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
         .into_iter()
         .map(|pair| {
             let base_outcome = base_map.get(&pair_match_key(&pair));
-            build_case(&pair, base.is_some(), base_outcome)
+            build_case(&pair, base.is_some(), base_outcome, &mut cache)
         })
         .collect()
 }
@@ -63,11 +139,17 @@ struct BaseOutcome {
     matrix_total: usize,
 }
 
-fn summarize_base(pair: &ParityPair) -> BaseOutcome {
+type ProofCache = BTreeMap<(StreamReducerIr, StreamReducerIr), EquivalenceProof>;
+
+fn cached(cache: &mut ProofCache, fallback: &StreamReducerIr, fast: &StreamReducerIr) -> EquivalenceProof {
+    cache.entry((fallback.clone(), fast.clone())).or_insert_with(|| prove_equivalence(fallback, fast)).clone()
+}
+
+fn summarize_base(pair: &ParityPair, cache: &mut ProofCache) -> BaseOutcome {
     match &pair.extraction {
         PairExtraction::Unknown { .. } => BaseOutcome { status: StudyStatus::Unknown, matrix_mismatches: 0, matrix_total: 0 },
         PairExtraction::Ready { fallback, fast, .. } => {
-            let proof = prove_equivalence(fallback, fast);
+            let proof = cached(cache, fallback, fast);
             BaseOutcome { status: proof.status, matrix_mismatches: proof.matrix.mismatches, matrix_total: proof.matrix.total }
         }
     }
@@ -587,31 +669,9 @@ pub fn prove_equivalence(fallback: &StreamReducerIr, fast: &StreamReducerIr) -> 
 // 3. StudyCase & Interactive Parity Lab Assembly
 // ---------------------------------------------------------------------------
 
-fn build_case(pair: &ParityPair, has_base: bool, base_outcome: Option<&BaseOutcome>) -> StudyCase {
+fn build_case(pair: &ParityPair, has_base: bool, base_outcome: Option<&BaseOutcome>, cache: &mut ProofCache) -> StudyCase {
     let id = format!("parity:{}:{}:{}", pair.fast_site.path, pair.fast_name, pair.fallback_name);
-    let sites = vec![
-        StudySite {
-            path: pair.fallback_site.path.clone(),
-            line: pair.fallback_site.line,
-            column: pair.fallback_site.column,
-            label: format!("fallback `{}`", pair.fallback_name),
-            excerpt: pair.fallback_site.excerpt.clone(),
-        },
-        StudySite {
-            path: pair.fast_site.path.clone(),
-            line: pair.fast_site.line,
-            column: pair.fast_site.column,
-            label: format!("fast path `{}`", pair.fast_name),
-            excerpt: pair.fast_site.excerpt.clone(),
-        },
-        StudySite {
-            path: pair.guard_site.path.clone(),
-            line: pair.guard_site.line,
-            column: pair.guard_site.column,
-            label: "fallback delegation".to_owned(),
-            excerpt: pair.guard_site.excerpt.clone(),
-        },
-    ];
+    let sites = vec![pair.fallback_site.clone(), pair.fast_site.clone(), pair.guard_site.clone()];
 
     match &pair.extraction {
         PairExtraction::Unknown { reason } => StudyCase {
@@ -633,7 +693,7 @@ fn build_case(pair: &ParityPair, has_base: bool, base_outcome: Option<&BaseOutco
             unknown_reason: Some(reason.clone()),
         },
         PairExtraction::Ready { fallback, fast, return_shape } => {
-            build_proven_case(pair, id, sites, fallback, fast, return_shape, has_base, base_outcome)
+            build_proven_case(pair, id, sites, fallback, fast, return_shape, has_base, base_outcome, cache)
         }
     }
 }
@@ -648,8 +708,9 @@ fn build_proven_case(
     return_shape: &ReturnShape,
     has_base: bool,
     base_outcome: Option<&BaseOutcome>,
+    cache: &mut ProofCache,
 ) -> StudyCase {
-    let proof = prove_equivalence(fallback, fast);
+    let proof = cached(cache, fallback, fast);
     let regression_from_base =
         has_base && proof.status == StudyStatus::Witness && base_outcome.is_some_and(|b| b.status == StudyStatus::ExhaustiveWithinScope);
     let fixed_from_base =

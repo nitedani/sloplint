@@ -1,7 +1,6 @@
 //! Pure Rust Generated Conditional Exports Order Prover (`--study export-order`).
 //!
-//! Operates 100% on the parser-free `ExportOrderProgramIr` produced by
-//! `src/front/study_export_order.rs`. For each linked generator group or standalone
+//! For each linked generator group or standalone
 //! conditional-exports manifest:
 //! 1. Validates bounds (`<= 512` subpaths, `<= 8` independent condition flags, `<= 8` nesting
 //!    levels, `<= 1,000,000` node visits).
@@ -15,15 +14,103 @@
 //!    to prove producer-template regeneration drift even when manifests are currently clean.
 //! 5. Contrasts `base..head` revisions under `--diff` with concrete witness replay.
 
-use crate::front::study_export_order::{
-    self, BuildHookLinkIr, ExportOrderProgramIr, ExportSite, ExportTree, GeneratorIr, HookLinkKind, MAX_CONDITIONS, MAX_NESTING,
-    MAX_SUBPATHS, MAX_VISITS, ManifestIr, TemplateSlotKey,
-};
 use crate::model::Program;
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_CASES: usize = 64;
+pub const MAX_SUBPATHS: usize = 512;
+pub const MAX_CONDITIONS: usize = 8;
+pub const MAX_NESTING: usize = 8;
+pub const MAX_VISITS: usize = 1_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CondBranch {
+    pub key: String,
+    pub key_site: StudySite,
+    pub value: ExportTree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportTree {
+    Target { value: String, site: StudySite },
+    Null { site: StudySite },
+    Conditions { entries: Vec<CondBranch>, site: StudySite },
+    Array { items: Vec<ExportTree>, site: StudySite },
+    Unmodeled { reason: String, site: StudySite },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubpathExportIr {
+    pub subpath: String,
+    pub subpath_site: StudySite,
+    pub is_pattern: bool,
+    pub tree: ExportTree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestIr {
+    pub manifest_path: String,
+    pub package_dir: String,
+    pub package_name: String,
+    pub digest: String,
+    pub generator_site: Option<StudySite>,
+    pub subpaths: Vec<SubpathExportIr>,
+    pub subpaths_exceeded: Option<usize>,
+    pub has_conditional_exports: bool,
+    pub manifest_unknowns: Vec<(String, StudySite)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TemplateSlotKey {
+    Root,
+    LiteralSubpath(String),
+    DynamicSubpath,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratorTemplateIr {
+    pub slot: TemplateSlotKey,
+    pub site: StudySite,
+    pub tree: ExportTree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratorIr {
+    pub path: String,
+    pub fn_name: String,
+    pub fn_site: StudySite,
+    pub digest: String,
+    pub templates: Vec<GeneratorTemplateIr>,
+    pub root_entry: Option<String>,
+    pub unknown_reasons: Vec<(String, StudySite)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookLinkKind {
+    Resolved { generator_idx: usize },
+    UnresolvedImport { specifier: String },
+    MissingExport { generator_path: String, export_name: String },
+    NotExportGenerator { generator_path: String, export_name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildHookLinkIr {
+    pub manifest_path: String,
+    pub config_path: String,
+    pub config_digest: String,
+    pub hook_site: StudySite,
+    pub link: HookLinkKind,
+    pub entry_list: Option<Vec<String>>,
+    pub entry_list_unknown: Option<String>,
+    pub build_entry_mismatch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportOrderProgramIr {
+    pub manifests: Vec<ManifestIr>,
+    pub generators: Vec<GeneratorIr>,
+    pub links: Vec<BuildHookLinkIr>,
+}
 
 // ---------------------------------------------------------------------------
 // Decision-Tree Evaluator
@@ -31,8 +118,8 @@ const MAX_CASES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvalOutcome {
-    Selected { target: String, matched_path: Vec<String>, leaf_site: ExportSite },
-    BlockedNull { matched_path: Vec<String>, site: ExportSite },
+    Selected { target: String, matched_path: Vec<String>, leaf_site: StudySite },
+    BlockedNull { matched_path: Vec<String>, site: StudySite },
     FallThrough,
 }
 
@@ -73,11 +160,78 @@ impl EvalOutcome {
     }
 }
 
+// Cache only the route through the ordered conditions. Each instance supplies its own targets and sites.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Contract {
+    Branches(Vec<(String, Contract)>),
+    Array(Vec<Contract>),
+    Target,
+    Null,
+    Unmodeled(String),
+}
+
+impl ExportTree {
+    fn contract(&self) -> Contract {
+        match self {
+            Self::Target { .. } => Contract::Target,
+            Self::Null { .. } => Contract::Null,
+            Self::Conditions { entries, .. } => Contract::Branches(entries.iter().map(|e| (e.key.clone(), e.value.contract())).collect()),
+            Self::Array { items, .. } => Contract::Array(items.iter().map(Self::contract).collect()),
+            Self::Unmodeled { reason, .. } => Contract::Unmodeled(reason.clone()),
+        }
+    }
+}
+
+type ProofCache = BTreeMap<Contract, BTreeMap<BTreeSet<String>, Option<Vec<usize>>>>;
+
+fn cached_tree(
+    tree: &ExportTree,
+    sets: &[BTreeSet<String>],
+    cache: &mut ProofCache,
+    visits: &mut usize,
+) -> Result<Vec<EvalOutcome>, String> {
+    let rows = cache.entry(tree.contract()).or_default();
+    let mut outcomes = Vec::with_capacity(sets.len());
+    for active in sets {
+        if let Some(route) = rows.get(active) {
+            let Some(route) = route else {
+                outcomes.push(EvalOutcome::FallThrough);
+                continue;
+            };
+            let mut cursor = tree;
+            let mut matched_path = vec![];
+            for &i in route {
+                cursor = match cursor {
+                    ExportTree::Conditions { entries, .. } => {
+                        matched_path.push(entries[i].key.clone());
+                        &entries[i].value
+                    }
+                    ExportTree::Array { items, .. } => &items[i],
+                    _ => unreachable!("route stops at a leaf"),
+                }
+            }
+            outcomes.push(match cursor {
+                ExportTree::Target { value, site } => {
+                    EvalOutcome::Selected { target: value.clone(), matched_path, leaf_site: site.clone() }
+                }
+                ExportTree::Null { site } => EvalOutcome::BlockedNull { matched_path, site: site.clone() },
+                _ => unreachable!("selected route has a terminal value"),
+            });
+        } else {
+            let mut route = vec![];
+            let outcome = eval_tree_inner(tree, active, &mut Vec::new(), 0, visits, &mut route)?;
+            rows.insert(active.clone(), (!matches!(outcome, EvalOutcome::FallThrough)).then_some(route));
+            outcomes.push(outcome);
+        }
+    }
+    Ok(outcomes)
+}
+
 /// Evaluates an ordered conditional export tree under `active` conditions, tracking
 /// fall-through separately from terminal `null` blocking.
 pub fn eval_tree(tree: &ExportTree, active: &BTreeSet<String>, visits: &mut usize) -> Result<EvalOutcome, String> {
     let mut path = Vec::new();
-    eval_tree_inner(tree, active, &mut path, 0, visits)
+    eval_tree_inner(tree, active, &mut path, 0, visits, &mut vec![])
 }
 
 fn eval_tree_inner(
@@ -86,6 +240,7 @@ fn eval_tree_inner(
     path: &mut Vec<String>,
     depth: usize,
     visits: &mut usize,
+    route: &mut Vec<usize>,
 ) -> Result<EvalOutcome, String> {
     *visits += 1;
     if *visits > MAX_VISITS {
@@ -100,26 +255,34 @@ fn eval_tree_inner(
         }
         ExportTree::Null { site } => Ok(EvalOutcome::BlockedNull { matched_path: path.clone(), site: site.clone() }),
         ExportTree::Conditions { entries, .. } => {
-            for branch in entries {
+            for (i, branch) in entries.iter().enumerate() {
                 if branch.key != "default" && !active.contains(&branch.key) {
                     continue;
                 }
                 path.push(branch.key.clone());
-                let res = eval_tree_inner(&branch.value, active, path, depth + 1, visits)?;
+                route.push(i);
+                let res = eval_tree_inner(&branch.value, active, path, depth + 1, visits, route)?;
                 path.pop();
                 match res {
                     EvalOutcome::Selected { .. } | EvalOutcome::BlockedNull { .. } => return Ok(res),
-                    EvalOutcome::FallThrough => continue,
+                    EvalOutcome::FallThrough => {
+                        route.pop();
+                        continue;
+                    }
                 }
             }
             Ok(EvalOutcome::FallThrough)
         }
         ExportTree::Array { items, .. } => {
-            for item in items {
-                let res = eval_tree_inner(item, active, path, depth + 1, visits)?;
+            for (i, item) in items.iter().enumerate() {
+                route.push(i);
+                let res = eval_tree_inner(item, active, path, depth + 1, visits, route)?;
                 match res {
                     EvalOutcome::Selected { .. } | EvalOutcome::BlockedNull { .. } => return Ok(res),
-                    EvalOutcome::FallThrough => continue,
+                    EvalOutcome::FallThrough => {
+                        route.pop();
+                        continue;
+                    }
                 }
             }
             Ok(EvalOutcome::FallThrough)
@@ -189,7 +352,7 @@ fn enumerate_condition_sets(conds: &BTreeSet<String>) -> Result<Vec<BTreeSet<Str
 struct TreeLeaf {
     path_keys: Vec<String>,
     target: Option<String>,
-    site: ExportSite,
+    site: StudySite,
 }
 
 fn collect_leaves(tree: &ExportTree, path: &mut Vec<String>, out: &mut Vec<TreeLeaf>) {
@@ -223,7 +386,7 @@ fn collect_leaves(tree: &ExportTree, path: &mut Vec<String>, out: &mut Vec<TreeL
 #[derive(Debug, Clone)]
 struct LeafCondObj {
     outer_path: Vec<String>,
-    site: ExportSite,
+    site: StudySite,
 }
 
 fn collect_leaf_cond_objects(tree: &ExportTree, outer: &mut Vec<String>, out: &mut Vec<LeafCondObj>) {
@@ -260,7 +423,7 @@ fn is_same_stem_ts_substitution(runtime: &str, decl: &str) -> bool {
     expected.as_deref() == Some(decl)
 }
 
-fn tree_has_conditions(tree: &ExportTree) -> bool {
+pub(super) fn tree_has_conditions(tree: &ExportTree) -> bool {
     match tree {
         ExportTree::Conditions { entries, .. } => !entries.is_empty(),
         ExportTree::Array { items, .. } => items.iter().any(tree_has_conditions),
@@ -316,11 +479,11 @@ struct ShadowedBranch {
     condition_set: Vec<String>,
     shadowed_path: Vec<String>,
     shadowed_target: String,
-    shadowed_site: ExportSite,
+    shadowed_site: StudySite,
     selected_path: Vec<String>,
     selected_target: String,
-    selected_site: ExportSite,
-    generator_site: Option<ExportSite>,
+    selected_site: StudySite,
+    generator_site: Option<StudySite>,
     same_stem_ts: bool,
 }
 
@@ -332,8 +495,8 @@ struct RegenDisagreement {
     condition_set: Vec<String>,
     manifest_outcome: String,
     template_outcome: String,
-    manifest_site: ExportSite,
-    generator_site: ExportSite,
+    manifest_site: StudySite,
+    generator_site: StudySite,
     generator_site_key: (TemplateSlotKey, Vec<String>),
 }
 
@@ -353,7 +516,7 @@ struct PackageSummary {
 struct GeneratorSiteSummary {
     slot: TemplateSlotKey,
     outer_path: Vec<String>,
-    site: ExportSite,
+    site: StudySite,
     shadows_branch: bool,
     governed_decisions: usize,
     disagreements: usize,
@@ -364,7 +527,7 @@ struct GroupProof {
     group_id: String,
     title: String,
     generator_label: Option<String>,
-    generator_fn_site: Option<ExportSite>,
+    generator_fn_site: Option<StudySite>,
     source_digests: Vec<(String, String)>,
     packages: Vec<PackageSummary>,
     generator_sites: Vec<GeneratorSiteSummary>,
@@ -375,10 +538,10 @@ struct GroupProof {
     runtime_controls_total: usize,
     runtime_controls_default: usize,
     regen_disagreements: Vec<RegenDisagreement>,
-    manifest_unknowns: Vec<(String, ExportSite)>,
-    producer_unknown: Option<(String, Option<ExportSite>)>,
+    manifest_unknowns: Vec<(String, StudySite)>,
+    producer_unknown: Option<(String, Option<StudySite>)>,
     bound_unknown: Option<String>,
-    extra_sites: Vec<ExportSite>,
+    extra_sites: Vec<StudySite>,
 }
 
 impl GroupProof {
@@ -426,6 +589,9 @@ impl<'a> ExportGroup<'a> {
     fn group_id(&self) -> String {
         match self {
             Self::Generator { generator, .. } => format!("export-order:generator:{}:{}", generator.path, generator.fn_name),
+            Self::Standalone { manifest } if manifest.generator_site.is_some() => {
+                format!("export-order:generator:{}:{}", manifest.manifest_path, manifest.package_name)
+            }
             Self::UnresolvedLink { manifest, .. } | Self::Standalone { manifest } => {
                 format!("export-order:manifest:{}", manifest.manifest_path)
             }
@@ -481,22 +647,23 @@ fn build_groups<'a>(ir: &'a ExportOrderProgramIr) -> Vec<ExportGroup<'a>> {
 
 /// Runs the Generated Conditional Exports Order Prover across `head` (and optional `base`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_export_order::extract_program(head);
+    let mut cache = ProofCache::new();
+    let head_ir = super::value_flow::export_order(head);
     let head_groups = build_groups(&head_ir);
     if head_groups.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_export_order::extract_program);
+    let base_ir = base.map(super::value_flow::export_order);
     let base_groups: Vec<ExportGroup<'_>> = base_ir.as_ref().map(build_groups).unwrap_or_default();
     let base_proofs: Vec<(String, BTreeSet<String>, GroupProof)> =
-        base_groups.iter().map(|g| (g.group_id(), g.manifest_paths(), prove_group(g))).collect();
+        base_groups.iter().map(|g| (g.group_id(), g.manifest_paths(), prove_group(g, &mut cache))).collect();
 
     let mut cases = Vec::new();
     let mut used_ids = BTreeSet::new();
 
-    for group in head_groups.iter().take(MAX_CASES) {
-        let proof = prove_group(group);
+    for group in &head_groups {
+        let proof = prove_group(group, &mut cache);
         let head_paths = group.manifest_paths();
         let base_match = base_proofs
             .iter()
@@ -516,7 +683,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 // Core Prover
 // ---------------------------------------------------------------------------
 
-fn prove_group(group: &ExportGroup<'_>) -> GroupProof {
+fn prove_group(group: &ExportGroup<'_>, cache: &mut ProofCache) -> GroupProof {
     let group_id = group.group_id();
     let mut visits = 0usize;
 
@@ -549,10 +716,10 @@ fn prove_group(group: &ExportGroup<'_>) -> GroupProof {
     };
 
     let mut source_digests: BTreeMap<String, String> = BTreeMap::new();
-    let mut manifest_unknowns: Vec<(String, ExportSite)> = Vec::new();
-    let mut producer_unknown: Option<(String, Option<ExportSite>)> = None;
+    let mut manifest_unknowns: Vec<(String, StudySite)> = Vec::new();
+    let mut producer_unknown: Option<(String, Option<StudySite>)> = None;
     let mut bound_unknown: Option<String> = None;
-    let mut extra_sites: Vec<ExportSite> = Vec::new();
+    let mut extra_sites: Vec<StudySite> = Vec::new();
 
     if let Some(generator) = generator_opt {
         source_digests.insert(generator.path.clone(), generator.digest.clone());
@@ -751,20 +918,28 @@ fn prove_group(group: &ExportGroup<'_>) -> GroupProof {
                 m_sets.clone()
             };
 
-            let mut reachable_leaves: BTreeSet<(Vec<String>, u32, u32)> = BTreeSet::new();
-            for active in &eval_sets {
-                let m_out = match eval_tree(&sub.tree, active, &mut visits) {
-                    Ok(o) => o,
+            let mut reachable_leaves = BTreeSet::new();
+            let manifest_rows = match cached_tree(&sub.tree, &eval_sets, cache, &mut visits) {
+                Ok(rows) => rows,
+                Err(reason) => {
+                    bound_unknown = Some(reason);
+                    continue;
+                }
+            };
+            let template_rows = if let Some((_, tpl)) = paired_tpl {
+                match cached_tree(tpl, &eval_sets, cache, &mut visits) {
+                    Ok(rows) => rows,
                     Err(reason) => {
-                        if reason.contains("bound") {
-                            bound_unknown = Some(reason);
-                        } else {
-                            manifest_unknowns.push((reason, sub.subpath_site.clone()));
-                        }
+                        bound_unknown = Some(reason);
                         continue;
                     }
-                };
-                match &m_out {
+                }
+            } else {
+                vec![]
+            };
+            for (row, active) in eval_sets.iter().enumerate() {
+                let m_out = &manifest_rows[row];
+                match m_out {
                     EvalOutcome::Selected { matched_path, leaf_site, .. } => {
                         reachable_leaves.insert((matched_path.clone(), leaf_site.line, leaf_site.column));
                     }
@@ -794,19 +969,9 @@ fn prove_group(group: &ExportGroup<'_>) -> GroupProof {
                 }
 
                 // Paired template evaluation & regeneration-drift comparison.
-                if let Some((ref slot_key, tpl_tree)) = paired_tpl {
-                    let t_out = match eval_tree(tpl_tree, active, &mut visits) {
-                        Ok(o) => o,
-                        Err(reason) => {
-                            if reason.contains("bound") {
-                                bound_unknown = Some(reason);
-                            } else {
-                                producer_unknown = Some((reason, Some(sub.subpath_site.clone())));
-                            }
-                            continue;
-                        }
-                    };
-                    let outer = outer_path_for_active(active, &m_out, &t_out);
+                if let Some((ref slot_key, _)) = paired_tpl {
+                    let t_out = &template_rows[row];
+                    let outer = outer_path_for_active(active, m_out, t_out);
                     let site_idx_opt = gen_site_map
                         .get(&(slot_key.clone(), outer.clone()))
                         .copied()
@@ -825,7 +990,7 @@ fn prove_group(group: &ExportGroup<'_>) -> GroupProof {
                         } else {
                             (sub.subpath_site.clone(), (slot_key.clone(), outer))
                         };
-                        let m_site = match &m_out {
+                        let m_site = match m_out {
                             EvalOutcome::Selected { leaf_site, .. } => leaf_site.clone(),
                             EvalOutcome::BlockedNull { site, .. } => site.clone(),
                             EvalOutcome::FallThrough => sub.subpath_site.clone(),
@@ -857,11 +1022,9 @@ fn prove_group(group: &ExportGroup<'_>) -> GroupProof {
                     continue;
                 }
                 // Find the minimal valid condition set satisfying `req`.
-                let Some(witness_active) = eval_sets.iter().find(|s| req.is_subset(s)) else { continue };
-                let selected = match eval_tree(&sub.tree, witness_active, &mut visits) {
-                    Ok(o) => o,
-                    Err(_) => continue,
-                };
+                let Some(row) = eval_sets.iter().position(|s| req.is_subset(s)) else { continue };
+                let witness_active = &eval_sets[row];
+                let selected = manifest_rows[row].clone();
                 let (selected_path, selected_target, selected_site) = match selected {
                     EvalOutcome::Selected { target, matched_path, leaf_site } => (matched_path, target, leaf_site),
                     EvalOutcome::BlockedNull { matched_path, site } => (matched_path, "null".to_string(), site),
@@ -935,7 +1098,10 @@ fn prove_group(group: &ExportGroup<'_>) -> GroupProof {
         group_id,
         title,
         generator_label: generator_opt.map(|g| format!("{}#{}", g.path, g.fn_name)),
-        generator_fn_site: generator_opt.map(|g| g.fn_site.clone()),
+        generator_fn_site: match group {
+            ExportGroup::Standalone { manifest } => manifest.generator_site.clone(),
+            _ => generator_opt.map(|g| g.fn_site.clone()),
+        },
         source_digests: source_digests.into_iter().collect(),
         packages,
         generator_sites,
@@ -1469,15 +1635,9 @@ fn build_coverage(proof: &GroupProof, status: StudyStatus) -> String {
 fn collect_case_sites(proof: &GroupProof) -> Vec<StudySite> {
     let mut sites = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut push = |s: &ExportSite| {
+    let mut push = |s: &StudySite| {
         if seen.insert((s.path.clone(), s.line, s.column, s.label.clone())) {
-            sites.push(StudySite {
-                path: s.path.clone(),
-                line: s.line,
-                column: s.column,
-                label: s.label.clone(),
-                excerpt: s.excerpt.clone(),
-            });
+            sites.push(s.clone());
         }
     };
 
@@ -1521,10 +1681,9 @@ fn default_assumptions() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_export_order::CondBranch;
 
-    fn mk_site(label: &str, line: u32) -> ExportSite {
-        ExportSite { path: "package.json".to_string(), line, column: 1, label: label.to_string(), excerpt: label.to_string() }
+    fn mk_site(label: &str, line: u32) -> StudySite {
+        StudySite { path: "package.json".to_string(), line, column: 1, label: label.to_string(), excerpt: label.to_string() }
     }
 
     #[test]
@@ -1576,5 +1735,231 @@ mod tests {
         let active_browser = BTreeSet::from(["browser".to_string(), "import".to_string()]);
         let out_null = eval_tree(&null_block_tree, &active_browser, &mut visits).unwrap();
         assert!(matches!(out_null, EvalOutcome::BlockedNull { .. }), "{out_null:?}");
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+
+    #[test]
+    fn json_parser_preserves_exact_key_order_and_flags_duplicates() {
+        let text = r#"{
+  "name": "@demo/pkg",
+  "exports": {
+    ".": {
+      "import": { "default": "./dist/index.mjs", "types": "./dist/index.d.mts" },
+      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+    }
+  }
+}"#;
+        let m = parse_manifest("packages/demo/package.json", text);
+        assert!(m.manifest_unknowns.is_empty());
+        assert_eq!(m.subpaths.len(), 1);
+        let ExportTree::Conditions { entries, .. } = &m.subpaths[0].tree else { panic!("expected conditions") };
+        assert_eq!(entries[0].key, "import");
+        let ExportTree::Conditions { entries: imp, .. } = &entries[0].value else { panic!("expected import") };
+        assert_eq!(imp.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(), vec!["default", "types"]);
+        let ExportTree::Conditions { entries: req, .. } = &entries[1].value else { panic!("expected require") };
+        assert_eq!(req.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(), vec!["types", "default"]);
+
+        let dup_text = r#"{"name":"dup","exports":{".":{"import":{"types":"./a.d.ts","types":"./b.d.ts","default":"./a.js"}}}}"#;
+        let dup_m = parse_manifest("packages/dup/package.json", dup_text);
+        assert!(!dup_m.manifest_unknowns.is_empty(), "expected duplicate key unknown");
+    }
+}
+
+// The workspace's JSON map drops duplicate keys and sorts the rest. Retain the member sequence for exports.
+#[derive(serde::Deserialize)]
+struct Package<'a> {
+    name: Option<String>,
+    #[serde(borrow)]
+    exports: Option<Ordered<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct MemberName<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+enum Ordered<'a> {
+    Members(Vec<(MemberName<'a>, Ordered<'a>)>),
+    Array(Vec<Ordered<'a>>),
+    Target(String),
+    Null,
+    Invalid,
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Ordered<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Order;
+        impl<'de> serde::de::Visitor<'de> for Order {
+            type Value = Ordered<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a package export")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = vec![];
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(Ordered::Members(entries))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = vec![];
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Ordered::Array(items))
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(Ordered::Target(s.into()))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Ordered::Null)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Ordered::Invalid)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Ordered::Invalid)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Ordered::Invalid)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Ordered::Invalid)
+            }
+        }
+        d.deserialize_any(Order)
+    }
+}
+
+struct ManifestSites<'a> {
+    text: &'a str,
+    lines: crate::front::local::LineIndex<'a>,
+    unknowns: Vec<(String, StudySite)>,
+}
+
+impl ManifestSites<'_> {
+    fn tree(&mut self, value: Ordered, site: StudySite, depth: usize) -> ExportTree {
+        let reason = match value {
+            _ if depth > MAX_NESTING + 1 => "export condition nesting bound exceeded".to_string(),
+            Ordered::Target(value) => return ExportTree::Target { value, site },
+            Ordered::Null => return ExportTree::Null { site },
+            Ordered::Array(items) => {
+                let items = items.into_iter().map(|item| self.tree(item, site.clone(), depth + 1)).collect();
+                return ExportTree::Array { items, site };
+            }
+            Ordered::Members(members) => {
+                let mut keys = BTreeSet::new();
+                let mut entries = vec![];
+                for (MemberName(key), child) in members {
+                    let mut key_site = site.clone();
+                    if let std::borrow::Cow::Borrowed(s) = key {
+                        let start = (s.as_ptr() as usize - self.text.as_ptr() as usize - 1) as u32;
+                        let span = self.lines.span(start, start + s.len() as u32 + 2);
+                        key_site.line = span.line;
+                        key_site.column = span.column;
+                        key_site.excerpt = self.text[start as usize..].lines().next().unwrap_or_default().chars().take(120).collect();
+                    }
+                    key_site.label = format!("export key {key}");
+                    if !keys.insert(key.clone()) {
+                        let reason = format!("duplicate key {key} in JSON conditional exports");
+                        self.unknowns.push((reason.clone(), key_site.clone()));
+                        return ExportTree::Unmodeled { reason, site: key_site };
+                    }
+                    let value = self.tree(child, key_site.clone(), depth + 1);
+                    entries.push(CondBranch { key: key.into_owned(), key_site, value });
+                }
+                return ExportTree::Conditions { entries, site };
+            }
+            Ordered::Invalid => "unsupported boolean or number in conditional exports".to_string(),
+        };
+        self.unknowns.push((reason.clone(), site.clone()));
+        ExportTree::Unmodeled { reason, site }
+    }
+}
+
+pub(super) fn parse_manifest(path: &str, text: &str) -> ManifestIr {
+    let package_dir = crate::workspace::parent(path).to_owned();
+    let mut package_name = if package_dir.is_empty() { path.into() } else { package_dir.clone() };
+    let mut sites = ManifestSites { text, lines: crate::front::local::LineIndex::new(text), unknowns: vec![] };
+    let root = StudySite { path: path.into(), line: 1, column: 1, label: "package.json#exports".into(), excerpt: String::new() };
+    let mut subpaths = vec![];
+    let mut subpaths_exceeded = None;
+    match serde_json::from_str::<Package>(text) {
+        Ok(pkg) => {
+            if let Some(name) = pkg.name {
+                package_name = name
+            }
+            if let Some(exports) = pkg.exports {
+                match sites.tree(exports, root.clone(), 0) {
+                    ExportTree::Conditions { entries, .. } if entries.iter().any(|e| e.key.starts_with('.')) => {
+                        if entries.iter().any(|e| !e.key.starts_with('.')) {
+                            sites.unknowns.push(("mixed subpath and condition keys".into(), root.clone()))
+                        } else if entries.len() > MAX_SUBPATHS {
+                            subpaths_exceeded = Some(entries.len());
+                        } else {
+                            subpaths = entries
+                                .into_iter()
+                                .map(|e| SubpathExportIr {
+                                    is_pattern: e.key.contains('*'),
+                                    subpath: e.key,
+                                    subpath_site: e.key_site,
+                                    tree: e.value,
+                                })
+                                .collect();
+                        }
+                    }
+                    tree if tree_has_conditions(&tree) => {
+                        subpaths.push(SubpathExportIr { subpath: ".".into(), subpath_site: root.clone(), is_pattern: false, tree })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(e) => sites.unknowns.push((e.to_string(), root.clone())),
+    }
+    let digest = super::value_flow::digest_bytes(text.as_bytes());
+    ManifestIr {
+        manifest_path: path.into(),
+        package_dir,
+        package_name,
+        digest,
+        subpaths_exceeded,
+        has_conditional_exports: subpaths.iter().any(|s| tree_has_conditions(&s.tree)),
+        subpaths,
+        manifest_unknowns: sites.unknowns,
+        generator_site: None,
+    }
+}
+
+pub(super) fn generated_map(g: &GeneratorIr) -> ManifestIr {
+    let subpaths = g
+        .templates
+        .iter()
+        .map(|t| {
+            let subpath = match &t.slot {
+                TemplateSlotKey::Root => ".".into(),
+                TemplateSlotKey::LiteralSubpath(s) => s.clone(),
+                TemplateSlotKey::DynamicSubpath => "./*".into(),
+            };
+            SubpathExportIr {
+                subpath,
+                is_pattern: matches!(t.slot, TemplateSlotKey::DynamicSubpath),
+                subpath_site: t.site.clone(),
+                tree: t.tree.clone(),
+            }
+        })
+        .collect();
+    ManifestIr {
+        manifest_path: g.path.clone(),
+        package_name: g.fn_name.clone(),
+        package_dir: crate::workspace::parent(&g.path).into(),
+        digest: g.digest.clone(),
+        generator_site: Some(g.fn_site.clone()),
+        subpaths,
+        subpaths_exceeded: None,
+        has_conditional_exports: true,
+        manifest_unknowns: g.unknown_reasons.clone(),
     }
 }

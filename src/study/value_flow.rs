@@ -1,8 +1,12 @@
 //! Trace values, guards and effects through linked bodies for the value proofs.
 
 use super::StudySite;
+use super::bindings::{BindingEditorSite, CommaDeletionRule, EditorOpKind};
 use super::captured_constant::{CapturedConstantCaseIr, SinkKind};
 use super::elapsed::{DisambiguationMode, ElapsedArithmeticIr, ElapsedPlacement, ElapsedUnit, UnitMultiplierIr};
+use super::export_order::{
+    self, BuildHookLinkIr, CondBranch, ExportOrderProgramIr, ExportTree, GeneratorIr, GeneratorTemplateIr, HookLinkKind, TemplateSlotKey,
+};
 use super::half_open::{BitStep, EndpointPolicy, ExclusionContract, FractionSource, HalfOpenCandidateIr, TransformKind, ZeroCase};
 use super::histogram::{
     BucketAllocationKind, BucketUpdateKind, ExporterKind, HistogramExporterIr, HistogramPipelineIr, HistogramProducerIr,
@@ -11,7 +15,11 @@ use super::histogram::{
 };
 use super::invalidation::{CoercionKind, CompareOp, InvalidationPipelineIr};
 use super::limits::{ClauseIr, ClauseKind, ClauseValue, CmpOp, GuardExpr, LimitQueryIr, LogicalOp, QueryBlockIr, QueryBlockKind};
+use super::logical_clock::{
+    BackwardAction, BitLayout, CarryPolicy, ForwardAction, IncrementTiming, InitialClockKind, LogicalClockGeneratorIr,
+};
 use super::namespace_default::{self, BranchKind, DefaultAssignMode, NamespaceDefaultEmitterIr, SetterBranchIr, SetterOp};
+use super::parity::{AccumMode, ExitRule, LineRule, PairExtraction, ParityPair, ReturnShape, SplitMode, StreamReducerIr};
 use super::same_value::{CollectionKind, ExprSlot, ReadbackKind, SameValueEvaluatorIr, SlotExtractionIr, TagPolicy};
 use super::thenable_slot::{SlotRetentionPolicy, ThenableSlotDispatcherIr};
 use crate::finding::Span;
@@ -36,6 +44,16 @@ enum Demand {
     Constant,
     Setter,
     Histogram,
+    Clock,
+    Parity,
+    Exports,
+    Editor,
+}
+
+impl Demand {
+    fn accepts(self, kind: FileKind) -> bool {
+        kind == FileKind::Source || self == Self::Exports && kind == FileKind::Config
+    }
 }
 
 type Id = usize;
@@ -102,7 +120,34 @@ struct State {
     locals: Vec<Id>,
 }
 
+#[derive(Clone, Copy)]
+struct Mutation {
+    at: Origin,
+    guard: Id,
+    slot: Id,
+    value: Id,
+}
+
+#[derive(Clone, Copy)]
+enum Property<'p> {
+    Name(&'p str),
+    Index(u32),
+    Computed(Id),
+    Spread,
+}
+
+#[derive(Clone, Copy)]
+struct Write<'p> {
+    at: Origin,
+    base: Id,
+    key: Property<'p>,
+    value: Id,
+}
+
 struct Invocation {
+    guard: Id,
+    start: Id,
+    end: Id,
     at: Origin,
     function: FunctionId,
     args: Vec<Id>,
@@ -128,10 +173,32 @@ struct Trace<'p> {
     stores: Vec<(Id, Id, Id)>,
     exports: BTreeMap<FileId, Id>,
     registrations: BTreeMap<FunctionId, Origin>,
+    mutations: Vec<Mutation>,
+    writes: Vec<Write<'p>>,
+    throws: Vec<Id>,
+    streams: Vec<Stream>,
+    resolutions: Vec<(Id, Id, Id)>,
+    bigints: BTreeSet<Id>,
 }
 
 fn relevant(body: &FlowBody, atoms: &[String], calls: &[crate::model::Call], demand: Demand) -> bool {
     match demand {
+        Demand::Clock => return body.ops.iter().any(|op| matches!(op, Op::Binary { op: BinOp::Shl, .. })),
+        Demand::Parity => {
+            return body.ops.iter().any(|op| matches!(op, Op::Store { key: Key::Static(k), .. } if stream_key(&atoms[*k as usize])));
+        }
+        Demand::Editor => {
+            return body.ops.iter().any(|op| match op {
+                Op::Const { value: Const::String(k), .. } => matches!(atoms[*k as usize].as_str(), "ArrayPattern" | "ObjectPattern"),
+                _ => false,
+            });
+        }
+        Demand::Exports => {
+            return body.ops.iter().any(|op| match op {
+                Op::Store { key: Key::Static(k), .. } | Op::Load { key: Key::Static(k), .. } => atoms[*k as usize] == "exports",
+                _ => false,
+            });
+        }
         Demand::Constant => {
             let splice = calls.iter().any(|c| match c.name.as_str() {
                 "overwrite" | "replace" => c.args.len() == 3,
@@ -233,26 +300,27 @@ fn collect<T>(p: &Program, demand: Demand, mut extract: impl FnMut(&mut Trace, F
     let mut providers = Vec::new();
     for (id, &(file, _)) in p.calls.functions.iter().enumerate() {
         let facts = &p.files[file];
-        if facts.kind != FileKind::Source {
+        if !demand.accepts(facts.kind) {
             continue;
         }
-        if matches!(demand, Demand::Setter | Demand::Histogram | Demand::Constant)
-            && facts.path.as_str().split('/').any(|dir| {
-                matches!(
-                    dir,
-                    "fixtures"
-                        | "__fixtures__"
-                        | "snapshots"
-                        | "__snapshots__"
-                        | "codegen"
-                        | "generated"
-                        | "__generated__"
-                        | "mocks"
-                        | "__mocks__"
-                        | "__tests__"
-                )
-            })
-        {
+        if matches!(
+            demand,
+            Demand::Setter | Demand::Histogram | Demand::Constant | Demand::Clock | Demand::Parity | Demand::Editor | Demand::Exports
+        ) && facts.path.as_str().split('/').any(|dir| {
+            matches!(
+                dir,
+                "fixtures"
+                    | "__fixtures__"
+                    | "snapshots"
+                    | "__snapshots__"
+                    | "codegen"
+                    | "generated"
+                    | "__generated__"
+                    | "mocks"
+                    | "__mocks__"
+                    | "__tests__"
+            )
+        }) {
             continue;
         }
         let Some(body) = Body::Function(id).flow(p) else { continue };
@@ -280,34 +348,8 @@ fn collect<T>(p: &Program, demand: Demand, mut extract: impl FnMut(&mut Trace, F
     if roots.is_empty() {
         return vec![];
     }
-    let mut tr = Trace {
-        p,
-        demand,
-        nodes: vec![],
-        bindings: BTreeMap::new(),
-        fields: BTreeMap::new(),
-        stack: vec![],
-        tests: vec![],
-        retries: vec![],
-        providers: BTreeMap::new(),
-        widths: BTreeMap::new(),
-        digests: BTreeMap::new(),
-        overrides: BTreeSet::new(),
-        imported: BTreeMap::new(),
-        updates: vec![],
-        calls: vec![],
-        stores: vec![],
-        exports: BTreeMap::new(),
-        registrations: BTreeMap::new(),
-    };
-    let at = Origin { body: Body::Module(0), span: Span::default() };
-    tr.node(at, ALWAYS, Value::Unknown);
-    tr.node(at, ALWAYS, Value::Bool(true));
-    for (file, facts) in p.files.iter().enumerate() {
-        if facts.kind == FileKind::Source {
-            tr.visit(Body::Module(file), &[], ALWAYS);
-        }
-    }
+    let mut tr = Trace::new(p, demand);
+    tr.modules();
     for id in providers {
         tr.visit(Body::Function(id), &[], ALWAYS);
     }
@@ -321,11 +363,12 @@ fn collect<T>(p: &Program, demand: Demand, mut extract: impl FnMut(&mut Trace, F
         if demand == Demand::Range && p.function(id).params.len() < 2 {
             continue;
         }
-        tr.calls.clear();
-        tr.stores.clear();
-        tr.tests.clear();
-        tr.retries.clear();
-        tr.updates.clear();
+        if demand == Demand::Clock
+            && let Some(parent) = p.function(id).parent
+        {
+            tr.visit(Body::Function(p.functions_of(p.calls.functions[id].0).start + parent), &[], ALWAYS);
+        }
+        tr.reset();
         let start = tr.nodes.len();
         let result = tr.visit(Body::Function(id), &[], ALWAYS);
         if let Some(c) = extract(&mut tr, id, result, start) {
@@ -336,6 +379,61 @@ fn collect<T>(p: &Program, demand: Demand, mut extract: impl FnMut(&mut Trace, F
 }
 
 impl<'p> Trace<'p> {
+    fn new(p: &'p Program, demand: Demand) -> Self {
+        let mut tr = Trace {
+            p,
+            demand,
+            nodes: vec![],
+            bindings: BTreeMap::new(),
+            fields: BTreeMap::new(),
+            stack: vec![],
+            tests: vec![],
+            retries: vec![],
+            providers: BTreeMap::new(),
+            widths: BTreeMap::new(),
+            digests: BTreeMap::new(),
+            overrides: BTreeSet::new(),
+            imported: BTreeMap::new(),
+            updates: vec![],
+            calls: vec![],
+            stores: vec![],
+            exports: BTreeMap::new(),
+            registrations: BTreeMap::new(),
+            mutations: vec![],
+            writes: vec![],
+            throws: vec![],
+            streams: vec![],
+            resolutions: vec![],
+            bigints: BTreeSet::new(),
+        };
+        let at = Origin { body: Body::Module(0), span: Span::default() };
+        tr.node(at, ALWAYS, Value::Unknown);
+        tr.node(at, ALWAYS, Value::Bool(true));
+        tr
+    }
+
+    fn modules(&mut self) {
+        let p = self.p;
+        for (file, facts) in p.files.iter().enumerate() {
+            if self.demand.accepts(facts.kind) {
+                self.visit(Body::Module(file), &[], ALWAYS);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.calls.clear();
+        self.stores.clear();
+        self.tests.clear();
+        self.retries.clear();
+        self.updates.clear();
+        self.mutations.clear();
+        self.throws.clear();
+        self.streams.clear();
+        self.resolutions.clear();
+        self.writes.clear();
+    }
+
     fn node(&mut self, at: Origin, guard: Id, value: Value<'p>) -> Id {
         let id = self.nodes.len();
         self.nodes.push(Node { at, guard, value });
@@ -358,11 +456,14 @@ impl<'p> Trace<'p> {
         let path = &self.p.files[file].path;
         let hash = self.digests.entry(file).or_insert_with(|| {
             let bytes = self.p.snapshot.text(path).map_or(&[][..], |s| s.as_bytes());
-            if self.demand == Demand::Query {
+            if self.demand == Demand::Editor {
+                return format!("xxh3:{:032x}", xxhash_rust::xxh3::xxh3_128(bytes));
+            }
+            if matches!(self.demand, Demand::Query | Demand::Parity) {
                 return format!("xxh3:{:016x}", xxhash_rust::xxh3::xxh3_64(bytes));
             }
-            let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
-            if self.demand == Demand::Range { format!("{hash:016x}") } else { format!("fnv1a:{hash:016x}") }
+            let digest = digest_bytes(bytes);
+            if self.demand == Demand::Range { digest[6..].into() } else { digest }
         });
         (path.to_string(), hash.clone())
     }
@@ -451,7 +552,7 @@ impl<'p> Trace<'p> {
             || body.order.is_empty()
             || self.stack.contains(&owner)
             || self.stack.len() >= 16
-            || p.files[file].kind != FileKind::Source
+            || !self.demand.accepts(p.files[file].kind)
         {
             return UNKNOWN;
         }
@@ -545,6 +646,7 @@ impl<'p> Trace<'p> {
                     successor(self, then, state);
                     successor(self, otherwise, alt);
                 }
+                Term::Throw(_) if self.demand == Demand::Clock => self.throws.push(guard),
                 Term::Goto(dest) => successor(self, dest, state),
                 Term::Return(Some(local)) => {
                     let v = state.locals[local as usize];
@@ -579,6 +681,13 @@ impl<'p> Trace<'p> {
                 Const::Undefined => Value::Undefined,
                 Const::Null => Value::Null,
                 Const::Number(n) => Value::Number(n),
+                Const::BigInt(a) if self.demand == Demand::Clock => {
+                    let literal = atom(a).trim_end_matches('n').replace('_', "");
+                    let n = if let Some(hex) = literal.strip_prefix("0x") { i64::from_str_radix(hex, 16) } else { literal.parse() };
+                    let Ok(n) = n else { return UNKNOWN };
+                    self.bigints.insert(self.nodes.len());
+                    Value::Number(n as f64)
+                }
                 Const::BigInt(a) if atom(a).trim_end_matches('n') == "1" => Value::Number(1.),
                 Const::String(a) => Value::Text(atom(a)),
                 Const::Bool(b) => Value::Bool(b),
@@ -586,6 +695,10 @@ impl<'p> Trace<'p> {
             },
             Op::Alloc { kind, .. } => Value::Object(kind),
             Op::Closure { function, .. } => Value::Function(p.functions_of(file).start + function),
+            Op::Spread { to, from, .. } if matches!(self.demand, Demand::Exports | Demand::Parity) => {
+                self.writes.push(Write { at, base: v(to), key: Property::Spread, value: v(from) });
+                return v(to);
+            }
             Op::Await { .. } if self.demand == Demand::Slot => Value::Unknown,
             Op::Assert { from, .. } | Op::Copy { from, .. } | Op::Spread { from, .. } | Op::Await { of: from, .. } => return v(from),
             Op::LoadOuter { slot: Slot::Global(k), .. } => Value::Global(atom(k)),
@@ -606,7 +719,16 @@ impl<'p> Trace<'p> {
                 if let Some(&v) = self.bindings.get(&key) {
                     return v;
                 }
-                if matches!(self.demand, Demand::Slot | Demand::Invalidation | Demand::Constant) {
+                if matches!(
+                    self.demand,
+                    Demand::Slot
+                        | Demand::Invalidation
+                        | Demand::Constant
+                        | Demand::Clock
+                        | Demand::Editor
+                        | Demand::Parity
+                        | Demand::Exports
+                ) {
                     let v = self.node(at, guard, Value::Unknown);
                     self.bindings.insert(key, v);
                     return v;
@@ -615,6 +737,13 @@ impl<'p> Trace<'p> {
             }
             Op::StoreOuter { ref slot, from } => {
                 if let Some(key) = Place::binding(p, file, slot, None) {
+                    if matches!(self.demand, Demand::Clock | Demand::Parity)
+                        && matches!(at.body, Body::Function(_))
+                        && let Some(&slot) = self.bindings.get(&key)
+                    {
+                        self.mutations.push(Mutation { at, guard, slot, value: v(from) });
+                        return UNKNOWN;
+                    }
                     if matches!(self.demand, Demand::Slot | Demand::Histogram)
                         && let Some(&old) = self.bindings.get(&key)
                     {
@@ -650,6 +779,31 @@ impl<'p> Trace<'p> {
                 }
             }
             Op::Store { base, ref key, from } => {
+                if matches!(self.demand, Demand::Exports | Demand::Parity) {
+                    let key = match *key {
+                        Key::Static(k) => Property::Name(atom(k)),
+                        Key::Index(k) => Property::Index(k),
+                        Key::Dynamic(k) => Property::Computed(v(k)),
+                    };
+                    self.writes.push(Write { at, base: v(base), key, value: v(from) });
+                }
+                if self.demand == Demand::Clock
+                    && let Key::Static(k) = *key
+                    && let Body::Function(f) = at.body
+                    && (base == at.body.flow(p).unwrap().this() || matches!(self.val(v(base)), Value::Input(..)))
+                {
+                    let obj = v(base);
+                    let name = atom(k);
+                    let slot = if let Some(slot) = self.field(obj, name) {
+                        slot
+                    } else {
+                        let slot = self.node(self.origin(f), ALWAYS, Value::Field(obj, name));
+                        self.fields.entry(obj).or_default().insert(name.into(), slot);
+                        slot
+                    };
+                    self.mutations.push(Mutation { at, guard, slot, value: v(from) });
+                    return UNKNOWN;
+                }
                 if let Key::Dynamic(index) = *key
                     && matches!(self.demand, Demand::Histogram | Demand::Setter)
                 {
@@ -711,6 +865,10 @@ impl<'p> Trace<'p> {
                                     | Demand::Constant
                                     | Demand::Setter
                                     | Demand::Histogram
+                                    | Demand::Clock
+                                    | Demand::Parity
+                                    | Demand::Exports
+                                    | Demand::Editor
                             ) =>
                     {
                         let body = at.body.flow(p).unwrap();
@@ -732,7 +890,11 @@ impl<'p> Trace<'p> {
                 }
                 let name = match target {
                     Some(ResolvedTarget::Method { name, .. } | ResolvedTarget::Global { name, .. }) => name,
-                    Some(ResolvedTarget::Imported { name, .. }) if self.demand == Demand::Invalidation => name,
+                    Some(ResolvedTarget::Imported { name, .. })
+                        if matches!(self.demand, Demand::Invalidation | Demand::Parity | Demand::Exports) =>
+                    {
+                        name
+                    }
                     _ => match *callee {
                         CalleeRef::Member { key } | CalleeRef::Global(key) => atom(key),
                         _ => match self.val(callee_value) {
@@ -741,6 +903,63 @@ impl<'p> Trace<'p> {
                         },
                     },
                 };
+                if self.demand == Demand::Parity {
+                    if name == "catch" && self.streams.iter().any(|s| s.code == Some(receiver)) {
+                        return receiver;
+                    }
+                    if new
+                        && name == "Promise"
+                        && let Some(&executor) = inputs.first()
+                        && let Value::Function(f) = *self.val(executor)
+                    {
+                        let resolve = self.node(at, guard, Value::Input(f, 0));
+                        self.visit(Body::Function(f), &[resolve], guard);
+                        if let Some(&(_, _, result)) = self.resolutions.iter().find(|&&(r, _, _)| r == resolve) {
+                            return result;
+                        }
+                    }
+                    if matches!(self.val(callee_value), Value::Input(..))
+                        && let [arg] = inputs.as_slice()
+                    {
+                        self.resolutions.push((callee_value, guard, *arg));
+                    }
+                    if let Some(ResolvedTarget::Imported {
+                        module: "child_process" | "node:child_process", name: "execFile" | "exec", ..
+                    }) = target
+                        && let Some(&callback) = inputs.last()
+                        && let Value::Function(f) = *self.val(callback)
+                    {
+                        let error = self.node(at, guard, Value::Input(f, 0));
+                        let out = self.node(at, guard, Value::Input(f, 1));
+                        let err = self.node(at, guard, Value::Input(f, 2));
+                        let first = self.resolutions.len();
+                        self.visit(Body::Function(f), &[error, out, err], guard);
+                        // Only the subprocess error path supplies the error transcript.
+                        if let Some(&failure) = self.resolutions[first..].iter().find(|&&(_, g, _)| self.requires(g, |test| test == error))
+                        {
+                            self.resolutions.truncate(first);
+                            self.resolutions.push(failure);
+                        }
+                        self.streams.push(Stream {
+                            data: err,
+                            code: self.field(error, "code"),
+                            mode: AccumMode::AppendWithNewline,
+                            child: true,
+                            argv: inputs.get(1).copied(),
+                        });
+                    } else if let Some(callback) =
+                        inputs.iter().find_map(|obj| self.fields.get(obj)?.iter().find_map(|(k, &v)| stream_key(k).then_some(v)))
+                        && let Value::Function(f) = *self.val(callback)
+                    {
+                        let stream = self.stream_writer(f, guard, inputs.first().copied());
+                        let call = self.node(at, guard, Value::Call { receiver, name, args: inputs, new });
+                        if let Some(mut stream) = stream {
+                            stream.code = Some(call);
+                            self.streams.push(stream);
+                        }
+                        return call;
+                    }
+                }
                 if self.demand == Demand::Setter
                     && name == "register"
                     && self.global(receiver, "System")
@@ -823,15 +1042,20 @@ impl<'p> Trace<'p> {
                     },
                 };
                 if !new
-                    && (self.demand == Demand::Range || at.body != Body::Module(file))
+                    && (matches!(self.demand, Demand::Range | Demand::Clock | Demand::Exports) || at.body != Body::Module(file))
                     && let Some(id) = function
                     && !args.iter().any(|a| a.spread)
                     && !self.stack.contains(&Body::Function(id))
                 {
-                    let this = if self.demand == Demand::Slot { receiver } else { UNKNOWN };
+                    let start = self.nodes.len();
+                    let this = if matches!(self.demand, Demand::Slot | Demand::Clock | Demand::Editor | Demand::Exports) {
+                        receiver
+                    } else {
+                        UNKNOWN
+                    };
                     let result = self.invoke(Body::Function(id), &inputs, guard, this);
-                    if self.demand == Demand::Constant {
-                        self.calls.push(Invocation { at, function: id, args: inputs.clone(), result });
+                    if matches!(self.demand, Demand::Constant | Demand::Parity | Demand::Editor | Demand::Clock | Demand::Exports) {
+                        self.calls.push(Invocation { at, guard, start, end: self.nodes.len(), function: id, args: inputs.clone(), result });
                     }
                     if self.demand != Demand::Range || !matches!(self.val(result), Value::Object(_)) {
                         return result;
@@ -3397,4 +3621,1173 @@ pub(super) fn histograms(p: &Program) -> HistogramProgramIr {
         }
     }
     result
+}
+
+impl Trace<'_> {
+    fn span_owner(&self, v: Id, end: bool) -> Option<Id> {
+        match *self.val(v) {
+            Value::Field(obj, "start") if !end => Some(obj),
+            Value::Field(obj, "end") if end => Some(obj),
+            Value::Index(range, Some(i)) if i == u32::from(end) => {
+                let Value::Field(obj, "range") = *self.val(range) else { return None };
+                Some(obj)
+            }
+            _ => None,
+        }
+    }
+
+    fn edit_range(&self, v: Id) -> Option<(EditorOpKind, Id, Id, Option<Id>)> {
+        use EditorOpKind::*;
+        match self.val(v) {
+            Value::Call { name, args, .. } => match (*name, args.as_slice()) {
+                ("remove", [a, b]) => Some((Remove, *a, *b, None)),
+                ("overwrite" | "update" | "replace", [a, b, text, ..]) => Some((Overwrite, *a, *b, Some(*text))),
+                _ => None,
+            },
+            Value::Binary(BinOp::Add, left, right) => {
+                let (head, repl) = match self.val(*left) {
+                    Value::Binary(BinOp::Add, prefix, text) => (*prefix, Some(*text)),
+                    _ => (*left, None),
+                };
+                if !self.slices(head, *right) {
+                    return None;
+                }
+                let (Value::Call { args: a, .. }, Value::Call { args: b, .. }) = (self.val(head), self.val(*right)) else { return None };
+                if self.number(*a.first()?) != Some(0.) || b.len() != 1 {
+                    return None;
+                }
+                Some((SliceConcat, *a.get(1)?, b[0], repl))
+            }
+            _ => None,
+        }
+    }
+
+    // Only the active arm of a type or separator check determines the deletion range.
+    fn edit_test(&self, t: Id, array: bool, depth: u8) -> Option<bool> {
+        let depth = depth.checked_sub(1)?;
+        let test = |v| self.edit_test(v, array, depth);
+        match *self.val(t) {
+            Value::Unary(UnOp::Not, n) => Some(!test(n)?),
+            Value::And(a, b) => match (test(a), test(b)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), v) | (v, Some(true)) => v,
+                _ => None,
+            },
+            Value::Or(a, b) => match (test(a), test(b)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), v) | (v, Some(false)) => v,
+                _ => None,
+            },
+            Value::Choice(g, a, b) => test(if test(g)? { a } else { b }),
+            Value::Binary(op @ (BinOp::Eq | BinOp::StrictEq | BinOp::NotEq | BinOp::StrictNotEq), x, y) => {
+                let (base, label) = match (self.val(x), self.val(y)) {
+                    (v, Value::Text(s)) | (Value::Text(s), v) => (v, *s),
+                    _ => return None,
+                };
+                let equal = match (base, label) {
+                    (Value::Field(_, "type" | "kind"), "ArrayPattern") => array,
+                    (Value::Field(_, "type" | "kind"), "ObjectPattern" | "Property") => !array,
+                    (Value::Field(_, "type" | "kind"), "VariableDeclaration") => false,
+                    (Value::Index(..) | Value::Call { name: "charAt", .. }, ",") => true,
+                    _ => return None,
+                };
+                Some(equal == matches!(op, BinOp::Eq | BinOp::StrictEq))
+            }
+            _ => None,
+        }
+    }
+
+    fn edit_arm(&self, mut v: Id, array: bool) -> Option<Id> {
+        while let Value::Choice(g, a, b) = *self.val(v) {
+            let (g, a, b) = self.branches(g, a, b);
+            v = if self.edit_test(g, array, 32)? { a } else { b };
+        }
+        Some(v)
+    }
+
+    fn removes_comma(&self, obj: Id, end: Id, repl: Option<Id>, array: bool) -> Option<bool> {
+        match repl.map(|v| self.val(v)) {
+            Some(Value::Text(",")) => return Some(false),
+            Some(Value::Text("")) | None => {}
+            _ => return None,
+        }
+        let end = self.edit_arm(end, array)?;
+        if self.span_owner(end, true) == Some(obj) {
+            return Some(false);
+        }
+        let Value::Binary(BinOp::Add, base, n) = *self.val(end) else { return None };
+        let n = self.number(self.edit_arm(n, array)?)?;
+        let limit = match self.val(base) {
+            Value::Call { name: "indexOf", args, .. } if matches!(self.val(*args.first()?), Value::Text(",")) => *args.get(1)?,
+            _ => base,
+        };
+        (self.span_owner(limit, true) == Some(obj) && matches!(n, 0. | 1.)).then_some(n == 1.)
+    }
+
+    fn editor(&mut self, root: FunctionId, v: Id) -> Option<BindingEditorSite> {
+        let (op_kind, begin, end, repl) = self.edit_range(v)?;
+        let obj = self.span_owner(begin, false)?;
+        if obj == UNKNOWN {
+            return None;
+        }
+        let at = self.at(v);
+        let path_guard = self.nodes[v].guard;
+        let mut array = false;
+        let mut object = false;
+        let mut guard = None;
+        let mut helper = None;
+        for &t in &self.tests {
+            let Value::Binary(_, lhs, rhs) = *self.val(t) else { continue };
+            let (base, kind) = match (self.val(lhs), self.val(rhs)) {
+                (Value::Field(x, "type" | "kind"), Value::Text(k)) | (Value::Text(k), Value::Field(x, "type" | "kind")) => (*x, *k),
+                _ => continue,
+            };
+            if !matches!(kind, "ArrayPattern" | "ObjectPattern") {
+                continue;
+            }
+            // A recursive matcher returns the selected element to the caller that edits it.
+            let matcher = self.calls.iter().find(|c| c.result == obj && (c.start..c.end).contains(&t));
+            // The tested pattern must actually supply the edited element on this arm.
+            let field = if kind == "ArrayPattern" { "elements" } else { "properties" };
+            let direct = self.requires(path_guard, |g| g == t)
+                && match *self.val(obj) {
+                    Value::Element(items) | Value::Index(items, _) => {
+                        self.contains(items, |i| matches!(self.val(i), Value::Field(b, k) if *b == base && *k == field))
+                    }
+                    _ => false,
+                };
+            if !direct && matcher.is_none() {
+                continue;
+            }
+            if let Some(c) = matcher {
+                helper = Some(self.p.function(c.function).label().into());
+            }
+            guard.get_or_insert(t);
+            array |= kind == "ArrayPattern";
+            object |= kind == "ObjectPattern";
+        }
+        if !array && !object {
+            return None;
+        }
+        let root_body = Body::Function(root);
+        let site = if at.body == root_body {
+            at
+        } else {
+            let call = self.calls.iter().find(|c| c.at.body == root_body && (c.start..c.end).contains(&v))?;
+            if self.at(guard?).body != root_body && call.args.iter().all(|&a| a != obj) {
+                return None;
+            }
+            helper = Some(self.p.function(call.function).label().into());
+            call.at
+        };
+        let function_name = self.p.function(root).label().to_string();
+        let (path, source_digest) = self.digest(root_body.file(self.p));
+        let rule = match self.removes_comma(obj, end, repl, array) {
+            Some(true) if array => CommaDeletionRule::DeletesCommaUnconditionally,
+            Some(_) => CommaDeletionRule::PreservesArrayComma,
+            None => CommaDeletionRule::Unknown,
+        };
+        let unknown_reason = (rule == CommaDeletionRule::Unknown).then(|| "opaque replacement or unverified deletion range".into());
+        Some(BindingEditorSite {
+            id_key: format!("{path}::{function_name}"),
+            path,
+            line: site.span.line,
+            column: site.span.column,
+            function_name,
+            helper_name: helper,
+            op_kind,
+            rule,
+            handles_array_pattern: array,
+            handles_object_pattern: object,
+            object_deletes_comma: !object || self.removes_comma(obj, end, repl, false).unwrap_or(true),
+            edit_snippet: at.site(self.p, "edit").excerpt,
+            guard_snippet: guard.map(|g| self.at(g).site(self.p, "pattern").excerpt),
+            unknown_reason,
+            source_digest,
+        })
+    }
+}
+
+pub(super) fn editors(p: &Program) -> Vec<BindingEditorSite> {
+    collect(p, Demand::Editor, |tr, id, _, start| Some((start..tr.nodes.len()).filter_map(|v| tr.editor(id, v)).collect::<Vec<_>>()))
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+struct PackedPart {
+    input: Id,
+    shift: u32,
+    modulus: Option<i64>,
+    exact: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ClockInputs {
+    time: Id,
+    reading: Id,
+    sequence: Id,
+}
+
+#[derive(Default)]
+struct ClockStep {
+    sync: bool,
+    reset: Option<i64>,
+    advance: Option<i64>,
+    increment: Option<Id>,
+    stops: bool,
+    waits: bool,
+}
+
+impl Trace<'_> {
+    fn bigint_input(&self, v: Id) -> Option<Id> {
+        match self.val(v) {
+            Value::Call { receiver, name: "BigInt", args, new: false }
+                if (*receiver == UNKNOWN || self.global(*receiver, "globalThis")) && args.len() == 1 =>
+            {
+                Some(args[0])
+            }
+            _ => None,
+        }
+    }
+
+    fn integer(&self, v: Id) -> Option<i64> {
+        let exact = |n: f64| (n.fract() == 0. && n.abs() < (1u64 << 53) as f64).then_some(n as i64);
+        let mut v = self.bigint_input(v).unwrap_or(v);
+        let mut offset = 0i64;
+        while let Value::Binary(BinOp::Sub, x, y) = *self.val(v) {
+            offset = offset.checked_add(exact(self.number(y)?)?)?;
+            v = x;
+        }
+        let n = match *self.val(v) {
+            Value::Binary(BinOp::Shl, a, b) => {
+                let left = exact(self.number(a)?)?;
+                let shift = u32::try_from(exact(self.number(b)?)?).ok()?;
+                if shift > 52 || (!self.bigints.contains(&b) && shift > 30) {
+                    return None;
+                }
+                left.checked_mul(1i64 << shift)?
+            }
+            _ => exact(self.number(v)?)?,
+        };
+        exact(n.checked_sub(offset)? as f64)
+    }
+
+    fn masked(&self, v: Id) -> Option<(Id, i64)> {
+        match *self.val(v) {
+            Value::Binary(BinOp::Rem, a, b) => Some((a, self.integer(b)?)),
+            Value::Binary(BinOp::BitAnd, a, b) => Some((a, self.integer(b)?.checked_add(1)?)),
+            _ => None,
+        }
+    }
+
+    fn packed_parts(&self, result: Id) -> Option<Vec<PackedPart>> {
+        let mut terms = vec![result];
+        let mut parts = vec![];
+        while let Some(v) = terms.pop() {
+            if terms.len() + parts.len() >= 3 {
+                return None;
+            }
+            let (field, shift, exact_shift) = match *self.val(v) {
+                Value::Binary(BinOp::BitOr | BinOp::Add, a, b) => {
+                    terms.extend([a, b]);
+                    continue;
+                }
+                Value::Binary(BinOp::Shl, a, b) => {
+                    (a, u32::try_from(self.integer(b)?).ok()?, self.bigints.contains(&b) || self.bigint_input(b).is_some())
+                }
+                _ => (v, 0, true),
+            };
+            let converted = self.bigint_input(field);
+            let field = converted.unwrap_or(field);
+            let (value, modulus) = self.masked(field).map_or((field, None), |(a, b)| (a, Some(b)));
+            let inner = self.bigint_input(value);
+            let input = inner.unwrap_or(value);
+            let input = match *self.val(input) {
+                Value::Binary(BinOp::Sub, a, _) if shift != 0 => self.bigint_input(a).unwrap_or(a),
+                _ => input,
+            };
+            parts.push(PackedPart { input, shift, modulus, exact: exact_shift && (converted.is_some() || inner.is_some()) });
+        }
+        parts.sort_by_key(|part| part.shift);
+        (parts.len() >= 2 && parts[0].shift == 0 && parts[1].shift > 0).then_some(parts)
+    }
+
+    fn clock_read(&self, v: Id) -> bool {
+        let v = self.bigint_input(v).unwrap_or(v);
+        let v = match self.val(v) {
+            Value::Call { receiver, name: "floor" | "trunc", args, .. } if self.global(*receiver, "Math") && args.len() == 1 => args[0],
+            _ => v,
+        };
+        matches!(self.val(v), Value::Call { args, new: false, .. } if args.is_empty())
+    }
+
+    fn clock_test(&self, t: Id, inputs: ClockInputs, order: i64, count: i64, depth: u8) -> Option<i64> {
+        if t == inputs.time {
+            return Some(0);
+        }
+        if t == inputs.reading {
+            return Some(order);
+        }
+        if t == inputs.sequence {
+            return Some(count);
+        }
+        let depth = depth.checked_sub(1)?;
+        let eval = |v| self.clock_test(v, inputs, order, count, depth);
+        let truth = match *self.val(t) {
+            Value::Bool(v) => v,
+            Value::Unary(UnOp::Not, n) => eval(n)? == 0,
+            Value::And(a, b) => eval(a)? != 0 && eval(b)? != 0,
+            Value::Or(a, b) => eval(a)? != 0 || eval(b)? != 0,
+            Value::Choice(g, a, b) => return eval(if eval(g)? != 0 { a } else { b }),
+            Value::Binary(op, a, b) => {
+                let (x, y) = (eval(a)?, eval(b)?);
+                match op {
+                    BinOp::Eq | BinOp::StrictEq => x == y,
+                    BinOp::NotEq | BinOp::StrictNotEq => x != y,
+                    BinOp::Lt => x < y,
+                    BinOp::Gt => x > y,
+                    BinOp::Le => x <= y,
+                    BinOp::Ge => x >= y,
+                    BinOp::Add => return x.checked_add(y),
+                    BinOp::BitAnd => return Some(x & y),
+                    BinOp::Rem => return x.checked_rem(y),
+                    _ => return self.integer(t),
+                }
+            }
+            _ => return self.integer(t),
+        };
+        Some(i64::from(truth))
+    }
+
+    fn clock_step(&self, inputs: ClockInputs, order: i64, count: i64) -> Option<ClockStep> {
+        let test = |g| self.clock_test(g, inputs, order, count, 48).map(|v| v != 0);
+        let mut step = ClockStep::default();
+        for &g in &self.throws {
+            step.stops |= test(g)?;
+        }
+        for &g in &self.retries {
+            step.waits |= test(g)?;
+        }
+        for m in &self.mutations {
+            if (m.slot != inputs.time && m.slot != inputs.sequence) || !test(m.guard)? {
+                continue;
+            }
+            let mut value = m.value;
+            while let Value::Choice(g, a, b) = *self.val(value) {
+                value = if test(g)? { a } else { b };
+            }
+            if m.slot == inputs.time {
+                match self.val(value) {
+                    _ if value == inputs.reading => step.sync = true,
+                    Value::Binary(BinOp::Add, a, b) if *a == inputs.time => step.advance = Some(self.integer(*b)?),
+                    Value::Call { receiver, name: "max", args, .. }
+                        if self.global(*receiver, "Math") && args.contains(&inputs.reading) && args.contains(&inputs.time) =>
+                    {
+                        step.sync = order > 0
+                    }
+                    _ if value == inputs.time => {}
+                    _ => return None,
+                }
+            } else if let Some(reset) = self.integer(value) {
+                step.reset = Some(reset);
+            } else {
+                let sum = self.masked(value).map_or(value, |x| x.0);
+                if !matches!(self.val(sum), Value::Binary(BinOp::Add, x, n) if *x == inputs.sequence && self.integer(*n) == Some(1)) {
+                    return None;
+                }
+                step.increment = Some(value);
+            }
+        }
+        Some(step)
+    }
+
+    fn clock_threshold(&self, sequence: Id) -> Option<i64> {
+        self.tests.iter().find_map(|&t| {
+            let Value::Binary(op, a, b) = *self.val(t) else { return None };
+            let (n, strict) = match op {
+                BinOp::Eq | BinOp::StrictEq if b == sequence => (a, false),
+                BinOp::Eq | BinOp::StrictEq | BinOp::Ge | BinOp::Gt if a == sequence => (b, op == BinOp::Gt),
+                BinOp::Le | BinOp::Lt if b == sequence => (a, op == BinOp::Lt),
+                _ => return None,
+            };
+            self.integer(n)?.checked_add(i64::from(strict))
+        })
+    }
+
+    fn external_reset(&self, id: FunctionId, slot: Id) -> bool {
+        let file = self.p.calls.functions[id].0;
+        let function = self.p.function(id);
+        self.p.functions_of(file).any(|f| {
+            if f == id || self.mutations.iter().any(|m| m.at.body == Body::Function(f)) {
+                return false;
+            }
+            let Some(flow) = Body::Function(f).flow(self.p) else { return false };
+            flow.ops.iter().any(|op| match op {
+                Op::StoreOuter { slot: key, .. } => {
+                    Place::binding(self.p, file, key, None).is_some_and(|k| self.bindings.get(&k) == Some(&slot))
+                }
+                Op::Store { base, key: Key::Static(k), .. }
+                    if *base == flow.this()
+                        && function.class.is_some()
+                        && self.p.function(f).class == function.class
+                        && self.p.function(f).name.as_deref() != Some("constructor") =>
+                {
+                    matches!(self.val(slot), Value::Field(_, name) if *name == self.p.files[file].atoms[*k as usize])
+                }
+                _ => false,
+            })
+        })
+    }
+
+    fn clock(&mut self, id: FunctionId, result: Id, start: Id) -> Option<LogicalClockGeneratorIr> {
+        let p = self.p;
+        let file = p.calls.functions[id].0;
+        let parts = self.packed_parts(result)?;
+        let low = &parts[0];
+        let high = parts.last()?;
+        let machine = (parts.len() == 3).then(|| &parts[1]);
+        let sequence = self.mutations.iter().find(|m| m.slot == low.input || m.value == low.input)?.slot;
+        let (branch, time, reading) = self.tests.iter().find_map(|&t| {
+            let Value::Binary(_, x, y) = *self.val(t) else { return None };
+            [(x, y), (y, x)].into_iter().find_map(|(time, now)| {
+                (time != sequence
+                    && self.mutations.iter().any(|m| m.slot == time)
+                    && self.clock_read(now)
+                    && self.contains(high.input, |v| v == time || v == now))
+                .then_some((t, time, now))
+            })
+        })?;
+        if self.at(branch).body != Body::Function(id) && !self.mutations.iter().any(|m| m.at.body == Body::Function(id)) {
+            return None;
+        }
+        let mut reasons = vec![];
+        let width = |m: i64| (m > 1 && (m as u64).is_power_of_two()).then_some(m.trailing_zeros());
+        let wrap = self.mutations.iter().filter(|m| m.slot == sequence).find_map(|m| self.masked(m.value).map(|x| x.1));
+        // A shift alone does not truncate the low operand of a BigInt pack.
+        let modulus = low.modulus.or(wrap).unwrap_or(0);
+        if modulus == 0 || wrap.is_some_and(|m| m != modulus) {
+            reasons.push("unverified sequence modulus".into());
+        }
+        let bits = width(modulus).unwrap_or(0);
+        let machine_bits = machine.and_then(|m| m.modulus.map_or_else(|| high.shift.checked_sub(m.shift), width));
+        if bits > parts[1].shift || machine.is_some_and(|m| machine_bits.is_none_or(|b| b > high.shift - m.shift)) || high.modulus.is_some()
+        {
+            reasons.push("packed fields overlap or truncate the logical clock".into());
+        }
+        if let Some(m) = machine
+            && (self.mutations.iter().any(|w| w.slot == m.input)
+                || m.input >= start && !matches!(self.val(m.input), Value::Field(..) | Value::Number(_)))
+        {
+            reasons.push("machine field can change inside the generator step".into());
+        }
+        if self.external_reset(id, sequence) || self.external_reset(id, time) {
+            reasons.push("external write resets generator state".into());
+        }
+        if self.nodes[start..]
+            .iter()
+            .map(|n| n.at.body.file(p))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .any(|f| p.files[f].decls.iter().flat_map(|d| &d.names).any(|name| matches!(name.as_str(), "Math" | "Date" | "BigInt")))
+        {
+            reasons.push("shadowed intrinsic in clock or packer".into());
+        }
+        let inputs = ClockInputs { time, reading, sequence };
+        let threshold = self.clock_threshold(sequence).unwrap_or(modulus);
+        let mut checked = |ord, count| {
+            self.clock_step(inputs, ord, count).unwrap_or_else(|| {
+                reasons.push("unverified clock transition".into());
+                ClockStep::default()
+            })
+        };
+        let gt = checked(1, 0);
+        let eq = checked(0, 0);
+        let boundary = if wrap.is_some() && threshold == 0 { modulus.checked_sub(1)? } else { threshold };
+        let full = checked(0, boundary);
+        let behind = checked(-1, boundary);
+        if !gt.sync || eq.sync || eq.increment.is_none() || eq.advance.is_some() || full.stops || full.waits {
+            reasons.push("unverified clock advance or sequence increment".into());
+        }
+        let initial_sequence = self
+            .integer(sequence)
+            .or_else(|| matches!(self.val(sequence), Value::Field(..)).then_some(gt.reset).flatten())
+            .unwrap_or_else(|| {
+                reasons.push("unverified initial sequence".into());
+                0
+            });
+        if !(0..modulus).contains(&initial_sequence) || gt.reset.is_some_and(|r| !(0..modulus).contains(&r)) {
+            reasons.push("sequence starts outside its packed range".into());
+        }
+        let initial_clock = if self.integer(time).is_some_and(|n| n <= 0) {
+            InitialClockKind::SentinelBeforeFirstCall
+        } else {
+            if !self.clock_read(time) && !matches!(self.val(time), Value::Field(..)) {
+                reasons.push("unverified initial timestamp".into());
+            }
+            InitialClockKind::FromClockRead
+        };
+        let increment_timing = if gt.increment.is_none() {
+            IncrementTiming::PreEmitInBranch
+        } else if eq.increment == Some(low.input) {
+            IncrementTiming::PreEmitBeforeBranch
+        } else {
+            IncrementTiming::PostEmit
+        };
+        let carry_policy = match full.advance {
+            Some(advance_delta) if wrap == Some(modulus) && threshold == 0 && advance_delta > 0 => {
+                CarryPolicy::MaskedWrapZero { advance_delta }
+            }
+            Some(advance_delta) if full.reset.is_some() && advance_delta > 0 && threshold > 0 => {
+                CarryPolicy::Threshold { threshold, advance_delta, reset_to: full.reset? }
+            }
+            Some(_) => {
+                reasons.push("unverified sequence carry".into());
+                CarryPolicy::None
+            }
+            None => CarryPolicy::None,
+        };
+        if let CarryPolicy::Threshold { threshold, reset_to, .. } = carry_policy
+            && (!(0..modulus).contains(&reset_to) || threshold - reset_to < modulus / 2)
+        {
+            reasons.push("sequence carry falls outside the summarized run domain".into());
+        }
+        let backward_action = if behind.stops {
+            BackwardAction::ThrowError
+        } else if behind.waits {
+            BackwardAction::WaitSpin
+        } else if behind.sync {
+            BackwardAction::ResetClockBackward
+        } else if behind.advance.is_some() {
+            if behind.advance != full.advance || behind.reset != full.reset {
+                reasons.push("backward and same-tick carry differ".into());
+            }
+            BackwardAction::CheckCarry
+        } else {
+            BackwardAction::ClampSkipCarry
+        };
+        if high.input != time && self.clock_test(high.input, inputs, -1, 0, 48) != Some(0) && !behind.stops && !behind.waits && !behind.sync
+        {
+            reasons.push("packer receives an unclamped clock reading".into());
+        }
+        let generator_name = p.function(id).label().to_string();
+        let packer = self.calls.iter().find(|c| c.result == result);
+        let layout = BitLayout {
+            sequence_bits: bits,
+            sequence_modulus: modulus,
+            machine_bits,
+            machine_shift: machine.map(|m| m.shift),
+            timestamp_shift: high.shift,
+            uses_bigint: parts.iter().all(|m| m.exact),
+            packer_name: packer.map(|c| p.function(c.function).label().into()),
+        };
+        let primary = if self.at(branch).body == Body::Function(id) { self.at(branch) } else { self.origin(id) };
+        let sites = vec![
+            primary.site(p, &format!("logical-clock branch in `{generator_name}`")),
+            self.at(result).site(p, "bit-packed ID emission"),
+            self.at(time).site(p, "generator state"),
+        ];
+        Some(LogicalClockGeneratorIr {
+            path: p.files[file].path.to_string(),
+            generator_name,
+            layout,
+            initial_sequence,
+            initial_clock,
+            backward_action,
+            forward_action: gt.reset.map_or(ForwardAction::KeepSequence, |reset_to| ForwardAction::ResetSequence { reset_to }),
+            carry_policy,
+            increment_timing,
+            sites,
+            source_digests: self.sources(start, self.nodes.len()),
+            unknown_reasons: reasons,
+        })
+    }
+}
+
+pub(super) fn clocks(p: &Program) -> Vec<LogicalClockGeneratorIr> {
+    collect(p, Demand::Clock, |tr, id, result, start| tr.clock(id, result, start))
+}
+
+fn stream_key(name: &str) -> bool {
+    matches!(name, "stderr" | "onStderr" | "writeStderr" | "err")
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Stream {
+    data: Id,
+    code: Option<Id>,
+    mode: AccumMode,
+    child: bool,
+    argv: Option<Id>,
+}
+
+impl Trace<'_> {
+    fn stream_writer(&mut self, f: FunctionId, guard: Id, argv: Option<Id>) -> Option<Stream> {
+        let line = self.node(self.origin(f), guard, Value::Input(f, 0));
+        let before = self.mutations.len();
+        self.visit(Body::Function(f), &[line], guard);
+        let (data, mode) = if let [m] = &self.mutations[before..] {
+            if m.guard != guard || !matches!(self.val(m.slot), Value::Text("")) {
+                return None;
+            }
+            let mode = match self.val(m.value) {
+                _ if m.value == line => AccumMode::OverwriteLast,
+                Value::Binary(BinOp::Add, old, chunk) if *old == m.slot => match self.val(*chunk) {
+                    _ if *chunk == line => AccumMode::AppendRaw,
+                    Value::TextParts(parts) if matches!(parts.as_slice(), [a, b] if *a == line && matches!(self.val(*b), Value::Text("\n"))) => {
+                        AccumMode::AppendWithNewline
+                    }
+                    Value::Binary(BinOp::Add, a, b) if *a == line && matches!(self.val(*b), Value::Text("\n")) => {
+                        AccumMode::AppendWithNewline
+                    }
+                    _ => return None,
+                },
+                Value::TextParts(parts) if matches!(parts.as_slice(), [a, b, c] if *a == m.slot && *b == line && matches!(self.val(*c), Value::Text("\n"))) => {
+                    AccumMode::AppendWithNewline
+                }
+                _ => return None,
+            };
+            (m.slot, mode)
+        } else {
+            let (_, array, _) = self.pushes(line, self.nodes.len()).find(|&(_, _, arg)| arg == line)?;
+            (array, AccumMode::AppendWithNewline)
+        };
+        Some(Stream { data, code: None, mode, child: false, argv })
+    }
+
+    fn line_origin(&self, mut v: Id, stream: Stream, rule: LineRule) -> Option<StreamReducerIr> {
+        let mut filters_blank_lines = false;
+        let mut trims_selected_line = false;
+        while let Value::Call { receiver, name: name @ ("filter" | "map"), args, .. } = self.val(v) {
+            if *name == "filter" && self.global(*args.first()?, "Boolean") {
+                filters_blank_lines = true;
+            } else {
+                let Value::Function(f) = self.val(*args.first()?) else { return None };
+                let body = Body::Function(*f).flow(self.p)?;
+                if !body.ops.iter().any(|op| matches!(op, Op::Call { this: Some(0), .. }))
+                    || !self.p.function(*f).calls.iter().any(|c| c.name == "trim")
+                {
+                    return None;
+                }
+                filters_blank_lines |= *name == "filter";
+                trims_selected_line |= *name == "map";
+            }
+            v = *receiver;
+        }
+        let mut split_mode = SplitMode::Lf;
+        let mut accum_mode = stream.mode;
+        let mut trims_input = false;
+        if rule != LineRule::FullTrimmed {
+            let Value::Call { receiver, name: "split", args, .. } = self.val(v) else { return None };
+            let sep = *args.first()?;
+            split_mode = match self.val(sep) {
+                Value::Text("\n") => SplitMode::Lf,
+                Value::Object(AllocKind::Regex(i)) => {
+                    match self.p.files[self.at(sep).body.file(self.p)].regexes[*i as usize].pattern.as_str() {
+                        r"\r?\n" => SplitMode::CrLf,
+                        r"\n" => SplitMode::Lf,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            v = *receiver;
+        }
+        if let Value::Call { receiver, name: "trim", .. } = *self.val(v) {
+            trims_input = true;
+            v = receiver;
+        }
+        if let Value::Call { receiver, name: "join", ref args, .. } = *self.val(v) {
+            accum_mode = match self.val(*args.first()?) {
+                Value::Text("") => AccumMode::AppendRaw,
+                Value::Text("\n") => AccumMode::AppendWithNewline,
+                _ => return None,
+            };
+            v = receiver;
+        }
+        if v != stream.data {
+            return None;
+        }
+        Some(StreamReducerIr {
+            accum_mode,
+            split_mode,
+            trims_input,
+            trims_selected_line,
+            filters_blank_lines,
+            exit_rules: vec![],
+            default_rule: rule,
+            empty_fallback: None,
+            is_child_process: stream.child,
+        })
+    }
+
+    fn selector(&self, v: Id, stream: Stream, depth: u8) -> Option<StreamReducerIr> {
+        let depth = depth.checked_sub(1)?;
+        let select = |x| self.selector(x, stream, depth);
+        match self.val(v) {
+            Value::Choice(g, a, b) => {
+                let (guard, yes, no) = self.branches(*g, *a, *b);
+                let (y, n) = (select(yes), select(no));
+                match (y, n) {
+                    (Some(y), Some(n)) => {
+                        if y == n {
+                            return Some(n);
+                        }
+                        let Value::Binary(op, x, z) = *self.val(guard) else { return None };
+                        let literal = if Some(x) == stream.code {
+                            z
+                        } else if Some(z) == stream.code {
+                            x
+                        } else {
+                            return None;
+                        };
+                        let exit_code = i32::try_from(self.integer(literal)?).ok()?;
+                        let (mut base, arm) = match op {
+                            BinOp::Eq | BinOp::StrictEq => (n, y),
+                            BinOp::NotEq | BinOp::StrictNotEq => (y, n),
+                            _ => return None,
+                        };
+                        if base.split_mode != arm.split_mode
+                            || base.trims_selected_line != arm.trims_selected_line
+                            || base.trims_input != arm.trims_input
+                            || base.filters_blank_lines != arm.filters_blank_lines
+                        {
+                            return None;
+                        }
+                        base.exit_rules.push(ExitRule { exit_code, rule: arm.default_rule });
+                        Some(base)
+                    }
+                    (Some(mut ir), None) if guard == yes && matches!(self.val(no), Value::Text(_) | Value::TextParts(_)) => {
+                        ir.empty_fallback = Some(self.at(no).source(self.p).to_string());
+                        Some(ir)
+                    }
+                    // Optional chaining on the selected line, or an exceptional subprocess
+                    // outcome outside the normal numeric exit-code domain.
+                    (None, Some(ir)) => match *self.val(guard) {
+                        Value::Binary(BinOp::Eq, _, b)
+                            if matches!(self.val(b), Value::Null) && matches!(self.val(yes), Value::Undefined) =>
+                        {
+                            Some(ir)
+                        }
+                        Value::Binary(BinOp::Eq | BinOp::StrictEq, a, b)
+                            if stream.child && Some(a) == stream.code && matches!(self.val(b), Value::Text(_)) =>
+                        {
+                            Some(ir)
+                        }
+                        Value::Field(_, "killed") if stream.child => Some(ir),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            Value::Call { receiver, name: "trim", .. } => {
+                if let Some(mut ir) = select(*receiver) {
+                    ir.trims_selected_line = true;
+                    Some(ir)
+                } else {
+                    self.line_origin(v, stream, LineRule::FullTrimmed)
+                }
+            }
+            Value::Index(lines, Some(0)) => self.line_origin(*lines, stream, LineRule::FirstNonBlankLine),
+            Value::Call { receiver, name: "at", args, .. } => {
+                let rule = match self.integer(*args.first()?)? {
+                    0 => LineRule::FirstNonBlankLine,
+                    -1 => LineRule::LastNonBlankLine,
+                    _ => return None,
+                };
+                self.line_origin(*receiver, stream, rule)
+            }
+            Value::Call { receiver, name: "pop", .. } => self.line_origin(*receiver, stream, LineRule::LastNonBlankLine),
+            Value::Call { receiver, name: "shift", .. } => self.line_origin(*receiver, stream, LineRule::FirstNonBlankLine),
+            _ => None,
+        }
+    }
+
+    fn reducer(&self, mut result: Id, stream: Stream) -> Option<(ReturnShape, StreamReducerIr)> {
+        // Follow only the nonzero exit arm. An unknown transform on any modeled
+        // exit cannot be discarded in favor of a sibling with a known selector.
+        while let Value::Choice(g, a, b) = *self.val(result) {
+            let (test, yes, no) = self.branches(g, a, b);
+            match *self.val(test) {
+                Value::Binary(BinOp::Eq | BinOp::StrictEq, x, y) if Some(x) == stream.code && self.number(y) == Some(0.) => result = no,
+                Value::Binary(BinOp::Eq | BinOp::StrictEq, x, y)
+                    if stream.child
+                        && matches!(self.val(y), Value::Undefined)
+                        && self.fields.get(&no).is_some_and(|fields| fields.values().any(|&v| v == x)) =>
+                {
+                    result = no
+                }
+                _ if Some(test) == stream.code => result = yes,
+                _ => break,
+            }
+        }
+        if let Value::Object(AllocKind::Object) = self.val(result) {
+            let fields = self.fields.get(&result)?;
+            for (key, &payload) in fields {
+                let Some(ir) = self.selector(payload, stream, 32) else { continue };
+                let discriminant = fields.iter().find_map(|(k, &x)| match self.val(x) {
+                    Value::Bool(b) => Some((k.clone(), b.to_string())),
+                    Value::Text(s) => Some((k.clone(), s.to_string())),
+                    _ => None,
+                });
+                return Some((ReturnShape::TaggedObject { discriminant, payload_key: key.clone() }, ir));
+            }
+            return None;
+        }
+        Some((ReturnShape::PlainString, self.selector(result, stream, 32)?))
+    }
+
+    fn forwarded_argv(&self, stream: Stream) -> Option<Id> {
+        let arg = stream.argv?;
+        if matches!(self.val(arg), Value::Input(..)) {
+            return Some(arg);
+        }
+        let mut spread = None;
+        for w in self.writes.iter().filter(|w| w.base == arg) {
+            match w.key {
+                Property::Spread if spread.is_none() => spread = Some(w.value),
+                Property::Index(0) if stream.child && !matches!(self.val(w.value), Value::Text(s) if s.starts_with('-')) => {}
+                _ => return None,
+            }
+        }
+        spread
+    }
+
+    fn parity_contract(
+        &self,
+        id: FunctionId,
+        result: Id,
+        edge: &Invocation,
+        child: Stream,
+        local: Stream,
+    ) -> Result<PairExtraction, String> {
+        let params = &self.p.function(edge.function).params;
+        let count = edge.args.len();
+        if count < params.iter().take_while(|p| !p.optional && !p.rest).count()
+            || count > params.len() && !params.iter().any(|p| p.rest)
+            || edge.args.iter().enumerate().any(|(i, &a)| !matches!(self.val(a), Value::Input(f, n) if *f == id && *n as usize == i))
+            || self.forwarded_argv(local).is_none()
+            || self.forwarded_argv(child) != self.forwarded_argv(local)
+        {
+            return Err("inequivalent forwarded arguments to the fast path and subprocess".into());
+        }
+        let result = match *self.val(result) {
+            Value::Choice(_, a, b) if a == edge.result => b,
+            Value::Choice(_, a, b) if b == edge.result => a,
+            _ => return Err("unverified fallback return path".into()),
+        };
+        let (Some((shape, fallback)), Some((fast_shape, fast))) = (self.reducer(edge.result, child), self.reducer(result, local)) else {
+            return Err("unsupported transform of the returned stream payload".into());
+        };
+        if shape != fast_shape {
+            return Err("returned result shapes differ between the two paths".into());
+        }
+        Ok(PairExtraction::Ready { fallback: Box::new(fallback), fast: Box::new(fast), return_shape: shape })
+    }
+
+    fn pairs(&mut self, id: FunctionId, result: Id, start: Id) -> Vec<ParityPair> {
+        let p = self.p;
+        let mut pairs = vec![];
+        let sources = self.sources(start, self.nodes.len());
+        for edge in &self.calls {
+            if edge.at.body != Body::Function(id)
+                || edge.guard == ALWAYS
+                || edge.result == UNKNOWN
+                || !self.contains(result, |v| v == edge.result)
+            {
+                continue;
+            }
+            let inside = |s: &Stream| (edge.start..edge.end).contains(&s.data);
+            let Some(&child) = self.streams.iter().find(|s| s.child && inside(s)) else { continue };
+            let Some(&local) = self.streams.iter().find(|s| !s.child && !inside(s)) else { continue };
+            let fast_name = p.function(id).label().to_string();
+            let fallback_name = p.function(edge.function).label().to_string();
+            let extraction =
+                self.parity_contract(id, result, edge, child, local).unwrap_or_else(|reason| PairExtraction::Unknown { reason });
+            pairs.push(ParityPair {
+                fast_site: self.origin(id).site(p, &format!("fast path {fast_name}")),
+                fallback_site: self.origin(edge.function).site(p, &format!("fallback {fallback_name}")),
+                guard_site: edge.at.site(p, "fallback delegation"),
+                source_digests: sources.clone(),
+                fast_name,
+                fallback_name,
+                extraction,
+            })
+        }
+        pairs
+    }
+}
+
+pub(super) fn pairs(p: &Program) -> Vec<ParityPair> {
+    collect(p, Demand::Parity, |tr, id, result, start| Some(tr.pairs(id, result, start))).into_iter().flatten().collect()
+}
+
+pub(super) fn digest_bytes(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
+    format!("fnv1a:{hash:016x}")
+}
+
+impl Trace<'_> {
+    fn export_tree(&self, v: Id, depth: usize, unknowns: &mut Vec<(String, StudySite)>) -> ExportTree {
+        let site = self.at(v).site(self.p, "export template");
+        let reason = match self.val(v) {
+            _ if depth > export_order::MAX_NESTING + 1 => "export template nesting bound exceeded",
+            Value::Text(value) => return ExportTree::Target { value: value.to_string(), site },
+            Value::TextParts(parts) => {
+                let value = parts
+                    .iter()
+                    .map(|&v| match self.val(v) {
+                        Value::Text(s) => *s,
+                        _ => "*",
+                    })
+                    .collect();
+                return ExportTree::Target { value, site };
+            }
+            Value::Null => return ExportTree::Null { site },
+            Value::Object(AllocKind::Array | AllocKind::Object) | Value::Field(_, "exports") => {
+                let array = matches!(self.val(v), Value::Object(AllocKind::Array));
+                let mut entries = vec![];
+                let mut keys = BTreeSet::new();
+                let mut items = vec![];
+                for write in self.writes.iter().filter(|w| w.base == v) {
+                    let key_site = write.at.site(self.p, "conditional export");
+                    let key = match write.key {
+                        Property::Name(name) => name,
+                        Property::Computed(k)
+                            if depth == 0
+                                && matches!(self.val(k), Value::TextParts(parts) if matches!(parts.first().map(|&v| self.val(v)), Some(Value::Text(s)) if s.starts_with("./"))) =>
+                        {
+                            "./*"
+                        }
+                        Property::Index(_) if array => {
+                            items.push(self.export_tree(write.value, depth + 1, unknowns));
+                            continue;
+                        }
+                        Property::Spread | Property::Index(_) | Property::Computed(_) => {
+                            let reason = if matches!(write.key, Property::Spread) {
+                                "spread in export template"
+                            } else {
+                                "computed property key in export template"
+                            };
+                            unknowns.push((reason.into(), key_site));
+                            continue;
+                        }
+                    };
+                    if !keys.insert(key) {
+                        unknowns.push((format!("duplicate key {key} in export template"), key_site));
+                        continue;
+                    }
+                    let value = self.export_tree(write.value, depth + 1, unknowns);
+                    entries.push(CondBranch { key: key.into(), key_site, value });
+                }
+                return if array { ExportTree::Array { items, site } } else { ExportTree::Conditions { entries, site } };
+            }
+            _ => "unverified conditional export value",
+        };
+        unknowns.push((reason.into(), site.clone()));
+        ExportTree::Unmodeled { reason: reason.into(), site }
+    }
+
+    fn generator(&mut self, i: usize) -> Option<GeneratorIr> {
+        let write = self.writes[i];
+        let owner = write.at.body;
+        // Handle both replacement of the map and writes into an existing map.
+        // Each root contributes one template tree with its writes in source order.
+        let root = match (write.key, self.val(write.base)) {
+            (Property::Name("exports"), _) if !self.global(write.base, "module") => write.value,
+            (_, Value::Field(pkg, "exports")) if !self.global(*pkg, "module") && !self.writes[..i].iter().any(|w| w.base == write.base) => {
+                write.base
+            }
+            _ => return None,
+        };
+        let mut unknown_reasons = vec![];
+        let site = write.at.site(self.p, "exports assignment");
+        let mut templates = vec![];
+        match self.export_tree(root, 0, &mut unknown_reasons) {
+            ExportTree::Conditions { entries, .. } if entries.iter().any(|e| e.key.starts_with('.')) => {
+                for e in entries {
+                    let slot = match e.key.as_str() {
+                        "." => TemplateSlotKey::Root,
+                        "./*" => TemplateSlotKey::DynamicSubpath,
+                        s if s.starts_with("./") => TemplateSlotKey::LiteralSubpath(e.key),
+                        _ => {
+                            unknown_reasons.push(("mixed subpath and condition keys".into(), e.key_site));
+                            continue;
+                        }
+                    };
+                    templates.push(GeneratorTemplateIr { slot, site: e.key_site, tree: e.value });
+                }
+            }
+            tree => templates.push(GeneratorTemplateIr { slot: TemplateSlotKey::Root, site: site.clone(), tree }),
+        }
+        if !templates.iter().any(|t| export_order::tree_has_conditions(&t.tree)) && unknown_reasons.is_empty() {
+            return None;
+        }
+        let root_entry = self.tests.iter().find_map(|&t| {
+            let Value::Binary(_, a, b) = *self.val(t) else { return None };
+            match (self.val(a), self.val(b)) {
+                (Value::Element(_), Value::Text(s)) | (Value::Text(s), Value::Element(_)) => Some(s.to_string()),
+                _ => None,
+            }
+        });
+        let (path, digest) = self.digest(owner.file(self.p));
+        let fn_name = match owner {
+            Body::Function(f) => self.p.function(f).label().into(),
+            Body::Module(_) => "module".into(),
+        };
+        Some(GeneratorIr { path, fn_name, fn_site: site, digest, templates, root_entry, unknown_reasons })
+    }
+
+    fn entries(&self, v: Id) -> Option<Vec<String>> {
+        if !matches!(self.val(v), Value::Object(AllocKind::Array)) {
+            return None;
+        }
+        self.writes
+            .iter()
+            .filter(|w| w.base == v)
+            .map(|w| match (w.key, self.val(w.value)) {
+                (Property::Index(_), Value::Text(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn hook_link(
+        &mut self,
+        hook: FunctionId,
+        config: Id,
+        manifest_path: &str,
+        generators: &BTreeMap<FunctionId, usize>,
+    ) -> Option<BuildHookLinkIr> {
+        let p = self.p;
+        let file = p.calls.functions[hook].0;
+        self.calls.clear();
+        self.visit(Body::Function(hook), &[], ALWAYS);
+        let edge = self.calls.iter().find(|c| generators.contains_key(&c.function));
+        let (link, at, arg) = if let Some(c) = edge {
+            (HookLinkKind::Resolved { generator_idx: generators[&c.function] }, c.at, c.args.first().copied())
+        } else {
+            let (link, span) = p.function(hook).calls.iter().enumerate().find_map(|(i, c)| {
+                let crate::model::Callee::Import { import, name } = &c.callee else { return None };
+                let link = match &p.resolutions[file][*import] {
+                    crate::model::Resolution::Unresolved => {
+                        HookLinkKind::UnresolvedImport { specifier: p.files[file].imports[*import].specifier.clone() }
+                    }
+                    crate::model::Resolution::File(path) if p.calls.targets[hook][i].is_none() => {
+                        HookLinkKind::MissingExport { generator_path: path.to_string(), export_name: name.clone() }
+                    }
+                    crate::model::Resolution::File(path) => {
+                        HookLinkKind::NotExportGenerator { generator_path: path.to_string(), export_name: name.clone() }
+                    }
+                    _ => return None,
+                };
+                Some((link, c.span))
+            })?;
+            (link, Origin { body: Body::Function(hook), span }, None)
+        };
+        let entry_list = arg.and_then(|v| self.entries(v));
+        let entry_list_unknown = (arg.is_some() && entry_list.is_none()).then(|| "unverified generator entry list".into());
+        let build = ["entry", "entries", "input", "entryPoints"].iter().find_map(|k| self.field(config, k));
+        let build_entry_mismatch =
+            build.filter(|&b| self.entries(b) != entry_list).map(|_| "build and generator entry lists differ".into());
+        let (config_path, config_digest) = self.digest(file);
+        Some(BuildHookLinkIr {
+            manifest_path: manifest_path.into(),
+            config_path,
+            config_digest,
+            hook_site: at.site(p, "build hook"),
+            link,
+            entry_list,
+            entry_list_unknown,
+            build_entry_mismatch,
+        })
+    }
+}
+
+fn build_hook(name: &str) -> bool {
+    matches!(name, "onSuccess" | "buildEnd" | "afterBuild" | "closeBundle" | "writeBundle" | "afterEmit" | "postBuild")
+}
+
+pub(super) fn export_order(p: &Program) -> ExportOrderProgramIr {
+    let mut manifests: Vec<_> = p
+        .snapshot
+        .texts()
+        .filter(|(path, _)| {
+            path.file_name() == "package.json"
+                && !path.as_str().split('/').any(|s| {
+                    matches!(
+                        s,
+                        "fixtures" | "__fixtures__" | "snapshots" | "__snapshots__" | "mocks" | "__mocks__" | "__tests__" | "corpus"
+                    )
+                })
+        })
+        .map(|(path, text)| export_order::parse_manifest(path.as_str(), text))
+        .collect();
+    let mut generators = vec![];
+    let mut links = vec![];
+    let mut index = BTreeMap::new();
+    let mut tr = Trace::new(p, Demand::Exports);
+    if p.files.iter().any(|f| tr.demand.accepts(f.kind) && f.atoms.iter().any(|a| a == "exports" || build_hook(a))) {
+        tr.modules();
+    }
+    let modules = tr.writes.len();
+    let mut hooks = vec![];
+    for i in 0..modules {
+        let w = tr.writes[i];
+        if let Property::Name(key) = w.key
+            && build_hook(key)
+            && let Value::Function(f) = *tr.val(w.value)
+        {
+            hooks.push((f, w.base));
+        }
+        if matches!(w.at.body, Body::Module(_))
+            && let Some(generator) = tr.generator(i)
+        {
+            generators.push(generator);
+        }
+    }
+    for (id, &(file, _)) in p.calls.functions.iter().enumerate() {
+        let facts = &p.files[file];
+        let owner = Body::Function(id);
+        if !tr.demand.accepts(facts.kind) || !owner.flow(p).is_some_and(|b| relevant(b, &facts.atoms, &p.function(id).calls, tr.demand)) {
+            continue;
+        }
+        tr.tests.clear();
+        tr.writes.truncate(modules);
+        tr.visit(owner, &[], ALWAYS);
+        for i in modules..tr.writes.len() {
+            let w = tr.writes[i];
+            if w.at.body == owner
+                && let Some(generator) = tr.generator(i)
+            {
+                index.insert(id, generators.len());
+                generators.push(generator);
+            }
+        }
+    }
+    tr.writes.truncate(modules);
+    let mut linked = BTreeSet::new();
+    for (hook, config) in hooks {
+        let dir = crate::workspace::parent(p.files[p.calls.functions[hook].0].path.as_str());
+        if let Some(manifest) = manifests.iter().find(|m| m.package_dir == dir)
+            && let Some(link) = tr.hook_link(hook, config, &manifest.manifest_path, &index)
+        {
+            if let HookLinkKind::Resolved { generator_idx } = link.link {
+                linked.insert(generator_idx);
+            }
+            links.push(link);
+        }
+    }
+    manifests.retain(|m| {
+        m.has_conditional_exports
+            || !m.manifest_unknowns.is_empty()
+            || m.subpaths_exceeded.is_some()
+            || links.iter().any(|l| l.manifest_path == m.manifest_path)
+    });
+    for (i, g) in generators.iter().enumerate() {
+        if !linked.contains(&i) && g.unknown_reasons.is_empty() {
+            manifests.push(export_order::generated_map(g));
+        }
+    }
+    ExportOrderProgramIr { manifests, generators, links }
 }
