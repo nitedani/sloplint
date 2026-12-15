@@ -513,6 +513,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::pack_modules::LIBRARY_PROCESS_EXIT,
     &front::local::local_symbol_key::RULE,
     &front::local::log_and_rethrow::RULE,
+    &proofs::LOGICAL_CLOCK_ID_REUSE,
     &front::local::long_comment::RULE,
     &front::local::long_condition::RULE,
     &flow_value::LOOP_MUTATION_INDEX_SKIP,

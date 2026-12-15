@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 494 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 495 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 165 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 166 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 39 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -596,6 +596,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `http-negotiation-specificity-bug` | P1 | local | correctness | HTTP content negotiation violating RFC 9110 media-range specificity or quality-value precedence |
 | `json-pointer-resolution-bug` | P1 | local | correctness | Local JSON Pointer (`#/...`) traversal that ignores nested segments, rejects `false` Boolean schemas via truthiness, or unescapes `~0` before `~1` |
 | `lease-deadline-gap` | P1 | shape | async | Client lease renewal timing that leaves an expiry gap past the server deadline or stalls on an unanswered reply |
+| `logical-clock-id-reuse` | P1 | local | correctness | A bit-packed logical-clock ID generator that skips sequence-exhaustion carry on a backward or borrowed clock branch (or carries one call late), emitting the same packed ID twice |
 | `memo-cache-key-omission` | P1 | local | correctness | A memoized function omitting an output-affecting input from its cache key or collapsing distinct keys on `NaN` |
 | `missing-generated-value-encoder` | P1 | shape | correctness | A SQL update-set dialect builder that wraps explicit assignments with their column driver encoder while interpolating generated update hook values without attaching the column encoder |
 | `multivalue-field-loss` | P1 | local | correctness | A `FormData` or `URLSearchParams` codec that drops repeated values under the same key |

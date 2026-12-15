@@ -20,6 +20,7 @@ pub mod invalidation;
 pub mod latest;
 pub mod leases;
 pub mod limits;
+pub mod logical_clock;
 pub mod memo;
 pub mod negotiation;
 pub mod once;

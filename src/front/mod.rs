@@ -50,6 +50,7 @@ pub mod study_invalidation;
 pub mod study_latest;
 pub mod study_leases;
 pub mod study_limits;
+pub mod study_logical_clock;
 pub mod study_memo;
 pub mod study_negotiation;
 pub mod study_once;

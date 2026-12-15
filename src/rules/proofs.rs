@@ -1,4 +1,4 @@
-//! Bridges the 41 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 42 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -587,4 +587,15 @@ proof_rule!(
     study::thenable_slot::run,
     "a concurrency-limiting semaphore guards slot retention with `instanceof Promise` or drops the thunk result before assimilation, releasing the slot early on structural thenables and exceeding capacity",
     "normalize every thunk result through `Promise.resolve(next.thunk())` (or check `typeof result?.then === 'function'`) and release the slot in both fulfill and reject handlers"
+);
+
+proof_rule!(
+    LOGICAL_CLOCK_ID_REUSE,
+    "logical-clock-id-reuse",
+    P1,
+    Correctness,
+    Local,
+    study::logical_clock::run,
+    "a bit-packed logical-clock ID generator skips sequence-exhaustion carry on a backward or borrowed clock branch (or carries one call late), emitting the exact same packed ID twice",
+    "reset sequence only on `now > lastTimestamp` and check `sequence >= M` carry (`lastTimestamp++; sequence = 0`) on every non-advancing clock reading without a separate backward-clock clamp branch"
 );
