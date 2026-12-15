@@ -17,6 +17,7 @@ pub mod leases;
 pub mod limits;
 pub mod memo;
 pub mod negotiation;
+pub mod once;
 pub mod parity;
 pub mod publication;
 pub mod redaction;
@@ -71,6 +72,7 @@ pub enum StudyKind {
     #[serde(rename = "export-order")]
     #[value(name = "export-order")]
     ExportOrder,
+    Once,
     All,
 }
 
@@ -105,6 +107,7 @@ impl StudyKind {
             Self::Countdown => "countdown",
             Self::Invalidation => "invalidation",
             Self::ExportOrder => "export-order",
+            Self::Once => "once",
             Self::All => "all",
         }
     }
@@ -222,6 +225,7 @@ pub fn run(
         StudyKind::Countdown => countdown::run(head, base),
         StudyKind::Invalidation => invalidation::run(head, base),
         StudyKind::ExportOrder => export_order::run(head, base),
+        StudyKind::Once => once::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -251,6 +255,7 @@ pub fn run(
             all.extend(countdown::run(head, base));
             all.extend(invalidation::run(head, base));
             all.extend(export_order::run(head, base));
+            all.extend(once::run(head, base));
             all
         }
     };

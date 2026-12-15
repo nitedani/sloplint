@@ -44,6 +44,7 @@ pub mod study_leases;
 pub mod study_limits;
 pub mod study_memo;
 pub mod study_negotiation;
+pub mod study_once;
 pub mod study_parity;
 pub mod study_publication;
 pub mod study_redaction;
