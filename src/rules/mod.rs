@@ -702,6 +702,7 @@ pub static RULES: &[&Rule] = &[
     &test_without_assertion::RULE,
     &front::local::then_chain::RULE,
     &front::local::then_truthiness::RULE,
+    &proofs::THENABLE_SLOT_RELEASE,
     &front::typecheck::THROW_NON_ERROR,
     &front::local::time_in_test::RULE,
     &flow_taint::TIMING_UNSAFE_SECRET_COMPARE,

@@ -1,4 +1,4 @@
-//! Bridges the 40 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 41 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -576,4 +576,15 @@ proof_rule!(
     study::response_completion::run,
     "an HTTP/streaming response handler only resolves its outer promise on `finish` while premature `close` aborts the inner writer and swallows AbortError, leaving the outer promise permanently pending",
     "attach `.finally(resolve)` or `.finally(() => resolve())` to the inner response-writer promise chain (or resolve on `close`) so premature client disconnects always settle the outer promise"
+);
+
+proof_rule!(
+    THENABLE_SLOT_RELEASE,
+    "thenable-slot-release",
+    P1,
+    Async,
+    Shape,
+    study::thenable_slot::run,
+    "a concurrency-limiting semaphore guards slot retention with `instanceof Promise` or drops the thunk result before assimilation, releasing the slot early on structural thenables and exceeding capacity",
+    "normalize every thunk result through `Promise.resolve(next.thunk())` (or check `typeof result?.then === 'function'`) and release the slot in both fulfill and reject handlers"
 );

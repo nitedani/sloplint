@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 41 whole-program offline proof engines, and 493 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 42 whole-program offline proof engines, and 494 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
@@ -44,7 +44,7 @@ The standalone HTML report includes an offline **Patch** view with a cycle-break
 
 ## Whole-program offline proof engines
 
-All 41 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
+All 42 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
 
 | Rule | What it proves offline |
 |---|---|
@@ -89,6 +89,7 @@ All 41 deterministic whole-program proof engines run **automatically on every `s
 | `reused-equality-match` | Proves structural `Set` and `Map` multiset equality consumption across all 77,286 equal-length pairs (cardinalities 0–4) to catch reused right-hand matches and unswapped tail pops |
 | `orphaned-response-completion` | Proves permanently pending outer response-completion promises across 157 canonical write/drain/disconnect histories via bounded event-product BFS (`<= 512` states), catching premature client disconnects that retire `finish` and broken `.finally(() => resolve)` / `.catch(resolve)` chains |
 | `missing-generated-value-encoder` | Proves missing column driver encoders on generated SQL update hook values across 201,312 multi-dialect update matrices and consolidates clean builders via a dual-oracle 55,314-trace and export-map equivalence prover |
+| `thenable-slot-release` | Exhausts all 9,324 finite concurrency schedules (`C = 1..=3`, 1–4 jobs × 6 job classes × 2 settlement policies) to prove when a semaphore releases slots early on structural thenables or dropped thunk results |
 
 ## How slopzero compares
 
@@ -122,4 +123,4 @@ Add [the review workflow](.github/workflows/slopzero.yml) to your default branch
 
 For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [493 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [494 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
