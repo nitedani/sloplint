@@ -62,6 +62,7 @@ pub mod study_route_match;
 pub mod study_same_value;
 pub mod study_schema;
 pub mod study_scopes;
+pub mod study_semaphore;
 pub mod study_sourcemaps;
 pub mod study_subscribe_gap;
 pub mod study_upsert;

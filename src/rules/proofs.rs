@@ -1,4 +1,4 @@
-//! Bridges the 36 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 37 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -532,4 +532,15 @@ proof_rule!(
     study::same_value::run,
     "a constant-value Set evaluator canonicalizes -0 to +0 via SameValueZero without tagging -0 on every numeric insertion path and restoring it on singleton readback",
     "tag -0 with a private sentinel Symbol using Object.is(v, -0) on every numeric Set.add path (literal, unary, binary, logical, call) and restore the sentinel to -0 on singleton readback"
+);
+
+proof_rule!(
+    FRAGMENTED_PERMIT_DEADLOCK,
+    "fragmented-permit-deadlock",
+    P1,
+    Async,
+    Shape,
+    study::semaphore::run,
+    "a partitioned semaphore fragments released permits across multiple waiting partitions so pending drops to zero while every waiter remains blocked",
+    "grant Math.min(waiter.permits, pending) in bulk, retain an unfinished partial owner across split and reentrant releases, and clear that slot on completion or cleanup"
 );

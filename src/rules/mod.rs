@@ -452,6 +452,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::focused_test::RULE,
     &front::typecheck::FOR_IN_ARRAY,
     &forwarding_chain::RULE,
+    &proofs::FRAGMENTED_PERMIT_DEADLOCK,
     &function_churn_thrash::RULE,
     &front::typecheck::GENERATED_EMPTY_OBJECT_TYPE,
     &generated_marker_added::RULE,

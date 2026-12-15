@@ -33,6 +33,7 @@ pub mod route_match;
 pub mod same_value;
 pub mod schema;
 pub mod scopes;
+pub mod semaphore;
 pub mod sourcemaps;
 pub mod subscribe_gap;
 pub mod upsert;

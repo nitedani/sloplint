@@ -133,6 +133,7 @@ pub fn run_proof_study(dir: &Path, engine: &str, diff: Option<&str>) -> serde_js
         "elapsed" => slopzero::study::elapsed::run(&head_program, base_ref),
         "pointer" => slopzero::study::pointer::run(&head_program, base_ref),
         "same-value" => slopzero::study::same_value::run(&head_program, base_ref),
+        "semaphore" => slopzero::study::semaphore::run(&head_program, base_ref),
         other => panic!("unknown proof engine `{other}`"),
     };
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
