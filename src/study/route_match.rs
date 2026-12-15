@@ -1,7 +1,6 @@
 //! Pure Rust Route vs Active-State Hook Pathname Parity Prover (`--study route-match`).
 //!
-//! Operates 100% on the parser-free `RouteMatchProgramIr` produced by
-//! `src/front/study_route_match.rs`. For each pair of simultaneous pathname readers
+//! For each pair of simultaneous pathname readers
 //! sharing a location source and resolved matcher:
 //! 1. Validates bounds (<= 4 literal segments + 1 parameter, <= 256 bytes/path,
 //!    <= 4,096 generated paths) and checks for opaque decoders, custom malformed UTF-8
@@ -15,15 +14,242 @@
 //!    nonmatches, shrinks shortest differing inputs by component and escape, and
 //!    contrasts `--diff base..head` with witness replay.
 
-use crate::front::study_route_match::{
-    self, CaptureRestore, MAX_GENERATED_PATHS, MAX_LITERAL_SEGMENTS, MAX_PARAMS, MAX_PATH_BYTES, MalformedHandler, MatcherSpec, PathOp,
-    PathnameReaderIr, ReaderPairIr, RouteMatchSite, SegmentOp, TrailingSlashMode, UnpairedReaderIr,
-};
+use super::word_flow;
 use crate::model::Program;
 use crate::study::{StudyCase, StudySite, StudyStatus};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_CASES: usize = 32;
+pub const MAX_LITERAL_SEGMENTS: usize = 4;
+pub const MAX_PARAMS: usize = 1;
+pub const MAX_PATH_BYTES: usize = 256;
+pub const MAX_GENERATED_PATHS: usize = 4_096;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SegmentOp {
+    DecodeUriComponent,
+    DecodeUri,
+    /// Replaces decoded `/` with a placeholder (e.g. `"%2F"`) to protect segment boundaries.
+    ProtectSlash {
+        replacement: String,
+    },
+    /// Restores encoded slash back to `"/"`.
+    RestoreSlash {
+        target: String,
+        case_insensitive: bool,
+    },
+    ToLowerCase,
+    ToUpperCase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathOp {
+    /// `s.split("/").map(v => <segment_ops>).join("/")`
+    SplitMapJoin {
+        segment_ops: Vec<SegmentOp>,
+    },
+    /// Whole-string `decodeURIComponent(s)` without segment splitting first.
+    WholeDecodeUriComponent,
+    /// Whole-string `decodeURI(s)` without segment splitting first.
+    WholeDecodeUri,
+    /// Whole-string `.replace(/\//g, replacement)`.
+    WholeProtectSlash {
+        replacement: String,
+    },
+    /// Whole-string `.replace(/%2F/g, "/")`.
+    WholeRestoreSlash {
+        target: String,
+        case_insensitive: bool,
+    },
+    WholeToLowerCase,
+    WholeToUpperCase,
+    TrimTrailingSlashes,
+    /// Unmodeled or custom decoder/transformation that yields `Unknown`.
+    Opaque {
+        name: String,
+        reason: String,
+    },
+}
+
+impl PathOp {
+    pub fn label(&self) -> String {
+        match self {
+            Self::SplitMapJoin { segment_ops } => {
+                let inner: Vec<String> = segment_ops
+                    .iter()
+                    .map(|op| match op {
+                        SegmentOp::DecodeUriComponent => "decodeURIComponent".to_string(),
+                        SegmentOp::DecodeUri => "decodeURI".to_string(),
+                        SegmentOp::ProtectSlash { replacement } => format!("protect('/' -> '{replacement}')"),
+                        SegmentOp::RestoreSlash { target, case_insensitive } => {
+                            if *case_insensitive {
+                                format!("restore('{target}'/i -> '/')")
+                            } else {
+                                format!("restore('{target}' -> '/')")
+                            }
+                        }
+                        SegmentOp::ToLowerCase => "toLowerCase".to_string(),
+                        SegmentOp::ToUpperCase => "toUpperCase".to_string(),
+                    })
+                    .collect();
+                format!("split('/') -> [{}] -> join('/')", inner.join(" -> "))
+            }
+            Self::WholeDecodeUriComponent => "decodeURIComponent(path)".to_string(),
+            Self::WholeDecodeUri => "decodeURI(path)".to_string(),
+            Self::WholeProtectSlash { replacement } => format!("protect('/' -> '{replacement}')"),
+            Self::WholeRestoreSlash { target, case_insensitive } => {
+                if *case_insensitive {
+                    format!("restore('{target}'/i -> '/')")
+                } else {
+                    format!("restore('{target}' -> '/')")
+                }
+            }
+            Self::WholeToLowerCase => "toLowerCase".to_string(),
+            Self::WholeToUpperCase => "toUpperCase".to_string(),
+            Self::TrimTrailingSlashes => "trimTrailingSlashes".to_string(),
+            Self::Opaque { name, .. } => format!("opaque({name})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MalformedHandler {
+    None,
+    /// `try { ... } catch { return value; }` — identity fallback on URIError.
+    FallbackIdentity,
+    /// Unguarded decode or `catch { throw e }` — throws on malformed escapes.
+    Throws,
+    /// Custom non-identity malformed-escape recovery (`catch { return "/" }`, helper, etc.).
+    Custom {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TrailingSlashMode {
+    /// `\/*$` — ignores 0 or more trailing slashes.
+    Any,
+    /// `\/?$` — allows at most 1 trailing slash.
+    AtMostOne,
+    /// `$` — requires exact trailing slash match.
+    Exact,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CaptureRestore {
+    Identity,
+    /// `.replace(/%2F/g, "/")` or `.replaceAll("%2F", "/")` (uppercase `%2F` only).
+    ReplaceUpperPercent2F,
+    /// `.replace(/%2F/gi, "/")` (both `%2F` and `%2f`).
+    ReplaceAnyCasePercent2F,
+    /// `.replace(/%2f/g, "/")` (lowercase `%2f` only).
+    ReplaceLowerPercent2f,
+    /// `decodeURIComponent(capture)`
+    DecodeUriComponent,
+    /// Unmodeled capture transformation.
+    Opaque {
+        reason: String,
+    },
+}
+
+impl CaptureRestore {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Identity => "identity".to_string(),
+            Self::ReplaceUpperPercent2F => "replace(/%2F/g, '/')".to_string(),
+            Self::ReplaceAnyCasePercent2F => "replace(/%2F/gi, '/')".to_string(),
+            Self::ReplaceLowerPercent2f => "replace(/%2f/g, '/')".to_string(),
+            Self::DecodeUriComponent => "decodeURIComponent(capture)".to_string(),
+            Self::Opaque { reason } => format!("opaque ({reason})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatcherSpec {
+    pub file: String,
+    pub fn_name: String,
+    pub case_sensitive: bool,
+    pub end: bool,
+    pub trailing_slash: TrailingSlashMode,
+    pub capture_restore: CaptureRestore,
+    pub unsupported_case_rule: Option<String>,
+    pub site: StudySite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LocationSourceId {
+    LocalFn { file: String, name: String },
+    ExternalFn { specifier: String, name: String },
+    ContextVar { file: String, name: String },
+    WindowLocation,
+    UnresolvedLocal { file: String, name: String },
+}
+
+impl LocationSourceId {
+    pub fn label(&self) -> String {
+        match self {
+            Self::LocalFn { name, .. } | Self::ExternalFn { name, .. } | Self::UnresolvedLocal { name, .. } => format!("{name}()"),
+            Self::ContextVar { name, .. } => format!("useContext({name})"),
+            Self::WindowLocation => "window.location".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReaderRole {
+    /// Route-tree matcher (calls a multi-route wrapper such as `matchRoutes`).
+    RouteSelection,
+    /// Direct pattern hook/reader (calls the underlying pattern matcher directly).
+    DirectHook,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathnameReaderIr {
+    pub package: String,
+    pub file: String,
+    pub fn_name: String,
+    pub role: ReaderRole,
+    pub location_source: LocationSourceId,
+    pub matcher: MatcherSpec,
+    /// Combined preprocessing ops applied to pathname before the regex match
+    /// (caller-side ops followed by callee-side ops).
+    pub ops: Vec<PathOp>,
+    pub malformed: MalformedHandler,
+    /// Optional concrete route pattern literal if passed directly at the call site.
+    pub literal_pattern: Option<String>,
+    /// Non-empty when a non-root basename or unconditional prefix/location override applies.
+    pub nested_override: Option<String>,
+    /// Non-empty when the route-tree matcher sorts branches ambiguously.
+    pub ambiguous_branch_ranking: Option<String>,
+    pub unknown_reasons: Vec<String>,
+    pub reader_site: StudySite,
+    pub extra_sites: Vec<StudySite>,
+    pub source_digests: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderPairIr {
+    pub package: String,
+    pub location_source: LocationSourceId,
+    pub route_reader: PathnameReaderIr,
+    pub hook_reader: PathnameReaderIr,
+    pub source_digests: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpairedReaderIr {
+    pub package: String,
+    pub primary: PathnameReaderIr,
+    pub sibling: PathnameReaderIr,
+    pub reason: String,
+    pub source_digests: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteMatchProgramIr {
+    pub pairs: Vec<ReaderPairIr>,
+    pub unpaired: Vec<UnpairedReaderIr>,
+}
 
 const PARAM_TEST_VALUES: [&str; 9] = ["q", "a+b", "%41", "a%20b", "%C3%A9", "x%2Fy", "x%2fy", "%25", "%2520"];
 const TRAILING_SLASHES: [&str; 3] = ["", "/", "//"];
@@ -643,35 +869,159 @@ fn count_ascii_upper(s: &str) -> usize {
 // Top-Level Study Entry Point & `--diff` Contrast
 // ---------------------------------------------------------------------------
 
+pub(super) fn pair_readers(readers: Vec<PathnameReaderIr>) -> RouteMatchProgramIr {
+    let mut pairs = Vec::new();
+    let mut paired_indices: BTreeSet<usize> = BTreeSet::new();
+
+    // Group readers that share BOTH `location_source` AND resolved matcher `(file, fn_name)`.
+    let mut groups: BTreeMap<(LocationSourceId, String, String), Vec<usize>> = BTreeMap::new();
+    for (idx, r) in readers.iter().enumerate() {
+        let key = (r.location_source.clone(), r.matcher.file.clone(), r.matcher.fn_name.clone());
+        groups.entry(key).or_default().push(idx);
+    }
+
+    for ((loc_src, _, _), idxs) in groups {
+        if idxs.len() < 2 {
+            continue;
+        }
+        // Prefer pairing each RouteSelection reader with each DirectHook reader;
+        // if all readers have the same role, pair adjacent distinct readers deterministically.
+        let route_idxs: Vec<usize> = idxs.iter().copied().filter(|&i| readers[i].role == ReaderRole::RouteSelection).collect();
+        let hook_idxs: Vec<usize> = idxs.iter().copied().filter(|&i| readers[i].role == ReaderRole::DirectHook).collect();
+
+        if !route_idxs.is_empty() && !hook_idxs.is_empty() {
+            for &ri in &route_idxs {
+                for &hi in &hook_idxs {
+                    paired_indices.insert(ri);
+                    paired_indices.insert(hi);
+                    pairs.push(make_reader_pair(loc_src.clone(), readers[ri].clone(), readers[hi].clone()));
+                }
+            }
+        } else {
+            let first = idxs[0];
+            for &other in &idxs[1..] {
+                paired_indices.insert(first);
+                paired_indices.insert(other);
+                pairs.push(make_reader_pair(loc_src.clone(), readers[first].clone(), readers[other].clone()));
+            }
+        }
+    }
+
+    // Check remaining unpaired readers: emit `UnpairedReaderIr` ONLY when >= 2 pathname-matching
+    // readers exist in the same package and share ONE axis (same matcher with differing location
+    // sources, OR same location source with differing matchers). A single standalone matcher reader
+    // stays completely clean (0 cases).
+    let mut unpaired = Vec::new();
+    for i in 0..readers.len() {
+        if paired_indices.contains(&i) {
+            continue;
+        }
+        for j in (i + 1)..readers.len() {
+            if paired_indices.contains(&j) {
+                continue;
+            }
+            if readers[i].package != readers[j].package {
+                continue;
+            }
+            let same_matcher =
+                readers[i].matcher.file == readers[j].matcher.file && readers[i].matcher.fn_name == readers[j].matcher.fn_name;
+            let same_location = readers[i].location_source == readers[j].location_source;
+            if same_matcher == same_location {
+                continue;
+            }
+            let reason = if same_matcher {
+                format!(
+                    "unpaired readers: `{}` reads `{}` while `{}` reads `{}` before calling `{}`",
+                    readers[i].fn_name,
+                    readers[i].location_source.label(),
+                    readers[j].fn_name,
+                    readers[j].location_source.label(),
+                    readers[i].matcher.fn_name
+                )
+            } else {
+                format!(
+                    "unpaired readers: `{}` calls `{}` while `{}` calls `{}` on shared location `{}`",
+                    readers[i].fn_name,
+                    readers[i].matcher.fn_name,
+                    readers[j].fn_name,
+                    readers[j].matcher.fn_name,
+                    readers[i].location_source.label()
+                )
+            };
+            let mut digests = readers[i].source_digests.clone();
+            digests.extend(readers[j].source_digests.iter().cloned());
+            digests.sort();
+            digests.dedup();
+            unpaired.push(UnpairedReaderIr {
+                package: readers[i].package.clone(),
+                primary: readers[i].clone(),
+                sibling: readers[j].clone(),
+                reason,
+                source_digests: digests,
+            });
+        }
+    }
+
+    pairs.sort_by(|a, b| {
+        a.route_reader
+            .file
+            .cmp(&b.route_reader.file)
+            .then_with(|| a.route_reader.fn_name.cmp(&b.route_reader.fn_name))
+            .then_with(|| a.hook_reader.file.cmp(&b.hook_reader.file))
+            .then_with(|| a.hook_reader.fn_name.cmp(&b.hook_reader.fn_name))
+    });
+    unpaired.sort_by(|a, b| {
+        a.primary
+            .file
+            .cmp(&b.primary.file)
+            .then_with(|| a.primary.fn_name.cmp(&b.primary.fn_name))
+            .then_with(|| a.sibling.fn_name.cmp(&b.sibling.fn_name))
+    });
+
+    RouteMatchProgramIr { pairs, unpaired }
+}
+
+fn make_reader_pair(loc_src: LocationSourceId, route_reader: PathnameReaderIr, hook_reader: PathnameReaderIr) -> ReaderPairIr {
+    let mut digests = route_reader.source_digests.clone();
+    digests.extend(hook_reader.source_digests.iter().cloned());
+    digests.sort();
+    digests.dedup();
+    ReaderPairIr { package: route_reader.package.clone(), location_source: loc_src, route_reader, hook_reader, source_digests: digests }
+}
+
 type PairDiffKey = (String, String, String);
 type BasePairResult<'a> = (&'a ReaderPairIr, Result<RouteMatchProof, String>);
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_route_match::extract_program(head);
-    let base_ir = base.map(study_route_match::extract_program);
+    let mut proofs = BTreeMap::new();
+    let mut prove = |pair: &ReaderPairIr| {
+        let pattern = check_pair_preconditions(pair)?;
+        let pipeline = |r: &PathnameReaderIr| {
+            let m = &r.matcher;
+            (r.ops.clone(), r.malformed.clone(), m.case_sensitive, m.end, m.trailing_slash, m.capture_restore.clone())
+        };
+        let key = (pattern.raw, pipeline(&pair.route_reader), pipeline(&pair.hook_reader));
+        proofs.entry(key).or_insert_with(|| prove_pair(pair)).clone()
+    };
+    let head_ir = word_flow::route_match(head);
+    let base_ir = base.map(word_flow::route_match);
 
     // Index base pairs by canonical identity `(matcher_fn, route_fn, hook_fn)` for `--diff` contrast.
     let mut base_results: BTreeMap<PairDiffKey, BasePairResult<'_>> = BTreeMap::new();
     if let Some(ref b_ir) = base_ir {
         for bp in &b_ir.pairs {
             let key = pair_diff_key(bp);
-            base_results.insert(key, (bp, prove_pair(bp)));
+            base_results.insert(key, (bp, prove(bp)));
         }
     }
 
     let mut cases = Vec::new();
     for pair in &head_ir.pairs {
-        if cases.len() >= MAX_CASES {
-            break;
-        }
         let base_match = base_results.get(&pair_diff_key(pair));
-        cases.push(build_pair_case(pair, base.is_some(), base_match));
+        cases.push(build_pair_case(pair, prove(pair), base.is_some(), base_match));
     }
 
     for up in &head_ir.unpaired {
-        if cases.len() >= MAX_CASES {
-            break;
-        }
         cases.push(build_unpaired_case(up));
     }
 
@@ -685,6 +1035,7 @@ fn pair_diff_key(pair: &ReaderPairIr) -> (String, String, String) {
 
 fn build_pair_case(
     pair: &ReaderPairIr,
+    result: Result<RouteMatchProof, String>,
     has_base: bool,
     base_match: Option<&(&ReaderPairIr, Result<RouteMatchProof, String>)>,
 ) -> StudyCase {
@@ -695,7 +1046,7 @@ fn build_pair_case(
     );
     let sites = collect_pair_sites(pair);
 
-    match prove_pair(pair) {
+    match result {
         Err(reason) => build_unknown_case(id, title, pair, reason, sites),
         Ok(proof) => build_proved_case(id, title, pair, &proof, has_base, base_match, sites),
     }
@@ -924,9 +1275,9 @@ fn build_unknown_case(id: String, title: String, pair: &ReaderPairIr, reason: St
 fn build_unpaired_case(up: &UnpairedReaderIr) -> StudyCase {
     let id = format!("route-match:unpaired:{}:{}", up.primary.fn_name, up.sibling.fn_name);
     let title = format!("Unpaired pathname readers: `{}` vs `{}`", up.primary.fn_name, up.sibling.fn_name);
-    let mut sites = vec![to_study_site(&up.primary.reader_site), to_study_site(&up.sibling.reader_site)];
+    let mut sites = vec![up.primary.reader_site.clone(), up.sibling.reader_site.clone()];
     for s in up.primary.extra_sites.iter().chain(&up.sibling.extra_sites).take(6) {
-        push_unique_study_site(&mut sites, to_study_site(s));
+        push_unique_study_site(&mut sites, s.clone());
     }
     StudyCase {
         study: "route-match".to_string(),
@@ -1054,19 +1405,15 @@ fn fmt_opt(val: &Option<String>) -> String {
 
 fn collect_pair_sites(pair: &ReaderPairIr) -> Vec<StudySite> {
     let mut sites = Vec::new();
-    push_unique_study_site(&mut sites, to_study_site(&pair.route_reader.reader_site));
-    push_unique_study_site(&mut sites, to_study_site(&pair.hook_reader.reader_site));
+    push_unique_study_site(&mut sites, pair.route_reader.reader_site.clone());
+    push_unique_study_site(&mut sites, pair.hook_reader.reader_site.clone());
     for s in &pair.route_reader.extra_sites {
-        push_unique_study_site(&mut sites, to_study_site(s));
+        push_unique_study_site(&mut sites, s.clone());
     }
     for s in &pair.hook_reader.extra_sites {
-        push_unique_study_site(&mut sites, to_study_site(s));
+        push_unique_study_site(&mut sites, s.clone());
     }
     sites
-}
-
-fn to_study_site(site: &RouteMatchSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
 }
 
 fn push_unique_study_site(list: &mut Vec<StudySite>, site: StudySite) {
@@ -1082,10 +1429,9 @@ fn push_unique_study_site(list: &mut Vec<StudySite>, site: StudySite) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_route_match::{LocationSourceId, ReaderRole};
 
-    fn mk_site(label: &str) -> RouteMatchSite {
-        RouteMatchSite { path: "src/router.ts".to_string(), line: 10, column: 2, label: label.to_string(), excerpt: label.to_string() }
+    fn mk_site(label: &str) -> StudySite {
+        StudySite { path: "src/router.ts".to_string(), line: 10, column: 2, label: label.to_string(), excerpt: label.to_string() }
     }
 
     fn mk_matcher(restore: CaptureRestore) -> MatcherSpec {

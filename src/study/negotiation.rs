@@ -6,15 +6,167 @@
 //! wildcard matrix plus 320 no-wildcard controls (5,120 total <= 8,192 cap), using exact
 //! integer thousandths (`0, 200, 500, 800, 1000`).
 
-use crate::front::study_negotiation::{
-    self, ExactGuardScope, FallbackPolicy, NegotiationModel, NegotiationSelectorIr, NegotiationSite, SelectionStrategy, SortOrder,
-    ZeroFilterStage,
-};
+use super::word_flow;
 use crate::model::Program;
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
 
-const MAX_CASES: usize = 32;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SelectionStrategy {
+    /// Filter/sort ranges first, then select the first offer matching the highest-ranked range.
+    RangeFirst,
+    /// Score each offer by its most specific matching range, then select the maximum effective quality.
+    OfferSpecificityFirst,
+}
+
+impl SelectionStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RangeFirst => "range-first ranked search",
+            Self::OfferSpecificityFirst => "offer-first specificity resolution",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ZeroFilterStage {
+    /// Parser drops q <= 0 before the selector sees ranges.
+    InParser,
+    /// Selector removes q <= 0 ranges before specificity/wildcard resolution.
+    BeforeSpecificity,
+    /// Selector resolves specificity (or records exact overrides) before filtering q <= 0.
+    AfterSpecificity,
+}
+
+impl ZeroFilterStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InParser => "parser filters q <= 0 before selector",
+            Self::BeforeSpecificity => "filters q <= 0 before specificity resolution",
+            Self::AfterSpecificity => "resolves specificity before filtering q <= 0",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExactGuardScope {
+    /// No exact-type override guard on wildcard matches.
+    None,
+    /// Tracks only q === 0 / q <= 0 exact types (misses positive-but-inferior exact overrides).
+    RejectedOnly,
+    /// Tracks exact types collected AFTER filtering q > 0 (misses q === 0 exact rejections).
+    PositiveOnly,
+    /// Tracks all unfiltered exact types before filtering q > 0.
+    AllExact,
+}
+
+impl ExactGuardScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::RejectedOnly => "rejected exact types only (q === 0)",
+            Self::PositiveOnly => "positive exact types only (collected after q > 0 filter)",
+            Self::AllExact => "all exact types collected before q > 0 filter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExactOverrideGuard {
+    pub scope: ExactGuardScope,
+    pub case_insensitive: bool,
+    pub blocks_type_wildcard: bool,
+    pub blocks_any_wildcard: bool,
+}
+
+impl Default for ExactOverrideGuard {
+    fn default() -> Self {
+        Self { scope: ExactGuardScope::None, case_insensitive: true, blocks_type_wildcard: false, blocks_any_wildcard: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SortOrder {
+    QualityDescSpecificityDesc,
+    QualityDescOnly,
+    SpecificityDescQualityDesc,
+    HeaderOrder,
+}
+
+impl SortOrder {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::QualityDescSpecificityDesc => "quality desc, specificity desc",
+            Self::QualityDescOnly => "quality desc",
+            Self::SpecificityDescQualityDesc => "specificity desc, quality desc",
+            Self::HeaderOrder => "header order",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FallbackPolicy {
+    ConfiguredDefault,
+    FirstOffer,
+    Undefined,
+}
+
+impl FallbackPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ConfiguredDefault => "caller-configured default",
+            Self::FirstOffer => "first server offer",
+            Self::Undefined => "undefined / no match",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NegotiationModel {
+    pub strategy: SelectionStrategy,
+    pub zero_filter: ZeroFilterStage,
+    /// Exclusive minimum quality threshold in thousandths (`q > 0` => `0`, no filter => `-1`).
+    pub min_q_exclusive: i32,
+    pub sort_order: SortOrder,
+    pub exact_guard: ExactOverrideGuard,
+    pub case_insensitive_exact: bool,
+    pub case_insensitive_type_wildcard: bool,
+    pub type_wildcard_matches: bool,
+    pub any_wildcard_matches: bool,
+    pub fallback: FallbackPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedParserIr {
+    pub name: String,
+    pub path: String,
+    pub source_digest: String,
+    pub retains_zero_quality: bool,
+    pub site: StudySite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiationSelectorIr {
+    pub source_digests: Vec<(String, String)>,
+    pub key: String,
+    pub path: String,
+    pub source_digest: String,
+    pub selector_name: String,
+    pub wrapper_name: Option<String>,
+    pub model: NegotiationModel,
+    pub selector_site: StudySite,
+    pub filter_site: Option<StudySite>,
+    pub match_site: Option<StudySite>,
+    pub guard_site: Option<StudySite>,
+    pub wrapper_site: Option<StudySite>,
+    pub parser: Option<LinkedParserIr>,
+    pub opaque_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NegotiationProgramIr {
+    pub selectors: Vec<NegotiationSelectorIr>,
+}
 const MAX_COMBINATIONS: usize = 8_192;
 const TOTAL_WILDCARD_MATRIX: usize = 4_800;
 const TOTAL_NO_WILDCARD_CONTROLS: usize = 320;
@@ -439,49 +591,47 @@ fn make_witness_case(
 // ---------------------------------------------------------------------------
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_negotiation::extract_program(head);
+    let mut proofs = BTreeMap::new();
+    let head_ir = word_flow::negotiation(head);
     if head_ir.selectors.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_negotiation::extract_program);
+    let base_ir = base.map(word_flow::negotiation);
     let mut base_by_key: BTreeMap<String, (&NegotiationSelectorIr, Option<NegotiationProof>)> = BTreeMap::new();
     let mut base_by_path: BTreeMap<String, Vec<(&NegotiationSelectorIr, Option<NegotiationProof>)>> = BTreeMap::new();
     if let Some(ref bir) = base_ir {
         for sel in &bir.selectors {
-            let proof = if sel.opaque_reason.is_none() { Some(prove_model(&sel.model)) } else { None };
+            let proof = if sel.opaque_reason.is_none() {
+                Some(proofs.entry(sel.model.clone()).or_insert_with(|| prove_model(&sel.model)).clone())
+            } else {
+                None
+            };
             base_by_key.insert(sel.key.clone(), (sel, proof.clone()));
             base_by_path.entry(sel.path.clone()).or_default().push((sel, proof));
         }
     }
 
     let mut cases = Vec::new();
-    for (idx, sel) in head_ir.selectors.iter().take(MAX_CASES).enumerate() {
+    for (idx, sel) in head_ir.selectors.iter().enumerate() {
         let base_match = base_by_key
             .get(&sel.key)
             .or_else(|| base_by_path.get(&sel.path).and_then(|list| if list.len() == 1 { list.first() } else { None }));
-        let case = build_study_case(idx + 1, sel, base.is_some(), base_match);
+        let case = build_study_case(&mut proofs, idx + 1, sel, base.is_some(), base_match);
         cases.push(case);
     }
     cases
 }
 
 fn build_study_case(
+    proofs: &mut BTreeMap<NegotiationModel, NegotiationProof>,
     ordinal: usize,
     sel: &NegotiationSelectorIr,
     has_base: bool,
     base_match: Option<&(&NegotiationSelectorIr, Option<NegotiationProof>)>,
 ) -> StudyCase {
     let id = format!("negotiation-{ordinal}");
-    let mut source_digests = vec![(sel.path.clone(), sel.source_digest.clone())];
-    if let Some(p) = &sel.parser
-        && p.path != sel.path
-    {
-        source_digests.push((p.path.clone(), p.source_digest.clone()));
-    }
-    source_digests.sort();
-    source_digests.dedup();
-
+    let source_digests = sel.source_digests.clone();
     let sites = collect_sites(sel);
     let title = match &sel.wrapper_name {
         Some(w) if w != &sel.selector_name => format!("HTTP content negotiation in {} ({})", sel.selector_name, w),
@@ -509,12 +659,12 @@ fn build_study_case(
         };
     }
 
-    let proof = prove_model(&sel.model);
-    let diff_note = compute_diff_note(has_base, base_match, &proof);
+    let proof = proofs.entry(sel.model.clone()).or_insert_with(|| prove_model(&sel.model));
+    let diff_note = compute_diff_note(has_base, base_match, proof);
     let status = if proof.has_bug() { StudyStatus::Witness } else { StudyStatus::ExhaustiveWithinScope };
 
-    let headline = build_headline(&proof);
-    let (input, offer_rows_obs) = build_input_and_rows(&proof);
+    let headline = build_headline(proof);
+    let (input, offer_rows_obs) = build_input_and_rows(proof);
 
     let mut summary_metrics = vec![
         ("Matrix".to_string(), format!("{}/{} suboptimal", proof.suboptimal_total, proof.total_wildcard)),
@@ -668,21 +818,21 @@ fn build_input_and_rows(proof: &NegotiationProof) -> (String, Vec<String>) {
 }
 
 fn collect_sites(sel: &NegotiationSelectorIr) -> Vec<StudySite> {
-    let mut sites = vec![to_study_site(&sel.selector_site)];
+    let mut sites = vec![sel.selector_site.clone()];
     if let Some(s) = &sel.filter_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     if let Some(s) = &sel.guard_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     if let Some(s) = &sel.match_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     if let Some(s) = &sel.wrapper_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     if let Some(p) = &sel.parser {
-        sites.push(to_study_site(&p.site));
+        sites.push(p.site.clone());
     }
     sites
 }
@@ -724,10 +874,6 @@ fn compute_diff_note(
     }
 }
 
-fn to_study_site(site: &NegotiationSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 // ---------------------------------------------------------------------------
 // Unit Tests (Exact RFC 9110 Matrix Counts)
 // ---------------------------------------------------------------------------
@@ -735,7 +881,6 @@ fn to_study_site(site: &NegotiationSite) -> StudySite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_negotiation::ExactOverrideGuard;
 
     fn base_range_model(guard: ExactOverrideGuard, zero_filter: ZeroFilterStage) -> NegotiationModel {
         NegotiationModel {

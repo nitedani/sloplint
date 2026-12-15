@@ -7,15 +7,113 @@
 //! forests for 6 representative opening tokens), simulates the extracted client DOM walker
 //! in linear time (`<= 128` siblings), and contrasts `--diff base..head`.
 
-use crate::front::study_hydration::{
-    self, BranchOrder, ClientWalkerIr, EmittedMarkerIr, HydrationSite, LenCmpOp, MAX_MARKER_CLASSES, MAX_PRODUCT_STATES,
-    MAX_REPLAY_SIBLINGS, MarkerPattern, MarkerPred, ServerEmitterGroupIr,
-};
+use super::word_flow;
 use crate::model::Program;
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-const MAX_CASES: usize = 32;
+pub const MAX_MARKER_CLASSES: usize = 32;
+pub const MAX_PRODUCT_STATES: usize = 1_024;
+pub const MAX_REPLAY_SIBLINGS: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MarkerPattern {
+    /// Exact HTML comment inner data string (e.g. `"["`, `"[!"`, `"]"`).
+    Exact(String),
+    /// Constant prefix followed by a signed numeric suffix (e.g. `"[2"`, `"[-1"`).
+    PrefixNumeric { prefix: String },
+    /// Constant prefix followed by serialized/arbitrary payload (e.g. `"[?0"`, `"[?\"E\""`).
+    PrefixPayload { prefix: String },
+}
+
+impl MarkerPattern {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Exact(s) => format!("exact `{s}`"),
+            Self::PrefixNumeric { prefix } => format!("numeric `{prefix}<int>`"),
+            Self::PrefixPayload { prefix } => format!("payload `{prefix}<data>`"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedMarkerIr {
+    pub pattern: MarkerPattern,
+    /// True when the dynamic suffix was an untyped plain JS parameter with no
+    /// local numeric or string/serializer evidence.
+    pub ambiguous_param_kind: bool,
+    pub site: StudySite,
+    pub emitter_fn: String,
+    pub source_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerEmitterGroupIr {
+    pub package: String,
+    pub close_marker: Option<String>,
+    pub close_site: Option<StudySite>,
+    pub openings: Vec<EmittedMarkerIr>,
+    pub source_digests: Vec<(String, String)>,
+    pub unknown_reasons: Vec<(String, StudySite)>,
+    pub const_origins: Vec<(usize, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LenCmpOp {
+    Eq,
+    Neq,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MarkerPred {
+    Eq(String),
+    Neq(String),
+    StartsWith(String),
+    EndsWith(String),
+    CharAtEq { index: usize, ch: char },
+    SliceNumeric { offset: usize, parse_int: bool, signed_int_only: bool },
+    LengthCmp { op: LenCmpOp, value: usize },
+    RegexPrefixNumeric { prefix: String, allow_negative: bool },
+    Or(Box<MarkerPred>, Box<MarkerPred>),
+    And(Box<MarkerPred>, Box<MarkerPred>),
+    Not(Box<MarkerPred>),
+    Bool(bool),
+    Opaque(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BranchOrder {
+    CloseFirst,
+    OpenFirst,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientWalkerIr {
+    pub package: String,
+    pub path: String,
+    pub fn_name: String,
+    pub source_digest: String,
+    pub walker_site: StudySite,
+    pub close_branch_site: Option<StudySite>,
+    pub open_branch_site: Option<StudySite>,
+    pub close_pred: MarkerPred,
+    pub open_pred: MarkerPred,
+    pub branch_order: BranchOrder,
+    pub removes_siblings: bool,
+    pub unknown_reasons: Vec<(String, StudySite)>,
+    pub const_origins: Vec<(usize, String)>,
+    pub extra_digests: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HydrationProgramIr {
+    pub server_groups: Vec<ServerEmitterGroupIr>,
+    pub client_walkers: Vec<ClientWalkerIr>,
+}
 const MAX_FOREST_PAIRS: usize = 4;
 const MAX_ENUM_TOKENS: usize = 8;
 const CATALAN: [usize; 5] = [1, 1, 2, 5, 14];
@@ -583,8 +681,6 @@ struct ClassVerdict {
     covered: bool,
     missed_witness: Option<String>,
     product_states: usize,
-    emitter_fn: String,
-    site: HydrationSite,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -711,14 +807,7 @@ fn prove_pair(server: &ServerEmitterGroupIr, walker: &ClientWalkerIr) -> Result<
             }
         }
 
-        class_verdicts.push(ClassVerdict {
-            pattern: em.pattern.clone(),
-            covered,
-            missed_witness,
-            product_states: states,
-            emitter_fn: em.emitter_fn.clone(),
-            site: em.site.clone(),
-        });
+        class_verdicts.push(ClassVerdict { pattern: em.pattern.clone(), covered, missed_witness, product_states: states });
     }
 
     let recognized_token_flags: Vec<bool> = tokens.iter().map(|t| eval_pred(&walker.open_pred, t)).collect::<Result<Vec<_>, _>>()?;
@@ -983,8 +1072,24 @@ fn pair_program<'a>(servers: &'a [ServerEmitterGroupIr], walkers: &'a [ClientWal
 
 /// Runs the SSR hydration marker-depth prover against `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_hydration::extract_program(head);
-    let base_ir = base.map(study_hydration::extract_program);
+    let mut proofs = BTreeMap::new();
+    let mut prove = |server: &ServerEmitterGroupIr, walker: &ClientWalkerIr| {
+        if !server.unknown_reasons.is_empty() || !walker.unknown_reasons.is_empty() {
+            return prove_pair(server, walker);
+        }
+        let classes: Vec<_> = server.openings.iter().map(|m| (m.pattern.clone(), m.ambiguous_param_kind)).collect();
+        let key = (
+            classes,
+            server.close_marker.clone(),
+            walker.open_pred.clone(),
+            walker.close_pred.clone(),
+            walker.branch_order,
+            walker.removes_siblings,
+        );
+        proofs.entry(key).or_insert_with(|| prove_pair(server, walker)).clone()
+    };
+    let head_ir = word_flow::hydration(head);
+    let base_ir = base.map(word_flow::hydration);
 
     let mut base_by_walker: BTreeMap<(String, String), Result<HydrationProof, String>> = BTreeMap::new();
     let mut base_by_pkg_close: BTreeMap<(String, Option<String>), Result<HydrationProof, String>> = BTreeMap::new();
@@ -992,7 +1097,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
     if let Some(ref b_ir) = base_ir {
         for entry in pair_program(&b_ir.server_groups, &b_ir.client_walkers) {
             if let PairedEntry::Matched { server, walker } = entry {
-                let res = prove_pair(server, walker);
+                let res = prove(server, walker);
                 base_by_walker.insert((walker.path.clone(), walker.fn_name.clone()), res.clone());
                 base_by_pkg_close.entry((server.package.clone(), server.close_marker.clone())).or_insert(res);
             }
@@ -1003,10 +1108,10 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
 
-    for entry in head_entries.into_iter().take(MAX_CASES) {
+    for entry in head_entries {
         match entry {
             PairedEntry::Matched { server, walker } => {
-                let proof_res = prove_pair(server, walker);
+                let proof_res = prove(server, walker);
                 let base_match = base_by_walker
                     .get(&(walker.path.clone(), walker.fn_name.clone()))
                     .or_else(|| base_by_pkg_close.get(&(server.package.clone(), server.close_marker.clone())));
@@ -1047,18 +1152,18 @@ fn build_matched_case(
     used_ids: &mut BTreeSet<String>,
 ) -> StudyCase {
     let id = alloc_case_id(format!("hydration:{}:{:05}:{:04}", walker.path, walker.walker_site.line, walker.walker_site.column), used_ids);
-    let mut sites = vec![to_study_site(&walker.walker_site)];
+    let mut sites = vec![walker.walker_site.clone()];
     if let Some(s) = &walker.close_branch_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     if let Some(s) = &walker.open_branch_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     if let Some(s) = &server.close_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     for em in &server.openings {
-        sites.push(to_study_site(&em.site));
+        sites.push(em.site.clone());
     }
 
     let mut digests: BTreeMap<String, String> = BTreeMap::new();
@@ -1093,7 +1198,7 @@ fn build_matched_case(
             coverage: "incomplete (unresolved delimiter, unknown escaping, or scope bound reached)".to_string(),
             unknown_reason: Some(reason.clone()),
         },
-        Ok(proof) => build_proved_case(id, title, walker, proof, has_base, base_match, sites, source_digests),
+        Ok(proof) => build_proved_case(id, title, server, walker, proof, has_base, base_match, sites, source_digests),
     }
 }
 
@@ -1101,6 +1206,7 @@ fn build_matched_case(
 fn build_proved_case(
     id: String,
     title: String,
+    server: &ServerEmitterGroupIr,
     walker: &ClientWalkerIr,
     proof: &HydrationProof,
     has_base: bool,
@@ -1176,23 +1282,23 @@ fn build_proved_case(
             w.outer_close_idx,
         ));
     }
-    for cv in &proof.class_verdicts {
+    for (cv, em) in proof.class_verdicts.iter().zip(&server.openings) {
         if cv.covered {
             observations.push(format!(
                 "Server opening {} ({} at {}:{}) is covered by client opening predicate ({} DFA product states).",
                 cv.pattern.describe(),
-                cv.emitter_fn,
-                cv.site.path,
-                cv.site.line,
+                em.emitter_fn,
+                em.site.path,
+                em.site.line,
                 cv.product_states,
             ));
         } else {
             observations.push(format!(
                 "Server opening {} ({} at {}:{}) is MISSED by client opening predicate (shortest missed token: `{}`, {} DFA product states).",
                 cv.pattern.describe(),
-                cv.emitter_fn,
-                cv.site.path,
-                cv.site.line,
+                em.emitter_fn,
+                em.site.path,
+                em.site.line,
                 cv.missed_witness.as_deref().unwrap_or("?"),
                 cv.product_states,
             ));
@@ -1244,12 +1350,12 @@ fn build_proved_case(
 fn build_unmatched_walker_case(walker: &ClientWalkerIr, used_ids: &mut BTreeSet<String>) -> StudyCase {
     let id = alloc_case_id(format!("hydration:{}:{:05}:{:04}", walker.path, walker.walker_site.line, walker.walker_site.column), used_ids);
     let reason = "missing paired server comment-marker emitter in package".to_string();
-    let mut sites = vec![to_study_site(&walker.walker_site)];
+    let mut sites = vec![walker.walker_site.clone()];
     if let Some(s) = &walker.close_branch_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     if let Some(s) = &walker.open_branch_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     let mut digests = vec![(walker.path.clone(), walker.source_digest.clone())];
     for (p, d) in &walker.extra_digests {
@@ -1295,13 +1401,13 @@ fn build_unmatched_server_case(server: &ServerEmitterGroupIr, used_ids: &mut BTr
         .unwrap_or_else(|| "missing paired client hydration depth-walker in package".to_string());
     let mut sites = Vec::new();
     if let Some(s) = &server.close_site {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     for em in &server.openings {
-        sites.push(to_study_site(&em.site));
+        sites.push(em.site.clone());
     }
     for (_, s) in &server.unknown_reasons {
-        sites.push(to_study_site(s));
+        sites.push(s.clone());
     }
     StudyCase {
         study: "hydration".to_string(),
@@ -1395,10 +1501,6 @@ fn base_assumptions() -> Vec<String> {
     ]
 }
 
-fn to_study_site(site: &HydrationSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 // ---------------------------------------------------------------------------
 // Unit Tests (Exact 19,303 / 15,362 / 3,941 / 0 Prover Verification)
 // ---------------------------------------------------------------------------
@@ -1407,8 +1509,8 @@ fn to_study_site(site: &HydrationSite) -> StudySite {
 mod tests {
     use super::*;
 
-    fn mk_site(path: &str, label: &str) -> HydrationSite {
-        HydrationSite { path: path.to_string(), line: 10, column: 2, label: label.to_string(), excerpt: label.to_string() }
+    fn mk_site(path: &str, label: &str) -> StudySite {
+        StudySite { path: path.to_string(), line: 10, column: 2, label: label.to_string(), excerpt: label.to_string() }
     }
 
     fn svelte_shape_server() -> ServerEmitterGroupIr {
