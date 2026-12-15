@@ -1,4 +1,4 @@
-//! Bridges the 31 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 32 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -477,4 +477,15 @@ proof_rule!(
     study::latest::run,
     "a streaming submission sink omits or weakens the request-owner identity guard, letting an older superseded request overwrite a newer request's state",
     "guard every shared state or cache write inside the streaming sink with the exact per-request identity check (for example `if (ownerRef.current === requestController)`) before writing"
+);
+
+proof_rule!(
+    HISTOGRAM_BUCKET_CONSERVATION,
+    "histogram-bucket-conservation",
+    P1,
+    Correctness,
+    Shape,
+    study::histogram::run,
+    "a histogram exporter drops a finite boundary or tail mass, overstates the overflow count, or emits duplicate +Inf/Infinity terminal labels",
+    "skip non-finite/+Infinity bounds in the bucket loop, emit every finite boundary with count - prev, append total - prev for numeric exporters, and emit a single le=\"+Inf\" bucket for text exporters"
 );

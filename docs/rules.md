@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 482 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 483 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 157 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 158 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 36 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -588,6 +588,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `crash-unsafe-persistence` | P1 | shape | errors | Direct in-place writes or broken renames that lose persisted state when a crash truncates the write mid-save |
 | `destructuring-elision-slot-shift` | P1 | local | correctness | Array-destructuring binding pruning that drops a comma and shifts every later destructured slot |
 | `fastpath-transcript-divergence` | P1 | shape | correctness | An in-process fast path whose stdout/stderr transcript diverges from its fallback subprocess baseline |
+| `histogram-bucket-conservation` | P1 | shape | correctness | A histogram exporter that drops a finite boundary or tail mass, overstates the overflow count, or emits duplicate `le="Infinity"` and `le="+Inf"` terminal labels |
 | `http-negotiation-specificity-bug` | P1 | local | correctness | HTTP content negotiation violating RFC 9110 media-range specificity or quality-value precedence |
 | `lease-deadline-gap` | P1 | shape | async | Client lease renewal timing that leaves an expiry gap past the server deadline or stalls on an unanswered reply |
 | `memo-cache-key-omission` | P1 | local | correctness | A memoized function omitting an output-affecting input from its cache key or collapsing distinct keys on `NaN` |

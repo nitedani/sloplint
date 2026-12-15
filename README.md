@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 31 whole-program offline proof engines, and 482 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 32 whole-program offline proof engines, and 483 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
@@ -44,7 +44,7 @@ The standalone HTML report includes an offline **Patch** view with a cycle-break
 
 ## Whole-program offline proof engines
 
-All 31 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
+All 32 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
 
 | Rule | What it proves offline |
 |---|---|
@@ -79,6 +79,7 @@ All 31 deterministic whole-program proof engines run **automatically on every `s
 | `reentrant-once-callback` | Proves reentrant one-shot callback invocation bounds across 484 explicit-stack histories (catching synchronous reentry before `finally` cleanup) |
 | `subscribe-gap-stale-snapshot` | Proves external-store subscription-gap stale snapshots between observer construction and listener attachment across 6,652 write histories |
 | `superseded-stream-write` | Explores all 14,012 ordered-start streaming request interleavings to catch superseded requests overwriting a newer submission's state when writes omit or weaken the ownership identity check |
+| `histogram-bucket-conservation` | Proves histogram producer-to-exporter bucket boundary, per-bucket mass conservation, and single terminal `le="+Inf"` label preservation across `<= 32` affine cuts and 2,540 concrete grids per exporter |
 
 ## How slopzero compares
 
@@ -112,4 +113,4 @@ Add [the review workflow](.github/workflows/slopzero.yml) to your default branch
 
 For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [482 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [483 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

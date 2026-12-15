@@ -459,6 +459,7 @@ pub static RULES: &[&Rule] = &[
     &god_module::RULE,
     &front::local::mined_rules::HARDCODED_POSIX_PATH_SPLIT,
     &front::local::pack_text::HARDCODED_SECRET,
+    &proofs::HISTOGRAM_BUCKET_CONSERVATION,
     &front::local::history_comment::RULE,
     &front::local::hoist_regex::RULE,
     &front::local::hoistable_inner_function::RULE,
