@@ -567,6 +567,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::OPTIONAL_CHAIN_OPPORTUNITY,
     &optional_spread_ritual::RULE,
     &optionality_regression::RULE,
+    &proofs::ORPHANED_RESPONSE_COMPLETION,
     &front::local::over_mocked_test::RULE,
     &front::local::overlapping_cleanup::RULE,
     &package_cycle::RULE,

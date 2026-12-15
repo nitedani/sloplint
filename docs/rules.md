@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 491 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 492 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -10,7 +10,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 |---|---|---|
 | correctness | 164 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
-| async | 37 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| async | 38 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
@@ -598,6 +598,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `lease-deadline-gap` | P1 | shape | async | Client lease renewal timing that leaves an expiry gap past the server deadline or stalls on an unanswered reply |
 | `memo-cache-key-omission` | P1 | local | correctness | A memoized function omitting an output-affecting input from its cache key or collapsing distinct keys on `NaN` |
 | `multivalue-field-loss` | P1 | local | correctness | A `FormData` or `URLSearchParams` codec that drops repeated values under the same key |
+| `orphaned-response-completion` | P1 | shape | async | An HTTP/streaming response handler whose outer completion promise only resolves on `finish`, leaving premature client disconnects permanently pending after the inner writer swallows `AbortError` |
 | `reentrant-once-callback` | P1 | local | lifecycle | A one-shot callback that only stops in `finally`, letting synchronous reentrant triggers invoke it twice |
 | `replacement-template-drift` | P1 | shape | correctness | Passing a serialized value as a string replacement argument to `String.prototype.replace`/`replaceAll` triggers ECMAScript `GetSubstitution` (`$$`, `$&`, `$'`, `` $` ``) and corrupts configured inputs |
 | `reused-equality-match` | P1 | local | correctness | Structural `Set` or `Map` equality that reuses matched right-hand entries or pops the tail without swapping in the matched index |

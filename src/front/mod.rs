@@ -59,6 +59,7 @@ pub mod study_redaction;
 pub mod study_removal;
 pub mod study_replace_template;
 pub mod study_replay;
+pub mod study_response_completion;
 pub mod study_restart;
 pub mod study_route_match;
 pub mod study_same_value;

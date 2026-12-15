@@ -1,4 +1,4 @@
-//! Bridges the 39 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 40 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -565,4 +565,15 @@ proof_rule!(
     study::equality_match::run,
     "structural Set or Map equality reuses matched right-hand entries across outer iterations or pops the tail without swapping in the matched index, turning multiset equality into asymmetric containment",
     "snapshot right-hand entries into an array and consume each matched index once via swap-and-pop (`remaining[i] = remaining[remaining.length - 1]; remaining.pop()`) or `remaining.splice(i, 1)`"
+);
+
+proof_rule!(
+    ORPHANED_RESPONSE_COMPLETION,
+    "orphaned-response-completion",
+    P1,
+    Async,
+    Shape,
+    study::response_completion::run,
+    "an HTTP/streaming response handler only resolves its outer promise on `finish` while premature `close` aborts the inner writer and swallows AbortError, leaving the outer promise permanently pending",
+    "attach `.finally(resolve)` or `.finally(() => resolve())` to the inner response-writer promise chain (or resolve on `close`) so premature client disconnects always settle the outer promise"
 );

@@ -30,6 +30,7 @@ pub mod redaction;
 pub mod removal;
 pub mod replace_template;
 pub mod replay;
+pub mod response_completion;
 pub mod restart;
 pub mod route_match;
 pub mod same_value;
