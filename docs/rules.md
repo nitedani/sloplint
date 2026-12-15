@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 450 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 451 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -15,7 +15,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
 | architecture | 45 | `module-cycle`, `unused-export`, `layer-inversion` |
-| duplication | 14 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
+| duplication | 15 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
 | contracts | 33 | `flag-parameter`, `optionality-regression`, `speculative-option` |
 | readability | 41 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
@@ -262,6 +262,7 @@ What the program shows about declarations whose every use slopzero sees: what ea
 | `redundant-sort-pass` | P3 | shape | correctness | Three or more consecutive pure boolean `.sort()` passes on the same array that can collapse into one linear O(n) stable bin-scatter pass while keeping any leading non-transitive comparator intact |
 | `repeated-dispatch` | P3 | shape | architecture | A string-literal union of three or more members that four or more functions in three or more files each test member by member: every new member must be added in each; `max` sets the number of functions |
 | `repeated-immutable-map-rebuild` | P3 | shape | correctness | An immutable record-deletion helper invoked repeatedly inside `.reduce()` or a loop, copying object maps on every iteration instead of batching deletions in one reference-identity-preserving pass |
+| `scattered-import-emission` | P3 | shape | duplication | Three or more source files in the same package scattering JavaScript module-specifier import-emission fragments, separating Oxc round-trip corruption from verified consolidation |
 | `unpaired-registry-contract` | P3 | shape | contracts | Paired handler registries of three or more modules whose tag or prefix property widens to `string` without a compile-time `satisfies` tuple contract |
 | `duplicate-retry-protocol` | P3 | shape | duplication | Two or more bounded async write-retry loops in the same package duplicating the same transactional commit-push-rollback protocol and `committed`/`pushed` contract |
 | `unpassed-prop` | P3 | shape | contracts | A destructured prop of a component with two or more JSX sites, none spreading props, that no site passes |

@@ -12,6 +12,7 @@ mod extract;
 mod fingerprint;
 mod flow;
 mod functions;
+mod import_emission;
 mod index;
 mod index_policy;
 pub mod library;
@@ -170,6 +171,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             constructor_projection: Default::default(),
             regexp_language: Default::default(),
             index_policy: Default::default(),
+            import_emission: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -277,6 +279,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         constructor_projection: constructor_projection::extract(cx, &module.imports, &module.bindings),
         regexp_language: regexp_language::extract(cx, &module.bindings),
         index_policy: index_policy::extract(cx, &module.bindings),
+        import_emission: import_emission::extract(cx, &module.bindings),
         decls,
         functions,
         statements,

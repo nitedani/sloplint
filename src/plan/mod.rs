@@ -16,6 +16,7 @@ mod delivery;
 mod demand;
 pub mod endstate;
 mod expr_prune_fix;
+mod import_emission;
 mod index_policy;
 pub mod intent;
 pub mod legality;
@@ -95,6 +96,7 @@ pub static GENERATORS: &[&dyn Generator] = &[
     &constructor_projection::ConsolidateConstructorProjection,
     &regexp_language::ConsolidateRegExpLanguage,
     &index_policy::ConsolidateIndexPolicy,
+    &import_emission::ConsolidateImportEmission,
     &sig_flow_fix::RefactorSigMutationFlow,
     &cycle::BreakCycle,
     &split::SplitModule,

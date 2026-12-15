@@ -1,0 +1,8 @@
+{
+  "name": "vite-shape-safe-corpus",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/node/index.ts"
+  }
+}

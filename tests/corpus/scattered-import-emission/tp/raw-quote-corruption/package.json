@@ -1,0 +1,6 @@
+{
+  "name": "raw-quote-corruption-corpus",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

@@ -655,6 +655,12 @@ fn select_fixes(program: &Program, plan: &plan::Plan, reported: &[Reported], fil
             if needs_index_proof && !crate::front::rewrite::index_policy::verify_composed_patch(program, &patch) {
                 continue;
             }
+            let needs_import_proof = move_ids
+                .iter()
+                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-import-emission", .. }));
+            if needs_import_proof && !crate::front::rewrite::import_emission::verify_composed_patch(program, &patch) {
+                continue;
+            }
             chosen = trial;
             composed = patch;
         }

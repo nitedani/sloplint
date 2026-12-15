@@ -410,7 +410,8 @@ fn check_rewritten_file(
             strategy: "consolidate-retry-protocol"
                 | "consolidate-constructor-projection"
                 | "consolidate-regexp-language"
-                | "consolidate-index-policy",
+                | "consolidate-index-policy"
+                | "consolidate-import-emission",
             ..
         }
     ) {

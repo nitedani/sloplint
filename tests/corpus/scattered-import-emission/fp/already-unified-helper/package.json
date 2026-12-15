@@ -1,0 +1,6 @@
+{
+  "name": "already-unified-import-corpus",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

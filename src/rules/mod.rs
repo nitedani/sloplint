@@ -39,6 +39,7 @@ mod generic_imports_specific;
 mod god_module;
 mod hotspot_function;
 mod hub_module;
+pub(crate) mod import_emission;
 mod impossible_states;
 pub(crate) mod index_policy;
 mod inlined_slice_complexity;
@@ -592,6 +593,7 @@ pub static RULES: &[&Rule] = &[
     &front::local::roundtrip_conversion::RULE,
     &front::local::rules_of_hooks::RULE,
     &scattered_env_read::RULE,
+    &import_emission::RULE,
     &front::local::pack_bindings::SELF_ASSIGNMENT,
     &pack_modules::SELF_IMPORT,
     &front::local::sequential_await::RULE,

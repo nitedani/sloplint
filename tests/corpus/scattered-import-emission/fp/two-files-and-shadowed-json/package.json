@@ -1,0 +1,6 @@
+{
+  "name": "two-files-and-shadowed-json-corpus",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

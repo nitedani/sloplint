@@ -48,6 +48,10 @@ pub use regexp_language::*;
 mod index_policy;
 pub use index_policy::*;
 
+#[path = "model/import_emission.rs"]
+mod import_emission;
+pub use import_emission::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -356,6 +360,8 @@ pub struct SourceFacts {
     pub regexp_language: RegExpLanguageFacts,
     /// Locally implemented decimal-key and canonical ECMAScript array-index recognizers.
     pub index_policy: IndexPolicyFacts,
+    /// JavaScript module-specifier import-emission fragments and Oxc round-trip checks.
+    pub import_emission: ImportEmissionFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
