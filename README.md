@@ -73,6 +73,8 @@ Run `slopzero --study <name>` (or `--study all --format html`) to run determinis
 | `upsert` | Proves SQL upsert conflict-action preservation across chained builder methods and dialect joins over 158 clause lists and 1,264 conflict masks |
 | `sourcemaps` | Proves stack-frame wrapper-prefix UTF-16 offset composition and ECMA-426 source-map remap fidelity across first-line and later-line coordinates |
 | `route-match` | Proves route-selection vs active-state hook pathname percent-decoding parity across the 135-path matrix (lost matches, changed captures, and `%2F` preservation) |
+| `removal` | Proves keyed handle-registry stale removal identity and subscriber observation soundness via bounded handle-history BFS (`<= 4,096` states) |
+| `countdown` | Proves multi-chunk clamped `setTimeout` countdown termination and elapsed-time reset cycles across the 24-point canonical grid |
 
 ## How slopzero compares
 
