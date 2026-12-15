@@ -86,7 +86,6 @@ pub mod study_subscribe_gap;
 pub mod study_thenable_slot;
 pub(crate) mod study_trie_pruning;
 pub mod study_upsert;
-pub mod study_wake;
 mod suppress;
 mod transaction;
 pub mod typecheck;
