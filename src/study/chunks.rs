@@ -1,4 +1,4 @@
-//! Exhaustive UTF-8 chunk-boundary partition analysis (`--study chunks`).
+//! Exhaustive UTF-8 chunk-boundary partition analysis.
 
 #[path = "utf8.rs"]
 pub mod utf8;
@@ -111,7 +111,7 @@ fn build_case(site: &ChunkReaderSite, analysis: &PartitionAnalysis) -> StudyCase
         id: format!("chunks:{}:{:05}:{:04}", site.path, site.line, site.column),
         title: format!("Per-chunk UTF-8 decode in {} ({}:{})", site.function_name, site.path, site.line),
         headline,
-        status: StudyStatus::ExhaustiveWithinScope,
+        status: if analysis.changed > 0 { StudyStatus::Witness } else { StudyStatus::ExhaustiveWithinScope },
         scope: scope.to_string(),
         assumptions,
         source_digests: vec![(site.path.clone(), site.source_digest.clone())],

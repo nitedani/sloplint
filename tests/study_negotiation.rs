@@ -1,13 +1,10 @@
-//! End-to-end integration tests for `--study negotiation` (RFC 9110 §12.5.1 HTTP
+//! End-to-end integration tests for `http-negotiation-specificity-bug` (RFC 9110 §12.5.1 HTTP
 //! Content-Negotiation Specificity & Quality Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use std::process::Command;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const PARSER_RETAINS_ZERO: &str = r#"
@@ -408,21 +405,6 @@ fn metric(case: &Value, key: &str) -> String {
         .to_string()
 }
 
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
-}
-
 #[test]
 fn hono_two_file_parent_proves_480_suboptimal_and_fix_proves_zero_with_sibling_selection() {
     // Broken parent (b3f12720 shape)
@@ -431,9 +413,7 @@ fn hono_two_file_parent_proves_480_suboptimal_and_fix_proves_zero_with_sibling_s
     write(td_broken.path(), "src/utils/accept.ts", PARSER_RETAINS_ZERO);
     write(td_broken.path(), "src/helper/accepts/accepts.ts", HONO_BROKEN_SELECTOR);
 
-    let out = slopzero(td_broken.path(), &["--study", "negotiation", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td_broken.path(), "negotiation", None);
     assert_eq!(report["study"], "negotiation");
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "report: {report}");
@@ -460,9 +440,7 @@ fn hono_two_file_parent_proves_480_suboptimal_and_fix_proves_zero_with_sibling_s
     write(td_fixed.path(), "src/utils/accept.ts", PARSER_RETAINS_ZERO);
     write(td_fixed.path(), "src/helper/accepts/accepts.ts", HONO_FIXED_SELECTOR);
 
-    let out_fix = slopzero(td_fixed.path(), &["--study", "negotiation", "--format", "json"]);
-    assert_eq!(code(&out_fix), 0, "stderr: {}", String::from_utf8_lossy(&out_fix.stderr));
-    let rep_fix: Value = serde_json::from_slice(&out_fix.stdout).unwrap();
+    let rep_fix = run_proof_study(td_fixed.path(), "negotiation", None);
     let cf = &rep_fix["cases"][0];
     assert_eq!(cf["status"], "exhaustive_within_scope");
     assert!(cf["interactive"].is_null());
@@ -481,9 +459,7 @@ fn renamed_files_and_identifiers_prove_exact_same_counts_without_hardcoding() {
     write(td_broken.path(), "src/http/codec.ts", RENAMED_PARSER);
     write(td_broken.path(), "src/http/picker.ts", RENAMED_BROKEN_PICKER);
 
-    let out = slopzero(td_broken.path(), &["--study", "negotiation", "--format", "json"]);
-    assert_eq!(code(&out), 0);
-    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rep = run_proof_study(td_broken.path(), "negotiation", None);
     let c = &rep["cases"][0];
     assert_eq!(c["status"], "witness");
     assert_eq!(metric(c, "Matrix"), "480/4800 suboptimal");
@@ -495,9 +471,7 @@ fn renamed_files_and_identifiers_prove_exact_same_counts_without_hardcoding() {
     write(td_fixed.path(), "src/http/codec.ts", RENAMED_PARSER);
     write(td_fixed.path(), "src/http/picker.ts", RENAMED_FIXED_PICKER);
 
-    let out_f = slopzero(td_fixed.path(), &["--study", "negotiation", "--format", "json"]);
-    assert_eq!(code(&out_f), 0);
-    let rep_f: Value = serde_json::from_slice(&out_f.stdout).unwrap();
+    let rep_f = run_proof_study(td_fixed.path(), "negotiation", None);
     let cf = &rep_f["cases"][0];
     assert_eq!(cf["status"], "exhaustive_within_scope");
     assert_eq!(metric(cf, "Matrix"), "0/4800 suboptimal");
@@ -510,7 +484,7 @@ fn partial_fixes_case_bugs_parser_drops_offer_first_and_non_wildcard_controls() 
     let td1 = TempDir::new().unwrap();
     write(td1.path(), "package.json", r#"{"name":"partial-q0","private":true,"type":"module"}"#);
     write(td1.path(), "src/neg.ts", PARTIAL_FIX_REJECTED_ONLY);
-    let r1: Value = serde_json::from_slice(&slopzero(td1.path(), &["--study", "negotiation", "--format", "json"]).stdout).unwrap();
+    let r1 = run_proof_study(td1.path(), "negotiation", None);
     assert_eq!(r1["cases"][0]["status"], "witness");
     assert_eq!(metric(&r1["cases"][0], "Rejected q=0 wins"), "0");
     assert_eq!(metric(&r1["cases"][0], "Inferior positive wins"), "264");
@@ -519,7 +493,7 @@ fn partial_fixes_case_bugs_parser_drops_offer_first_and_non_wildcard_controls() 
     let td2 = TempDir::new().unwrap();
     write(td2.path(), "package.json", r#"{"name":"after-filter","private":true,"type":"module"}"#);
     write(td2.path(), "src/neg.ts", PARTIAL_FIX_AFTER_FILTER);
-    let r2: Value = serde_json::from_slice(&slopzero(td2.path(), &["--study", "negotiation", "--format", "json"]).stdout).unwrap();
+    let r2 = run_proof_study(td2.path(), "negotiation", None);
     assert_eq!(r2["cases"][0]["status"], "witness");
     assert_eq!(metric(&r2["cases"][0], "Rejected q=0 wins"), "216");
     assert_eq!(metric(&r2["cases"][0], "Inferior positive wins"), "0");
@@ -528,7 +502,7 @@ fn partial_fixes_case_bugs_parser_drops_offer_first_and_non_wildcard_controls() 
     let td3 = TempDir::new().unwrap();
     write(td3.path(), "package.json", r#"{"name":"case-guard","private":true,"type":"module"}"#);
     write(td3.path(), "src/neg.ts", CASE_SENSITIVE_GUARD);
-    let r3: Value = serde_json::from_slice(&slopzero(td3.path(), &["--study", "negotiation", "--format", "json"]).stdout).unwrap();
+    let r3 = run_proof_study(td3.path(), "negotiation", None);
     assert_eq!(r3["cases"][0]["status"], "witness");
     assert_eq!(metric(&r3["cases"][0], "Matrix"), "240/4800 suboptimal");
     assert_eq!(metric(&r3["cases"][0], "Rejected q=0 wins"), "108");
@@ -539,7 +513,7 @@ fn partial_fixes_case_bugs_parser_drops_offer_first_and_non_wildcard_controls() 
     write(td4.path(), "package.json", r#"{"name":"parser-drops","private":true,"type":"module"}"#);
     write(td4.path(), "src/utils/accept.ts", PARSER_DROPS_ZERO);
     write(td4.path(), "src/helper/accepts/accepts.ts", HONO_FIXED_SELECTOR);
-    let r4: Value = serde_json::from_slice(&slopzero(td4.path(), &["--study", "negotiation", "--format", "json"]).stdout).unwrap();
+    let r4 = run_proof_study(td4.path(), "negotiation", None);
     assert_eq!(r4["cases"][0]["status"], "witness");
     assert_eq!(metric(&r4["cases"][0], "Rejected q=0 wins"), "216");
     assert_eq!(metric(&r4["cases"][0], "Inferior positive wins"), "0");
@@ -548,7 +522,7 @@ fn partial_fixes_case_bugs_parser_drops_offer_first_and_non_wildcard_controls() 
     let td5 = TempDir::new().unwrap();
     write(td5.path(), "package.json", r#"{"name":"offer-first","private":true,"type":"module"}"#);
     write(td5.path(), "src/neg.ts", OFFER_FIRST_CLEAN);
-    let r5: Value = serde_json::from_slice(&slopzero(td5.path(), &["--study", "negotiation", "--format", "json"]).stdout).unwrap();
+    let r5 = run_proof_study(td5.path(), "negotiation", None);
     assert_eq!(r5["cases"][0]["status"], "exhaustive_within_scope");
     assert_eq!(metric(&r5["cases"][0], "Matrix"), "0/4800 suboptimal");
 
@@ -556,7 +530,7 @@ fn partial_fixes_case_bugs_parser_drops_offer_first_and_non_wildcard_controls() 
     let td6 = TempDir::new().unwrap();
     write(td6.path(), "package.json", r#"{"name":"no-wildcard-ctrl","private":true,"type":"module"}"#);
     write(td6.path(), "src/exact.ts", NON_WILDCARD_CONTROL);
-    let r6: Value = serde_json::from_slice(&slopzero(td6.path(), &["--study", "negotiation", "--format", "json"]).stdout).unwrap();
+    let r6 = run_proof_study(td6.path(), "negotiation", None);
     assert_eq!(r6["cases"].as_array().unwrap().len(), 0);
 }
 
@@ -567,63 +541,26 @@ fn diff_contrast_formats_round_trip_and_thread_count_determinism() {
     commit(td.path(), "remember exact types before filtering q > 0");
 
     // Broken base -> fixed head: resolved!
-    let resolved = slopzero(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "negotiation", "--format", "json"]);
-    assert_eq!(code(&resolved), 0, "stderr: {}", String::from_utf8_lossy(&resolved.stderr));
-    let j_res: Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    let j_res = run_proof_study(td.path(), "negotiation", Some("HEAD~1..HEAD"));
     let c_res = &j_res["cases"][0];
     assert_eq!(c_res["status"], "exhaustive_within_scope");
     let diff_res = metric(c_res, "Diff");
     assert!(diff_res.starts_with("resolved:") && diff_res.contains("480/4,800") && diff_res.contains("to 0/4,800"), "{diff_res}");
 
     // Reverse diff (fixed base -> broken head): regression!
-    let regressed = slopzero(td.path(), &["--diff", "HEAD..HEAD~1", "--study", "negotiation", "--format", "json"]);
-    assert_eq!(code(&regressed), 0, "stderr: {}", String::from_utf8_lossy(&regressed.stderr));
-    let j_reg: Value = serde_json::from_slice(&regressed.stdout).unwrap();
+    let j_reg = run_proof_study(td.path(), "negotiation", Some("HEAD..HEAD~1"));
     let c_reg = &j_reg["cases"][0];
     assert_eq!(c_reg["status"], "witness");
     let diff_reg = metric(c_reg, "Diff");
     assert!(diff_reg.starts_with("regression:") && diff_reg.contains("0/4,800 to 480/4,800"), "{diff_reg}");
 
-    // Text, JSON, HTML, compact HTML round-trip on broken HEAD~1 (via reverse diff) and fixed HEAD.
-    let text_out = slopzero(td.path(), &["--study", "negotiation", "--format", "text"]);
-    assert_eq!(code(&text_out), 0);
-    let text = String::from_utf8(text_out.stdout).unwrap();
-    assert!(text.contains("[negotiation]"), "{text}");
-    assert!(text.contains("exhaustive within scope"), "{text}");
+    // Default CLI emits 0 findings on fixed head `td`, and catches `http-negotiation-specificity-bug` on broken fixture.
+    let (_, fixed_findings) = default_cli_proof_findings(td.path(), "http-negotiation-specificity-bug", None);
+    assert!(fixed_findings.is_empty(), "expected 0 findings on fixed code: {fixed_findings:?}");
 
-    let json_out = slopzero(td.path(), &["--study", "negotiation", "--format", "json"]);
-    let j1: Value = serde_json::from_slice(&json_out.stdout).unwrap();
-
-    let html_out = slopzero(td.path(), &["--study", "negotiation", "--format", "html"]);
-    assert_eq!(code(&html_out), 0);
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("expand('Evidence'"), "expected one-sentence / one-disclosure Evidence card in report.js");
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    assert_eq!(strip_timings(serde_json::from_str(embedded).unwrap()), strip_timings(j1.clone()));
-
-    let compact_out = slopzero(td.path(), &["--study", "negotiation", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(j1.clone()));
-
-    // Included in `--study all`.
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_json["cases"].as_array().unwrap().iter().any(|c| c["study"] == "negotiation"));
-
-    // 1-thread vs 4-thread determinism.
-    let bin = env!("CARGO_BIN_EXE_slopzero");
-    let run_threads = |n: &str| -> Value {
-        let out = Command::new(bin)
-            .env("RAYON_NUM_THREADS", n)
-            .args(["--study", "negotiation", "--format", "json"])
-            .arg(td.path())
-            .output()
-            .unwrap();
-        assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-        strip_timings(serde_json::from_slice(&out.stdout).unwrap())
-    };
-    assert_eq!(run_threads("1"), run_threads("4"));
+    let td_bug = TempDir::new().unwrap();
+    write(td_bug.path(), "package.json", r#"{"name":"neg-cli","private":true,"type":"module"}"#);
+    write(td_bug.path(), "src/utils/accept.ts", PARSER_RETAINS_ZERO);
+    write(td_bug.path(), "src/helper/accepts/accepts.ts", HONO_BROKEN_SELECTOR);
+    assert_default_cli_proof_rule_roundtrip(td_bug.path(), "http-negotiation-specificity-bug", None);
 }

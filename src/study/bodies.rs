@@ -440,7 +440,7 @@ enum Control {
     Normal,
     Continue(BodySpan),
     Break,
-    Return(Option<ValueRef>, BodySpan),
+    Return(Vec<ValueRef>, BodySpan),
     Throw(ActiveError, BodySpan),
 }
 
@@ -484,17 +484,17 @@ impl<'a> TraceVm<'a> {
 
         let fallback_span = BodySpan { path: entry.path.clone(), line: entry.line, column: entry.column, excerpt: entry.name.clone() };
 
-        let mut transferred_resp: Option<usize> = None;
+        let mut transferred_resps: Vec<usize> = Vec::new();
         let mut exit_span = fallback_span;
         let mut exit_err: Option<ErrorKind> = None;
 
         match final_ctrl {
-            Control::Return(val, span) => {
+            Control::Return(vals, span) => {
                 exit_span = span;
-                if entry.returns_response
-                    && let Some(id) = val.and_then(ValueRef::resp_id)
-                {
-                    transferred_resp = Some(id);
+                if entry.returns_response {
+                    for id in vals.into_iter().filter_map(ValueRef::resp_id) {
+                        transferred_resps.push(id);
+                    }
                 }
             }
             Control::Throw(ActiveError::Primary(ek), span) => {
@@ -508,11 +508,11 @@ impl<'a> TraceVm<'a> {
             Control::Normal | Control::Break | Control::Continue(_) => {}
         }
 
-        if let Some(id) = transferred_resp
-            && let Some(rec) = self.responses.get_mut(id)
-        {
-            rec.transferred_to_caller = true;
-            rec.events.push("returned to caller (ownership transferred)".to_string());
+        for id in transferred_resps {
+            if let Some(rec) = self.responses.get_mut(id) {
+                rec.transferred_to_caller = true;
+                rec.events.push("returned to caller (ownership transferred)".to_string());
+            }
         }
 
         // Check every response for unconsumed/uncancelled abandonment at exit.
@@ -804,8 +804,8 @@ impl<'a> TraceVm<'a> {
                 let res = self.exec_ops(&callee_fn.ops, err_hint);
                 self.frames.pop();
                 match res {
-                    Control::Return(val, _) => {
-                        if let (Some(dst), Some(v)) = (target_var, val) {
+                    Control::Return(vals, _) => {
+                        if let (Some(dst), Some(&v)) = (target_var, vals.first()) {
                             self.bind(dst, v);
                         }
                         Control::Normal
@@ -859,9 +859,9 @@ impl<'a> TraceVm<'a> {
             }
             BodyOp::Continue { span } => Control::Continue(span.clone()),
             BodyOp::Break { .. } => Control::Break,
-            BodyOp::Return { var, span } => {
-                let val = var.as_deref().and_then(|v| self.lookup(v));
-                Control::Return(val, span.clone())
+            BodyOp::Return { vars, span } => {
+                let vals = vars.iter().filter_map(|v| self.lookup(v)).collect();
+                Control::Return(vals, span.clone())
             }
             BodyOp::Throw { span } => {
                 let kind = err_hint.unwrap_or(ErrorKind::Generic);

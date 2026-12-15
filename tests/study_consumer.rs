@@ -1,10 +1,10 @@
-//! End-to-end tests for `--study consumers` (Invisible Customer absent-consumer
+//! End-to-end tests for `absent-consumer-break` (Invisible Customer absent-consumer
 //! TypeScript regression synthesis).
 
 mod support;
 
 use serde_json::Value;
-use support::{code, commit, json, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 
 const VIKE_BASE: &str = r#"export type AbortRender = Error
 export function render(url: string): AbortRender
@@ -26,18 +26,13 @@ fn metric<'a>(case: &'a Value, name: &str) -> Option<&'a str> {
     case["summary_metrics"].as_array()?.iter().find_map(|pair| (pair[0].as_str() == Some(name)).then(|| pair[1].as_str()).flatten())
 }
 
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
 #[test]
 fn vike_overload_reorder_synthesizes_ts2322_consumer_despite_mutual_assignability() {
     let td = repo(&[("package.json", r#"{"name":"vike-demo","private":true,"type":"module"}"#), ("src/abort.ts", VIKE_BASE)]);
     write(td.path(), "src/abort.ts", VIKE_HEAD);
     commit(td.path(), "reorder render overloads");
 
-    let (exit, report) = json(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "consumers"]);
-    assert_eq!(exit, 0);
+    let report = run_proof_study(td.path(), "consumers", Some("HEAD~1..HEAD"));
     assert_eq!(report["study"], "consumers");
     let cases = report["cases"].as_array().expect("cases array");
     assert_eq!(cases.len(), 1, "expected 1 consumer case: {report}");
@@ -120,9 +115,10 @@ export function formatId(id: number): string {
     write(td.path(), "src/api.ts", head_src);
     commit(td.path(), "body-only refactor");
 
-    let (exit, report) = json(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "consumers"]);
-    assert_eq!(exit, 0);
+    let report = run_proof_study(td.path(), "consumers", Some("HEAD~1..HEAD"));
     assert_eq!(report["cases"], serde_json::json!([]), "body-only edit should produce 0 cases: {report}");
+    let (_, findings) = default_cli_proof_findings(td.path(), "absent-consumer-break", Some("HEAD~1..HEAD"));
+    assert!(findings.is_empty(), "body-only edit should produce 0 CLI findings: {findings:?}");
 }
 
 #[test]
@@ -135,8 +131,7 @@ fn reexported_function_through_barrel_and_package_entry_synthesizes_cleanly() {
     write(td.path(), "src/internal/abort.ts", VIKE_HEAD);
     commit(td.path(), "reorder re-exported render");
 
-    let (exit, report) = json(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "consumers"]);
-    assert_eq!(exit, 0);
+    let report = run_proof_study(td.path(), "consumers", Some("HEAD~1..HEAD"));
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "should deduplicate barrel + declaring file into 1 case: {report}");
 
@@ -167,8 +162,7 @@ export function ok(x: string): string {
     write(td.path(), "src/broken.ts", head_src);
     commit(td.path(), "broken re-export");
 
-    let (exit, report) = json(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "consumers"]);
-    assert_eq!(exit, 0);
+    let report = run_proof_study(td.path(), "consumers", Some("HEAD~1..HEAD"));
     assert_eq!(report["cases"], serde_json::json!([]), "unresolved import must not trigger regression: {report}");
 
     // Also test a changed signature whose own file imports an unresolved external module.
@@ -185,8 +179,7 @@ export function ok(x: string): string {
     );
     commit(td.path(), "change file with missing dep");
 
-    let (exit2, report2) = json(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "consumers"]);
-    assert_eq!(exit2, 0);
+    let report2 = run_proof_study(td.path(), "consumers", Some("HEAD~1..HEAD"));
     for case in report2["cases"].as_array().unwrap() {
         let diag = metric(case, "Breaking consumer").unwrap_or("");
         assert_ne!(diag, "TS2307", "TS2307 must never be reported as a breaking consumer: {case}");
@@ -195,24 +188,10 @@ export function ok(x: string): string {
 }
 
 #[test]
-fn html_end_to_end_embeds_valid_consumers_study_report() {
+fn default_diff_cli_reports_absent_consumer_break_across_formats() {
     let td = repo(&[("package.json", r#"{"name":"html-demo","private":true,"type":"module"}"#), ("src/abort.ts", VIKE_BASE)]);
     write(td.path(), "src/abort.ts", VIKE_HEAD);
     commit(td.path(), "reorder for html");
 
-    let out = slopzero(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "consumers", "--format", "html"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let html = String::from_utf8(out.stdout).unwrap();
-    assert!(html.contains("<noscript>"));
-    assert!(html.contains("TS2322"));
-
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let parsed: Value = serde_json::from_str(embedded).expect("valid embedded StudyReport JSON");
-    assert_eq!(parsed["version"], 1);
-    assert_eq!(parsed["study"], "consumers");
-    let cases = parsed["cases"].as_array().expect("cases");
-    assert_eq!(cases.len(), 1);
-    assert_eq!(cases[0]["interactive"]["kind"], "consumers");
-    let scenarios = cases[0]["interactive"]["scenarios"].as_array().unwrap();
-    assert!(scenarios.len() >= 2, "expected passing and failing scenarios: {scenarios:?}");
+    assert_default_cli_proof_rule_roundtrip(td.path(), "absent-consumer-break", Some("HEAD~1..HEAD"));
 }

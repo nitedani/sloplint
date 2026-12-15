@@ -1,12 +1,10 @@
-//! End-to-end integration tests for `--study scopes` (Concurrent Scope Ownership &
+//! End-to-end integration tests for `concurrent-scope-ownership-leak` (Concurrent Scope Ownership &
 //! Predecessor-Chain Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const VUE_BROKEN_EFFECT_SCOPE: &str = r#"
@@ -388,21 +386,6 @@ fn metric<'a>(case: &'a Value, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing metric `{key}` in {case}"))
 }
 
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
-}
-
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
 #[test]
 fn vue_broken_effect_scope_proves_exact_552_1728_432_120_0_counts() {
     let td = TempDir::new().unwrap();
@@ -410,9 +393,7 @@ fn vue_broken_effect_scope_proves_exact_552_1728_432_120_0_counts() {
     write(td.path(), "packages/reactivity/src/effectScope.ts", VUE_BROKEN_EFFECT_SCOPE);
     write(td.path(), "packages/reactivity/src/asyncHelper.ts", ASYNC_OVERLAP_HELPER);
 
-    let out = slopzero(td.path(), &["--study", "scopes", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "scopes", None);
     assert_eq!(report["study"], "scopes");
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "cases: {cases:?}");
@@ -460,9 +441,7 @@ fn vue_fixed_predecessor_splice_proves_zero_of_576_exhaustive_within_scope() {
     write(td.path(), "package.json", r#"{"name":"vue-fixed","private":true,"type":"module"}"#);
     write(td.path(), "packages/reactivity/src/effectScope.ts", VUE_FIXED_EFFECT_SCOPE);
 
-    let out = slopzero(td.path(), &["--study", "scopes", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "scopes", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1);
     let c = &cases[0];
@@ -481,9 +460,7 @@ fn renamed_identifiers_and_stack_top_guard_work_without_hardcoding() {
     write(td.path(), "src/taskBucket.ts", RENAMED_BROKEN_CONTEXT);
     write(td.path(), "src/laneGuard.ts", STACK_TOP_ONLY_GUARDED);
 
-    let out = slopzero(td.path(), &["--study", "scopes", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "scopes", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2, "cases: {cases:?}");
 
@@ -504,9 +481,7 @@ fn array_stack_splice_is_clean_and_array_pop_is_witness() {
     write(td_clean.path(), "package.json", r#"{"name":"arr-clean","private":true,"type":"module"}"#);
     write(td_clean.path(), "src/frame.ts", ARRAY_STACK_SPLICE_CLEAN);
 
-    let out_clean = slopzero(td_clean.path(), &["--study", "scopes", "--format", "json"]);
-    assert_eq!(code(&out_clean), 0);
-    let rep_clean: Value = serde_json::from_slice(&out_clean.stdout).unwrap();
+    let rep_clean = run_proof_study(td_clean.path(), "scopes", None);
     let c_clean = &rep_clean["cases"][0];
     assert_eq!(c_clean["status"], "exhaustive_within_scope");
     assert_eq!(metric(c_clean, "Wrong disposal schedules"), "0/576");
@@ -515,9 +490,7 @@ fn array_stack_splice_is_clean_and_array_pop_is_witness() {
     write(td_pop.path(), "package.json", r#"{"name":"arr-pop","private":true,"type":"module"}"#);
     write(td_pop.path(), "src/frame.ts", ARRAY_STACK_POP_BROKEN);
 
-    let out_pop = slopzero(td_pop.path(), &["--study", "scopes", "--format", "json"]);
-    assert_eq!(code(&out_pop), 0);
-    let rep_pop: Value = serde_json::from_slice(&out_pop.stdout).unwrap();
+    let rep_pop = run_proof_study(td_pop.path(), "scopes", None);
     let c_pop = &rep_pop["cases"][0];
     assert_eq!(c_pop["status"], "witness");
     assert_eq!(metric(c_pop, "Wrong disposal schedules"), "552/576");
@@ -531,9 +504,7 @@ fn two_independent_contexts_and_negative_and_opaque_controls() {
     let td_two = TempDir::new().unwrap();
     write(td_two.path(), "package.json", r#"{"name":"two-ctx","private":true,"type":"module"}"#);
     write(td_two.path(), "src/contexts.ts", TWO_INDEPENDENT_CONTEXTS);
-    let out_two = slopzero(td_two.path(), &["--study", "scopes", "--format", "json"]);
-    assert_eq!(code(&out_two), 0);
-    let rep_two: Value = serde_json::from_slice(&out_two.stdout).unwrap();
+    let rep_two = run_proof_study(td_two.path(), "scopes", None);
     let cases = rep_two["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2);
     let alpha = cases.iter().find(|c| c["title"].as_str().unwrap().contains("AlphaScope")).unwrap();
@@ -546,18 +517,14 @@ fn two_independent_contexts_and_negative_and_opaque_controls() {
     write(td_neg.path(), "package.json", r#"{"name":"neg-ctrl","private":true,"type":"module"}"#);
     write(td_neg.path(), "src/user.ts", NON_SCOPE_VARIABLE);
     write(td_neg.path(), "src/lexical.ts", LEXICAL_TRY_FINALLY_ONLY);
-    let out_neg = slopzero(td_neg.path(), &["--study", "scopes", "--format", "json"]);
-    assert_eq!(code(&out_neg), 0);
-    let rep_neg: Value = serde_json::from_slice(&out_neg.stdout).unwrap();
+    let rep_neg = run_proof_study(td_neg.path(), "scopes", None);
     assert_eq!(rep_neg["cases"].as_array().unwrap().len(), 0);
 
     // Opaque restoration produces explicit Unknown.
     let td_opaque = TempDir::new().unwrap();
     write(td_opaque.path(), "package.json", r#"{"name":"opaque-ctrl","private":true,"type":"module"}"#);
     write(td_opaque.path(), "src/opaque.ts", OPAQUE_RESTORE_SCOPE);
-    let out_opaque = slopzero(td_opaque.path(), &["--study", "scopes", "--format", "json"]);
-    assert_eq!(code(&out_opaque), 0);
-    let rep_opaque: Value = serde_json::from_slice(&out_opaque.stdout).unwrap();
+    let rep_opaque = run_proof_study(td_opaque.path(), "scopes", None);
     let c_opaque = &rep_opaque["cases"][0];
     assert_eq!(c_opaque["status"], "unknown");
     assert!(c_opaque["unknown_reason"].as_str().is_some());
@@ -570,46 +537,26 @@ fn diff_contrast_tracks_resolution_and_regression_and_formats_round_trip() {
     commit(td.path(), "splice predecessor chain");
 
     // Broken base -> fixed head: resolved!
-    let resolved = slopzero(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "scopes", "--format", "json"]);
-    assert_eq!(code(&resolved), 0, "stderr: {}", String::from_utf8_lossy(&resolved.stderr));
-    let j_res: Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    let j_res = run_proof_study(td.path(), "scopes", Some("HEAD~1..HEAD"));
     let c_res = &j_res["cases"][0];
     assert_eq!(c_res["status"], "exhaustive_within_scope");
     let contrast_res = metric(c_res, "Diff contrast");
     assert!(contrast_res.starts_with("resolved:") && contrast_res.contains("552/576 to 0/576"), "{contrast_res}");
 
     // Reverse diff (fixed base -> broken head): regression!
-    let regressed = slopzero(td.path(), &["--diff", "HEAD..HEAD~1", "--study", "scopes", "--format", "json"]);
-    assert_eq!(code(&regressed), 0, "stderr: {}", String::from_utf8_lossy(&regressed.stderr));
-    let j_reg: Value = serde_json::from_slice(&regressed.stdout).unwrap();
+    let j_reg = run_proof_study(td.path(), "scopes", Some("HEAD..HEAD~1"));
     let c_reg = &j_reg["cases"][0];
     assert_eq!(c_reg["status"], "witness");
     assert!(c_reg["headline"].as_str().unwrap().starts_with("Regression:"));
     let contrast_reg = metric(c_reg, "Diff contrast");
     assert!(contrast_reg.starts_with("regression:") && contrast_reg.contains("0/576 to 552/576"), "{contrast_reg}");
 
-    // Deterministic JSON / HTML / compact HTML round-trip + `--study all`.
-    let j1_out = slopzero(td.path(), &["--study", "scopes", "--format", "json"]);
-    let j2_out = slopzero(td.path(), &["--study", "scopes", "--format", "json"]);
-    let j1: Value = serde_json::from_slice(&j1_out.stdout).unwrap();
-    let j2: Value = serde_json::from_slice(&j2_out.stdout).unwrap();
-    assert_eq!(strip_timings(j1.clone()), strip_timings(j2));
+    // Default CLI emits 0 findings on fixed head `td`, and catches `concurrent-scope-ownership-leak` across all formats on broken fixture.
+    let (_, fixed_findings) = default_cli_proof_findings(td.path(), "concurrent-scope-ownership-leak", None);
+    assert!(fixed_findings.is_empty(), "expected 0 findings on fixed code: {fixed_findings:?}");
 
-    let html_out = slopzero(td.path(), &["--study", "scopes", "--format", "html"]);
-    assert_eq!(code(&html_out), 0);
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildScopesLab"));
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    assert_eq!(strip_timings(serde_json::from_str(embedded).unwrap()), strip_timings(j1.clone()));
-
-    let compact_out = slopzero(td.path(), &["--study", "scopes", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(j1));
-
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_json["cases"].as_array().unwrap().iter().any(|c| c["study"] == "scopes"), "expected scopes case inside --study all");
+    let td_bug = TempDir::new().unwrap();
+    write(td_bug.path(), "package.json", r#"{"name":"vue-cli","private":true,"type":"module"}"#);
+    write(td_bug.path(), "packages/reactivity/src/effectScope.ts", VUE_BROKEN_EFFECT_SCOPE);
+    assert_default_cli_proof_rule_roundtrip(td_bug.path(), "concurrent-scope-ownership-leak", None);
 }

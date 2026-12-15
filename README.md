@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, and 451 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 30 whole-program offline proof engines, and 481 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
@@ -13,7 +13,6 @@ pnpm dlx slopzero --diff main
 pnpm dlx slopzero --fix
 pnpm dlx slopzero --patch fixes.patch
 pnpm dlx slopzero --format html --compact > report.html
-pnpm dlx slopzero --study all --format html > study.html
 ```
 
 <picture>
@@ -43,42 +42,42 @@ The standalone HTML report includes an offline **Patch** view with a cycle-break
   <img alt="slopzero Patch view showing five edited files, cycle resolution from 2 to 0, health rising from 55 to 97, Download patch and Copy patch controls, and syntax-highlighted diffs" src="assets/diff-studio-light.png">
 </picture>
 
-## Offline verification studies
+## Whole-program offline proof engines
 
-Run `slopzero --study <name>` (or `--study all --format html`) to run deterministic whole-program proof engines offline without executing repository code:
+All 30 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
 
-| Study | What it proves offline |
+| Rule | What it proves offline |
 |---|---|
-| `consumers` | Synthesizes absent TypeScript callers on native TS 7.1 to expose breaking signature changes even when old and new functions look mutually assignable |
-| `chunks` | Exhausts multi-byte UTF-8 chunk boundaries to catch streaming decoders that silently corrupt characters |
-| `restart` | Simulates mid-write crashes across byte prefixes to prove non-atomic state persistence loses data |
-| `ci` | Evaluates every `tsconfig` selected by CI scripts, injects semantic type mutants, and computes the minimal cover for blind files |
-| `parity` | Runs product-automaton BFS over shared stdout/stderr transcripts to prove whether an in-process fast path disagrees with its subprocess baseline |
-| `wake` | Solves closed-wait Horn clauses on async-generator streams to catch cancellation deadlocks before `finally` releases pending holds |
-| `memo` | Proves when a memoized function omits an output-affecting option from its cache key or collapses keys on `NaN` |
-| `fields` | Exhausts all 341 finite multi-value `FormData`/`URLSearchParams` sequences to expose repeated-key `getAll` data loss |
-| `bindings` | Proves tree-shaker array-destructuring comma-elision slot shifts across arities 2–6 |
-| `replay` | Proves React Strict Mode effect replay destination drift across the 48-mount navigation matrix |
-| `buffers` | Proves hidden backing-`ArrayBuffer` retention across queued typed-array views and Pareto copy schedules |
-| `leases` | Solves closed-form and Floyd–Warshall DBM lease inequalities to expose client-renew vs server-expiry gaps and unanswered-reply stalls |
-| `bodies` | Solves HTTP response-body ownership transfer and cancellation across error, redirect, retry, and abort paths |
-| `redaction` | Proves log-redactor vs formatter traversal disagreements across enumerable Symbol keys (`util.inspect` vs `JSON.stringify`) |
-| `schema` | Proves JSON Schema `allOf` closed×open composition acceptance-boundary false accepts across all 1,024 finite 3-key cases |
-| `scopes` | Replays all 576 out-of-order concurrent scope entry/exit schedules to expose predecessor-chain corruption and quiescence-hidden cleanup leaks |
-| `limits` | Solves SQL pagination cardinality across simple `SELECT` and `UNION ALL` blocks to catch dropped `LIMIT 0` clauses without flagging `OFFSET 0` |
-| `publication` | Explores run-to-suspension async queue-take schedules to expose concurrent registry lookup misses while registration is in flight |
-| `negotiation` | Proves RFC 9110 §12.5.1 HTTP content-negotiation specificity & quality selection across the 4,800-request wildcard matrix |
-| `drain` | Proves Node/Web stream backpressure violations and premature writes before `'drain'` across 126 chunk sequences × H ∈ {1, 2, 3} |
-| `hydration` | Proves SSR hydration comment-nesting & marker-depth parity across all balanced forests (0–4 nested pairs) via bounded DFA intersection |
-| `upsert` | Proves SQL upsert conflict-action preservation across chained builder methods and dialect joins over 158 clause lists and 1,264 conflict masks |
-| `sourcemaps` | Proves stack-frame wrapper-prefix UTF-16 offset composition and ECMA-426 source-map remap fidelity across first-line and later-line coordinates |
-| `route-match` | Proves route-selection vs active-state hook pathname percent-decoding parity across the 135-path matrix (lost matches, changed captures, and `%2F` preservation) |
-| `removal` | Proves keyed handle-registry stale removal identity and subscriber observation soundness via bounded handle-history BFS (`<= 4,096` states) |
-| `countdown` | Proves multi-chunk clamped `setTimeout` countdown termination and elapsed-time reset cycles across the 24-point canonical grid |
-| `invalidation` | Proves reactive Proxy read-trap to array-length write-trap invalidation fidelity across 89,440 `(L, d, i)` triples × string/numeric writes |
-| `export-order` | Proves ordered `package.json#exports` condition reachability (shadowed `types` branches after `default`) and build-hook generator drift |
-| `once` | Proves reentrant one-shot callback invocation bounds across 484 explicit-stack histories (catching synchronous reentry before `finally` cleanup) |
-| `subscribe-gap` | Proves external-store subscription-gap stale snapshots between observer construction and listener attachment across 6,652 write histories |
+| `absent-consumer-break` | Synthesizes absent TypeScript callers on native TS 7.1 in `--diff` mode to expose breaking signature changes even when old and new functions look mutually assignable |
+| `utf8-chunk-boundary-corruption` | Exhausts multi-byte UTF-8 chunk boundaries to catch streaming decoders that silently corrupt characters |
+| `crash-unsafe-persistence` | Simulates mid-write crashes across byte prefixes to prove non-atomic state persistence loses data |
+| `ci-typecheck-blind-spot` | Evaluates every `tsconfig` selected by CI scripts, injects semantic type mutants, and computes the minimal cover for blind files |
+| `fastpath-transcript-divergence` | Runs product-automaton BFS over shared stdout/stderr transcripts to prove whether an in-process fast path disagrees with its subprocess baseline |
+| `async-generator-cancel-deadlock` | Solves closed-wait Horn clauses on async-generator streams to catch cancellation deadlocks before `finally` releases pending holds |
+| `memo-cache-key-omission` | Proves when a memoized function omits an output-affecting option from its cache key or collapses keys on `NaN` |
+| `multivalue-field-loss` | Exhausts all 341 finite multi-value `FormData`/`URLSearchParams` sequences to expose repeated-key `getAll` data loss |
+| `destructuring-elision-slot-shift` | Proves tree-shaker array-destructuring comma-elision slot shifts across arities 2–6 |
+| `strict-mode-effect-replay-drift` | Proves React Strict Mode effect replay destination drift across the 48-mount navigation matrix |
+| `backing-buffer-retention` | Proves hidden backing-`ArrayBuffer` retention across queued typed-array views and Pareto copy schedules |
+| `lease-deadline-gap` | Solves closed-form and Floyd–Warshall DBM lease inequalities to expose client-renew vs server-expiry gaps and unanswered-reply stalls |
+| `unread-response-body-leak` | Solves HTTP response-body ownership transfer and cancellation across error, redirect, retry, and abort paths |
+| `symbol-log-redaction-bypass` | Proves log-redactor vs formatter traversal disagreements across enumerable Symbol keys (`util.inspect` vs `JSON.stringify`) |
+| `schema-allof-false-accept` | Proves JSON Schema `allOf` closed×open composition acceptance-boundary false accepts across all 1,024 finite 3-key cases |
+| `concurrent-scope-ownership-leak` | Replays all 576 out-of-order concurrent scope entry/exit schedules to expose predecessor-chain corruption and quiescence-hidden cleanup leaks |
+| `sql-dropped-limit-zero` | Solves SQL pagination cardinality across simple `SELECT` and `UNION ALL` blocks to catch dropped `LIMIT 0` clauses without flagging `OFFSET 0` |
+| `async-publication-barrier-race` | Explores run-to-suspension async queue-take schedules to expose concurrent registry lookup misses while registration is in flight |
+| `http-negotiation-specificity-bug` | Proves RFC 9110 §12.5.1 HTTP content-negotiation specificity & quality selection across the 4,800-request wildcard matrix |
+| `stream-premature-write-before-drain` | Proves Node/Web stream backpressure violations and premature writes before `'drain'` across 126 chunk sequences × H ∈ {1, 2, 3} |
+| `ssr-hydration-marker-mismatch` | Proves SSR hydration comment-nesting & marker-depth parity across all balanced forests (0–4 nested pairs) via bounded DFA intersection |
+| `sql-upsert-conflict-truncation` | Proves SQL upsert conflict-action preservation across chained builder methods and dialect joins over 158 clause lists and 1,264 conflict masks |
+| `sourcemap-wrapper-offset-drift` | Proves stack-frame wrapper-prefix UTF-16 offset composition and ECMA-426 source-map remap fidelity across first-line and later-line coordinates |
+| `route-hook-pathname-mismatch` | Proves route-selection vs active-state hook pathname percent-decoding parity across the 135-path matrix (lost matches, changed captures, and `%2F` preservation) |
+| `stale-handle-removal-notify` | Proves keyed handle-registry stale removal identity and subscriber observation soundness via bounded handle-history BFS (`<= 4,096` states) |
+| `clamped-timer-reset-cycle` | Proves multi-chunk clamped `setTimeout` countdown termination and elapsed-time reset cycles across the 24-point canonical grid |
+| `array-length-string-invalidation` | Proves reactive Proxy read-trap to array-length write-trap invalidation fidelity across 89,440 `(L, d, i)` triples × string/numeric writes |
+| `shadowed-conditional-export` | Proves ordered `package.json#exports` condition reachability (shadowed `types` branches after `default`) and build-hook generator drift |
+| `reentrant-once-callback` | Proves reentrant one-shot callback invocation bounds across 484 explicit-stack histories (catching synchronous reentry before `finally` cleanup) |
+| `subscribe-gap-stale-snapshot` | Proves external-store subscription-gap stale snapshots between observer construction and listener attachment across 6,652 write histories |
 
 ## How slopzero compares
 
@@ -112,4 +111,4 @@ Add [the review workflow](.github/workflows/slopzero.yml) to your default branch
 
 For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [451 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [481 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

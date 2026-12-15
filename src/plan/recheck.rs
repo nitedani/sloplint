@@ -2182,6 +2182,7 @@ fn build_cone_program(
         summaries: Vec::new(),
         installed: Default::default(),
         flow: Default::default(),
+        ci_findings: std::sync::Arc::from([]),
     }
 }
 

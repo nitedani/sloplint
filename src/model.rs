@@ -1542,6 +1542,8 @@ pub struct Program {
     pub installed: crate::program::externals::Report,
     /// What the flow engines proved.
     pub flow: FlowResults,
+    /// Cached `ci-typecheck-blind-spot` findings reused across `same_ci_layout` rebuilds.
+    pub(crate) ci_findings: std::sync::Arc<[crate::finding::Finding]>,
 }
 
 /// An index into `SymbolGraph::decls`.

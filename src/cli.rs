@@ -108,16 +108,6 @@ struct Cli {
     #[arg(help_heading = "Report", long)]
     compact: bool,
 
-    /// Run an offline verification study: consumers, chunks, restart, ci, parity, wake, memo, fields, replay, buffers, bindings, leases, bodies, redaction, schema, scopes, limits, publication, negotiation, drain, hydration, upsert, sourcemaps, route-match, removal, countdown, invalidation, export-order, once, subscribe-gap, or all
-    #[arg(
-        help_heading = "Report",
-        value_name = "STUDY",
-        long,
-        value_enum,
-        conflicts_with_all = ["fix", "patch", "update_allow", "dump_flow", "update"]
-    )]
-    study: Option<crate::study::StudyKind>,
-
     /// Stop looking for more fixes after this long: 20s, 1m, or none. Every rule always runs and every finding is always reported; a longer budget checks more fixes [default: 20s]
     #[arg(help_heading = "Report", value_name = "DURATION", long, value_parser = parse_budget_arg)]
     budget: Option<BudgetArg>,
@@ -241,7 +231,7 @@ pub fn run() -> ExitCode {
             _ => ExitCode::SUCCESS,
         };
     }
-    if cli.dump_flow.is_none() && cli.update_allow.is_none() && cli.study.is_none() {
+    if cli.dump_flow.is_none() && cli.update_allow.is_none() {
         update::maybe_spawn_background();
     }
     lint(&cli, started).unwrap_or_else(|e| {
@@ -253,9 +243,6 @@ pub fn run() -> ExitCode {
 fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     if cli.compact && !matches!(cli.format, Format::Html) {
         return Err("--compact is only supported with --format html".to_string());
-    }
-    if cli.study.is_some() && matches!(cli.format, Format::Sarif) {
-        return Err("--study supports --format text, json, or html".to_string());
     }
     if !cli.fix_rules.is_empty() && !cli.fix && cli.patch.is_none() {
         return Err("--fix-rules requires --fix or --patch".to_string());
@@ -306,18 +293,8 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     };
     // The verifier compares the unfiltered program with an overlay of that same program.
     // Review-only deltas belong to the requested base and must stay out of this comparison.
-    let will_plan = cli.dump_flow.is_none() && cli.update_allow.is_none() && cli.study.is_none();
+    let will_plan = cli.dump_flow.is_none() && cli.update_allow.is_none();
     let baseline = will_plan.then(|| raw.clone());
-    if let Some(study_kind) = cli.study {
-        let analysis_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let repo = location.root.file_name().map_or_else(|| ".".to_string(), |name| name.to_string_lossy().into_owned());
-        let head_rev = head_snapshot.rev.clone().or_else(|| head_commit(&location, &head_snapshot));
-        let base_rev = base_snapshot.as_ref().and_then(|s| s.rev.clone());
-        let study_report =
-            crate::study::run(study_kind, &program, base.as_ref().map(|b| &b.program), repo, head_rev, base_rev, analysis_ms);
-        print!("{}", output::studies::render(cli.format, cli.compact, &study_report));
-        return Ok(ExitCode::SUCCESS);
-    }
     if let Some(base) = &base {
         raw.extend(diff::delta(&program, &base.program));
     }

@@ -1,11 +1,9 @@
-//! End-to-end integration tests for `--study buffers` (Hidden Backing-Buffer Retention Prover).
+//! End-to-end integration tests for `backing-buffer-retention` (Hidden Backing-Buffer Retention Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const TELEFUNC_BUGGY_DEMUXER: &str = r#"
@@ -244,19 +242,13 @@ fn metric<'a>(case: &'a Value, name: &str) -> &'a str {
         .unwrap()
 }
 
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
 #[test]
 fn telefunc_demuxer_proves_256b_pins_8mib_and_copy_one_is_dominated() {
     let td = TempDir::new().unwrap();
     write(td.path(), "package.json", r#"{"name":"telefunc-demux","private":true,"type":"module"}"#);
     write(td.path(), "src/parse.ts", TELEFUNC_BUGGY_DEMUXER);
 
-    let out = slopzero(td.path(), &["--study", "buffers", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "buffers", None);
     assert_eq!(report["study"], "buffers");
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 case: {report}");
@@ -295,6 +287,7 @@ fn telefunc_demuxer_proves_256b_pins_8mib_and_copy_one_is_dominated() {
     assert_eq!(schedules[3]["id"], "cancel");
     assert_eq!(schedules[3]["reachable_bytes"], 0);
     assert_eq!(schedules[3]["copied_bytes"], 256);
+    assert_default_cli_proof_rule_roundtrip(td.path(), "backing-buffer-retention", None);
 }
 
 #[test]
@@ -306,9 +299,7 @@ fn fixed_patterns_prove_exhaustive_within_scope_with_256b_reachable() {
         write(td.path(), "package.json", r#"{"name":"telefunc-fixed","private":true,"type":"module"}"#);
         write(td.path(), "src/parse.ts", src);
 
-        let out = slopzero(td.path(), &["--study", "buffers", "--format", "json"]);
-        assert_eq!(code(&out), 0, "{name} stderr: {}", String::from_utf8_lossy(&out.stderr));
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report = run_proof_study(td.path(), "buffers", None);
         let cases = report["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 1, "{name} expected 1 case: {report}");
 
@@ -317,6 +308,8 @@ fn fixed_patterns_prove_exhaustive_within_scope_with_256b_reachable() {
         assert_eq!(metric(c, "Queued payload"), "256 B", "{name}");
         assert_eq!(metric(c, "Original chunks pinned"), "0 / 128", "{name}");
         assert_eq!(metric(c, "Reachable backing bytes"), "256 B (1x)", "{name}");
+        let (_, findings) = default_cli_proof_findings(td.path(), "backing-buffer-retention", None);
+        assert!(findings.is_empty(), "{name}: expected 0 findings");
     }
 }
 
@@ -327,13 +320,13 @@ fn node_buffer_slice_and_arraybuffer_ctor_views_are_witnesses() {
         write(td.path(), "package.json", r#"{"name":"buffer-views","private":true,"type":"module"}"#);
         write(td.path(), "src/demux.ts", src);
 
-        let out = slopzero(td.path(), &["--study", "buffers", "--format", "json"]);
-        assert_eq!(code(&out), 0, "{name} stderr: {}", String::from_utf8_lossy(&out.stderr));
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report = run_proof_study(td.path(), "buffers", None);
         let cases = report["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 1, "{name}: {report}");
         assert_eq!(cases[0]["status"], "witness", "{name}: {}", cases[0]);
         assert_eq!(metric(&cases[0], "Reachable backing bytes"), "8,388,608 B (32,768x)", "{name}");
+        let (_, findings) = default_cli_proof_findings(td.path(), "backing-buffer-retention", None);
+        assert_eq!(findings.len(), 1, "{name}: expected 1 finding");
     }
 }
 
@@ -343,14 +336,14 @@ fn map_set_view_produces_multi_queue_witness() {
     write(td.path(), "package.json", r#"{"name":"map-set","private":true,"type":"module"}"#);
     write(td.path(), "src/cache.ts", MAP_SET_VIEW);
 
-    let out = slopzero(td.path(), &["--study", "buffers", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "buffers", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "{report}");
     assert_eq!(cases[0]["status"], "witness");
     assert_eq!(cases[0]["interactive"]["topology"], "multi_queue_demux");
     assert_eq!(metric(&cases[0], "Reachable backing bytes"), "8,388,608 B (32,768x)");
+    let (_, findings) = default_cli_proof_findings(td.path(), "backing-buffer-retention", None);
+    assert_eq!(findings.len(), 1);
 }
 
 #[test]
@@ -359,9 +352,7 @@ fn single_queue_distinguishes_from_multi_queue_demux() {
     write(td.path(), "package.json", r#"{"name":"single-queue","private":true,"type":"module"}"#);
     write(td.path(), "src/queue.ts", SINGLE_QUEUE_VIEW);
 
-    let out = slopzero(td.path(), &["--study", "buffers", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "buffers", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "{report}");
     let c = &cases[0];
@@ -370,6 +361,8 @@ fn single_queue_distinguishes_from_multi_queue_demux() {
     assert_eq!(metric(c, "Queued payload"), "128 B");
     assert_eq!(metric(c, "Reachable backing bytes"), "8,388,608 B (65,536x)");
     assert_eq!(metric(c, "Copy at enqueue"), "128 B (-8,388,480 B)");
+    let (_, findings) = default_cli_proof_findings(td.path(), "backing-buffer-retention", None);
+    assert_eq!(findings.len(), 1);
 }
 
 #[test]
@@ -379,13 +372,13 @@ fn cross_file_helper_view_propagates_to_demux_enqueue() {
     write(td.path(), "src/envelope.ts", CROSS_FILE_ENVELOPE);
     write(td.path(), "src/demux.ts", CROSS_FILE_DEMUXER);
 
-    let out = slopzero(td.path(), &["--study", "buffers", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "buffers", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "{report}");
     assert_eq!(cases[0]["status"], "witness");
     assert_eq!(metric(&cases[0], "Reachable backing bytes"), "8,388,608 B (32,768x)");
+    let (_, findings) = default_cli_proof_findings(td.path(), "backing-buffer-retention", None);
+    assert_eq!(findings.len(), 1);
 }
 
 #[test]
@@ -394,9 +387,7 @@ fn negative_controls_produce_zero_witnesses() {
     write(td.path(), "package.json", r#"{"name":"neg-controls","private":true,"type":"module"}"#);
     write(td.path(), "src/controls.ts", NEGATIVE_CONTROLS);
 
-    let out = slopzero(td.path(), &["--study", "buffers", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "buffers", None);
     let cases = report["cases"].as_array().unwrap();
 
     let witnesses: Vec<&Value> = cases.iter().filter(|c| c["status"] == "witness").collect();
@@ -409,6 +400,8 @@ fn negative_controls_produce_zero_witnesses() {
         }),
         "non-escaping or non-binary code should not emit cases: {cases:?}"
     );
+    let (_, findings) = default_cli_proof_findings(td.path(), "backing-buffer-retention", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -417,67 +410,35 @@ fn diff_contrasts_retention_fix_and_regression() {
     write(td.path(), "src/parse.ts", TELEFUNC_FIXED_NEW_UINT8);
     commit(td.path(), "copy payload before enqueue");
 
-    let out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "buffers", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "buffers", Some("main..HEAD"));
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1);
     assert_eq!(cases[0]["status"], "exhaustive_within_scope");
     assert_eq!(metric(&cases[0], "Diff vs base"), "fixed: 8,388,608 B -> 256 B (-8,388,352 B)");
+    let (_, fixed_findings) = default_cli_proof_findings(td.path(), "backing-buffer-retention", Some("main..HEAD"));
+    assert!(fixed_findings.is_empty());
 
     // Reverse regression: copy -> zero-copy view
     let td_reg = repo(&[("src/parse.ts", TELEFUNC_FIXED_NEW_UINT8)]);
     write(td_reg.path(), "src/parse.ts", TELEFUNC_BUGGY_DEMUXER);
     commit(td_reg.path(), "regress to zero-copy enqueue");
 
-    let out_reg = slopzero(td_reg.path(), &["--diff", "main..HEAD", "--study", "buffers", "--format", "json"]);
-    assert_eq!(code(&out_reg), 0, "stderr: {}", String::from_utf8_lossy(&out_reg.stderr));
-    let report_reg: Value = serde_json::from_slice(&out_reg.stdout).unwrap();
+    let report_reg = run_proof_study(td_reg.path(), "buffers", Some("main..HEAD"));
     let reg_cases = report_reg["cases"].as_array().unwrap();
     assert_eq!(reg_cases.len(), 1);
     assert_eq!(reg_cases[0]["status"], "witness");
     assert_eq!(metric(&reg_cases[0], "Diff vs base"), "regression: 256 B -> 8,388,608 B (+8,388,352 B)");
+    let (_, reg_findings) = default_cli_proof_findings(td_reg.path(), "backing-buffer-retention", Some("main..HEAD"));
+    assert_eq!(reg_findings.len(), 1);
 }
 
 #[test]
-fn json_html_and_compact_html_round_trip_and_study_all() {
+fn default_cli_formats_round_trip_cleanly() {
     let td = TempDir::new().unwrap();
     write(td.path(), "package.json", r#"{"name":"buffers-html","private":true,"type":"module"}"#);
     write(td.path(), "src/parse.ts", TELEFUNC_BUGGY_DEMUXER);
 
-    let json_out = slopzero(td.path(), &["--study", "buffers", "--format", "json"]);
-    assert_eq!(code(&json_out), 0, "stderr: {}", String::from_utf8_lossy(&json_out.stderr));
-    let mut json_val: Value = serde_json::from_slice(&json_out.stdout).unwrap();
-    json_val["analysis_ms"] = serde_json::json!(0);
-    json_val["study_ms"] = serde_json::json!(0);
-
-    let html_out = slopzero(td.path(), &["--study", "buffers", "--format", "html"]);
-    assert_eq!(code(&html_out), 0, "stderr: {}", String::from_utf8_lossy(&html_out.stderr));
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildBuffersLab"), "expected buffers lab renderer in HTML");
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let mut html_val: Value = serde_json::from_str(embedded).unwrap();
-    html_val["analysis_ms"] = serde_json::json!(0);
-    html_val["study_ms"] = serde_json::json!(0);
-    assert_eq!(html_val, json_val);
-
-    let compact_out = slopzero(td.path(), &["--study", "buffers", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0, "stderr: {}", String::from_utf8_lossy(&compact_out.stderr));
-    let compact_html = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact_html, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    let mut gz_val: Value = serde_json::from_reader(GzDecoder::new(STANDARD.decode(gz).unwrap().as_slice())).unwrap();
-    gz_val["analysis_ms"] = serde_json::json!(0);
-    gz_val["study_ms"] = serde_json::json!(0);
-    assert_eq!(gz_val, json_val);
-
-    // --study all includes buffers cases.
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0, "stderr: {}", String::from_utf8_lossy(&all_out.stderr));
-    let all_val: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(
-        all_val["cases"].as_array().unwrap().iter().any(|c| c["study"] == "buffers" && c["status"] == "witness"),
-        "expected buffers witness in --study all: {all_val}"
-    );
+    assert_default_cli_proof_rule_roundtrip(td.path(), "backing-buffer-retention", None);
 }
 
 #[test]
@@ -533,9 +494,7 @@ export class FrameDemuxer {
 "#,
     );
 
-    let out = slopzero(td.path(), &["--study", "buffers", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "buffers", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 multi-hop witness: {report}");
     assert_eq!(cases[0]["status"], "witness");
@@ -543,4 +502,6 @@ export class FrameDemuxer {
     assert_eq!(metric(&cases[0], "Reachable backing bytes"), "8,388,608 B (32,768x)");
     assert_eq!(metric(&cases[0], "Copy queue 0 only"), "8,388,736 B (+128 B, dominated)");
     assert_eq!(metric(&cases[0], "Copy both at enqueue"), "256 B (-8,388,352 B)");
+    let (_, findings) = default_cli_proof_findings(td.path(), "backing-buffer-retention", None);
+    assert_eq!(findings.len(), 1);
 }

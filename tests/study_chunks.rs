@@ -1,9 +1,9 @@
-//! End-to-end tests for `--study chunks` (Every Byte Split exhaustive UTF-8 chunk-boundary solver).
+//! End-to-end tests for `utf8-chunk-boundary-corruption` (Every Byte Split exhaustive UTF-8 chunk-boundary solver).
 
 mod support;
 
-use serde_json::{Value, json};
-use support::{code, json as run_json, slopzero, write};
+use serde_json::json;
+use support::{assert_default_cli_proof_rule_roundtrip, default_cli_proof_findings, run_proof_study, write};
 use tempfile::TempDir;
 
 const OPENAGENT_JSONL_TAILER: &str = r#"import type { FileHandle } from 'node:fs/promises'
@@ -135,22 +135,10 @@ fn fixture_project(files: &[(&str, &str)]) -> TempDir {
     td
 }
 
-fn extract_embedded_json(html: &str) -> Value {
-    let body = html
-        .split_once(r#"<script type="application/json" id="slopzero-data">"#)
-        .expect("missing embedded StudyReport script")
-        .1
-        .split_once("</script>")
-        .expect("unclosed script")
-        .0;
-    serde_json::from_str(body).expect("valid embedded StudyReport JSON")
-}
-
 #[test]
 fn openagent_jsonl_tailer_proves_240_of_256_silent_json_corruptions() {
     let td = fixture_project(&[("src/jsonl-tail.ts", OPENAGENT_JSONL_TAILER)]);
-    let (status, report) = run_json(td.path(), &["--study", "chunks"]);
-    assert_eq!(status, 0);
+    let report = run_proof_study(td.path(), "chunks", None);
     assert_eq!(report["study"], "chunks");
 
     let cases = report["cases"].as_array().unwrap();
@@ -158,7 +146,7 @@ fn openagent_jsonl_tailer_proves_240_of_256_silent_json_corruptions() {
 
     let case = &cases[0];
     assert_eq!(case["study"], "chunks");
-    assert_eq!(case["status"], "exhaustive_within_scope");
+    assert_eq!(case["status"], "witness");
     assert_eq!(case["headline"], "Your JSON parsed cleanly 256 times and silently changed the string in 240 of them");
     assert_eq!(
         case["summary_metrics"],
@@ -200,14 +188,13 @@ fn openagent_jsonl_tailer_proves_240_of_256_silent_json_corruptions() {
 #[test]
 fn vike_dual_writer_flags_node_writer_and_skips_web_stream_true_writer() {
     let td = fixture_project(&[("src/stream.ts", VIKE_DUAL_WRITER)]);
-    let (status, report) = run_json(td.path(), &["--study", "chunks"]);
-    assert_eq!(status, 0);
+    let report = run_proof_study(td.path(), "chunks", None);
 
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected only Node writer to fire, got: {report}");
 
     let case = &cases[0];
-    assert_eq!(case["status"], "exhaustive_within_scope");
+    assert_eq!(case["status"], "witness");
     assert_eq!(case["headline"], "28 of 32 chunk splits of \"A💡Z\" silently replace characters with U+FFFD");
     assert_eq!(case["sites"][0]["path"], "src/stream.ts");
     assert_eq!(case["sites"][0]["line"], 7);
@@ -226,8 +213,7 @@ fn vike_dual_writer_flags_node_writer_and_skips_web_stream_true_writer() {
 #[test]
 fn fresh_and_stateless_text_decoder_loops_are_detected() {
     let td = fixture_project(&[("src/decoders.ts", FRESH_AND_STATELESS_TEXT_DECODER)]);
-    let (status, report) = run_json(td.path(), &["--study", "chunks"]);
-    assert_eq!(status, 0);
+    let report = run_proof_study(td.path(), "chunks", None);
 
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2, "expected 2 TextDecoder cases, got: {report}");
@@ -244,27 +230,14 @@ fn negative_controls_and_test_files_produce_zero_cases() {
         ("src/jsonl-tail.test.ts", OPENAGENT_JSONL_TAILER),
         ("src/stream.spec.ts", VIKE_DUAL_WRITER),
     ]);
-    let (status, report) = run_json(td.path(), &["--study", "chunks"]);
-    assert_eq!(status, 0);
+    let report = run_proof_study(td.path(), "chunks", None);
     assert_eq!(report["cases"], json!([]), "expected 0 cases on safe controls + test files: {report}");
+    let (_, cli_findings) = default_cli_proof_findings(td.path(), "utf8-chunk-boundary-corruption", None);
+    assert!(cli_findings.is_empty(), "expected 0 CLI findings on safe controls: {cli_findings:?}");
 }
 
 #[test]
-fn html_and_text_outputs_embed_chunks_study_report() {
+fn default_cli_emits_utf8_chunk_boundary_corruption_across_formats() {
     let td = fixture_project(&[("src/jsonl-tail.ts", OPENAGENT_JSONL_TAILER)]);
-
-    let text_out = slopzero(td.path(), &["--study", "chunks"]);
-    assert_eq!(code(&text_out), 0, "stderr: {}", String::from_utf8_lossy(&text_out.stderr));
-    let text = String::from_utf8(text_out.stdout).unwrap();
-    assert!(text.contains("Your JSON parsed cleanly 256 times and silently changed the string in 240 of them"), "{text}");
-    assert!(text.contains("src/jsonl-tail.ts:17:"), "{text}");
-
-    let html_out = slopzero(td.path(), &["--study", "chunks", "--format", "html"]);
-    assert_eq!(code(&html_out), 0, "stderr: {}", String::from_utf8_lossy(&html_out.stderr));
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    let embedded = extract_embedded_json(&html);
-    assert_eq!(embedded["study"], "chunks");
-    assert_eq!(embedded["cases"].as_array().unwrap().len(), 1);
-    assert_eq!(embedded["cases"][0]["interactive"]["kind"], "chunks");
-    assert_eq!(embedded["cases"][0]["interactive"]["bad_cuts"], json!([2, 4, 5, 6]));
+    assert_default_cli_proof_rule_roundtrip(td.path(), "utf8-chunk-boundary-corruption", None);
 }

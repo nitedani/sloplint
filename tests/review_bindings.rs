@@ -1,12 +1,10 @@
-//! End-to-end integration tests for `--study bindings` (Tree-Shaker Array-Destructuring Binding
+//! End-to-end integration tests for `destructuring-elision-slot-shift` (Tree-Shaker Array-Destructuring Binding
 //! Elision Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const NUXT_BUGGY_7AE7B0220: &str = r#"
@@ -230,19 +228,13 @@ fn metric<'a>(case: &'a Value, name: &str) -> &'a str {
         .unwrap()
 }
 
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
 #[test]
 fn nuxt_buggy_7ae7b0220_proves_99_of_99_subsets_and_201_of_300_bindings_misbound() {
     let td = TempDir::new().unwrap();
     write(td.path(), "package.json", r#"{"name":"nuxt-buggy","private":true,"type":"module"}"#);
     write(td.path(), "src/tree-shake.ts", NUXT_BUGGY_7AE7B0220);
 
-    let out = slopzero(td.path(), &["--study", "bindings", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "bindings", None);
     assert_eq!(report["study"], "bindings");
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 case: {report}");
@@ -268,6 +260,7 @@ fn nuxt_buggy_7ae7b0220_proves_99_of_99_subsets_and_201_of_300_bindings_misbound
         obs.iter().any(|o| o.as_str().unwrap().contains("const [, Second, ] = usePair()")),
         "expected repaired elision in observations: {obs:?}"
     );
+    assert_default_cli_proof_rule_roundtrip(td.path(), "destructuring-elision-slot-shift", None);
 }
 
 #[test]
@@ -276,9 +269,7 @@ fn nuxt_fixed_6cbe2e461_proves_zero_misbound_and_all_controls_ok() {
     write(td.path(), "package.json", r#"{"name":"nuxt-fixed","private":true,"type":"module"}"#);
     write(td.path(), "src/tree-shake.ts", NUXT_FIXED_6CBE2E461);
 
-    let out = slopzero(td.path(), &["--study", "bindings", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "bindings", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 case: {report}");
 
@@ -288,6 +279,8 @@ fn nuxt_fixed_6cbe2e461_proves_zero_misbound_and_all_controls_ok() {
     assert_eq!(metric(c, "Surviving bindings misbound"), "0/300");
     assert_eq!(metric(c, "Suffix-only controls ok"), "15/15");
     assert_eq!(metric(c, "Object controls ok"), "114/114");
+    let (_, findings) = default_cli_proof_findings(td.path(), "destructuring-elision-slot-shift", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -298,9 +291,7 @@ fn overwrite_slice_object_only_and_opaque_controls_classify_accurately() {
     write(td.path(), "src/object_only.ts", OBJECT_ONLY_CONTROL);
     write(td.path(), "src/opaque.ts", OPAQUE_REPLACEMENT_CONTROL);
 
-    let out = slopzero(td.path(), &["--study", "bindings", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "bindings", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 4, "expected 4 cases: {report}");
 
@@ -327,17 +318,18 @@ fn overwrite_slice_object_only_and_opaque_controls_classify_accurately() {
     let opaque = by_title("rewriteArrayBindingsOpaque");
     assert_eq!(opaque["status"], "unknown");
     assert!(opaque["unknown_reason"].as_str().is_some_and(|r| r.contains("opaque")));
+
+    let (_, findings) = default_cli_proof_findings(td.path(), "destructuring-elision-slot-shift", None);
+    assert_eq!(findings.len(), 2, "expected 2 witness findings: {findings:?}");
 }
 
 #[test]
-fn diff_highlights_regression_and_json_html_and_study_all_round_trip() {
+fn diff_highlights_regression_and_default_cli_round_trips() {
     let td = repo(&[("src/tree-shake.ts", NUXT_FIXED_6CBE2E461)]);
     write(td.path(), "src/tree-shake.ts", NUXT_BUGGY_7AE7B0220);
     commit(td.path(), "regress to unconditional end + 1");
 
-    let json_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "bindings", "--format", "json"]);
-    assert_eq!(code(&json_out), 0, "stderr: {}", String::from_utf8_lossy(&json_out.stderr));
-    let mut json_report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let json_report = run_proof_study(td.path(), "bindings", Some("main..HEAD"));
     let case = &json_report["cases"][0];
     assert_eq!(case["status"], "witness");
     assert!(case["headline"].as_str().unwrap().starts_with("Regression:"), "headline: {}", case["headline"]);
@@ -345,32 +337,5 @@ fn diff_highlights_regression_and_json_html_and_study_all_round_trip() {
     assert_eq!(case["interactive"]["kind"], "bindings");
     assert_eq!(case["interactive"]["scenarios"].as_array().unwrap().len(), 3);
 
-    let html_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "bindings", "--format", "html"]);
-    assert_eq!(code(&html_out), 0, "stderr: {}", String::from_utf8_lossy(&html_out.stderr));
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildBindingsLab"), "report.js should contain buildBindingsLab");
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let mut html_report: Value = serde_json::from_str(embedded).unwrap();
-    json_report["analysis_ms"] = serde_json::json!(0);
-    json_report["study_ms"] = serde_json::json!(0);
-    html_report["analysis_ms"] = serde_json::json!(0);
-    html_report["study_ms"] = serde_json::json!(0);
-    assert_eq!(html_report, json_report);
-
-    let compact_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "bindings", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0, "stderr: {}", String::from_utf8_lossy(&compact_out.stderr));
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    let mut compact_report: Value = serde_json::from_reader(GzDecoder::new(STANDARD.decode(gz).unwrap().as_slice())).unwrap();
-    compact_report["analysis_ms"] = serde_json::json!(0);
-    compact_report["study_ms"] = serde_json::json!(0);
-    assert_eq!(compact_report, json_report);
-
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0, "stderr: {}", String::from_utf8_lossy(&all_out.stderr));
-    let all_report: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(
-        all_report["cases"].as_array().unwrap().iter().any(|c| c["study"] == "bindings"),
-        "expected bindings case inside --study all: {all_report}"
-    );
+    assert_default_cli_proof_rule_roundtrip(td.path(), "destructuring-elision-slot-shift", Some("main..HEAD"));
 }

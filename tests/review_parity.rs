@@ -1,11 +1,9 @@
-//! End-to-end integration tests for `--study parity` (Fast-Path vs Fallback Transcript Equivalence Prover).
+//! End-to-end integration tests for `fastpath-transcript-divergence` (Fast-Path vs Fallback Transcript Equivalence Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 /// Exact OpenAgent `fd3f1ef56` `provided-command.ts` pattern:
@@ -168,27 +166,8 @@ export async function callPackageCommand(
 }
 "#;
 
-fn run_parity_json(dir: &std::path::Path, extra: &[&str]) -> Value {
-    let mut args = vec!["--study", "parity", "--format", "json"];
-    args.extend_from_slice(extra);
-    let out = slopzero(dir, &args);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).expect("valid JSON study report")
-}
-
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
+fn run_parity_json(dir: &std::path::Path, diff: Option<&str>) -> Value {
+    run_proof_study(dir, "parity", diff)
 }
 
 #[test]
@@ -197,7 +176,7 @@ fn openagent_fd3f1ef56_finds_exact_24_of_84_mismatches_and_shortest_exit2_witnes
     write(td.path(), "package.json", r#"{"name":"openagent-fixture","private":true,"type":"module"}"#);
     write(td.path(), "packages/agent-data/src/provided-command.ts", OPENAGENT_FD3F1EF56_TS);
 
-    let report = run_parity_json(td.path(), &[]);
+    let report = run_parity_json(td.path(), None);
     assert_eq!(report["study"], "parity");
     let cases = report["cases"].as_array().expect("cases array");
     assert_eq!(cases.len(), 1, "expected 1 parity case: {report}");
@@ -241,26 +220,7 @@ fn openagent_fd3f1ef56_finds_exact_24_of_84_mismatches_and_shortest_exit2_witnes
     assert_eq!(unified["breaks"], false);
     assert!(unified["code"].as_str().unwrap().contains("selectErrorLine"));
 
-    // Verify `--study all` includes parity.
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0, "stderr: {}", String::from_utf8_lossy(&all_out.stderr));
-    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_json["cases"].as_array().unwrap().iter().any(|c| c["study"] == "parity" && c["status"] == "witness"));
-
-    // Verify `--format html` and `--format html --compact` round-trip cleanly.
-    let html_out = slopzero(td.path(), &["--study", "parity", "--format", "html"]);
-    assert_eq!(code(&html_out), 0, "stderr: {}", String::from_utf8_lossy(&html_out.stderr));
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildParityLab"), "expected buildParityLab renderer in HTML bundle");
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let parsed_html: Value = serde_json::from_str(embedded).unwrap();
-    assert_eq!(strip_timings(parsed_html), strip_timings(report.clone()));
-
-    let compact_out = slopzero(td.path(), &["--study", "parity", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0, "stderr: {}", String::from_utf8_lossy(&compact_out.stderr));
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(report));
+    assert_default_cli_proof_rule_roundtrip(td.path(), "fastpath-transcript-divergence", None);
 }
 
 #[test]
@@ -269,7 +229,7 @@ fn openagent_200752b77_proves_exhaustive_0_of_84_within_scope() {
     write(td.path(), "package.json", r#"{"name":"openagent-fixed","private":true,"type":"module"}"#);
     write(td.path(), "packages/agent-data/src/provided-command.ts", OPENAGENT_200752B77_TS);
 
-    let report = run_parity_json(td.path(), &[]);
+    let report = run_parity_json(td.path(), None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "report: {report}");
 
@@ -289,6 +249,8 @@ fn openagent_200752b77_proves_exhaustive_0_of_84_within_scope() {
         obs.iter().any(|o| o.as_str().unwrap().contains("Separate empty-stderr obligation")),
         "expected separate empty-stderr note in observations: {obs:?}"
     );
+    let (_, findings) = default_cli_proof_findings(td.path(), "fastpath-transcript-divergence", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -300,13 +262,15 @@ fn diff_highlights_regression_when_base_agreed_and_head_diverges() {
     write(td.path(), "packages/agent-data/src/provided-command.ts", OPENAGENT_FD3F1EF56_TS);
     commit(td.path(), "introduce overwrite fast path");
 
-    let report = run_parity_json(td.path(), &["--diff", "main..HEAD"]);
+    let report = run_parity_json(td.path(), Some("main..HEAD"));
     assert!(report["base"].is_string());
     assert!(report["head"].is_string());
     let case = &report["cases"][0];
     assert_eq!(case["status"], "witness");
     assert!(case["headline"].as_str().unwrap().contains("Regression from base"), "headline: {}", case["headline"]);
     assert_eq!(case["interactive"]["regression_from_base"], true);
+    let (_, findings) = default_cli_proof_findings(td.path(), "fastpath-transcript-divergence", Some("main..HEAD"));
+    assert_eq!(findings.len(), 1);
 }
 
 #[test]
@@ -384,7 +348,7 @@ export async function runCrlfFast(cmd: string, args: string[]): Promise<Res> {
 "#,
     );
 
-    let report = run_parity_json(td.path(), &[]);
+    let report = run_parity_json(td.path(), None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2, "expected 2 cases: {report}");
 
@@ -398,6 +362,8 @@ export async function runCrlfFast(cmd: string, args: string[]): Promise<Res> {
     assert_eq!(crlf["interactive"]["transcripts"][0]["writes"], serde_json::json!(["a\r\nb"]));
     assert_eq!(crlf["interactive"]["transcripts"][0]["results"]["2"]["fallback"], "\"a\"");
     assert_eq!(crlf["interactive"]["transcripts"][0]["results"]["2"]["fast"], "\"a\\r\"");
+    let (_, findings) = default_cli_proof_findings(td.path(), "fastpath-transcript-divergence", None);
+    assert_eq!(findings.len(), 2);
 }
 
 #[test]
@@ -483,7 +449,7 @@ export function lastLine(stderr: string): string {
 "#,
     );
 
-    let report = run_parity_json(td.path(), &[]);
+    let report = run_parity_json(td.path(), None);
     let cases = report["cases"].as_array().unwrap();
 
     // Unrelated functions must not appear at all.
@@ -507,6 +473,8 @@ export function lastLine(stderr: string): string {
         "opaque reason: {}",
         opaque["unknown_reason"]
     );
+    let (_, findings) = default_cli_proof_findings(td.path(), "fastpath-transcript-divergence", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -552,10 +520,12 @@ export async function callLocal(cmd: string, args: string[]): Promise<CmdResult>
 "#,
     );
 
-    let report = run_parity_json(td.path(), &[]);
+    let report = run_parity_json(td.path(), None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "report: {report}");
     assert_eq!(cases[0]["status"], "witness");
     assert_eq!(cases[0]["interactive"]["mismatches"], 24);
     assert_eq!(cases[0]["interactive"]["total"], 84);
+    let (_, findings) = default_cli_proof_findings(td.path(), "fastpath-transcript-divergence", None);
+    assert_eq!(findings.len(), 1);
 }

@@ -216,8 +216,8 @@ fn each_snapshot_is_type_checked_as_committed() {
     commit(dir, "make save async");
     for spec in ["main", "main..feature", "main...feature"] {
         let (_, report) = json(dir, &["--diff", spec]);
-        assert_eq!(rules(&report), ["sync-to-async", "floating-promise"], "shape first: {spec}: {report}");
-        assert_eq!((&report["findings"][1]["path"], &report["findings"][1]["status"]), (&"src/run.ts".into(), &"new".into()));
+        assert_eq!(rules(&report), ["absent-consumer-break", "sync-to-async", "floating-promise"], "shape first: {spec}: {report}");
+        assert_eq!((&report["findings"][2]["path"], &report["findings"][2]["status"]), (&"src/run.ts".into(), &"new".into()));
     }
     assert_eq!(rules(&json(dir, &["--diff", "feature..main"]).1), Vec::<String>::new());
 }

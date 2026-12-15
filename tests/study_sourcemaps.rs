@@ -1,13 +1,10 @@
-//! End-to-end integration tests for `--study sourcemaps` (Stack-Frame Wrapper Prefix &
+//! End-to-end integration tests for `sourcemap-wrapper-offset-drift` (Stack-Frame Wrapper Prefix &
 //! Source-Map Remap Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use std::process::Command;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const VITE_BROKEN_EVALUATOR: &str = r#"
@@ -108,21 +105,6 @@ export function rewriteStacktrace(stack: string, map: unknown, lineOffset = 3): 
 }
 "#;
 
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
-}
-
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
 fn metric<'a>(case: &'a Value, key: &str) -> Option<&'a str> {
     case["summary_metrics"].as_array()?.iter().find_map(|pair| {
         let arr = pair.as_array()?;
@@ -131,11 +113,8 @@ fn metric<'a>(case: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn run_json(dir: &std::path::Path, extra: &[&str]) -> Value {
-    let mut args = vec!["--study", "sourcemaps", "--format", "json"];
-    args.extend_from_slice(extra);
-    let out = slopzero(dir, &args);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).expect("valid study JSON")
+    let diff = extra.windows(2).find_map(|w| (w[0] == "--diff").then_some(w[1]));
+    run_proof_study(dir, "sourcemaps", diff)
 }
 
 #[test]
@@ -563,51 +542,17 @@ export function remap(map: unknown, line: number, col: number) {
 }
 
 #[test]
-fn text_json_html_compact_round_trip_and_thread_determinism() {
+fn default_cli_formats_clean_fix_and_thread_determinism() {
     let td = TempDir::new().unwrap();
     write(td.path(), "package.json", r#"{"name":"roundtrip-fixture","private":true,"type":"module"}"#);
     write(td.path(), "src/esmEvaluator.ts", VITE_BROKEN_EVALUATOR);
     write(td.path(), "src/ssrStacktrace.ts", VITE_BROKEN_REWRITER);
+    assert_default_cli_proof_rule_roundtrip(td.path(), "sourcemap-wrapper-offset-drift", None);
 
-    let text_out = slopzero(td.path(), &["--study", "sourcemaps"]);
-    assert_eq!(code(&text_out), 0);
-    let text = String::from_utf8(text_out.stdout).unwrap();
-    assert!(text.contains("[sourcemaps]"), "{text}");
-    assert!(text.contains("The first stack frame points to column 18 even though the expression starts at column 7."), "{text}");
-
-    let json_val = run_json(td.path(), &[]);
-
-    let html_out = slopzero(td.path(), &["--study", "sourcemaps", "--format", "html"]);
-    assert_eq!(code(&html_out), 0);
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    let embedded: Value = serde_json::from_str(extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#)).unwrap();
-    assert_eq!(strip_timings(embedded), strip_timings(json_val.clone()));
-
-    let compact_out = slopzero(td.path(), &["--study", "sourcemaps", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(json_val.clone()));
-
-    // --study all includes sourcemaps cases.
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_val: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(
-        all_val["cases"].as_array().unwrap().iter().any(|c| c["study"] == "sourcemaps"),
-        "expected sourcemaps in --study all: {all_val}"
-    );
-
-    // 1-thread vs 4-thread determinism.
-    let run_threads = |n: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_slopzero"))
-            .current_dir(td.path())
-            .env("RAYON_NUM_THREADS", n)
-            .args(["--study", "sourcemaps", "--format", "json"])
-            .output()
-            .unwrap();
-        assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-        strip_timings(serde_json::from_slice::<Value>(&out.stdout).unwrap())
-    };
-    assert_eq!(run_threads("1"), run_threads("4"));
+    let td_ok = TempDir::new().unwrap();
+    write(td_ok.path(), "package.json", r#"{"name":"roundtrip-ok","private":true,"type":"module"}"#);
+    write(td_ok.path(), "src/esmEvaluator.ts", VITE_FIXED_EVALUATOR);
+    write(td_ok.path(), "src/ssrStacktrace.ts", VITE_FIXED_REWRITER);
+    let (_, fixed_findings) = default_cli_proof_findings(td_ok.path(), "sourcemap-wrapper-offset-drift", None);
+    assert!(fixed_findings.is_empty(), "expected 0 findings on fixed code: {fixed_findings:?}");
 }

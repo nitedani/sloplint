@@ -1,14 +1,11 @@
-//! End-to-end integration tests for `--study removal` (Stale Removal Identity &
+//! End-to-end integration tests for `stale-handle-removal-notify` (Stale Removal Identity &
 //! Observation Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
 use std::path::Path;
-use std::process::Command;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const HANDLE_CACHE_PARENT: &str = r#"
@@ -160,11 +157,8 @@ export class HandleCache {
 "#;
 
 fn run_json(dir: &Path, extra_args: &[&str]) -> Value {
-    let mut args = vec!["--study", "removal", "--format", "json"];
-    args.extend_from_slice(extra_args);
-    let out = slopzero(dir, &args);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).expect("valid JSON study report")
+    let diff = extra_args.windows(2).find_map(|w| (w[0] == "--diff").then_some(w[1]));
+    run_proof_study(dir, "removal", diff)
 }
 
 fn metric<'a>(case: &'a Value, label: &str) -> &'a str {
@@ -176,21 +170,6 @@ fn metric<'a>(case: &'a Value, label: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing metric `{label}` in {case}"))[1]
         .as_str()
         .unwrap()
-}
-
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
-}
-
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
 }
 
 #[test]
@@ -614,47 +593,11 @@ fn diff_contrast_formats_all_and_thread_determinism() {
     let reg_metric = metric(rc, "Diff contrast");
     assert!(reg_metric.contains("regression: 0/866 -> 124/866"), "reg metric: {reg_metric}");
 
-    // 3. Text, JSON, HTML, compact HTML round-trip, and `--study all`
+    // 3. Default CLI catches `stale-handle-removal-notify` on broken fixture and emits 0 findings on fixed `td`.
+    let (_, fixed_findings) = default_cli_proof_findings(td.path(), "stale-handle-removal-notify", None);
+    assert!(fixed_findings.is_empty(), "expected 0 findings on fixed code: {fixed_findings:?}");
+
     let td_broken = TempDir::new().unwrap();
     write(td_broken.path(), "src/cache.ts", HANDLE_CACHE_PARENT);
-
-    let text_out = slopzero(td_broken.path(), &["--study", "removal", "--format", "text"]);
-    assert_eq!(code(&text_out), 0);
-    let text = String::from_utf8(text_out.stdout).unwrap();
-    assert!(text.contains("[removal]") && text.contains("124/866"), "text: {text}");
-
-    let json_ref = run_json(td_broken.path(), &[]);
-    let html_out = slopzero(td_broken.path(), &["--study", "removal", "--format", "html"]);
-    assert_eq!(code(&html_out), 0);
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildCard"));
-    let embedded: Value = serde_json::from_str(extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#)).unwrap();
-    assert_eq!(strip_timings(embedded), strip_timings(json_ref.clone()));
-
-    let compact_out = slopzero(td_broken.path(), &["--study", "removal", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(json_ref.clone()));
-
-    let all_out = slopzero(td_broken.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(
-        all_json["cases"].as_array().unwrap().iter().any(|c| c["study"] == "removal" && c["status"] == "witness"),
-        "expected removal witness in --study all: {all_json}"
-    );
-
-    // 4. 1-vs-4 thread determinism
-    let run_with_threads = |threads: &str| -> Value {
-        let out = Command::new(env!("CARGO_BIN_EXE_slopzero"))
-            .env("RAYON_NUM_THREADS", threads)
-            .args(["--study", "removal", "--format", "json"])
-            .arg(td_broken.path())
-            .output()
-            .expect("run slopzero");
-        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-        strip_timings(serde_json::from_slice(&out.stdout).unwrap())
-    };
-    assert_eq!(run_with_threads("1"), run_with_threads("4"));
+    assert_default_cli_proof_rule_roundtrip(td_broken.path(), "stale-handle-removal-notify", None);
 }

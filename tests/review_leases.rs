@@ -1,11 +1,8 @@
-//! End-to-end integration tests for `--study leases` (Protocol Lease & Deadline Gap Prover).
+//! End-to-end integration tests for `lease-deadline-gap` (Protocol Lease & Deadline Gap Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
-use serde_json::Value;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const CONSTANTS_TS: &str = r#"
@@ -154,21 +151,6 @@ export class DynamicLeaseHolder {
 }
 "#;
 
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
-}
-
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
 #[test]
 fn proves_exact_thresholds_tie_and_stall_for_telefunc_shape_lease_pair() {
     let td = TempDir::new().unwrap();
@@ -177,9 +159,7 @@ fn proves_exact_thresholds_tie_and_stall_for_telefunc_shape_lease_pair() {
     write(td.path(), "src/client/sender.ts", TELEFUNC_SHAPE_SENDER_TS);
     write(td.path(), "src/server/holder.ts", TELEFUNC_SHAPE_HOLDER_TS);
 
-    let out = slopzero(td.path(), &["--study", "leases", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "leases", None);
     assert_eq!(report["study"], "leases");
 
     let cases = report["cases"].as_array().expect("cases array");
@@ -233,11 +213,7 @@ fn proves_exact_thresholds_tie_and_stall_for_telefunc_shape_lease_pair() {
     assert_eq!(stall["breaks"], true);
     assert!(stall["apply_ms"].is_null());
 
-    // Also included under `--study all`.
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_report: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_report["cases"].as_array().unwrap().iter().any(|c| c["study"] == "leases"), "expected leases case in --study all");
+    assert_default_cli_proof_rule_roundtrip(td.path(), "lease-deadline-gap", None);
 }
 
 #[test]
@@ -248,9 +224,7 @@ fn proves_safe_negative_control_exhaustive_within_scope() {
     write(td.path(), "src/client/sender.ts", SAFE_BOUNDED_SENDER_TS);
     write(td.path(), "src/server/holder.ts", TELEFUNC_SHAPE_HOLDER_TS);
 
-    let out = slopzero(td.path(), &["--study", "leases", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "leases", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 safe case: {report}");
 
@@ -267,6 +241,8 @@ fn proves_safe_negative_control_exhaustive_within_scope() {
         assert_eq!(sc["breaks"], false, "expected zero breaking scenarios in safe control: {sc}");
         assert_eq!(sc["gap_ms"], 0, "expected zero gap in safe control: {sc}");
     }
+    let (_, findings) = default_cli_proof_findings(td.path(), "lease-deadline-gap", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -277,9 +253,7 @@ fn reports_unknown_for_symbolic_non_constant_duration() {
     write(td.path(), "src/client/sender.ts", TELEFUNC_SHAPE_SENDER_TS);
     write(td.path(), "src/server/holder.ts", SYMBOLIC_HOLDER_TS);
 
-    let out = slopzero(td.path(), &["--study", "leases", "--format", "json"]);
-    assert_eq!(code(&out), 0);
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "leases", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 symbolic unknown case: {report}");
     assert_eq!(cases[0]["status"], "unknown");
@@ -288,6 +262,8 @@ fn reports_unknown_for_symbolic_non_constant_duration() {
         "expected symbolic reason naming parameter: {}",
         cases[0]
     );
+    let (_, findings) = default_cli_proof_findings(td.path(), "lease-deadline-gap", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -302,9 +278,7 @@ fn diff_mode_contrasts_witness_resolved_to_exhaustive_clean() {
     write(td.path(), "src/client/sender.ts", SAFE_BOUNDED_SENDER_TS);
     commit(td.path(), "bound reply timeout and tighten renewal interval");
 
-    let out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "leases", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "leases", Some("main..HEAD"));
     assert!(report["base"].is_string());
     assert!(report["head"].is_string());
 
@@ -313,37 +287,19 @@ fn diff_mode_contrasts_witness_resolved_to_exhaustive_clean() {
     let metrics = case["summary_metrics"].as_array().unwrap();
     let diff_metric = metrics.iter().find(|pair| pair[0] == "Diff vs base").map(|pair| pair[1].as_str().unwrap_or(""));
     assert_eq!(diff_metric, Some("resolved: witness -> gap-free within modeled bounds"));
+    let (_, findings) = default_cli_proof_findings(td.path(), "lease-deadline-gap", Some("main..HEAD"));
+    assert!(findings.is_empty());
 }
 
 #[test]
-fn html_study_lab_and_deterministic_outputs_match() {
+fn default_cli_outputs_are_deterministic_across_formats() {
     let td = TempDir::new().unwrap();
     write(td.path(), "package.json", r#"{"name":"html-lease","private":true,"type":"module"}"#);
     write(td.path(), "src/constants.ts", CONSTANTS_TS);
     write(td.path(), "src/client/sender.ts", TELEFUNC_SHAPE_SENDER_TS);
     write(td.path(), "src/server/holder.ts", TELEFUNC_SHAPE_HOLDER_TS);
 
-    let json1 = slopzero(td.path(), &["--study", "leases", "--format", "json"]);
-    let json2 = slopzero(td.path(), &["--study", "leases", "--format", "json"]);
-    assert_eq!(code(&json1), 0);
-    assert_eq!(code(&json2), 0);
-    let j1: Value = serde_json::from_slice(&json1.stdout).unwrap();
-    let j2: Value = serde_json::from_slice(&json2.stdout).unwrap();
-    assert_eq!(strip_timings(j1.clone()), strip_timings(j2));
-
-    let html_out = slopzero(td.path(), &["--study", "leases", "--format", "html"]);
-    assert_eq!(code(&html_out), 0);
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildLeaseLab"), "expected buildLeaseLab renderer in HTML bundle");
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let parsed_html: Value = serde_json::from_str(embedded).unwrap();
-    assert_eq!(strip_timings(parsed_html), strip_timings(j1.clone()));
-
-    let compact_out = slopzero(td.path(), &["--study", "leases", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(j1));
+    assert_default_cli_proof_rule_roundtrip(td.path(), "lease-deadline-gap", None);
 }
 
 #[test]
@@ -367,10 +323,10 @@ export function debounce(fn: () => void, delayMs: number) {
 "#,
     );
 
-    let out = slopzero(td.path(), &["--study", "leases", "--format", "json"]);
-    assert_eq!(code(&out), 0);
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "leases", None);
     assert_eq!(report["cases"], serde_json::json!([]));
+    let (_, findings) = default_cli_proof_findings(td.path(), "lease-deadline-gap", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -397,12 +353,12 @@ export class Upgrade {
     write(td.path(), "src/client/sender.ts", TELEFUNC_SHAPE_SENDER_TS);
     write(td.path(), "src/server/z_holder.ts", TELEFUNC_SHAPE_HOLDER_TS);
 
-    let out = slopzero(td.path(), &["--study", "leases", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "leases", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 paired lease case: {report}");
     let title = cases[0]["title"].as_str().unwrap();
     assert!(!title.contains("Upgrade"), "20s renewer must not cross-pair with unrelated 2s Upgrade timeout: {title}");
     assert_eq!(cases[0]["interactive"]["expire_ms"], 60_000);
+    let (_, findings) = default_cli_proof_findings(td.path(), "lease-deadline-gap", None);
+    assert_eq!(findings.len(), 1);
 }

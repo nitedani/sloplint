@@ -1,4 +1,5 @@
 export async function checked(id: string): Promise<unknown> {
+  // ^ unread-response-body-leak
   const res = await fetch(`https://api.example.com/users/${id}`)
   if (!res.ok) throw new Error(`user ${id}: ${res.status}`)
   return await res.json()

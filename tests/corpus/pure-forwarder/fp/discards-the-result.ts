@@ -4,6 +4,7 @@ async function loadGlobalContext(id: string) {
 
 // Resolves to nothing: the caller waits for the load without seeing its result.
 async function awaitGlobalContext(id: string) {
+  // ^ unread-response-body-leak
   await loadGlobalContext(id)
 }
 

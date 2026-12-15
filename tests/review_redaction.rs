@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `--study redaction` (Log Redaction Traversal Disagreement
+//! End-to-end integration tests for `symbol-log-redaction-bypass` (Log Redaction Traversal Disagreement
 //! Prover).
 
 mod support;
@@ -6,7 +6,7 @@ mod support;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
 use serde_json::Value;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, code, commit, default_cli_proof_findings, repo, run_proof_study, slopzero, write};
 use tempfile::TempDir;
 
 const NEST_BROKEN_REDACT_UTIL: &str = r#"
@@ -411,9 +411,7 @@ fn nest_shape_broken_proves_48_leaks_and_240_controls_and_fixed_proves_0_leaks()
     write(broken_td.path(), "src/services/utils/redact.util.ts", NEST_BROKEN_REDACT_UTIL);
     write(broken_td.path(), "src/services/console-logger.service.ts", NEST_CONSOLE_LOGGER);
 
-    let out = slopzero(broken_td.path(), &["--study", "redaction", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(broken_td.path(), "redaction", None);
     assert_eq!(report["study"], "redaction");
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 redaction pair, got: {report}");
@@ -430,11 +428,7 @@ fn nest_shape_broken_proves_48_leaks_and_240_controls_and_fixed_proves_0_leaks()
     assert_eq!(c["interactive"]["paths"].as_array().unwrap().len(), 3);
     assert!(c["headline"].as_str().unwrap().contains("enumerable symbol property"));
 
-    // Also included in `--study all`.
-    let all_out = slopzero(broken_td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_report: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_report["cases"].as_array().unwrap().iter().any(|x| x["study"] == "redaction" && x["status"] == "witness"));
+    assert_default_cli_proof_rule_roundtrip(broken_td.path(), "symbol-log-redaction-bypass", None);
 
     // 2. Fixed head (also traverses enumerable Object.getOwnPropertySymbols)
     let fixed_td = TempDir::new().unwrap();
@@ -442,15 +436,15 @@ fn nest_shape_broken_proves_48_leaks_and_240_controls_and_fixed_proves_0_leaks()
     write(fixed_td.path(), "src/services/utils/redact.util.ts", NEST_FIXED_REDACT_UTIL);
     write(fixed_td.path(), "src/services/console-logger.service.ts", NEST_CONSOLE_LOGGER);
 
-    let out = slopzero(fixed_td.path(), &["--study", "redaction", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(fixed_td.path(), "redaction", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 redaction pair, got: {report}");
     let c = &cases[0];
     assert_eq!(c["status"], "exhaustive_within_scope");
     assert_eq!(metric(c, "Enumerable Symbol shapes exposed"), "0/48");
     assert_eq!(metric(c, "Total clean controls"), "240/240");
+    let (_, fixed_findings) = default_cli_proof_findings(fixed_td.path(), "symbol-log-redaction-bypass", None);
+    assert!(fixed_findings.is_empty(), "fixed head should emit 0 findings: {fixed_findings:?}");
 }
 
 #[test]
@@ -502,14 +496,14 @@ export function emitEntry(entry: unknown) {
 "#,
     );
 
-    let out = slopzero(td.path(), &["--study", "redaction", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "redaction", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 renamed pair, got: {report}");
     assert_eq!(cases[0]["status"], "witness");
     assert_eq!(metric(&cases[0], "Enumerable Symbol shapes exposed"), "48/48");
     assert_eq!(metric(&cases[0], "Total clean controls"), "240/240");
+    let (_, findings) = default_cli_proof_findings(td.path(), "symbol-log-redaction-bypass", None);
+    assert_eq!(findings.len(), 1, "expected 1 renamed finding: {findings:?}");
 }
 
 #[test]
@@ -519,13 +513,13 @@ fn clean_negative_controls_fresh_clone_and_json_only_sink_report_zero_leaks() {
     write(fresh_td.path(), "package.json", r#"{"name":"fresh-clone","private":true}"#);
     write(fresh_td.path(), "src/logger.ts", FRESH_STRING_CLONE_LOGGER);
 
-    let out = slopzero(fresh_td.path(), &["--study", "redaction", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(fresh_td.path(), "redaction", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "got: {report}");
     assert_eq!(cases[0]["status"], "exhaustive_within_scope");
     assert_eq!(metric(&cases[0], "Enumerable Symbol shapes exposed"), "0/48");
+    let (_, findings) = default_cli_proof_findings(fresh_td.path(), "symbol-log-redaction-bypass", None);
+    assert!(findings.is_empty());
 
     // 2. JSON.stringify-only logger paired with string-only redactor -> 0/48 leaks
     let json_td = TempDir::new().unwrap();
@@ -533,14 +527,14 @@ fn clean_negative_controls_fresh_clone_and_json_only_sink_report_zero_leaks() {
     write(json_td.path(), "src/utils/redact.util.ts", NEST_BROKEN_REDACT_UTIL);
     write(json_td.path(), "src/json-logger.ts", JSON_ONLY_LOGGER);
 
-    let out = slopzero(json_td.path(), &["--study", "redaction", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(json_td.path(), "redaction", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "got: {report}");
     assert_eq!(cases[0]["status"], "exhaustive_within_scope");
     assert_eq!(metric(&cases[0], "Enumerable Symbol shapes exposed"), "0/48");
     assert_eq!(metric(&cases[0], "Total clean controls"), "240/240");
+    let (_, findings) = default_cli_proof_findings(json_td.path(), "symbol-log-redaction-bypass", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -551,13 +545,13 @@ fn opaque_custom_inspect_hook_and_proxy_yield_unknown() {
     write(hook_td.path(), "src/utils/redact.util.ts", NEST_BROKEN_REDACT_UTIL);
     write(hook_td.path(), "src/custom-logger.ts", CUSTOM_INSPECT_HOOK_LOGGER);
 
-    let out = slopzero(hook_td.path(), &["--study", "redaction", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(hook_td.path(), "redaction", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "got: {report}");
     assert_eq!(cases[0]["status"], "unknown");
     assert!(cases[0]["unknown_reason"].as_str().unwrap().contains("inspect.custom"));
+    let (_, findings) = default_cli_proof_findings(hook_td.path(), "symbol-log-redaction-bypass", None);
+    assert!(findings.is_empty());
 
     // 2. Proxy wrapper -> Unknown
     let proxy_td = TempDir::new().unwrap();
@@ -565,13 +559,13 @@ fn opaque_custom_inspect_hook_and_proxy_yield_unknown() {
     write(proxy_td.path(), "src/utils/redact.util.ts", NEST_BROKEN_REDACT_UTIL);
     write(proxy_td.path(), "src/proxy-logger.ts", PROXY_OPAQUE_LOGGER);
 
-    let out = slopzero(proxy_td.path(), &["--study", "redaction", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(proxy_td.path(), "redaction", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "got: {report}");
     assert_eq!(cases[0]["status"], "unknown");
     assert!(cases[0]["unknown_reason"].as_str().unwrap().contains("Proxy"));
+    let (_, findings) = default_cli_proof_findings(proxy_td.path(), "symbol-log-redaction-bypass", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -580,13 +574,13 @@ fn identity_only_weakmap_cache_on_dotted_paths_yields_shared_alias_witness() {
     write(td.path(), "package.json", r#"{"name":"weakmap-cache","private":true}"#);
     write(td.path(), "src/mask.ts", IDENTITY_CACHE_DOTTED_REDACTOR);
 
-    let out = slopzero(td.path(), &["--study", "redaction", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "redaction", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "got: {report}");
     assert_eq!(cases[0]["status"], "witness");
     assert!(cases[0]["headline"].as_str().unwrap().contains("cached by identity"));
+    let (_, findings) = default_cli_proof_findings(td.path(), "symbol-log-redaction-bypass", None);
+    assert_eq!(findings.len(), 1, "expected 1 shared-alias finding: {findings:?}");
 }
 
 #[test]
@@ -601,39 +595,43 @@ import {{ createRedactor }} from './utils/redact.util';
 
 export function logWithLiteralSecret() {{
   const mask = createRedactor(['password']);
-  return inspect(mask!({{ password: '{FIXTURE_SENTINEL}' }}));
+  if (!mask) return '';
+  return inspect(mask({{ password: '{FIXTURE_SENTINEL}' }}));
 }}
 "#
     );
     write(td.path(), "src/caller.ts", &caller);
 
-    let text_out = slopzero(td.path(), &["--study", "redaction", "--format", "text"]);
+    let text_out = slopzero(td.path(), &["--fail-on", "none", "--format", "text"]);
     assert_eq!(code(&text_out), 0);
     let text = String::from_utf8(text_out.stdout).unwrap();
     assert!(!text.contains(FIXTURE_SENTINEL), "sentinel leaked into text report: {text}");
-    assert!(text.contains("MARK_A_0001") && text.contains("MARK_B_0002"));
+    assert!(text.contains("symbol-log-redaction-bypass"), "missing rule in text report: {text}");
+    assert!(text.contains("MARK_A_0001") && text.contains("MARK_B_0002"), "expected synthetic markers in text report: {text}");
 
-    let json_out = slopzero(td.path(), &["--study", "redaction", "--format", "json"]);
+    let json_out = slopzero(td.path(), &["--fail-on", "none", "--format", "json"]);
     assert_eq!(code(&json_out), 0);
     let json_str = String::from_utf8(json_out.stdout).unwrap();
     assert!(!json_str.contains(FIXTURE_SENTINEL), "sentinel leaked into JSON report");
+    let json_val: Value = serde_json::from_str(&json_str).unwrap();
+    assert!(json_val["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "symbol-log-redaction-bypass"));
 
-    let html_out = slopzero(td.path(), &["--study", "redaction", "--format", "html"]);
+    let html_out = slopzero(td.path(), &["--fail-on", "none", "--format", "html"]);
     assert_eq!(code(&html_out), 0);
     let html = String::from_utf8(html_out.stdout).unwrap();
     assert!(!html.contains(FIXTURE_SENTINEL), "sentinel leaked into HTML report");
     let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
     let parsed_html: Value = serde_json::from_str(embedded).unwrap();
-    assert_eq!(parsed_html["cases"][0]["interactive"]["kind"], "redaction");
+    assert!(parsed_html["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "symbol-log-redaction-bypass"));
 
-    let compact_out = slopzero(td.path(), &["--study", "redaction", "--format", "html", "--compact"]);
+    let compact_out = slopzero(td.path(), &["--fail-on", "none", "--format", "html", "--compact"]);
     assert_eq!(code(&compact_out), 0);
     let compact = String::from_utf8(compact_out.stdout).unwrap();
     assert!(!compact.contains(FIXTURE_SENTINEL), "sentinel leaked into compact HTML");
     let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
     let decoded = decode_gzip_base64_json(gz);
     assert!(!decoded.to_string().contains(FIXTURE_SENTINEL), "sentinel leaked into decoded compact payload");
-    assert_eq!(decoded["cases"][0]["status"], "witness");
+    assert!(decoded["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "symbol-log-redaction-bypass"));
 }
 
 #[test]
@@ -647,24 +645,24 @@ fn diff_mode_contrasts_broken_vs_fixed_revisions() {
     write(td.path(), "src/services/utils/redact.util.ts", NEST_BROKEN_REDACT_UTIL);
     commit(td.path(), "drop symbol traversal");
 
-    let out = slopzero(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "redaction", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "redaction", Some("HEAD~1..HEAD"));
     assert!(report["base"].is_string());
     assert!(report["head"].is_string());
     let c = &report["cases"][0];
     assert_eq!(c["status"], "witness");
     assert!(c["headline"].as_str().unwrap().starts_with("Regression:"));
     assert!(metric(c, "Diff contrast").contains("0/48 to 48/48"));
+    let (_, reg_findings) = default_cli_proof_findings(td.path(), "symbol-log-redaction-bypass", Some("HEAD~1..HEAD"));
+    assert_eq!(reg_findings.len(), 1, "regression diff should emit 1 finding: {reg_findings:?}");
 
     // Reverse: Base = broken (48/48), Head = fixed (0/48) -> resolved
     write(td.path(), "src/services/utils/redact.util.ts", NEST_FIXED_REDACT_UTIL);
     commit(td.path(), "restore symbol traversal");
 
-    let out2 = slopzero(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "redaction", "--format", "json"]);
-    assert_eq!(code(&out2), 0, "stderr: {}", String::from_utf8_lossy(&out2.stderr));
-    let report2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    let report2 = run_proof_study(td.path(), "redaction", Some("HEAD~1..HEAD"));
     let c2 = &report2["cases"][0];
     assert_eq!(c2["status"], "exhaustive_within_scope");
     assert!(metric(c2, "Diff contrast").contains("48/48 to 0/48"));
+    let (_, fixed_findings) = default_cli_proof_findings(td.path(), "symbol-log-redaction-bypass", Some("HEAD~1..HEAD"));
+    assert!(fixed_findings.is_empty(), "resolved diff should emit 0 findings: {fixed_findings:?}");
 }

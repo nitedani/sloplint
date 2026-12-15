@@ -9,8 +9,6 @@ mod html;
 mod patch;
 #[path = "output/refactors.rs"]
 mod refactors;
-#[path = "output/studies.rs"]
-pub mod studies;
 #[path = "output/terminal.rs"]
 pub mod terminal;
 

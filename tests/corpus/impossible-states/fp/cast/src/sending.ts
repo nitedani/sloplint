@@ -5,6 +5,7 @@ interface Sending {
 }
 
 export async function send(sessions: string[], text: string): Promise<Sending> {
+  // ^ unread-response-body-leak
   for (const session of sessions) {
     try {
       await fetch(session, { method: 'POST', body: text })

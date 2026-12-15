@@ -1,14 +1,11 @@
-//! End-to-end integration tests for `--study once`
+//! End-to-end integration tests for `reentrant-once-callback`
 //! (Reentrant One-Shot Callback Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
 use std::path::Path;
-use std::process::Command;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const VUE_EFFECT_TS: &str = r#"
@@ -427,11 +424,8 @@ export function observe<T>(
 "#;
 
 fn run_once_json(dir: &Path, extra_args: &[&str]) -> Value {
-    let mut args = vec!["--study", "once", "--format", "json"];
-    args.extend_from_slice(extra_args);
-    let out = slopzero(dir, &args);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).expect("valid JSON study report")
+    let diff = extra_args.windows(2).find_map(|w| (w[0] == "--diff").then_some(w[1]));
+    run_proof_study(dir, "once", diff)
 }
 
 fn metric<'a>(case: &'a Value, label: &str) -> &'a str {
@@ -442,21 +436,6 @@ fn metric<'a>(case: &'a Value, label: &str) -> &'a str {
         .find(|m| m[0].as_str() == Some(label))
         .and_then(|m| m[1].as_str())
         .unwrap_or_else(|| panic!("missing metric `{label}` in {case}"))
-}
-
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
 }
 
 #[test]
@@ -712,54 +691,18 @@ fn diff_contrast_replays_witness_for_fix_and_regression() {
 }
 
 #[test]
-fn text_json_html_compact_round_trip_study_all_and_thread_determinism() {
+fn default_cli_formats_clean_fix_and_thread_determinism() {
     let td = TempDir::new().unwrap();
     write(td.path(), "package.json", r#"{"name":"once-formats","private":true,"type":"module"}"#);
     write(td.path(), "src/effect.ts", VUE_EFFECT_TS);
     write(td.path(), "src/watch.ts", VUE_WATCH_PARENT_TS);
 
-    // Text output.
-    let text_out = slopzero(td.path(), &["--study", "once"]);
-    assert_eq!(code(&text_out), 0, "stderr: {}", String::from_utf8_lossy(&text_out.stderr));
-    let text = String::from_utf8(text_out.stdout).unwrap();
-    assert!(text.contains("slopzero study (once): 1 case"), "unexpected text: {text}");
-    assert!(text.contains("464/484"), "missing 464/484 in text: {text}");
+    assert_default_cli_proof_rule_roundtrip(td.path(), "reentrant-once-callback", None);
 
-    // JSON output.
-    let json_val = run_once_json(td.path(), &[]);
-    assert_eq!(json_val["cases"].as_array().unwrap().len(), 1);
-
-    // HTML output round-trips identical JSON payload with `interactive: null`.
-    let html_out = slopzero(td.path(), &["--study", "once", "--format", "html"]);
-    assert_eq!(code(&html_out), 0, "stderr: {}", String::from_utf8_lossy(&html_out.stderr));
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let html_val: Value = serde_json::from_str(embedded).unwrap();
-    assert_eq!(strip_timings(html_val), strip_timings(json_val.clone()));
-
-    // Compact HTML round-trips identical JSON payload.
-    let compact_out = slopzero(td.path(), &["--study", "once", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0, "stderr: {}", String::from_utf8_lossy(&compact_out.stderr));
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(json_val.clone()));
-
-    // `--study all` includes the `once` case.
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0, "stderr: {}", String::from_utf8_lossy(&all_out.stderr));
-    let all_val: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(
-        all_val["cases"].as_array().unwrap().iter().any(|c| c["study"] == "once" && c["status"] == "witness"),
-        "expected `--study all` to include once witness: {all_val}"
-    );
-
-    // 1-vs-4 thread determinism.
-    let bin = env!("CARGO_BIN_EXE_slopzero");
-    let run_threads = |n: &str| -> Value {
-        let out =
-            Command::new(bin).env("RAYON_NUM_THREADS", n).args(["--study", "once", "--format", "json"]).arg(td.path()).output().unwrap();
-        assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-        strip_timings(serde_json::from_slice(&out.stdout).unwrap())
-    };
-    assert_eq!(run_threads("1"), run_threads("4"));
+    let td_ok = TempDir::new().unwrap();
+    write(td_ok.path(), "package.json", r#"{"name":"once-fixed-cli","private":true,"type":"module"}"#);
+    write(td_ok.path(), "src/effect.ts", VUE_EFFECT_TS);
+    write(td_ok.path(), "src/watch.ts", VUE_WATCH_FIXED_TS);
+    let (_, fixed_findings) = default_cli_proof_findings(td_ok.path(), "reentrant-once-callback", None);
+    assert!(fixed_findings.is_empty(), "expected 0 findings on fixed code: {fixed_findings:?}");
 }

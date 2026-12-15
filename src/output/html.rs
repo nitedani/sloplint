@@ -243,7 +243,7 @@ fn render_page(report: &Report, compact: bool) -> String {
     render_shell(&report.repo, &identity(report), &out, &data, &view, compact)
 }
 
-pub(super) fn render_shell(repo: &str, identity: &str, body: &str, data: &Value, view: &Value, compact: bool) -> String {
+fn render_shell(repo: &str, identity: &str, body: &str, data: &Value, view: &Value, compact: bool) -> String {
     let (data_slot, view_slot) =
         if compact { (String::new(), String::new()) } else { (encode_script_json(data), encode_script_json(view)) };
     let mut page = format!(

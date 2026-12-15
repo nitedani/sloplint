@@ -83,12 +83,20 @@ fn build_from(
         (None, None) => true,
         _ => false,
     };
+    let is_ci_config = |p: &RepoPath| {
+        let s = p.as_str();
+        s.ends_with(".json") || s.ends_with(".yml") || s.ends_with(".yaml")
+    };
     let same_layout = previous.is_some_and(|(base, changed)| {
         snapshot.paths() == base.snapshot.paths()
             && snapshot.links() == base.snapshot.links()
             && changed.iter().all(|p| !is_manifest(p))
             && snapshot.paths().iter().filter(|p| is_manifest(p)).all(|p| same_text(base, p))
     });
+    let same_ci_layout = same_layout
+        && previous.is_some_and(|(base, changed)| {
+            changed.iter().all(|p| !is_ci_config(p)) && snapshot.paths().iter().filter(|p| is_ci_config(p)).all(|p| same_text(base, p))
+        });
     let (workspace, cached_resolver) = if same_layout {
         (prev.expect("same_layout requires prev").workspace.clone(), None)
     } else {
@@ -191,6 +199,7 @@ fn build_from(
         summaries: Vec::new(),
         installed: Default::default(),
         flow: Default::default(),
+        ci_findings: Arc::from([]),
     };
     program.demand = demand::index(&program);
     program.frontier = frontier::find(&program);
@@ -224,20 +233,39 @@ fn build_from(
     program.flow.findings.extend(linked);
     findings.extend(typecheck_findings?);
     profile.mark("flow");
-    let rule_findings: Vec<Vec<Finding>> = RULES
-        .par_iter()
-        .filter_map(|rule| match rule.run {
-            Run::Program(run) | Run::LocalAndProgram(_, run) => {
+    let ci_rule = &crate::rules::proofs::CI_TYPECHECK_BLIND_SPOT;
+    let (rule_findings, ci_findings): (Vec<Vec<Finding>>, Arc<[Finding]>) = rayon::join(
+        || {
+            RULES
+                .par_iter()
+                .filter(|rule| !std::ptr::eq(**rule, ci_rule))
+                .filter_map(|rule| match rule.run {
+                    Run::Program(run) | Run::LocalAndProgram(_, run) => {
+                        let mut out = Vec::new();
+                        run(&program, &mut out);
+                        Some(out)
+                    }
+                    _ => None,
+                })
+                .collect()
+        },
+        || {
+            if same_ci_layout {
+                Arc::clone(&prev.expect("same_ci_layout requires prev").ci_findings)
+            } else {
                 let mut out = Vec::new();
-                run(&program, &mut out);
-                Some(out)
+                if let Run::Program(run) = ci_rule.run {
+                    run(&program, &mut out);
+                }
+                Arc::from(out)
             }
-            _ => None,
-        })
-        .collect();
+        },
+    );
     for batch in rule_findings {
         findings.extend(batch);
     }
+    findings.extend(ci_findings.iter().cloned());
+    program.ci_findings = ci_findings;
     summaries::resolve_pending(&program, &mut findings);
     profile.mark("rules");
     #[cfg(feature = "profiling")]

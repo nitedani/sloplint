@@ -47,41 +47,8 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | `slopzero packages/app` | Findings under one path, with callers elsewhere in the repository |
 | `slopzero --only floating-promise,swallowed-error` | Only the named rules |
 | `slopzero --budget none` | Check every candidate fix with no time limit |
-| `slopzero --study consumers --diff origin/main` | Run the absent-consumer TypeScript study between revisions |
-| `slopzero --study chunks` | Run the UTF-8 chunk-boundary partition study |
-| `slopzero --study restart` | Run the mid-save crash and recovery study |
-| `slopzero --study ci` | Prove CI typecheck tsconfig coverage and synthesize minimal cover |
-| `slopzero --study parity` | Prove fast-path vs fallback stderr transcript equivalence via 4-register product BFS |
-| `slopzero --study wake` | Prove async-generator cancellation deadlocks and synthesize wake edge |
-| `slopzero --study memo` | Prove cache-key input omissions and lossy NaN collisions via two-call replay |
-| `slopzero --study fields` | Prove FormData / URLSearchParams multi-value codec fidelity across all 341 finite sequences |
-| `slopzero --study replay` | Prove React Strict Mode effect replay destination drift across the 48-mount navigation matrix |
-| `slopzero --study buffers` | Prove hidden backing-ArrayBuffer retention across queued typed-array views and Pareto copy schedules |
-| `slopzero --study bindings` | Prove tree-shaker array-destructuring comma-elision slot shifts across arities 2–6 |
-| `slopzero --study leases` | Prove client-renew vs server-expire lease deadline gaps, ties, and unanswered-reply stalls via closed-form and DBM timing analysis |
-| `slopzero --study bodies` | Prove HTTP response-body ownership and unread cancellation obligations across redirect loops, helper handoffs, and pre-reader throws |
-| `slopzero --study redaction` | Prove log-redactor vs formatter traversal disagreements across enumerable Symbol keys (`util.inspect` / `console.log` vs `JSON.stringify`) |
-| `slopzero --study schema` | Prove JSON Schema `allOf` closed×open composition acceptance-boundary false accepts across all 1,024 finite 3-key cases and reachable exports |
-| `slopzero --study scopes` | Prove concurrent scope ownership & predecessor-chain corruption across all 576 out-of-order entry/exit schedules (including quiescence-hidden leaks) |
-| `slopzero --study limits` | Prove SQL pagination cardinality and dropped `LIMIT 0` queries across simple `SELECT` and `UNION ALL` compound blocks |
-| `slopzero --study publication` | Prove async queue-take vs publication-barrier races where concurrent imports miss both primary and fallback registry lookups while registration is in flight |
-| `slopzero --study negotiation` | Prove RFC 9110 §12.5.1 HTTP content-negotiation specificity & quality selection across the 4,800-request wildcard matrix and 320 no-wildcard controls |
-| `slopzero --study drain` | Prove Node/Web stream backpressure and premature writes before `'drain'` across 126 chunk sequences × H ∈ {1, 2, 3} and bounded product-graph SCC analysis |
-| `slopzero --study hydration` | Prove SSR hydration comment-nesting & marker-depth parity across all balanced forests (0–4 nested pairs) via bounded DFA language intersection |
-| `slopzero --study upsert` | Prove SQL upsert conflict-action preservation across chained builder methods and dialect joins over the 3-key 8-mask conflict model (158 clause lists, 1,264 cases) |
-| `slopzero --study sourcemaps` | Prove stack-frame wrapper-prefix UTF-16 offset & ECMA-426 source-map remap fidelity across first-line and later-line coordinates |
-| `slopzero --study route-match` | Prove route-selection vs active-state hook pathname percent-decoding parity across the bounded 135-path matrix (lost matches, changed captures, and `%2F` delimiter preservation) |
-| `slopzero --study removal` | Prove keyed handle-registry stale removal identity & subscriber observation soundness via bounded handle-history BFS (`<= 2` keys, `<= 6` calls, `<= 6` handles, `<= 4,096` states) |
-| `slopzero --study countdown` | Prove multi-chunk clamped `setTimeout` countdown termination and elapsed-time reset cycles across the 24-point canonical grid and interval-split safe-integer domain |
-| `slopzero --study invalidation` | Prove reactive Proxy read-trap to array-length write-trap invalidation fidelity across all 89,440 `(L, d, i)` triples x string/numeric writes (lexicographic missed deletions and excess invalidations) |
-| `slopzero --study export-order` | Prove ordered `package.json#exports` reachability (shadowed `types` / narrower branches after `default`) and static build-hook generator regeneration drift |
-| `slopzero --study once` | Prove reentrant one-shot callback invocation bounds across 484 explicit-stack histories (detecting synchronous reentry before `finally` cleanup vs pre-callout claim/stop) |
-| `slopzero --study subscribe-gap` | Prove external-store subscription-gap stale snapshots between observer construction and listener attachment across all 6,652 bounded write histories (`0..=5` writes over `{0, 1, 2}`, 2,005 empty-gap controls) |
-| `slopzero --study all --format html > study.html` | Run all studies and render the interactive HTML Study Laboratory |
 
-Every enabled rule always runs and every finding is always reported in full. `--budget` (`20s` default, `60s`, `1m`, `500ms`, or `none`) bounds how long slopzero spends checking candidate fixes; it never drops findings and never changes the exit code.
-
-`--study <consumers|chunks|restart|ci|parity|wake|memo|fields|replay|buffers|bindings|leases|bodies|redaction|schema|scopes|limits|publication|negotiation|drain|hydration|upsert|sourcemaps|route-match|removal|countdown|invalidation|export-order|once|subscribe-gap|all>` runs deterministic offline studies and renders `--format text`, `--format json`, or `--format html` (including `--compact`). Study runs always exit `0` on completion (outside `--fail-on`) and reject `--fix`, `--patch`, `--update-allow`, and `--format sarif` with exit `2`.
+Every enabled rule — including all 30 whole-program offline proof engines — always runs by default and every finding is always reported in full. `--budget` (`20s` default, `60s`, `1m`, `500ms`, or `none`) bounds how long slopzero spends checking candidate fixes; it never drops findings and never changes the exit code.
 
 Use `--fix --dry-run` to preview planned file modifications, additions, deletions and line counts without writing to disk. Use `--patch <FILE>` to export the composed diff for `git apply` without mutating the working tree. Add `--fix-rules <RULES>` (comma-separated or repeated) to restrict `--fix` or `--patch` to verified moves for those rules.
 

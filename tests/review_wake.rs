@@ -1,11 +1,9 @@
-//! End-to-end integration tests for `--study wake` (Cancellation Deadlock / Closed-Wait Prover).
+//! End-to-end integration tests for `async-generator-cancel-deadlock` (Cancellation Deadlock / Closed-Wait Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const REQUEST_CONTEXT_TS: &str = r#"
@@ -243,22 +241,8 @@ declare function createPushReadable(onCancel: () => void, onDrain: () => void): 
 declare function createPushReadableStream(onCancel: () => void, onDrain: () => void): any
 "#;
 
-fn run_wake_json(dir: &std::path::Path, extra: &[&str]) -> Value {
-    let mut args = vec!["--study", "wake", "--format", "json"];
-    args.extend_from_slice(extra);
-    let out = slopzero(dir, &args);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).expect("valid JSON study report")
-}
-
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
+fn run_wake_json(dir: &std::path::Path, diff: Option<&str>) -> Value {
+    run_proof_study(dir, "wake", diff)
 }
 
 #[test]
@@ -270,7 +254,7 @@ fn telefunc_23da6e090_proves_8_of_8_stalls_and_synthesizes_wake_repair() {
     write(td.path(), "src/serialize.ts", SERIALIZE_TS);
     write(td.path(), "src/StreamingResponseBody.ts", TELEFUNC_BUGGY_STREAM_BODY_TS);
 
-    let report = run_wake_json(td.path(), &[]);
+    let report = run_wake_json(td.path(), None);
     assert_eq!(report["study"], "wake");
     let cases = report["cases"].as_array().expect("cases array");
     assert_eq!(cases.len(), 1, "expected 1 wake case: {report}");
@@ -310,27 +294,7 @@ fn telefunc_23da6e090_proves_8_of_8_stalls_and_synthesizes_wake_repair() {
     assert!(!interactive["cycle"].as_array().unwrap().is_empty());
     assert!(interactive["repair_code"].as_str().unwrap().contains("cancelledPromise"));
 
-    // `--study all` includes the wake witness.
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0, "stderr: {}", String::from_utf8_lossy(&all_out.stderr));
-    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_json["cases"].as_array().unwrap().iter().any(|c| c["study"] == "wake" && c["status"] == "witness"));
-
-    // `--format html` and `--format html --compact` round-trip cleanly.
-    let html_out = slopzero(td.path(), &["--study", "wake", "--format", "html"]);
-    assert_eq!(code(&html_out), 0, "stderr: {}", String::from_utf8_lossy(&html_out.stderr));
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildWakeLab"), "expected buildWakeLab renderer in HTML bundle");
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let parsed_html: Value = serde_json::from_str(embedded).unwrap();
-    assert_eq!(strip_timings(parsed_html), strip_timings(report.clone()));
-
-    let compact_out = slopzero(td.path(), &["--study", "wake", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0, "stderr: {}", String::from_utf8_lossy(&compact_out.stderr));
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    let decoded: Value = serde_json::from_reader(GzDecoder::new(STANDARD.decode(gz).unwrap().as_slice())).unwrap();
-    assert_eq!(strip_timings(decoded), strip_timings(report));
+    assert_default_cli_proof_rule_roundtrip(td.path(), "async-generator-cancel-deadlock", None);
 }
 
 #[test]
@@ -342,7 +306,7 @@ fn telefunc_c088d24fb_fix_proves_zero_stalls_exhaustive_within_scope() {
     write(td.path(), "src/serialize.ts", SERIALIZE_TS);
     write(td.path(), "src/StreamingResponseBody.ts", TELEFUNC_FIXED_STREAM_BODY_TS);
 
-    let report = run_wake_json(td.path(), &[]);
+    let report = run_wake_json(td.path(), None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 case: {report}");
     let case = &cases[0];
@@ -353,6 +317,8 @@ fn telefunc_c088d24fb_fix_proves_zero_stalls_exhaustive_within_scope() {
         case["summary_metrics"].as_array().unwrap().iter().map(|m| (m[0].as_str().unwrap(), m[1].as_str().unwrap())).collect();
     assert!(metrics.contains(&("Stalled cancellations", "0/8")), "metrics: {metrics:?}");
     assert!(metrics.contains(&("Normal controls", "4/4")), "metrics: {metrics:?}");
+    let (_, findings) = default_cli_proof_findings(td.path(), "async-generator-cancel-deadlock", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -366,7 +332,7 @@ fn diff_mode_contrasts_base_vs_head_cancellation_reachability() {
     write(td.path(), "src/StreamingResponseBody.ts", TELEFUNC_FIXED_STREAM_BODY_TS);
     commit(td.path(), "race cancellation promise on disconnect");
 
-    let report = run_wake_json(td.path(), &["--diff", "main..HEAD"]);
+    let report = run_wake_json(td.path(), Some("main..HEAD"));
     assert!(report["base"].is_string());
     assert!(report["head"].is_string());
     let case = &report["cases"][0];
@@ -374,6 +340,8 @@ fn diff_mode_contrasts_base_vs_head_cancellation_reachability() {
     let metrics: Vec<(&str, &str)> =
         case["summary_metrics"].as_array().unwrap().iter().map(|m| (m[0].as_str().unwrap(), m[1].as_str().unwrap())).collect();
     assert!(metrics.iter().any(|(k, v)| *k == "Diff" && v.starts_with("fixed (")), "metrics: {metrics:?}");
+    let (_, findings) = default_cli_proof_findings(td.path(), "async-generator-cancel-deadlock", Some("main..HEAD"));
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -404,8 +372,10 @@ export async function pumpWithAbortReject(
 }
 "#,
         );
-        let report = run_wake_json(td.path(), &[]);
+        let report = run_wake_json(td.path(), None);
         assert_eq!(report["cases"][0]["status"], "exhaustive_within_scope", "abort-race: {report}");
+        let (_, findings) = default_cli_proof_findings(td.path(), "async-generator-cancel-deadlock", None);
+        assert!(findings.is_empty());
     }
 
     // 2. Race includes an unmanaged external timeout -> Unknown with explicit unknown_reason.
@@ -435,9 +405,11 @@ export async function pumpWithTimeout(
 }
 "#,
         );
-        let report = run_wake_json(td.path(), &[]);
+        let report = run_wake_json(td.path(), None);
         assert_eq!(report["cases"][0]["status"], "unknown", "timeout-race: {report}");
         assert!(report["cases"][0]["unknown_reason"].as_str().unwrap().contains("timer"), "timeout unknown_reason: {report}");
+        let (_, findings) = default_cli_proof_findings(td.path(), "async-generator-cancel-deadlock", None);
+        assert!(findings.is_empty());
     }
 
     // 3. Cancellation before first pull with pre-pull guard + abort race -> ExhaustiveWithinScope.
@@ -467,7 +439,7 @@ export async function pumpWithPrecheck(
 }
 "#,
         );
-        let report = run_wake_json(td.path(), &[]);
+        let report = run_wake_json(td.path(), None);
         let case = &report["cases"][0];
         assert_eq!(case["status"], "exhaustive_within_scope", "pre-pull: {report}");
         assert!(
@@ -514,7 +486,7 @@ export async function pumpMain(
 }
 "#,
         );
-        let report = run_wake_json(td.path(), &[]);
+        let report = run_wake_json(td.path(), None);
         let case = &report["cases"][0];
         assert_eq!(case["status"], "unknown", "two-holds: {report}");
         assert!(case["unknown_reason"].as_str().unwrap().contains("releaseSideChannel"), "expected extra hold in unknown_reason: {case}");
@@ -547,7 +519,7 @@ export async function pumpReadableStream(
 }
 "#,
         );
-        let report = run_wake_json(td.path(), &[]);
+        let report = run_wake_json(td.path(), None);
         assert_eq!(report["cases"][0]["status"], "exhaustive_within_scope", "interruptible: {report}");
     }
 
@@ -576,7 +548,7 @@ export async function pumpOpaque(abortSignal: AbortSignal, onComplete: () => voi
 }
 "#,
         );
-        let report = run_wake_json(td.path(), &[]);
+        let report = run_wake_json(td.path(), None);
         assert_eq!(report["cases"][0]["status"], "unknown", "opaque: {report}");
         assert!(report["cases"][0]["unknown_reason"].as_str().unwrap().contains("opaque"), "opaque unknown_reason: {report}");
     }

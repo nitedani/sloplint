@@ -1,13 +1,9 @@
-//! End-to-end integration tests for `--study limits` (SQL Cardinality & Dropped-Limit Prover).
+//! End-to-end integration tests for `sql-dropped-limit-zero` (SQL Cardinality & Dropped-Limit Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use std::path::Path;
-use std::process::Command;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const DIALECT_BROKEN_TEMPLATE: &str = r#"
@@ -240,21 +236,6 @@ export function distinctUnionSetOp(limit?: number) {
 }
 "#;
 
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
-}
-
 fn metric<'a>(case: &'a Value, key: &str) -> &'a str {
     case["summary_metrics"]
         .as_array()
@@ -271,10 +252,6 @@ fn parse_ratio(s: &str) -> (usize, usize) {
     (a.parse().unwrap(), b.parse().unwrap())
 }
 
-fn slopzero_with_threads(dir: &Path, args: &[&str], threads: &str) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_slopzero")).current_dir(dir).env("RAYON_NUM_THREADS", threads).args(args).output().unwrap()
-}
-
 #[test]
 fn three_dialect_drizzle_fixture_proves_39_of_39_broken_and_0_of_39_fixed() {
     let td_bad = TempDir::new().unwrap();
@@ -283,9 +260,7 @@ fn three_dialect_drizzle_fixture_proves_39_of_39_broken_and_0_of_39_fixed() {
     write(td_bad.path(), "src/mysql/dialect.ts", DIALECT_BROKEN_TEMPLATE);
     write(td_bad.path(), "src/sqlite/dialect.ts", DIALECT_BROKEN_TEMPLATE);
 
-    let out_bad = slopzero(td_bad.path(), &["--study", "limits", "--format", "json"]);
-    assert_eq!(code(&out_bad), 0, "stderr: {}", String::from_utf8_lossy(&out_bad.stderr));
-    let rep_bad: Value = serde_json::from_slice(&out_bad.stdout).unwrap();
+    let rep_bad = run_proof_study(td_bad.path(), "limits", None);
     let cases_bad = rep_bad["cases"].as_array().unwrap();
     assert_eq!(cases_bad.len(), 6, "expected 6 dialect sites (3 simple + 3 compound): {rep_bad}");
 
@@ -318,9 +293,7 @@ fn three_dialect_drizzle_fixture_proves_39_of_39_broken_and_0_of_39_fixed() {
     write(td_fix.path(), "src/mysql/dialect.ts", DIALECT_FIXED_TEMPLATE);
     write(td_fix.path(), "src/sqlite/dialect.ts", DIALECT_FIXED_TEMPLATE);
 
-    let out_fix = slopzero(td_fix.path(), &["--study", "limits", "--format", "json"]);
-    assert_eq!(code(&out_fix), 0, "stderr: {}", String::from_utf8_lossy(&out_fix.stderr));
-    let rep_fix: Value = serde_json::from_slice(&out_fix.stdout).unwrap();
+    let rep_fix = run_proof_study(td_fix.path(), "limits", None);
     let cases_fix = rep_fix["cases"].as_array().unwrap();
     assert_eq!(cases_fix.len(), 6, "{rep_fix}");
 
@@ -344,9 +317,7 @@ fn renamed_identifiers_and_moved_files_preserve_exact_verdict() {
     write(td.path(), "package.json", r#"{"name":"renamed-fixture","private":true,"type":"module"}"#);
     write(td.path(), "src/arbitrary/path/engine_x.ts", RENAMED_BROKEN);
 
-    let out = slopzero(td.path(), &["--study", "limits", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rep = run_proof_study(td.path(), "limits", None);
     let cases = rep["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2, "{rep}");
 
@@ -366,9 +337,7 @@ fn offset_zero_truthiness_omission_is_clean_while_offset_one_drop_is_witness() {
     write(td.path(), "package.json", r#"{"name":"offset-check","private":true,"type":"module"}"#);
     write(td.path(), "src/paginate.ts", OFFSET_ZERO_NEAR_MISS);
 
-    let out = slopzero(td.path(), &["--study", "limits", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rep = run_proof_study(td.path(), "limits", None);
     let cases = rep["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 3, "{rep}");
 
@@ -394,9 +363,7 @@ fn inner_vs_outer_limits_and_builder_styles_are_proved_accurately() {
     write(td.path(), "src/nested.ts", INNER_VS_OUTER_LIMITS);
     write(td.path(), "src/builders.ts", BUILDER_STYLES);
 
-    let out = slopzero(td.path(), &["--study", "limits", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rep = run_proof_study(td.path(), "limits", None);
     let cases = rep["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 5, "{rep}");
 
@@ -424,9 +391,7 @@ fn unmodeled_coercions_raw_holes_sentinels_and_distinct_union_return_unknown() {
     write(td.path(), "package.json", r#"{"name":"unknown-cases","private":true,"type":"module"}"#);
     write(td.path(), "src/unknowns.ts", UNKNOWN_CASES);
 
-    let out = slopzero(td.path(), &["--study", "limits", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rep = run_proof_study(td.path(), "limits", None);
     let cases = rep["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 6, "{rep}");
     for c in cases {
@@ -442,9 +407,7 @@ fn diff_contrast_formats_round_trip_and_thread_count_determinism() {
     commit(td.path(), "guard zero limit with typeof number && >= 0");
 
     // Broken base -> fixed head: resolved!
-    let resolved = slopzero(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "limits", "--format", "json"]);
-    assert_eq!(code(&resolved), 0, "stderr: {}", String::from_utf8_lossy(&resolved.stderr));
-    let j_res: Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    let j_res = run_proof_study(td.path(), "limits", Some("HEAD~1..HEAD"));
     let res_cases = j_res["cases"].as_array().unwrap();
     assert_eq!(res_cases.len(), 2);
     for c in res_cases {
@@ -454,9 +417,7 @@ fn diff_contrast_formats_round_trip_and_thread_count_determinism() {
     }
 
     // Reverse diff (fixed base -> broken head): regression!
-    let regressed = slopzero(td.path(), &["--diff", "HEAD..HEAD~1", "--study", "limits", "--format", "json"]);
-    assert_eq!(code(&regressed), 0, "stderr: {}", String::from_utf8_lossy(&regressed.stderr));
-    let j_reg: Value = serde_json::from_slice(&regressed.stdout).unwrap();
+    let j_reg = run_proof_study(td.path(), "limits", Some("HEAD..HEAD~1"));
     let reg_cases = j_reg["cases"].as_array().unwrap();
     assert_eq!(reg_cases.len(), 2);
     for c in reg_cases {
@@ -465,43 +426,12 @@ fn diff_contrast_formats_round_trip_and_thread_count_determinism() {
         assert!(contrast.starts_with("regression:"), "expected regression contrast, got: {contrast}");
     }
 
-    // Text, JSON, HTML, and compact HTML round-trip on broken revision.
+    // Default CLI emits 0 findings on fixed head `td`, and catches `sql-dropped-limit-zero` across all formats on broken fixture.
+    let (_, fixed_findings) = default_cli_proof_findings(td.path(), "sql-dropped-limit-zero", None);
+    assert!(fixed_findings.is_empty(), "expected 0 findings on fixed code: {fixed_findings:?}");
+
     let td_round = TempDir::new().unwrap();
     write(td_round.path(), "package.json", r#"{"name":"round-trip","private":true,"type":"module"}"#);
     write(td_round.path(), "src/dialect.ts", DIALECT_BROKEN_TEMPLATE);
-
-    let txt_out = slopzero(td_round.path(), &["--study", "limits", "--format", "text"]);
-    assert_eq!(code(&txt_out), 0);
-    let txt = String::from_utf8(txt_out.stdout).unwrap();
-    assert!(txt.contains("A page size of zero lets one row through because the query drops its limit."), "{txt}");
-    assert!(txt.contains("[limits]"), "{txt}");
-
-    let j1_out = slopzero_with_threads(td_round.path(), &["--study", "limits", "--format", "json"], "1");
-    let j4_out = slopzero_with_threads(td_round.path(), &["--study", "limits", "--format", "json"], "4");
-    assert_eq!(code(&j1_out), 0);
-    assert_eq!(code(&j4_out), 0);
-    let j1: Value = serde_json::from_slice(&j1_out.stdout).unwrap();
-    let j4: Value = serde_json::from_slice(&j4_out.stdout).unwrap();
-    assert_eq!(strip_timings(j1.clone()), strip_timings(j4), "1-thread vs 4-thread JSON must match");
-
-    let html_out = slopzero(td_round.path(), &["--study", "limits", "--format", "html"]);
-    assert_eq!(code(&html_out), 0);
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(
-        html.contains("study-evidence") && html.contains("buildCardBody"),
-        "HTML must use shared one-sentence/one-disclosure Evidence card"
-    );
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    assert_eq!(strip_timings(serde_json::from_str(embedded).unwrap()), strip_timings(j1.clone()));
-
-    let compact_out = slopzero(td_round.path(), &["--study", "limits", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(j1));
-
-    let all_out = slopzero(td_round.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_json["cases"].as_array().unwrap().iter().any(|c| c["study"] == "limits"), "expected limits case inside --study all");
+    assert_default_cli_proof_rule_roundtrip(td_round.path(), "sql-dropped-limit-zero", None);
 }

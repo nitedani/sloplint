@@ -1112,6 +1112,7 @@ impl Graph {
             summaries: Vec::new(),
             installed: Report::default(),
             flow: FlowResults::default(),
+            ci_findings: std::sync::Arc::from([]),
         };
         (joined, user_deps)
     }

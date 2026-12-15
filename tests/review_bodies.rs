@@ -1,11 +1,8 @@
-//! End-to-end integration tests for `--study bodies` (Response-Body Ownership & Cancellation Prover).
+//! End-to-end integration tests for `unread-response-body-leak` (Response-Body Ownership & Cancellation Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
-use serde_json::Value;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const BROKEN_REDIRECTS_TS: &str = r#"
@@ -258,21 +255,6 @@ export async function pullResource(url: string, limit: number): Promise<Uint8Arr
 }
 "#;
 
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
-}
-
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
 #[test]
 fn proves_exact_76_of_76_and_34_of_40_on_multifile_redirect_status_size_pipeline() {
     let td = TempDir::new().unwrap();
@@ -281,9 +263,7 @@ fn proves_exact_76_of_76_and_34_of_40_on_multifile_redirect_status_size_pipeline
     write(td.path(), "src/download-blob.ts", BROKEN_DOWNLOAD_BLOB_TS);
     write(td.path(), "src/read-response-with-size-limit.ts", BROKEN_READ_SIZE_LIMIT_TS);
 
-    let out = slopzero(td.path(), &["--study", "bodies", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "bodies", None);
     assert_eq!(report["study"], "bodies");
 
     let cases = report["cases"].as_array().expect("cases array");
@@ -308,11 +288,7 @@ fn proves_exact_76_of_76_and_34_of_40_on_multifile_redirect_status_size_pipeline
     assert_eq!(lab["obligations"]["header_limit_rejected"]["required"], 8);
     assert_eq!(lab["obligations"]["header_limit_rejected"]["unattempted"], 8);
 
-    // Also included under `--study all`.
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_report: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_report["cases"].as_array().unwrap().iter().any(|c| c["study"] == "bodies"), "expected bodies case in --study all");
+    assert_default_cli_proof_rule_roundtrip(td.path(), "unread-response-body-leak", None);
 }
 
 #[test]
@@ -387,9 +363,7 @@ export async function x2(u: string, cap: number): Promise<Uint8Array> {
 "#,
     );
 
-    let out = slopzero(td.path(), &["--study", "bodies", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "bodies", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1);
     assert_eq!(cases[0]["status"], "witness");
@@ -399,6 +373,8 @@ export async function x2(u: string, cap: number): Promise<Uint8Array> {
     assert_eq!(lab["obligations_required"], 76);
     assert_eq!(lab["obligations_unattempted"], 76);
     assert_eq!(lab["direct_controls_clean"], 6);
+    let (_, findings) = default_cli_proof_findings(td.path(), "unread-response-body-leak", None);
+    assert_eq!(findings.len(), 1);
 }
 
 #[test]
@@ -411,9 +387,7 @@ fn fixed_multifile_and_inline_catch_pipelines_prove_exhaustive_within_scope() {
     write(td.path(), "src/read-response-with-size-limit.ts", FIXED_READ_SIZE_LIMIT_TS);
     write(td.path(), "src/inline.ts", INLINE_CATCH_FIXED_TS);
 
-    let out = slopzero(td.path(), &["--study", "bodies", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "bodies", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2, "expected 2 clean cases: {report}");
 
@@ -427,6 +401,8 @@ fn fixed_multifile_and_inline_catch_pipelines_prove_exhaustive_within_scope() {
         assert_eq!(lab["primary_errors_masked"], 0);
         assert_eq!(lab["direct_controls_clean"], 6);
     }
+    let (_, findings) = default_cli_proof_findings(td.path(), "unread-response-body-leak", None);
+    assert!(findings.is_empty(), "fixed pipelines should emit 0 findings: {findings:?}");
 }
 
 #[test]
@@ -492,9 +468,7 @@ export async function uncaughtCancelMasksPrimaryError(url: string): Promise<stri
 "#,
     );
 
-    let out = slopzero(td.path(), &["--study", "bodies", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "bodies", None);
     let cases = report["cases"].as_array().unwrap();
     let find = |name: &str| {
         cases.iter().find(|c| c["interactive"]["entry_name"] == name).unwrap_or_else(|| panic!("missing case {name} in {report}"))
@@ -515,6 +489,9 @@ export async function uncaughtCancelMasksPrimaryError(url: string): Promise<stri
     assert_eq!(masked["status"], "witness", "uncaught cancel rejection must be witness: {masked}");
     assert_eq!(masked["interactive"]["obligations_unattempted"], 0);
     assert!(masked["interactive"]["primary_errors_masked"].as_u64().unwrap() > 0, "expected masked primary error count > 0: {masked}");
+
+    let (_, findings) = default_cli_proof_findings(td.path(), "unread-response-body-leak", None);
+    assert_eq!(findings.len(), 2, "expected 2 witness findings: {findings:?}");
 }
 
 #[test]
@@ -541,15 +518,15 @@ export async function delegateExternal(url: string) {
 "#,
     );
 
-    let out = slopzero(td.path(), &["--study", "bodies", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "bodies", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2, "expected 2 unknown cases: {report}");
     for c in cases {
         assert_eq!(c["status"], "unknown", "expected unknown status: {c}");
         assert!(c["unknown_reason"].is_string(), "expected unknown_reason: {c}");
     }
+    let (_, findings) = default_cli_proof_findings(td.path(), "unread-response-body-leak", None);
+    assert!(findings.is_empty(), "unknown cases must emit 0 findings: {findings:?}");
 }
 
 #[test]
@@ -567,9 +544,7 @@ fn diff_mode_contrasts_broken_base_to_fixed_head_and_roundtrips_html_compact() {
     write(td.path(), "src/read-response-with-size-limit.ts", FIXED_READ_SIZE_LIMIT_TS);
     commit(td.path(), "cancel unread response bodies");
 
-    let json_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "bodies", "--format", "json"]);
-    assert_eq!(code(&json_out), 0, "stderr: {}", String::from_utf8_lossy(&json_out.stderr));
-    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "bodies", Some("main..HEAD"));
     assert!(report["base"].is_string());
     assert!(report["head"].is_string());
     let case = &report["cases"][0];
@@ -578,19 +553,8 @@ fn diff_mode_contrasts_broken_base_to_fixed_head_and_roundtrips_html_compact() {
     let diff_metric = metrics.iter().find(|m| m[0] == "Diff vs base").and_then(|m| m[1].as_str()).expect("Diff vs base metric");
     assert!(diff_metric.starts_with("resolved:"), "expected resolved diff contrast, got: {diff_metric}");
     assert!(diff_metric.contains("76/76"), "expected base 76/76 in diff contrast: {diff_metric}");
-
-    // HTML & compact HTML round-trip match JSON payload identically.
-    let html_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "bodies", "--format", "html"]);
-    assert_eq!(code(&html_out), 0);
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    assert_eq!(strip_timings(serde_json::from_str(embedded).unwrap()), strip_timings(report.clone()));
-
-    let compact_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "bodies", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(report));
+    let (_, fixed_findings) = default_cli_proof_findings(td.path(), "unread-response-body-leak", Some("main..HEAD"));
+    assert!(fixed_findings.is_empty(), "resolved diff should emit 0 findings: {fixed_findings:?}");
 }
 
 #[test]
@@ -619,9 +583,7 @@ export async function ternaryOkOnlyConsumesOkBranch(url: string) {
         ),
     ]);
 
-    let out = slopzero(td.path(), &["--study", "bodies", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "bodies", None);
     let cases = report["cases"].as_array().unwrap();
     let by_name = |needle: &str| cases.iter().find(|c| c["id"].as_str().unwrap_or("").contains(needle)).unwrap();
 
@@ -637,4 +599,6 @@ export async function ternaryOkOnlyConsumesOkBranch(url: string) {
         "expected only the !resp.ok half of traces to leak, got: {}",
         ternary["headline"]
     );
+    let (_, findings) = default_cli_proof_findings(td.path(), "unread-response-body-leak", None);
+    assert_eq!(findings.len(), 1);
 }

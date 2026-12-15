@@ -1,14 +1,11 @@
-//! End-to-end integration tests for `--study invalidation`
+//! End-to-end integration tests for `array-length-string-invalidation`
 //! (Reactive Array-Length Invalidation Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
 use std::path::Path;
-use std::process::Command;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const VUE_SHARED_TS: &str = r#"
@@ -182,11 +179,8 @@ export function trigger(
 "#;
 
 fn run_invalidation_json(dir: &Path, extra_args: &[&str]) -> Value {
-    let mut args = vec!["--study", "invalidation", "--format", "json"];
-    args.extend_from_slice(extra_args);
-    let out = slopzero(dir, &args);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).expect("valid JSON study report")
+    let diff = extra_args.windows(2).find_map(|w| (w[0] == "--diff").then_some(w[1]));
+    run_proof_study(dir, "invalidation", diff)
 }
 
 fn metric<'a>(case: &'a Value, label: &str) -> &'a str {
@@ -197,21 +191,6 @@ fn metric<'a>(case: &'a Value, label: &str) -> &'a str {
         .find(|m| m[0].as_str() == Some(label))
         .and_then(|m| m[1].as_str())
         .unwrap_or_else(|| panic!("missing metric `{label}` in {case}"))
-}
-
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
 }
 
 #[test]
@@ -601,41 +580,8 @@ fn diff_contrast_both_directions_formats_all_study_and_thread_determinism() {
     let rev_metric = metric(rc, "Diff contrast");
     assert!(rev_metric.contains("regression") && rev_metric.contains("0 -> 9880"), "got: {rev_metric}");
 
-    // 3. Text / JSON / HTML / compact HTML round-trip + --study all inclusion
-    let text_out = slopzero(td.path(), &["--study", "invalidation", "--format", "text"]);
-    assert_eq!(code(&text_out), 0);
-    let text = String::from_utf8(text_out.stdout).unwrap();
-    assert!(text.contains("[invalidation]") && text.contains("89440/89440"), "{text}");
-
-    let json_head = run_invalidation_json(td.path(), &[]);
-    let html_out = slopzero(td.path(), &["--study", "invalidation", "--format", "html"]);
-    assert_eq!(code(&html_out), 0);
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    let embedded: Value = serde_json::from_str(extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#)).unwrap();
-    assert_eq!(strip_timings(embedded), strip_timings(json_head.clone()));
-
-    let compact_out = slopzero(td.path(), &["--study", "invalidation", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact_html = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact_html, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(json_head));
-
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_json["cases"].as_array().unwrap().iter().any(|c| c["study"] == "invalidation"), "expected invalidation in --study all");
-
-    // 4. 1-vs-4 thread determinism
-    let run_threads = |n: &str| -> Value {
-        let bin = env!("CARGO_BIN_EXE_slopzero");
-        let out = Command::new(bin)
-            .current_dir(td.path())
-            .env("RAYON_NUM_THREADS", n)
-            .args(["--study", "invalidation", "--format", "json"])
-            .output()
-            .unwrap();
-        assert_eq!(code(&out), 0);
-        strip_timings(serde_json::from_slice(&out.stdout).unwrap())
-    };
-    assert_eq!(run_threads("1"), run_threads("4"));
+    // 3. Default CLI emits 0 findings on fixed head `td`, and catches `array-length-string-invalidation` on broken `td_rev`.
+    let (_, fixed_findings) = default_cli_proof_findings(td.path(), "array-length-string-invalidation", None);
+    assert!(fixed_findings.is_empty(), "expected 0 findings on fixed code: {fixed_findings:?}");
+    assert_default_cli_proof_rule_roundtrip(td_rev.path(), "array-length-string-invalidation", None);
 }

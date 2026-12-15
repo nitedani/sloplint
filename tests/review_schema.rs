@@ -1,13 +1,10 @@
-//! End-to-end integration tests for `--study schema` (Schema Composition Acceptance-Boundary
+//! End-to-end integration tests for `schema-allof-false-accept` (Schema Composition Acceptance-Boundary
 //! Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use std::io::Read;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -249,21 +246,6 @@ fn metric<'a>(case: &'a Value, name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing metric {name:?} in {case}"))
 }
 
-fn extract_script<'a>(html: &'a str, marker: &str) -> &'a str {
-    let start = html.find(marker).expect("script marker") + marker.len();
-    let rest = &html[start..];
-    let end = rest.find("</script>").expect("closing script");
-    rest[..end].trim()
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let compressed = STANDARD.decode(encoded).expect("valid base64");
-    let mut decoder = GzDecoder::new(&compressed[..]);
-    let mut raw = String::new();
-    decoder.read_to_string(&mut raw).expect("valid gzip");
-    serde_json::from_str(&raw).expect("valid json")
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -277,9 +259,7 @@ fn zod_shape_broken_parent_proves_592_false_accepts_and_fixed_head_proves_zero()
     write(broken_td.path(), "src/from-json-schema.ts", ZOD_BROKEN_IMPORTER_TS);
     write(broken_td.path(), "src/to-json-schema.ts", ZOD_EXPORTER_TS);
 
-    let out = slopzero(broken_td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(broken_td.path(), "schema", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 schema case, got: {report}");
 
@@ -297,12 +277,6 @@ fn zod_shape_broken_parent_proves_592_false_accepts_and_fixed_head_proves_zero()
     assert!(c["input"].as_str().unwrap().contains("closed {a}"));
     assert_eq!(c["interactive"]["kind"], "schema");
 
-    // Also included in `--study all`.
-    let all_out = slopzero(broken_td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_report: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_report["cases"].as_array().unwrap().iter().any(|x| x["study"] == "schema" && x["status"] == "witness"));
-
     // 2. Fixed head: importer marks allOf intersections independent -> 0/592 across all 3 stages.
     let fixed_td = TempDir::new().unwrap();
     write(fixed_td.path(), "package.json", r#"{"name":"zod-fixed","private":true}"#);
@@ -310,9 +284,7 @@ fn zod_shape_broken_parent_proves_592_false_accepts_and_fixed_head_proves_zero()
     write(fixed_td.path(), "src/from-json-schema.ts", ZOD_FIXED_IMPORTER_TS);
     write(fixed_td.path(), "src/to-json-schema.ts", ZOD_EXPORTER_TS);
 
-    let out = slopzero(fixed_td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(fixed_td.path(), "schema", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 schema case, got: {report}");
     let c = &cases[0];
@@ -424,9 +396,7 @@ export function emitSpec(node: Rule): Record<string, unknown> {
 "#,
     );
 
-    let out = slopzero(td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "schema", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 renamed case, got: {report}");
     assert_eq!(cases[0]["status"], "witness");
@@ -442,9 +412,7 @@ fn negative_controls_ordinary_intersection_open_only_and_closed_only_emit_no_wit
     write(ord_td.path(), "package.json", r#"{"name":"ordinary-intersection","private":true}"#);
     write(ord_td.path(), "src/schemas.ts", ZOD_SCHEMAS_TS);
 
-    let out = slopzero(ord_td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(ord_td.path(), "schema", None);
     assert!(report["cases"].as_array().unwrap().is_empty(), "ordinary intersection must not emit cases: {report}");
 
     // 2. Open-only importer (open/open control: never enforces additionalProperties: false) -> clean!
@@ -471,9 +439,7 @@ export function importOpenOnly(schema: { allOf?: unknown[]; properties?: Record<
 "#,
     );
 
-    let out = slopzero(open_td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(open_td.path(), "schema", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "got: {report}");
     assert_eq!(cases[0]["status"], "exhaustive_within_scope");
@@ -502,9 +468,7 @@ export function importClosedOnly(schema: { allOf?: unknown[]; properties?: Recor
 "#,
     );
 
-    let out = slopzero(closed_td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(closed_td.path(), "schema", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "got: {report}");
     assert_eq!(cases[0]["status"], "exhaustive_within_scope");
@@ -565,9 +529,7 @@ export function toJsonSchema(schema: Schema): Record<string, unknown> {
 "#,
     );
 
-    let out = slopzero(td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "schema", None);
     let c = &report["cases"][0];
     assert_eq!(c["status"], "witness");
     assert_eq!(metric(c, "Imported composite false accepts"), "0/592");
@@ -596,9 +558,7 @@ export function toJsonSchema(schema: Schema): Record<string, unknown> {
 "#,
     );
 
-    let out2 = slopzero(td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out2), 0, "stderr: {}", String::from_utf8_lossy(&out2.stderr));
-    let report2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    let report2 = run_proof_study(td.path(), "schema", None);
     let c2 = &report2["cases"][0];
     assert_eq!(c2["status"], "witness");
     assert_eq!(metric(c2, "Imported composite false accepts"), "0/592");
@@ -624,9 +584,7 @@ export function fromSchema(schema: { allOf?: unknown[]; additionalProperties?: b
 }
 "#,
     );
-    let out = slopzero(dyn_td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out), 0);
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(dyn_td.path(), "schema", None);
     assert_eq!(report["cases"][0]["status"], "unknown");
     assert!(report["cases"][0]["unknown_reason"].as_str().unwrap().contains("Function"));
 
@@ -648,9 +606,7 @@ export function fromJsonSchema(schema: { allOf?: unknown[]; properties?: Record<
 }
 "#,
     );
-    let out2 = slopzero(ref_td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out2), 0);
-    let report2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    let report2 = run_proof_study(ref_td.path(), "schema", None);
     assert_eq!(report2["cases"][0]["status"], "unknown");
     assert!(report2["cases"][0]["unknown_reason"].as_str().unwrap().contains("refinement"));
 
@@ -671,9 +627,7 @@ export function fromJsonSchema(schema: { allOf?: unknown[]; properties?: Record<
 }
 "#,
     );
-    let out3 = slopzero(ext_td.path(), &["--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out3), 0);
-    let report3: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    let report3 = run_proof_study(ext_td.path(), "schema", None);
     assert_eq!(report3["cases"][0]["status"], "unknown");
     assert!(report3["cases"][0]["unknown_reason"].as_str().unwrap().contains("could not be resolved"));
 }
@@ -690,9 +644,7 @@ fn diff_mode_contrasts_broken_vs_fixed_revisions() {
     write(td.path(), "src/from-json-schema.ts", ZOD_BROKEN_IMPORTER_TS);
     commit(td.path(), "drop independent flag on allOf intersection");
 
-    let out = slopzero(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "schema", Some("HEAD~1..HEAD"));
     assert!(report["base"].is_string());
     assert!(report["head"].is_string());
     let c = &report["cases"][0];
@@ -704,45 +656,26 @@ fn diff_mode_contrasts_broken_vs_fixed_revisions() {
     write(td.path(), "src/from-json-schema.ts", ZOD_FIXED_IMPORTER_TS);
     commit(td.path(), "restore independent flag on allOf intersection");
 
-    let out2 = slopzero(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "schema", "--format", "json"]);
-    assert_eq!(code(&out2), 0, "stderr: {}", String::from_utf8_lossy(&out2.stderr));
-    let report2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    let report2 = run_proof_study(td.path(), "schema", Some("HEAD~1..HEAD"));
     let c2 = &report2["cases"][0];
     assert_eq!(c2["status"], "exhaustive_within_scope");
     assert!(metric(c2, "Diff contrast").contains("592/592 to 0/592"));
 }
 
 #[test]
-fn text_json_html_and_compact_html_round_trip_render_schema_lab() {
+fn default_cli_formats_clean_fix_and_thread_determinism() {
     let td = TempDir::new().unwrap();
     write(td.path(), "package.json", r#"{"name":"schema-render","private":true}"#);
     write(td.path(), "src/schemas.ts", ZOD_SCHEMAS_TS);
     write(td.path(), "src/from-json-schema.ts", ZOD_BROKEN_IMPORTER_TS);
     write(td.path(), "src/to-json-schema.ts", ZOD_EXPORTER_TS);
+    assert_default_cli_proof_rule_roundtrip(td.path(), "schema-allof-false-accept", None);
 
-    let text_out = slopzero(td.path(), &["--study", "schema", "--format", "text"]);
-    assert_eq!(code(&text_out), 0);
-    let text = String::from_utf8(text_out.stdout).unwrap();
-    assert!(text.contains("592/592"));
-    assert!(text.contains("{ b: 1 }"));
-
-    let html_out = slopzero(td.path(), &["--study", "schema", "--format", "html"]);
-    assert_eq!(code(&html_out), 0);
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildSchemaLab"));
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let parsed_html: Value = serde_json::from_str(embedded).unwrap();
-    let interactive = &parsed_html["cases"][0]["interactive"];
-    assert_eq!(interactive["kind"], "schema");
-    assert_eq!(interactive["orders"].as_array().unwrap().len(), 2);
-    assert_eq!(interactive["inputs"].as_array().unwrap().len(), 3);
-    assert_eq!(interactive["cells"].as_array().unwrap().len(), 6);
-
-    let compact_out = slopzero(td.path(), &["--study", "schema", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    let decoded = decode_gzip_base64_json(gz);
-    assert_eq!(decoded["cases"][0]["status"], "witness");
-    assert_eq!(decoded["cases"][0]["interactive"]["kind"], "schema");
+    let td_ok = TempDir::new().unwrap();
+    write(td_ok.path(), "package.json", r#"{"name":"schema-ok","private":true}"#);
+    write(td_ok.path(), "src/schemas.ts", ZOD_SCHEMAS_TS);
+    write(td_ok.path(), "src/from-json-schema.ts", ZOD_FIXED_IMPORTER_TS);
+    write(td_ok.path(), "src/to-json-schema.ts", ZOD_EXPORTER_TS);
+    let (_, fixed_findings) = default_cli_proof_findings(td_ok.path(), "schema-allof-false-accept", None);
+    assert!(fixed_findings.is_empty(), "expected 0 findings on fixed code: {fixed_findings:?}");
 }

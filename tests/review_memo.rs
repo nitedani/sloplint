@@ -1,11 +1,9 @@
-//! End-to-end integration tests for `--study memo` (Cache-Key Omission & Equivalence Prover).
+//! End-to-end integration tests for `memo-cache-key-omission` (Cache-Key Omission & Equivalence Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const VUE_BUGGY_PARSE_TS: &str = r#"
@@ -174,16 +172,8 @@ export function parseWithNumericKey(
 }
 "#;
 
-fn run_memo_json(dir: &std::path::Path, extra: &[&str]) -> Value {
-    let mut args = vec!["--study", "memo", "--format", "json"];
-    args.extend_from_slice(extra);
-    let out = slopzero(dir, &args);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).expect("valid JSON study report")
-}
-
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
+fn run_memo_json(dir: &std::path::Path, diff: Option<&str>) -> Value {
+    run_proof_study(dir, "memo", diff)
 }
 
 #[test]
@@ -192,7 +182,7 @@ fn vue_b010cb993_omitted_ignore_empty_produces_two_call_witness_and_key_refineme
     write(td.path(), "package.json", r#"{"name":"vue-memo","private":true,"type":"module"}"#);
     write(td.path(), "src/parse.ts", VUE_BUGGY_PARSE_TS);
 
-    let report = run_memo_json(td.path(), &[]);
+    let report = run_memo_json(td.path(), None);
     assert_eq!(report["study"], "memo");
     let cases = report["cases"].as_array().expect("cases array");
     assert_eq!(cases.len(), 1, "report: {report}");
@@ -222,6 +212,7 @@ fn vue_b010cb993_omitted_ignore_empty_produces_two_call_witness_and_key_refineme
     assert_ne!(scenarios[0]["key_a_fixed"], scenarios[0]["key_b_fixed"]);
     assert_eq!(scenarios[1]["stale_raw"], true);
     assert_eq!(scenarios[1]["stale_fixed"], false);
+    assert_default_cli_proof_rule_roundtrip(td.path(), "memo-cache-key-omission", None);
 }
 
 #[test]
@@ -247,13 +238,15 @@ export function parseDirect(source: string, { ignoreEmpty = true, pad = false } 
 "#,
     );
 
-    let report = run_memo_json(td.path(), &[]);
+    let report = run_memo_json(td.path(), None);
     let cases = report["cases"].as_array().expect("cases array");
     assert_eq!(cases.len(), 2, "cases: {cases:?}");
     for c in cases {
         assert_eq!(c["status"], "exhaustive_within_scope", "case: {c}");
         assert!(c["headline"].as_str().unwrap().starts_with("0/"), "headline: {}", c["headline"]);
     }
+    let (_, findings) = default_cli_proof_findings(td.path(), "memo-cache-key-omission", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -262,7 +255,7 @@ fn lossy_number_coercion_nan_collision_proves_stale_source_witness() {
     write(td.path(), "package.json", r#"{"name":"lossy-nan","private":true,"type":"module"}"#);
     write(td.path(), "src/parse.ts", LOSSY_NAN_KEY_TS);
 
-    let report = run_memo_json(td.path(), &[]);
+    let report = run_memo_json(td.path(), None);
     let cases = report["cases"].as_array().expect("cases array");
     assert_eq!(cases.len(), 1, "report: {report}");
 
@@ -275,6 +268,8 @@ fn lossy_number_coercion_nan_collision_proves_stale_source_witness() {
     assert_eq!(sc["stale_raw"], true);
     assert_eq!(sc["stale_fixed"], false);
     assert_ne!(sc["key_a_fixed"], sc["key_b_fixed"]);
+    let (_, findings) = default_cli_proof_findings(td.path(), "memo-cache-key-omission", None);
+    assert_eq!(findings.len(), 1);
 }
 
 #[test]
@@ -318,7 +313,7 @@ export function loadConfig(env: string, { noCache = false } = {}) {
 "#,
     );
 
-    let report = run_memo_json(td.path(), &[]);
+    let report = run_memo_json(td.path(), None);
     let cases = report["cases"].as_array().expect("cases array");
     assert_eq!(cases.len(), 2, "cases: {cases:?}");
     for c in cases {
@@ -331,6 +326,8 @@ export function loadConfig(env: string, { noCache = false } = {}) {
     let bypass_case = cases.iter().find(|c| c["title"].as_str().unwrap().contains("loadConfig")).unwrap();
     let bypass_obs = bypass_case["observations"].to_string();
     assert!(bypass_obs.contains("noCache"), "expected excluded bypass guard note: {bypass_obs}");
+    let (_, findings) = default_cli_proof_findings(td.path(), "memo-cache-key-omission", None);
+    assert!(findings.is_empty());
 }
 
 #[test]
@@ -398,7 +395,7 @@ export function computeOpaque(input: string, options: { mode?: string } = {}) {
 "#,
     );
 
-    let report = run_memo_json(td.path(), &[]);
+    let report = run_memo_json(td.path(), None);
     let cases = report["cases"].as_array().expect("cases array");
     assert_eq!(cases.len(), 4, "cases: {cases:?}");
 
@@ -416,15 +413,17 @@ export function computeOpaque(input: string, options: { mode?: string } = {}) {
     assert_eq!(status_of("computeCleared"), "unknown");
     assert_eq!(status_of("computeComparator"), "unknown");
     assert_eq!(status_of("computeOpaque"), "unknown");
+    let (_, findings) = default_cli_proof_findings(td.path(), "memo-cache-key-omission", None);
+    assert_eq!(findings.len(), 1);
 }
 
 #[test]
-fn diff_flags_regression_from_fixed_to_omitted_and_html_json_roundtrip_matches() {
+fn diff_flags_regression_from_fixed_to_omitted_and_default_cli_roundtrips() {
     let td = repo(&[("src/parse.ts", VUE_FIXED_PARSE_TS)]);
     write(td.path(), "src/parse.ts", VUE_BUGGY_PARSE_TS);
     commit(td.path(), "regress cache key");
 
-    let json_report = run_memo_json(td.path(), &["--diff", "main..HEAD"]);
+    let json_report = run_memo_json(td.path(), Some("main..HEAD"));
     assert!(json_report["base"].is_string());
     assert!(json_report["head"].is_string());
     let cases = json_report["cases"].as_array().unwrap();
@@ -434,33 +433,5 @@ fn diff_flags_regression_from_fixed_to_omitted_and_html_json_roundtrip_matches()
     let metrics = cases[0]["summary_metrics"].as_array().unwrap();
     assert!(metrics.iter().any(|m| m[0] == "Diff" && m[1].as_str().unwrap().contains("regression")), "metrics: {metrics:?}");
 
-    // HTML round-trip check
-    let html_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "memo", "--format", "html"]);
-    assert_eq!(code(&html_out), 0, "stderr: {}", String::from_utf8_lossy(&html_out.stderr));
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildMemoLab"), "HTML must include buildMemoLab renderer");
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let mut parsed_html: Value = serde_json::from_str(embedded).unwrap();
-    let mut expected = json_report;
-    parsed_html["analysis_ms"] = serde_json::json!(0);
-    parsed_html["study_ms"] = serde_json::json!(0);
-    expected["analysis_ms"] = serde_json::json!(0);
-    expected["study_ms"] = serde_json::json!(0);
-    assert_eq!(parsed_html, expected);
-
-    // Compact HTML round-trip check
-    let compact_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "memo", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    let mut decoded: Value = serde_json::from_reader(GzDecoder::new(STANDARD.decode(gz).unwrap().as_slice())).unwrap();
-    decoded["analysis_ms"] = serde_json::json!(0);
-    decoded["study_ms"] = serde_json::json!(0);
-    assert_eq!(decoded, expected);
-
-    // `--study all` also includes `memo`
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    assert!(all_json["cases"].as_array().unwrap().iter().any(|c| c["study"] == "memo"), "all_json: {all_json}");
+    assert_default_cli_proof_rule_roundtrip(td.path(), "memo-cache-key-omission", Some("main..HEAD"));
 }

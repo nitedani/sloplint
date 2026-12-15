@@ -1,14 +1,11 @@
-//! End-to-end integration tests for `--study hydration` (SSR Hydration
+//! End-to-end integration tests for `ssr-hydration-marker-mismatch` (SSR Hydration
 //! Comment-Nesting & Marker-Depth Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
 use std::path::Path;
-use std::process::Command;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const CONSTANTS_JS: &str = r#"
@@ -328,30 +325,8 @@ fn metric<'a>(case: &'a Value, key: &str) -> Option<&'a str> {
     })
 }
 
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
-}
-
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
-fn run_with_threads(dir: &Path, args: &[&str], threads: usize) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_slopzero"))
-        .env("RAYON_NUM_THREADS", threads.to_string())
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).unwrap()
+fn run_hydration(dir: &Path, diff: Option<&str>) -> Value {
+    run_proof_study(dir, "hydration", diff)
 }
 
 fn write_svelte_fixture(dir: &Path, client_src: &str) {
@@ -367,9 +342,7 @@ fn svelte_shape_broken_exact_mutation_and_fixed_prove_exact_counts() {
     let broken_dir = TempDir::new().unwrap();
     write_svelte_fixture(broken_dir.path(), CLIENT_HYDRATION_BROKEN_JS);
 
-    let out = slopzero(broken_dir.path(), &["--study", "hydration", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_hydration(broken_dir.path(), None);
     assert_eq!(report["study"], "hydration");
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 hydration case: {report}");
@@ -391,9 +364,7 @@ fn svelte_shape_broken_exact_mutation_and_fixed_prove_exact_counts() {
     let mutation_dir = TempDir::new().unwrap();
     write_svelte_fixture(mutation_dir.path(), CLIENT_HYDRATION_EXACT_MUTATION_JS);
 
-    let mut_out = slopzero(mutation_dir.path(), &["--study", "hydration", "--format", "json"]);
-    assert_eq!(code(&mut_out), 0, "stderr: {}", String::from_utf8_lossy(&mut_out.stderr));
-    let mut_report: Value = serde_json::from_slice(&mut_out.stdout).unwrap();
+    let mut_report = run_hydration(mutation_dir.path(), None);
     let mut_cases = mut_report["cases"].as_array().unwrap();
     assert_eq!(mut_cases.len(), 1);
     assert_eq!(mut_cases[0]["status"], "witness");
@@ -404,9 +375,7 @@ fn svelte_shape_broken_exact_mutation_and_fixed_prove_exact_counts() {
     let fixed_dir = TempDir::new().unwrap();
     write_svelte_fixture(fixed_dir.path(), CLIENT_HYDRATION_FIXED_JS);
 
-    let fix_out = slopzero(fixed_dir.path(), &["--study", "hydration", "--format", "json"]);
-    assert_eq!(code(&fix_out), 0, "stderr: {}", String::from_utf8_lossy(&fix_out.stderr));
-    let fix_report: Value = serde_json::from_slice(&fix_out.stdout).unwrap();
+    let fix_report = run_hydration(fixed_dir.path(), None);
     let fix_cases = fix_report["cases"].as_array().unwrap();
     assert_eq!(fix_cases.len(), 1);
     assert_eq!(fix_cases[0]["status"], "exhaustive_within_scope");
@@ -423,7 +392,7 @@ fn renamed_constants_delimiters_and_files_preserve_exact_verdict() {
     write(broken_dir.path(), "src/ssr/emit.js", RENAMED_SSR_JS);
     write(broken_dir.path(), "src/dom/walk.js", RENAMED_WALK_BROKEN_JS);
 
-    let broken = run_with_threads(broken_dir.path(), &["--study", "hydration", "--format", "json"], 2);
+    let broken = run_hydration(broken_dir.path(), None);
     let cases = broken["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "renamed broken: {broken}");
     assert_eq!(cases[0]["status"], "witness");
@@ -432,7 +401,7 @@ fn renamed_constants_delimiters_and_files_preserve_exact_verdict() {
     assert!(cases[0]["input"].as_str().unwrap().contains("<!--{?0-->"));
 
     write(broken_dir.path(), "src/dom/walk.js", RENAMED_WALK_FIXED_JS);
-    let fixed = run_with_threads(broken_dir.path(), &["--study", "hydration", "--format", "json"], 2);
+    let fixed = run_hydration(broken_dir.path(), None);
     let fix_cases = fixed["cases"].as_array().unwrap();
     assert_eq!(fix_cases.len(), 1, "renamed fixed: {fixed}");
     assert_eq!(fix_cases[0]["status"], "exhaustive_within_scope");
@@ -446,9 +415,7 @@ fn non_hydration_comment_loops_are_ignored() {
     write(td.path(), "package.json", r#"{"name":"plain-dom","private":true,"type":"module"}"#);
     write(td.path(), "src/dom.js", NON_HYDRATION_LOOPS_JS);
 
-    let out = slopzero(td.path(), &["--study", "hydration", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_hydration(td.path(), None);
     assert_eq!(report["cases"], serde_json::json!([]));
 }
 
@@ -494,7 +461,7 @@ export function walk(start) {
 }
 "#,
     );
-    let r1 = run_with_threads(unresolved.path(), &["--study", "hydration", "--format", "json"], 2);
+    let r1 = run_hydration(unresolved.path(), None);
     assert_eq!(r1["cases"][0]["status"], "unknown", "{r1}");
     assert!(r1["cases"][0]["unknown_reason"].as_str().unwrap().contains("EXTERNAL_FAILED"), "expected unresolved constant reason: {r1}");
 
@@ -535,7 +502,7 @@ export function walk(start) {
 }
 "#,
     );
-    let r2 = run_with_threads(esc_dir.path(), &["--study", "hydration", "--format", "json"], 2);
+    let r2 = run_hydration(esc_dir.path(), None);
     assert_eq!(r2["cases"][0]["status"], "unknown", "{r2}");
     assert!(r2["cases"][0]["unknown_reason"].as_str().unwrap().contains("unknown escaping"), "expected unknown escaping reason: {r2}");
 
@@ -544,7 +511,7 @@ export function walk(start) {
     write(client_only.path(), "package.json", r#"{"name":"client-only","private":true,"type":"module"}"#);
     write(client_only.path(), "src/constants.js", CONSTANTS_JS);
     write(client_only.path(), "src/client/hydration.js", CLIENT_HYDRATION_FIXED_JS);
-    let r3 = run_with_threads(client_only.path(), &["--study", "hydration", "--format", "json"], 2);
+    let r3 = run_hydration(client_only.path(), None);
     assert_eq!(r3["cases"][0]["status"], "unknown", "{r3}");
     assert!(
         r3["cases"][0]["unknown_reason"].as_str().unwrap().contains("missing paired server"),
@@ -556,7 +523,7 @@ export function walk(start) {
     write(server_only.path(), "package.json", r#"{"name":"server-only","private":true,"type":"module"}"#);
     write(server_only.path(), "src/constants.js", CONSTANTS_JS);
     write(server_only.path(), "src/server/renderer.js", SERVER_RENDERER_JS);
-    let r4 = run_with_threads(server_only.path(), &["--study", "hydration", "--format", "json"], 2);
+    let r4 = run_hydration(server_only.path(), None);
     assert_eq!(r4["cases"][0]["status"], "unknown", "{r4}");
     assert!(
         r4["cases"][0]["unknown_reason"].as_str().unwrap().contains("missing paired client"),
@@ -576,9 +543,7 @@ fn diff_contrast_shows_resolution_and_regression() {
     write(td.path(), "src/client/hydration.js", CLIENT_HYDRATION_FIXED_JS);
     commit(td.path(), "fix hydration failed boundary prefix");
 
-    let out = slopzero(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "hydration", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_hydration(td.path(), Some("HEAD~1..HEAD"));
     assert!(report["base"].is_string());
     assert!(report["head"].is_string());
     let c = &report["cases"][0];
@@ -592,9 +557,7 @@ fn diff_contrast_shows_resolution_and_regression() {
     write(td.path(), "src/client/hydration.js", CLIENT_HYDRATION_BROKEN_JS);
     commit(td.path(), "regress hydration failed boundary prefix");
 
-    let reg_out = slopzero(td.path(), &["--diff", "HEAD~1..HEAD", "--study", "hydration", "--format", "json"]);
-    assert_eq!(code(&reg_out), 0, "stderr: {}", String::from_utf8_lossy(&reg_out.stderr));
-    let reg_report: Value = serde_json::from_slice(&reg_out.stdout).unwrap();
+    let reg_report = run_hydration(td.path(), Some("HEAD~1..HEAD"));
     let rc = &reg_report["cases"][0];
     assert_eq!(rc["status"], "witness");
     let reg_diff = metric(rc, "Diff contrast").expect("Diff contrast metric");
@@ -604,40 +567,13 @@ fn diff_contrast_shows_resolution_and_regression() {
 }
 
 #[test]
-fn formats_round_trip_and_one_vs_four_thread_determinism() {
+fn default_cli_formats_clean_fix_and_thread_determinism() {
     let td = TempDir::new().unwrap();
     write_svelte_fixture(td.path(), CLIENT_HYDRATION_BROKEN_JS);
+    assert_default_cli_proof_rule_roundtrip(td.path(), "ssr-hydration-marker-mismatch", None);
 
-    // 1-vs-4 thread determinism.
-    let j1 = strip_timings(run_with_threads(td.path(), &["--study", "hydration", "--format", "json"], 1));
-    let j4 = strip_timings(run_with_threads(td.path(), &["--study", "hydration", "--format", "json"], 4));
-    assert_eq!(j1, j4);
-
-    // Text output.
-    let text_out = slopzero(td.path(), &["--study", "hydration", "--format", "text"]);
-    assert_eq!(code(&text_out), 0, "stderr: {}", String::from_utf8_lossy(&text_out.stderr));
-    let text = String::from_utf8(text_out.stdout).unwrap();
-    assert!(text.contains("slopzero study (hydration): 1 case"), "text: {text}");
-    assert!(text.contains("15362/19303"), "text missing count: {text}");
-
-    // HTML round-trip.
-    let html_out = slopzero(td.path(), &["--study", "hydration", "--format", "html"]);
-    assert_eq!(code(&html_out), 0, "stderr: {}", String::from_utf8_lossy(&html_out.stderr));
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    assert_eq!(strip_timings(serde_json::from_str::<Value>(embedded).unwrap()), j1);
-
-    // Compact HTML round-trip.
-    let compact_out = slopzero(td.path(), &["--study", "hydration", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0, "stderr: {}", String::from_utf8_lossy(&compact_out.stderr));
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), j1);
-
-    // `--study all` includes the hydration case.
-    let all_json = run_with_threads(td.path(), &["--study", "all", "--format", "json"], 2);
-    assert!(
-        all_json["cases"].as_array().unwrap().iter().any(|c| c["study"] == "hydration" && metric(c, "Early stops") == Some("15362/19303")),
-        "expected hydration case in --study all: {all_json}"
-    );
+    let td_ok = TempDir::new().unwrap();
+    write_svelte_fixture(td_ok.path(), CLIENT_HYDRATION_FIXED_JS);
+    let (_, fixed_findings) = default_cli_proof_findings(td_ok.path(), "ssr-hydration-marker-mismatch", None);
+    assert!(fixed_findings.is_empty(), "expected 0 findings on fixed code: {fixed_findings:?}");
 }

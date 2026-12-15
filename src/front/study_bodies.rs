@@ -118,7 +118,7 @@ pub enum BodyOp {
     Try { try_ops: Vec<BodyOp>, catch_ops: Option<Vec<BodyOp>>, finally_ops: Option<Vec<BodyOp>>, swallows_error: bool, span: BodySpan },
     Continue { span: BodySpan },
     Break { span: BodySpan },
-    Return { var: Option<String>, span: BodySpan },
+    Return { vars: Vec<String>, span: BodySpan },
     Throw { span: BodySpan },
 }
 
@@ -664,8 +664,8 @@ fn lower_arrow_fn(
         lowerer.lower_stmts(&b.statements)
     } else if let Some(expr) = body.as_expression() {
         let mut ops = Vec::new();
-        let ret_var = lowerer.lower_value_expr(expr, None, &mut ops);
-        ops.push(BodyOp::Return { var: ret_var, span: ctx.span(expr.span()) });
+        let ret_vars = lowerer.lower_return_vars(expr, &mut ops);
+        ops.push(BodyOp::Return { vars: ret_vars, span: ctx.span(expr.span()) });
         ops
     } else {
         Vec::new()
@@ -716,7 +716,7 @@ fn ops_contain_fetch(ops: &[BodyOp]) -> bool {
 
 fn ops_may_return_var(ops: &[BodyOp]) -> bool {
     ops.iter().any(|op| match op {
-        BodyOp::Return { var: Some(_), .. } => true,
+        BodyOp::Return { vars, .. } => !vars.is_empty(),
         BodyOp::If { then_ops, else_ops, .. } => ops_may_return_var(then_ops) || ops_may_return_var(else_ops),
         BodyOp::Loop { body, .. } => ops_may_return_var(body),
         BodyOp::Try { try_ops, catch_ops, finally_ops, .. } => {
@@ -783,7 +783,7 @@ fn collect_producer_vars(ops: &[BodyOp], producers: &BTreeSet<FuncId>, out: &mut
 
 fn ops_return_any_of(ops: &[BodyOp], vars: &BTreeSet<String>) -> bool {
     ops.iter().any(|op| match op {
-        BodyOp::Return { var: Some(v), .. } => vars.contains(v),
+        BodyOp::Return { vars: ret_vars, .. } => ret_vars.iter().any(|v| vars.contains(v)),
         BodyOp::If { then_ops, else_ops, .. } => ops_return_any_of(then_ops, vars) || ops_return_any_of(else_ops, vars),
         BodyOp::Loop { body, .. } => ops_return_any_of(body, vars),
         BodyOp::Try { try_ops, catch_ops, finally_ops, .. } => {
@@ -919,8 +919,8 @@ impl<'a> FnLowerer<'a> {
                 ops.push(BodyOp::Try { try_ops, catch_ops, finally_ops, swallows_error, span: self.ctx.span(t.span) });
             }
             Statement::ReturnStatement(r) => {
-                let var = r.argument.as_ref().and_then(|arg| self.lower_value_expr(arg, None, ops));
-                ops.push(BodyOp::Return { var, span: self.ctx.span(r.span) });
+                let vars = r.argument.as_ref().map_or_else(Vec::new, |arg| self.lower_return_vars(arg, ops));
+                ops.push(BodyOp::Return { vars, span: self.ctx.span(r.span) });
             }
             Statement::ThrowStatement(t) => {
                 ops.push(BodyOp::Throw { span: self.ctx.span(t.span) });
@@ -993,8 +993,22 @@ impl<'a> FnLowerer<'a> {
                     // Check `const [b1, b2] = body.tee()`
                     if let Some(owner) = self.match_tee_call(init) {
                         ops.push(BodyOp::OpaqueStreamOp { var: owner, kind: OpaqueKind::Tee, span: self.ctx.span(init.span()) });
+                    } else if let Some(array_init) = match_array_or_promise_all(init) {
+                        for (idx, elem) in array_init.elements.iter().enumerate() {
+                            let Some(e) = elem.as_expression() else { continue };
+                            if let Some(id) = arr
+                                .elements
+                                .get(idx)
+                                .and_then(|el| el.as_binding_pattern())
+                                .and_then(BindingPattern::get_binding_identifier)
+                            {
+                                let name = id.name.as_str().to_string();
+                                self.lower_binding_init(&name, e, ops);
+                            } else {
+                                self.lower_effect_expr(e, ops);
+                            }
+                        }
                     } else {
-                        let _ = arr;
                         self.lower_effect_expr(init, ops);
                     }
                 }
@@ -1127,6 +1141,39 @@ impl<'a> FnLowerer<'a> {
             _ => {
                 let _ = self.lower_value_expr(expr, None, ops);
             }
+        }
+    }
+
+    fn lower_return_vars(&mut self, expr: &Expression<'_>, ops: &mut Vec<BodyOp>) -> Vec<String> {
+        let inner = unwrap_await_and_parens(expr);
+        match inner {
+            Expression::ArrayExpression(arr) => {
+                let mut vars = Vec::new();
+                for elem in &arr.elements {
+                    match elem {
+                        ArrayExpressionElement::SpreadElement(s) => vars.extend(self.lower_return_vars(&s.argument, ops)),
+                        ArrayExpressionElement::Elision(_) => {}
+                        _ => {
+                            if let Some(e) = elem.as_expression() {
+                                vars.extend(self.lower_return_vars(e, ops));
+                            }
+                        }
+                    }
+                }
+                vars
+            }
+            Expression::ObjectExpression(obj) => {
+                let mut vars = Vec::new();
+                for prop in &obj.properties {
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(p) => vars.extend(self.lower_return_vars(&p.value, ops)),
+                        ObjectPropertyKind::SpreadProperty(s) => vars.extend(self.lower_return_vars(&s.argument, ops)),
+                        ObjectPropertyKind::MethodProperty(_) => {}
+                    }
+                }
+                vars
+            }
+            _ => self.lower_value_expr(expr, None, ops).into_iter().collect(),
         }
     }
 
@@ -1314,12 +1361,80 @@ impl<'a> FnLowerer<'a> {
             return None;
         }
 
-        // 7. Consumption methods: `res.text()`, `.json()`, `.arrayBuffer()`, `.blob()`, `.bytes()`, `.formData()`.
+        // 7. Consumption methods: `res.text()`, `.json()`, `.arrayBuffer()`, `.blob()`, `.bytes()`, `.formData()`,
+        // including inline chained `(await fetch(url)).text()` / `.json()`.
         if let Some(method) = callee_name(&call.callee)
             && CONSUME_METHODS.contains(&method)
-            && let Some(var) = self.extract_receiver_ident(&call.callee)
         {
-            ops.push(BodyOp::ConsumeBody { var, method: method.to_string(), span: self.ctx.span(call.span) });
+            let receiver_var = self.extract_receiver_ident(&call.callee).or_else(|| {
+                let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return None };
+                self.lower_value_expr(&m.object, None, ops)
+            });
+            if let Some(var) = receiver_var {
+                ops.push(BodyOp::ConsumeBody { var, method: method.to_string(), span: self.ctx.span(call.span) });
+                return None;
+            }
+        }
+
+        // 7b. Promise `.then(cb)` chained on a fetch/response expression (e.g. `fetch(url).then(r => r.json())`).
+        if callee_name(&call.callee) == Some("then")
+            && let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
+        {
+            let obj_var = self.lower_value_expr(&m.object, None, ops);
+            if let Some(cb) = call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression) {
+                match cb {
+                    Expression::ArrowFunctionExpression(arrow) => {
+                        if let Some(resp_var) = &obj_var
+                            && self.is_response_or_body_or_reader(resp_var)
+                            && let Some(first_param) = arrow.params.items.first()
+                            && let Some(id) = first_param.pattern.get_binding_identifier()
+                        {
+                            let param_name = id.name.as_str().to_string();
+                            self.roles.insert(param_name.clone(), VarRole::Response);
+                            ops.push(BodyOp::Alias {
+                                target: param_name,
+                                source: resp_var.clone(),
+                                kind: AliasKind::Response,
+                                span: self.ctx.span(first_param.span),
+                            });
+                        }
+                        if let ArrowFunctionBody::FunctionBody(b) = &arrow.body {
+                            for s in &b.statements {
+                                self.lower_stmt(s, ops);
+                            }
+                        } else if let Some(expr) = arrow.body.as_expression() {
+                            self.lower_effect_expr(expr, ops);
+                        }
+                    }
+                    Expression::FunctionExpression(func) => {
+                        if let Some(resp_var) = &obj_var
+                            && self.is_response_or_body_or_reader(resp_var)
+                            && let Some(first_param) = func.params.items.first()
+                            && let Some(id) = first_param.pattern.get_binding_identifier()
+                        {
+                            let param_name = id.name.as_str().to_string();
+                            self.roles.insert(param_name.clone(), VarRole::Response);
+                            ops.push(BodyOp::Alias {
+                                target: param_name,
+                                source: resp_var.clone(),
+                                kind: AliasKind::Response,
+                                span: self.ctx.span(first_param.span),
+                            });
+                        }
+                        if let Some(body) = &func.body {
+                            for s in &body.statements {
+                                self.lower_stmt(s, ops);
+                            }
+                        }
+                    }
+                    other => self.lower_effect_expr(other, ops),
+                }
+            }
+            for arg in call.arguments.iter().skip(1) {
+                if let Some(e) = arg.as_expression() {
+                    self.lower_effect_expr(e, ops);
+                }
+            }
             return None;
         }
 
@@ -2155,6 +2270,24 @@ fn unwrap_promise_catch<'a>(call: &'a CallExpression<'a>) -> Option<(&'a CallExp
 fn is_promise_resolve(call: &CallExpression<'_>) -> bool {
     let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return false };
     m.property.name == "resolve" && matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name == "Promise")
+}
+
+fn match_array_or_promise_all<'a>(expr: &'a Expression<'a>) -> Option<&'a oxc_ast::ast::ArrayExpression<'a>> {
+    match unwrap_await_and_parens(expr) {
+        Expression::ArrayExpression(arr) => Some(arr),
+        Expression::CallExpression(call) => {
+            let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { return None };
+            if matches!(m.property.name.as_str(), "all" | "allSettled")
+                && matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name == "Promise")
+                && let Some(first) = call.arguments.first().and_then(Argument::as_expression)
+                && let Expression::ArrayExpression(arr) = first.get_inner_expression()
+            {
+                return Some(arr);
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn has_redirect_manual(expr: &Expression<'_>) -> bool {

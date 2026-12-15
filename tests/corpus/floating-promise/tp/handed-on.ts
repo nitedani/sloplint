@@ -23,6 +23,7 @@ export class Authority {
   }
 
   close(key: string | null): void {
+    // ^ unread-response-body-leak
     if (key !== null) this.handOn(key)
     // ^ floating-promise
   }

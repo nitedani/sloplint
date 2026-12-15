@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 451 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 481 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,18 +8,18 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 145 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
-| errors | 23 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
-| async | 30 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
-| lifecycle | 27 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
+| correctness | 157 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
+| async | 35 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
 | architecture | 45 | `module-cycle`, `unused-export`, `layer-inversion` |
 | duplication | 15 | `duplicate-code`, `near-duplicate`, `asymmetric-clone-edit` |
-| contracts | 33 | `flag-parameter`, `optionality-regression`, `speculative-option` |
+| contracts | 36 | `flag-parameter`, `optionality-regression`, `speculative-option` |
 | readability | 41 | `cognitive-complexity`, `nested-ternary`, `deep-nesting` |
 | comments | 11 | `ai-prose-comment`, `ai-markdown-slop`, `stale-comment-reference` |
-| integrity | 17 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
+| integrity | 19 | `ai-artifact-leak`, `strictness-regression`, `suppression-added` |
 
 ## Structural rules
 
@@ -570,3 +570,40 @@ A type the checker cannot find (a package that is not installed, a missing `@typ
 | `unnecessary-template-expression` | P4 | local | readability | `${name}` alone in a template literal |
 | `unnecessary-type-arguments` | P4 | local | types | A type argument equal to the parameter's default |
 | `unnecessary-type-assertion` | P4 | local | types | An `as T` or `!` that does not change the expression's type |
+
+## Whole-program proof rules
+
+Deterministic offline proof engines that run automatically on every scan (`absent-consumer-break` runs automatically in `--diff` mode) and emit findings only when a concrete counterexample proves the bug.
+
+| Rule | Priority | Lane | Category | What it catches |
+|---|---|---|---|---|
+| `absent-consumer-break` | P1 | shape | contracts | An exported TypeScript signature change that breaks a synthesized downstream consumer even when base and head look mutually assignable |
+| `array-length-string-invalidation` | P1 | shape | correctness | A reactive Proxy write trap that compares array length keys lexicographically or misses deletions when length shrinks |
+| `async-generator-cancel-deadlock` | P1 | shape | async | An async-generator stream cancellation path that leaves a pending wait unresolved before `finally` can release resources |
+| `async-publication-barrier-race` | P1 | shape | async | Concurrent registry lookups that miss both primary and fallback maps while an async registration is suspended in flight |
+| `backing-buffer-retention` | P2 | local | lifecycle | Queued typed-array subarray views that retain a much larger backing `ArrayBuffer` |
+| `ci-typecheck-blind-spot` | P2 | shape | integrity | CI typecheck commands that skip files covered by a declared sibling `tsconfig` |
+| `clamped-timer-reset-cycle` | P1 | local | async | A clamped `setTimeout` countdown that resets or miscomputes remaining delay across chunks and never reaches the deadline |
+| `concurrent-scope-ownership-leak` | P1 | shape | lifecycle | Out-of-order concurrent scope entry and exit that corrupts the predecessor chain or hides cleanup leaks |
+| `crash-unsafe-persistence` | P1 | shape | errors | Direct in-place writes or broken renames that lose persisted state when a crash truncates the write mid-save |
+| `destructuring-elision-slot-shift` | P1 | local | correctness | Array-destructuring binding pruning that drops a comma and shifts every later destructured slot |
+| `fastpath-transcript-divergence` | P1 | shape | correctness | An in-process fast path whose stdout/stderr transcript diverges from its fallback subprocess baseline |
+| `http-negotiation-specificity-bug` | P1 | local | correctness | HTTP content negotiation violating RFC 9110 media-range specificity or quality-value precedence |
+| `lease-deadline-gap` | P1 | shape | async | Client lease renewal timing that leaves an expiry gap past the server deadline or stalls on an unanswered reply |
+| `memo-cache-key-omission` | P1 | local | correctness | A memoized function omitting an output-affecting input from its cache key or collapsing distinct keys on `NaN` |
+| `multivalue-field-loss` | P1 | local | correctness | A `FormData` or `URLSearchParams` codec that drops repeated values under the same key |
+| `reentrant-once-callback` | P1 | local | lifecycle | A one-shot callback that only stops in `finally`, letting synchronous reentrant triggers invoke it twice |
+| `route-hook-pathname-mismatch` | P1 | shape | correctness | Route selection and active-state hooks percent-decoding pathnames inconsistently or splitting `%2F` |
+| `schema-allof-false-accept` | P1 | shape | contracts | JSON Schema `allOf` closed×open composition falsely accepting properties rejected by the combined schema |
+| `shadowed-conditional-export` | P2 | shape | contracts | `package.json#exports` placing `default` ahead of narrower conditions such as `types` or regenerating them out of order |
+| `sourcemap-wrapper-offset-drift` | P1 | local | correctness | Stack-frame remapping misapplying wrapper-prefix UTF-16 line or column offsets across wrapped lines |
+| `sql-dropped-limit-zero` | P1 | local | correctness | A truthiness check dropping `LIMIT 0` in SQL query builders, returning unbounded rows instead of an empty set |
+| `sql-upsert-conflict-truncation` | P1 | local | correctness | Chained SQL upsert conflict clauses overwriting or dropping earlier conflict actions |
+| `ssr-hydration-marker-mismatch` | P1 | local | correctness | SSR hydration comment-marker scanning miscounting nested comment boundaries |
+| `stale-handle-removal-notify` | P1 | local | lifecycle | Removing a stale handle evicting a newer keyed registration or notifying subscribers with the wrong identity |
+| `stream-premature-write-before-drain` | P1 | local | async | Writing chunks after `stream.write()` returns `false` without awaiting `'drain'` |
+| `strict-mode-effect-replay-drift` | P1 | local | lifecycle | A React Strict Mode replayed effect drifting the navigation destination across mount replay |
+| `subscribe-gap-stale-snapshot` | P1 | shape | lifecycle | Store writes between observer construction and listener attachment leaving a subscriber stuck on a stale snapshot |
+| `symbol-log-redaction-bypass` | P1 | local | integrity | Log redaction walking only string keys while the formatter prints enumerable `Symbol` keys |
+| `unread-response-body-leak` | P1 | local | lifecycle | An HTTP response body left unread and uncancelled on an error, redirect, retry, or early-return path |
+| `utf8-chunk-boundary-corruption` | P1 | local | correctness | Per-chunk UTF-8 decoding flushing incomplete multibyte sequences as `U+FFFD` across chunk boundaries |

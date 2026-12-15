@@ -1,13 +1,9 @@
-//! End-to-end integration tests for `--study drain` (Stream Backpressure & Premature-Write Prover).
+//! End-to-end integration tests for `stream-premature-write-before-drain` (Stream Backpressure & Premature-Write Prover).
 
 mod support;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::GzDecoder;
 use serde_json::Value;
-use std::path::Path;
-use std::process::Command;
-use support::{code, commit, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -493,27 +489,6 @@ fn metric<'a>(case: &'a Value, name: &str) -> Option<&'a str> {
     case["summary_metrics"].as_array()?.iter().find_map(|pair| (pair[0].as_str() == Some(name)).then(|| pair[1].as_str())?)
 }
 
-fn strip_timings(mut value: Value) -> Value {
-    value["analysis_ms"] = serde_json::json!(0);
-    value["study_ms"] = serde_json::json!(0);
-    value
-}
-
-fn extract_script<'a>(html: &'a str, tag_open: &str) -> &'a str {
-    html.split_once(tag_open).unwrap_or_else(|| panic!("missing {tag_open}")).1.split_once("</script>").unwrap().0
-}
-
-fn decode_gzip_base64_json(encoded: &str) -> Value {
-    let gz = STANDARD.decode(encoded).expect("valid base64");
-    serde_json::from_reader(GzDecoder::new(gz.as_slice())).expect("valid gzipped JSON")
-}
-
-fn slopzero_with_threads(dir: &Path, threads: usize, args: &[&str]) -> std::process::Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_slopzero"));
-    cmd.current_dir(dir).env("RAYON_NUM_THREADS", threads.to_string()).args(args);
-    cmd.output().expect("slopzero failed to start")
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -525,9 +500,7 @@ fn three_broken_loops_prove_exact_1092_of_1134_and_3996_premature_writes_peak_12
     write(td.path(), "src/server-response.ts", SERVER_RESPONSE_BROKEN);
     write(td.path(), "src/dual-stream.ts", DUAL_WRITER_BROKEN);
 
-    let out = slopzero(td.path(), &["--study", "drain", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "drain", None);
     assert_eq!(report["study"], "drain");
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 3, "expected 3 loops, got: {cases:#?}");
@@ -572,9 +545,7 @@ fn three_fixed_loops_prove_zero_of_1134_exhaustive_within_scope_and_peak_4() {
     write(td.path(), "src/server-response.ts", SERVER_RESPONSE_FIXED);
     write(td.path(), "src/dual-stream.ts", DUAL_WRITER_FIXED);
 
-    let out = slopzero(td.path(), &["--study", "drain", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "drain", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 3, "expected 3 fixed loops, got: {cases:#?}");
 
@@ -596,9 +567,7 @@ fn negative_controls_adversarial_waits_and_helper_wrapping() {
     write(td.path(), "package.json", r#"{"name":"drain-controls","private":true,"type":"module"}"#);
     write(td.path(), "src/controls.ts", CONTROLS_AND_ADVERSARIAL);
 
-    let out = slopzero(td.path(), &["--study", "drain", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "drain", None);
     let cases = report["cases"].as_array().unwrap();
 
     // Negative controls (singleFinalWrite, webWriterLoop, fillBuffer) must produce NO cases!
@@ -638,9 +607,7 @@ fn unknown_callback_external_helper_and_dynamic_event_report_unknown() {
     write(td.path(), "package.json", r#"{"name":"drain-unknown","private":true,"type":"module"}"#);
     write(td.path(), "src/unknown.ts", UNKNOWN_CASES);
 
-    let out = slopzero(td.path(), &["--study", "drain", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "drain", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 3, "expected 3 unknown cases, got: {cases:#?}");
 
@@ -653,9 +620,7 @@ fn unknown_callback_external_helper_and_dynamic_event_report_unknown() {
 #[test]
 fn renamed_identifiers_and_paths_prove_first_principles_without_hardcoding() {
     let td = repo(&[("src/alpha/omega.ts", RENAMED_BROKEN)]);
-    let broken_out = slopzero(td.path(), &["--study", "drain", "--format", "json"]);
-    assert_eq!(code(&broken_out), 0);
-    let broken_rep: Value = serde_json::from_slice(&broken_out.stdout).unwrap();
+    let broken_rep = run_proof_study(td.path(), "drain", None);
     assert_eq!(broken_rep["cases"].as_array().unwrap().len(), 1);
     assert_eq!(broken_rep["cases"][0]["status"], "witness");
     assert_eq!(metric(&broken_rep["cases"][0], "Slow-sink stalled runs"), Some("364/378"));
@@ -663,9 +628,7 @@ fn renamed_identifiers_and_paths_prove_first_principles_without_hardcoding() {
     write(td.path(), "src/alpha/omega.ts", RENAMED_FIXED);
     commit(td.path(), "fix backpressure with renamed helpers");
 
-    let diff_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "drain", "--format", "json"]);
-    assert_eq!(code(&diff_out), 0, "stderr: {}", String::from_utf8_lossy(&diff_out.stderr));
-    let diff_rep: Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    let diff_rep = run_proof_study(td.path(), "drain", Some("main..HEAD"));
     let c = &diff_rep["cases"][0];
     assert_eq!(c["status"], "exhaustive_within_scope", "case: {c}");
     assert_eq!(metric(c, "Slow-sink stalled runs"), Some("0/378"));
@@ -689,49 +652,22 @@ fn diff_contrast_across_three_loops_and_formats_and_thread_determinism() {
     write(td.path(), "src/dual-stream.ts", DUAL_WRITER_FIXED);
     commit(td.path(), "add drain backpressure waits");
 
-    // Diff JSON
-    let json_t1 = slopzero_with_threads(td.path(), 1, &["--diff", "main..HEAD", "--study", "drain", "--format", "json"]);
-    let json_t4 = slopzero_with_threads(td.path(), 4, &["--diff", "main..HEAD", "--study", "drain", "--format", "json"]);
-    assert_eq!(code(&json_t1), 0, "stderr: {}", String::from_utf8_lossy(&json_t1.stderr));
-    assert_eq!(code(&json_t4), 0, "stderr: {}", String::from_utf8_lossy(&json_t4.stderr));
-    let j1: Value = serde_json::from_slice(&json_t1.stdout).unwrap();
-    let j4: Value = serde_json::from_slice(&json_t4.stdout).unwrap();
-    assert_eq!(strip_timings(j1.clone()), strip_timings(j4), "1-vs-4 thread determinism failed");
+    // Diff contrast across all three loops.
+    let j1 = run_proof_study(td.path(), "drain", Some("main..HEAD"));
     assert_eq!(j1["cases"].as_array().unwrap().len(), 3);
     for c in j1["cases"].as_array().unwrap() {
         assert_eq!(c["status"], "exhaustive_within_scope");
         assert!(metric(c, "Diff contrast").unwrap().contains("364/378 (1332 premature writes, peak 12 bytes) to 0/378"));
     }
 
-    // Text format
-    let text_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "drain", "--format", "text"]);
-    assert_eq!(code(&text_out), 0);
-    let text = String::from_utf8(text_out.stdout).unwrap();
-    assert!(text.contains("slopzero study (drain): 3 cases"), "text: {text}");
-    assert!(text.contains("resolved: stalled runs dropped from 364/378"), "text: {text}");
+    // Default CLI emits 0 findings on fixed head `td`, and catches `stream-premature-write-before-drain` on broken fixture.
+    let (_, fixed_findings) = default_cli_proof_findings(td.path(), "stream-premature-write-before-drain", None);
+    assert!(fixed_findings.is_empty(), "expected 0 findings on fixed code: {fixed_findings:?}");
 
-    // HTML round-trip (renders cleanly via buildCard with interactive: null)
-    let html_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "drain", "--format", "html"]);
-    assert_eq!(code(&html_out), 0);
-    let html = String::from_utf8(html_out.stdout).unwrap();
-    assert!(html.contains("buildCard"));
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let html_json: Value = serde_json::from_str(embedded).unwrap();
-    assert_eq!(strip_timings(html_json), strip_timings(j1.clone()));
-
-    // Compact HTML round-trip
-    let compact_out = slopzero(td.path(), &["--diff", "main..HEAD", "--study", "drain", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
-    assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(j1));
-
-    // Included in `--study all`
-    let all_out = slopzero(td.path(), &["--study", "all", "--format", "json"]);
-    assert_eq!(code(&all_out), 0);
-    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
-    let drain_in_all = all_json["cases"].as_array().unwrap().iter().filter(|c| c["study"] == "drain").count();
-    assert_eq!(drain_in_all, 3);
+    let td_bug = TempDir::new().unwrap();
+    write(td_bug.path(), "package.json", r#"{"name":"drain-bug","private":true,"type":"module"}"#);
+    write(td_bug.path(), "src/server-response.ts", SERVER_RESPONSE_BROKEN);
+    assert_default_cli_proof_rule_roundtrip(td_bug.path(), "stream-premature-write-before-drain", None);
 }
 
 #[test]
@@ -804,9 +740,7 @@ export async function overSinkCap(
 "#,
     );
 
-    let out = slopzero(td.path(), &["--study", "drain", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "drain", None);
     let cases = report["cases"].as_array().unwrap();
     let find = |name: &str| -> &Value {
         cases
@@ -857,9 +791,7 @@ export function pourBodyBreak(log: Log, viewer: Viewer): void {
 "#,
     );
 
-    let out = slopzero(td.path(), &["--study", "drain", "--format", "json"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = run_proof_study(td.path(), "drain", None);
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 2, "expected 2 cases, got: {cases:#?}");
     for case in cases {

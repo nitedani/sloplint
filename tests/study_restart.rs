@@ -1,9 +1,9 @@
-//! End-to-end integration tests for `--study restart` (Crash Simulator byte-prefix recovery).
+//! End-to-end integration tests for `crash-unsafe-persistence` (Crash Simulator byte-prefix recovery).
 
 mod support;
 
 use serde_json::Value;
-use support::{code, commit, json, repo, slopzero, write};
+use support::{assert_default_cli_proof_rule_roundtrip, commit, default_cli_proof_findings, repo, run_proof_study, write};
 use tempfile::TempDir;
 
 const OPENAGENT_DIRECT_REGISTRY: &str = r#"
@@ -193,8 +193,7 @@ fn openagent_direct_write_silent_catch_proves_permanent_data_loss() {
     write(td.path(), "package.json", r#"{"name":"registry-demo","private":true,"type":"module"}"#);
     write(td.path(), "src/registry.ts", OPENAGENT_DIRECT_REGISTRY);
 
-    let (exit_code, report) = json(td.path(), &["--study", "restart"]);
-    assert_eq!(exit_code, 0);
+    let report = run_proof_study(td.path(), "restart", None);
     assert_eq!(report["study"], "restart");
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected 1 restart case: {report}");
@@ -257,8 +256,7 @@ fn openagent_conditional_rename_fallback_detects_direct_branch() {
     commit(td.path(), "add conditional atomic rename with direct fallback");
 
     // Full scan flags the direct-write fallback branch.
-    let (code_full, full_report) = json(td.path(), &["--study", "restart"]);
-    assert_eq!(code_full, 0);
+    let full_report = run_proof_study(td.path(), "restart", None);
     let cases = full_report["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 1, "expected fallback case: {full_report}");
     let case = &cases[0];
@@ -274,8 +272,7 @@ fn openagent_conditional_rename_fallback_detects_direct_branch() {
     assert!(atomic["cuts"].as_array().unwrap().iter().all(|c| c["lost"] == serde_json::json!([])));
 
     // Diff mode contrasts base direct write against head conditional fallback.
-    let (code_diff, diff_report) = json(td.path(), &["--diff", "main..HEAD", "--study", "restart"]);
-    assert_eq!(code_diff, 0);
+    let diff_report = run_proof_study(td.path(), "restart", Some("main..HEAD"));
     let diff_cases = diff_report["cases"].as_array().unwrap();
     assert_eq!(diff_cases.len(), 1, "expected diff fallback case: {diff_report}");
     let diff_metrics = diff_cases[0]["summary_metrics"].as_array().unwrap();
@@ -296,13 +293,13 @@ fn safe_atomic_rename_only_produces_zero_cases_in_full_scan_and_passes_diff() {
     commit(td.path(), "require atomic temp + rename");
 
     // Full scan negative control: 0 vulnerability cases.
-    let (code_full, full_report) = json(td.path(), &["--study", "restart"]);
-    assert_eq!(code_full, 0);
+    let full_report = run_proof_study(td.path(), "restart", None);
     assert_eq!(full_report["cases"], serde_json::json!([]), "safe atomic writer must produce 0 cases: {full_report}");
+    let (_, cli_findings) = default_cli_proof_findings(td.path(), "crash-unsafe-persistence", None);
+    assert!(cli_findings.is_empty(), "safe atomic writer must produce 0 CLI findings: {cli_findings:?}");
 
     // Diff mode proves transition from direct write to safe atomic temp + rename.
-    let (code_diff, diff_report) = json(td.path(), &["--diff", "main..HEAD", "--study", "restart"]);
-    assert_eq!(code_diff, 0);
+    let diff_report = run_proof_study(td.path(), "restart", Some("main..HEAD"));
     let diff_cases = diff_report["cases"].as_array().unwrap();
     assert_eq!(diff_cases.len(), 1, "expected diff preservation proof: {diff_report}");
     let case = &diff_cases[0];
@@ -320,8 +317,7 @@ fn broken_rename_destination_fails_atomic_preservation_check() {
         write(td.path(), "package.json", r#"{"name":"broken-rename","private":true,"type":"module"}"#);
         write(td.path(), "src/registry.ts", source);
 
-        let (exit_code, report) = json(td.path(), &["--study", "restart"]);
-        assert_eq!(exit_code, 0, "{name}");
+        let report = run_proof_study(td.path(), "restart", None);
         let cases = report["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 1, "{name}: expected broken rename to be flagged: {report}");
         let case = &cases[0];
@@ -335,30 +331,12 @@ fn broken_rename_destination_fails_atomic_preservation_check() {
 }
 
 #[test]
-fn html_report_embeds_valid_restart_study_interactive_spec() {
+fn default_cli_emits_crash_unsafe_persistence_across_formats() {
     let td = TempDir::new().unwrap();
     write(td.path(), "package.json", r#"{"name":"html-restart","private":true,"type":"module"}"#);
     write(td.path(), "src/registry.ts", OPENAGENT_DIRECT_REGISTRY);
 
-    let out = slopzero(td.path(), &["--study", "restart", "--format", "html"]);
-    assert_eq!(code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let html = String::from_utf8(out.stdout).unwrap();
-    let embedded = html
-        .split_once(r#"<script type="application/json" id="slopzero-data">"#)
-        .expect("embedded JSON script")
-        .1
-        .split_once("</script>")
-        .expect("closing script tag")
-        .0;
-    let parsed: Value = serde_json::from_str(embedded).expect("valid embedded StudyReport JSON");
-    assert_eq!(parsed["version"], 1);
-    assert_eq!(parsed["study"], "restart");
-    let cases = parsed["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 1);
-    let interactive = &cases[0]["interactive"];
-    assert_eq!(interactive["kind"], "restart");
-    let _direct = find_mode(interactive, "Direct write");
-    let _atomic = find_mode(interactive, "Atomic temp + rename");
+    assert_default_cli_proof_rule_roundtrip(td.path(), "crash-unsafe-persistence", None);
 }
 
 const UNRELATED_READ_WRITE: &str = r#"
@@ -383,7 +361,6 @@ fn strict_enoent_catch_and_test_files_produce_zero_false_alarms() {
     write(td.path(), "src/unrelated.ts", UNRELATED_READ_WRITE);
     write(td.path(), "src/registry.test.ts", OPENAGENT_DIRECT_REGISTRY);
 
-    let (exit_code, report) = json(td.path(), &["--study", "restart"]);
-    assert_eq!(exit_code, 0);
+    let report = run_proof_study(td.path(), "restart", None);
     assert_eq!(report["cases"], serde_json::json!([]), "expected 0 false alarms: {report}");
 }
