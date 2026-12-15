@@ -608,6 +608,7 @@ pub static RULES: &[&Rule] = &[
     &crate::plan::batch_remove::RULE,
     &front::local::repeated_literal::RULE,
     &response_encoding::RULE,
+    &proofs::REPLACEMENT_TEMPLATE_DRIFT,
     &flow_taint::REQUEST_FORGERY,
     &reset_effect::RULE,
     &flow_protocol::RESOURCE_LEAK_ON_ERROR_PATH,

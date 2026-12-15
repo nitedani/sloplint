@@ -1,4 +1,4 @@
-//! Bridges the 37 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 38 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -543,4 +543,15 @@ proof_rule!(
     study::semaphore::run,
     "a partitioned semaphore fragments released permits across multiple waiting partitions so pending drops to zero while every waiter remains blocked",
     "grant Math.min(waiter.permits, pending) in bulk, retain an unfinished partial owner across split and reentrant releases, and clear that slot on completion or cleanup"
+);
+
+proof_rule!(
+    REPLACEMENT_TEMPLATE_DRIFT,
+    "replacement-template-drift",
+    P1,
+    Correctness,
+    Shape,
+    study::replace_template::run,
+    "passing a serialized value as a string replacement argument to String.prototype.replace/replaceAll triggers ECMAScript GetSubstitution (`$$`, `$&`, `$'`, `` $` ``) and silently corrupts configured inputs",
+    "pass a replacer callback `() => serialized` (without invoking it eagerly) or escape every `$` with `.replace(/\\$/g, '$$$$')`"
 );

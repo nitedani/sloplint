@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 37 whole-program offline proof engines, and 489 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 38 whole-program offline proof engines, and 490 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
@@ -44,7 +44,7 @@ The standalone HTML report includes an offline **Patch** view with a cycle-break
 
 ## Whole-program offline proof engines
 
-All 37 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
+All 38 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
 
 | Rule | What it proves offline |
 |---|---|
@@ -85,6 +85,7 @@ All 37 deterministic whole-program proof engines run **automatically on every `s
 | `json-pointer-resolution-bug` | Proves exact node-identity local JSON Pointer (`#/...`) traversal, Boolean schema leaf handling, and RFC 6901 `~1`/`~0` escape ordering across 576 finite tree queries plus empty-token `#/$defs/` checks |
 | `same-value-zero-folding` | Proves ECMAScript `SameValue` `-0` vs `+0` constant-folding fidelity across 17,607 expression and conditional-join decisions (14,691 depth-2 expressions + 2,916 joins) |
 | `fragmented-permit-deadlock` | Exhausts all 15,744 finite release histories (1,274 whole-release + 14,470 split-release) to prove partitioned-semaphore permit fragmentation deadlocks and discarded partial-owner regressions |
+| `replacement-template-drift` | Evaluates exact ECMAScript `GetSubstitution` (`$$`, `$&`, `` $` ``, `$'`) across 3,906 paths to prove when `String.prototype.replace`/`replaceAll` string arguments corrupt serialized values |
 
 ## How slopzero compares
 
@@ -118,4 +119,4 @@ Add [the review workflow](.github/workflows/slopzero.yml) to your default branch
 
 For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [489 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [490 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

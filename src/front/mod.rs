@@ -56,6 +56,7 @@ pub mod study_pointer;
 pub mod study_publication;
 pub mod study_redaction;
 pub mod study_removal;
+pub mod study_replace_template;
 pub mod study_replay;
 pub mod study_restart;
 pub mod study_route_match;

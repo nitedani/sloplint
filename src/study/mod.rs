@@ -27,6 +27,7 @@ pub mod pointer;
 pub mod publication;
 pub mod redaction;
 pub mod removal;
+pub mod replace_template;
 pub mod replay;
 pub mod restart;
 pub mod route_match;
