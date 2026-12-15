@@ -114,6 +114,7 @@ pub fn run_proof_study(dir: &Path, engine: &str, diff: Option<&str>) -> serde_js
         "redaction" => slopzero::study::redaction::run(&head_program, base_ref),
         "schema" => slopzero::study::schema::run(&head_program, base_ref),
         "scopes" => slopzero::study::scopes::run(&head_program, base_ref),
+        "line-break" => slopzero::study::line_break::run(&head_program, base_ref),
         "limits" => slopzero::study::limits::run(&head_program, base_ref),
         "publication" => slopzero::study::publication::run(&head_program, base_ref),
         "negotiation" => slopzero::study::negotiation::run(&head_program, base_ref),

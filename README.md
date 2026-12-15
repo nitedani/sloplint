@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 55 whole-program offline proof engines, and 507 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 56 whole-program offline proof engines, and 508 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
@@ -103,6 +103,7 @@ All 53 deterministic whole-program proof engines run **automatically on every `s
 | `valued-branch-pruning` | Checks 33,320 ternary search tree deletions against an ordered map to prove when pruning erases a surviving key |
 | `spent-throttle-handle` | Exhausts all 468 finite timer schedules (1–4 updates over `{0, 1, W-1, W, W+1}` gaps × 3 delivery delays) to prove when a trailing-delivery one-shot throttle re-enters without clearing its spent handle first and strands buffered updates with zero live timers |
 | `reentrant-reviver-path-pollution` | Exhausts 1,550 finite nested path-traversal states plus 775 non-reentrant `JSON.parse` controls to prove when a reentrant deferred reviver paired with an unguarded or `__proto__`-only multi-segment path setter violates `Object.prototype` / `String.prototype` isolation |
+| `incremental-line-break-drift` | Checks 55,520 edits for a cached line start inside a CRLF pair formed by insertion, replacement or deletion |
 
 ## How slopzero compares
 
@@ -136,4 +137,4 @@ Add [the review workflow](.github/workflows/slopzero.yml) to your default branch
 
 For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [507 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [508 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

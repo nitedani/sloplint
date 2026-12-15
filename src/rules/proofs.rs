@@ -709,3 +709,14 @@ proof_rule!(
     "a quoted Server-Timing description loses data when parsed as an HTTP quoted string",
     "escape every backslash and double quote in the description before surrounding it with double quotes"
 );
+
+proof_rule!(
+    INCREMENTAL_LINE_BREAK_DRIFT,
+    "incremental-line-break-drift",
+    P1,
+    Correctness,
+    Local,
+    study::line_break::run,
+    "an incremental edit leaves a cached line start inside a newly formed CRLF pair",
+    "invalidate the line offsets when either edit boundary splits a CRLF pair in the updated text, including after deletion"
+);

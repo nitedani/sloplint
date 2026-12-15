@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 507 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 508 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 177 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 178 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 40 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -599,6 +599,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `half-open-range-rounding` | P1 | local | correctness | A half-open `[min, max)` float range mapping whose IEEE-754 binary64 rounding emits the excluded upper endpoint `max` |
 | `histogram-bucket-conservation` | P1 | shape | correctness | A histogram exporter that drops a finite boundary or tail mass, overstates the overflow count, or emits duplicate `le="Infinity"` and `le="+Inf"` terminal labels |
 | `http-negotiation-specificity-bug` | P1 | local | correctness | HTTP content negotiation violating RFC 9110 media-range specificity or quality-value precedence |
+| `incremental-line-break-drift` | P1 | local | correctness | An incremental edit leaves a phantom line start inside a new CRLF pair, so the cached line count disagrees with a full scan |
 | `json-pointer-resolution-bug` | P1 | local | correctness | Local JSON Pointer (`#/...`) traversal that ignores nested segments, rejects `false` Boolean schemas via truthiness, or unescapes `~0` before `~1` |
 | `lease-deadline-gap` | P1 | shape | async | Client lease renewal timing that leaves an expiry gap past the server deadline or stalls on an unanswered reply |
 | `logical-clock-id-reuse` | P1 | local | correctness | A bit-packed logical-clock ID generator that skips sequence-exhaustion carry on a backward or borrowed clock branch (or carries one call late), emitting the same packed ID twice |

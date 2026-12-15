@@ -494,6 +494,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::INCOMPATIBLE_ACCESSORS,
     &flow_taint::INCOMPLETE_URL_HOST_CHECK,
     &front::typecheck::INCONSISTENT_RETURN,
+    &proofs::INCREMENTAL_LINE_BREAK_DRIFT,
     &front::typecheck::INDEX_MEMBERSHIP,
     &issue_path::INHERITED_ERROR_NODE,
     &inlined_slice_complexity::RULE,
