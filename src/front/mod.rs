@@ -43,6 +43,7 @@ pub mod study_negotiation;
 pub mod study_parity;
 pub mod study_publication;
 pub mod study_redaction;
+pub mod study_removal;
 pub mod study_replay;
 pub mod study_restart;
 pub mod study_route_match;

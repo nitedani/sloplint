@@ -17,6 +17,7 @@ pub mod negotiation;
 pub mod parity;
 pub mod publication;
 pub mod redaction;
+pub mod removal;
 pub mod replay;
 pub mod restart;
 pub mod route_match;
@@ -61,6 +62,7 @@ pub enum StudyKind {
     #[serde(rename = "route-match")]
     #[value(name = "route-match")]
     RouteMatch,
+    Removal,
     All,
 }
 
@@ -91,6 +93,7 @@ impl StudyKind {
             Self::Upsert => "upsert",
             Self::Sourcemaps => "sourcemaps",
             Self::RouteMatch => "route-match",
+            Self::Removal => "removal",
             Self::All => "all",
         }
     }
@@ -204,6 +207,7 @@ pub fn run(
         StudyKind::Upsert => upsert::run(head, base),
         StudyKind::Sourcemaps => sourcemaps::run(head, base),
         StudyKind::RouteMatch => route_match::run(head, base),
+        StudyKind::Removal => removal::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -229,6 +233,7 @@ pub fn run(
             all.extend(upsert::run(head, base));
             all.extend(sourcemaps::run(head, base));
             all.extend(route_match::run(head, base));
+            all.extend(removal::run(head, base));
             all
         }
     };
