@@ -1,19 +1,341 @@
 //! Pure Rust Exhaustive Multiset-Equality Prover (`reused-equality-match`).
 //!
-//! Operates 100% on the parser-free `EqualityMatchProgramIr` produced by
-//! `src/front/study_equality_match.rs`.
-//!
 //! Exhaustively enumerates equal-length `Set` pairs over 3 equivalence classes (`7,381` pairs
 //! across cardinalities `0..=4`) and equal-length `Map` pairs over 4 `(keyClass, valClass)` pairs
 //! (`69,905` pairs across cardinalities `0..=4`; total `77,286 <= 80,000`), comparing the
 //! extracted right-hand consumption policy against exact class-frequency multiset equality.
 
-use crate::front::study_equality_match::{
-    self, CollectionComparatorIr, CollectionKind, ConsumptionPolicy, EqualityMatchSite, EqualityUnitIr,
-};
-use crate::model::Program;
+use super::heap_flow::{self, Kind, Origin, Trace, Value};
+use crate::model::{BinOp, FunctionId, Key, Op, Program, Term, Test};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CollectionKind {
+    Set,
+    Map,
+}
+
+impl CollectionKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Set => "Set",
+            Self::Map => "Map",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConsumptionPolicy {
+    /// Re-iterates the right collection (or an unmutated snapshot) without removing or marking
+    /// matched right entries, letting multiple left entries reuse the same right entry.
+    RestartUnconsumed,
+    /// Snapshots the right collection into an array, overwrites the matched index with the tail,
+    /// and pops (or decrements the active length bound).
+    SwapAndPop,
+    /// Removes the exact matched index (`splice(i, 1)`), deletes the matched entry from a cloned
+    /// `Set`/`Map`, or marks the matched index/entry in a local per-call visited tracker.
+    SpliceMatched,
+    /// Snapshots the right collection into an array and calls `pop()` on match without moving the
+    /// tail element into the matched index.
+    PopTailWithoutSwap,
+}
+
+impl ConsumptionPolicy {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RestartUnconsumed => "restart-unconsumed",
+            Self::SwapAndPop => "swap-and-pop",
+            Self::SpliceMatched => "splice-matched",
+            Self::PopTailWithoutSwap => "pop-tail-without-swap",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionComparatorIr {
+    pub kind: CollectionKind,
+    pub fn_name: String,
+    pub site: StudySite,
+    pub size_guard_site: Option<StudySite>,
+    pub outer_loop_site: StudySite,
+    pub inner_loop_site: StudySite,
+    pub match_call_site: StudySite,
+    pub mutation_site: Option<StudySite>,
+    pub policy: ConsumptionPolicy,
+    pub unknown_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EqualityUnitIr {
+    pub path: String,
+    pub source_digest: String,
+    pub entry_name: String,
+    pub entry_site: StudySite,
+    pub identity_guard_site: Option<StudySite>,
+    pub hash_guard_site: Option<StudySite>,
+    pub comparators: Vec<CollectionComparatorIr>,
+    pub unknown_reasons: Vec<String>,
+}
+
+fn extract_program(p: &Program) -> Vec<EqualityUnitIr> {
+    let mut dispatched = BTreeMap::new();
+    let mut candidates = vec![];
+    for (id, body) in heap_flow::functions(p) {
+        let atoms = &p.files[p.calls.functions[id].0].atoms;
+        if body.ops.iter().any(|op| matches!(op, Op::Load { key: Key::Static(k), .. } if atoms[*k as usize] == "size")) {
+            candidates.push(id);
+        }
+        if body.blocks.iter().any(|b| matches!(b.term, Term::Branch { test: Test::InstanceOf(_), .. })) {
+            for &target in p.calls.targets[id].iter().flatten() {
+                dispatched.entry(target).or_insert(id);
+            }
+        }
+    }
+    let mut units: Vec<EqualityUnitIr> = vec![];
+    let mut by_entry = BTreeMap::<FunctionId, usize>::new();
+    for id in candidates {
+        let tr = Trace::new(p, id);
+        let mut guards = vec![];
+        for &(test, at) in &tr.branches {
+            if at.id != id {
+                continue;
+            }
+            let Kind::Binary(BinOp::Eq | BinOp::StrictEq, a, b) = tr.values[test] else { continue };
+            if let (Kind::Field(left, "size"), Kind::Field(right, "size")) = (&tr.values[a], &tr.values[b])
+                && left != right
+            {
+                guards.push((at, *left, *right));
+            }
+        }
+        guards.sort_by_key(|g| g.0.span.start);
+        for (i, &(at, left, right)) in guards.iter().enumerate() {
+            let end = guards.get(i + 1).map_or(u32::MAX, |g| g.0.span.start);
+            let Some(comp) = comparator(&tr, at, left, right, end) else { continue };
+            let entry = dispatched.get(&id).copied().unwrap_or(id);
+            let index = by_entry.get(&entry).copied().filter(|&n| !units[n].comparators.iter().any(|c| c.kind == comp.kind));
+            let index = index.unwrap_or_else(|| {
+                let site = Origin::function(p, entry).site(p, "equality entry");
+                let digest = heap_flow::digests(p, std::slice::from_ref(&site)).pop().unwrap().1;
+                let index = units.len();
+                by_entry.insert(entry, index);
+                units.push(EqualityUnitIr {
+                    path: site.path.clone(),
+                    source_digest: digest,
+                    entry_name: heap_flow::name(p, entry).into(),
+                    entry_site: site,
+                    identity_guard_site: None,
+                    hash_guard_site: None,
+                    comparators: vec![],
+                    unknown_reasons: vec![],
+                });
+                index
+            });
+            units[index].comparators.push(comp);
+        }
+    }
+    units
+}
+
+fn element(tr: &Trace, v: Value) -> Option<(Value, Option<Value>)> {
+    match tr.values[v] {
+        Kind::Element(base) => Some((base, None)),
+        Kind::Index(base, index) => Some((base, Some(index))),
+        Kind::Field(base, "value") => {
+            let Kind::Call(i) = tr.values[base] else { return None };
+            (tr.calls[i].name == "next").then_some((tr.calls[i].receiver, None))
+        }
+        _ => None,
+    }
+}
+
+fn component(tr: &Trace, v: Value, entry: Value, key: f64) -> bool {
+    matches!(tr.values[v], Kind::Index(base, i) if tr.same_slot(base, entry) && matches!(tr.values[i], Kind::Number(n) if n == key))
+}
+
+fn comparison(tr: &Trace, a: Value, b: Value) -> Option<Origin> {
+    let pair = |x, y| (x == a && y == b) || (x == b && y == a);
+    let tested = |value| {
+        tr.branches.iter().any(|&(test, _)| test == value)
+            || tr.calls.iter().filter_map(|c| c.callback_result).any(|v| tr.dependencies(v).contains(&value))
+    };
+    for c in &tr.calls {
+        let compares = match &*c.args {
+            [x, y, ..] => pair(*x, *y),
+            [y] => pair(c.receiver, *y),
+            _ => false,
+        };
+        if !compares || !tested(c.returned.unwrap_or(c.result)) || c.name == "is" && matches!(tr.values[c.receiver], Kind::Global("Object"))
+        {
+            continue;
+        }
+        if let Some(result) = c.returned {
+            if matches!(tr.values[result], Kind::Binary(BinOp::Eq | BinOp::StrictEq, x, y) if pair(x, y)) {
+                continue;
+            }
+            if matches!(tr.values[result], Kind::Call(i) if tr.calls[i].name == "is" && matches!(tr.values[tr.calls[i].receiver], Kind::Global("Object")))
+            {
+                continue;
+            }
+        }
+        return Some(c.at);
+    }
+    tr.values.iter().enumerate().find_map(|(v, k)| {
+        let Kind::Binary(BinOp::Eq | BinOp::StrictEq, x, y) = *k else { return None };
+        if !tested(v) {
+            return None;
+        }
+        match (&tr.values[x], &tr.values[y]) {
+            (Kind::Field(l, f), Kind::Field(r, g)) if f == g && pair(*l, *r) => Some(tr.origins[v]),
+            (Kind::Call(i), Kind::Call(j))
+                if tr.calls[*i].name == tr.calls[*j].name
+                    && tr.calls[*i].args.first().zip(tr.calls[*j].args.first()).is_some_and(|(&l, &r)| pair(l, r)) =>
+            {
+                Some(tr.origins[v])
+            }
+            _ => None,
+        }
+    })
+}
+
+fn comparator(tr: &Trace, guard: Origin, left: Value, right: Value, end: u32) -> Option<CollectionComparatorIr> {
+    let p = tr.p;
+    let f = p.function(tr.root);
+    if f.params.iter().take(2).any(|param| {
+        param.type_text.as_deref().is_some_and(|ty| {
+            let first = ty.split_once('<').map(|(_, args)| args.split([',', '>']).next().unwrap_or_default());
+            matches!(first, Some("string" | "number" | "boolean" | "bigint" | "symbol"))
+        })
+    }) {
+        return None;
+    }
+    let mut lefts = vec![];
+    let mut rights = vec![];
+    for v in 1..tr.values.len() {
+        let Some((base, index)) = element(tr, v) else { continue };
+        let at = tr.origins[v];
+        if at.id == tr.root && !(guard.span.start..end).contains(&at.span.start) {
+            continue;
+        }
+        if tr.collection(base) == left {
+            lefts.push(v)
+        }
+        if tr.collection(base) == right {
+            rights.push((v, base, index))
+        }
+    }
+    for a in lefts {
+        for &(b, base, index) in &rights {
+            let part = |entry, k| (1..tr.values.len()).find(|&v| component(tr, v, entry, k));
+            let (kind, matched) = if let (Some(ka), Some(kb)) = (part(a, 0.), part(b, 0.)) {
+                let Some(key) = comparison(tr, ka, kb) else { continue };
+                let (Some(va), Some(vb)) = (part(a, 1.), part(b, 1.)) else { continue };
+                if comparison(tr, va, vb).is_none() {
+                    continue;
+                }
+                (CollectionKind::Map, key)
+            } else if let Some(site) = comparison(tr, a, b) {
+                (CollectionKind::Set, site)
+            } else {
+                continue;
+            };
+            let mut reasons = vec![];
+            if tr.incomplete {
+                reasons.push("incomplete comparison helper".into());
+            }
+            if tr.calls.iter().any(|c| c.at.span == matched.span && f.params.iter().any(|param| param.name.as_deref() == Some(c.name))) {
+                reasons.push("arbitrary comparator callback has no established equivalence relation".into());
+            }
+            if tr.calls.iter().any(|c| {
+                matches!(c.name, "random" | "now")
+                    || (matches!(c.name, "has" | "get") && matches!(tr.values[c.receiver], Kind::Outer(_) | Kind::Input(_)))
+            }) {
+                reasons.push("comparison depends on mutable state or a non-deterministic hash".into());
+            }
+            let (policy, mutation_site) = consumption(tr, base, index, b, left, right, &mut reasons);
+            return Some(CollectionComparatorIr {
+                kind,
+                fn_name: heap_flow::name(p, tr.root).to_string(),
+                site: Origin::function(p, tr.root).site(p, "collection comparator"),
+                size_guard_site: Some(guard.site(p, "equal cardinality")),
+                outer_loop_site: tr.site(a, "left iteration"),
+                inner_loop_site: tr.site(b, "right search"),
+                match_call_site: matched.site(p, "structural match"),
+                mutation_site,
+                policy,
+                unknown_reasons: reasons,
+            });
+        }
+    }
+    None
+}
+
+fn consumption(
+    tr: &Trace,
+    base: Value,
+    index: Option<Value>,
+    entry: Value,
+    left: Value,
+    right: Value,
+    reasons: &mut Vec<String>,
+) -> (ConsumptionPolicy, Option<StudySite>) {
+    let matched = |v: Value| Some(v) == index || v == entry || component(tr, v, entry, 0.);
+    let mut swap = false;
+    let mut pop = None;
+    let mut used = None;
+    for w in &tr.writes {
+        if let Kind::Index(array, key) = tr.values[w.cell]
+            && matched(key)
+        {
+            if array == base {
+                if let Kind::Index(src, tail) = tr.values[w.value]
+                    && src == base
+                    && let Kind::Binary(BinOp::Sub, len, one) = tr.values[tail]
+                    && matches!(tr.values[len], Kind::Field(obj, "length") if obj == base)
+                    && matches!(tr.values[one], Kind::Number(1.))
+                {
+                    swap = true;
+                } else {
+                    reasons.push("unmodeled replacement of a matched entry".into());
+                }
+            } else if tr.branches.iter().any(|&(v, _)| matches!(tr.values[v], Kind::Index(obj, k) if obj == array && k == key)) {
+                used = Some(w.at);
+            }
+        }
+    }
+    for c in &tr.calls {
+        if c.receiver == left || c.receiver == right {
+            if matches!(c.name, "delete" | "add" | "set" | "clear") {
+                reasons.push("mutation of an input collection while iterating".into());
+            }
+        } else if c.receiver == base {
+            match (c.name, &*c.args) {
+                ("pop", []) => pop = Some(c.at),
+                ("splice", [i, n]) if matched(*i) && matches!(tr.values[*n], Kind::Number(1.)) => used = Some(c.at),
+                ("delete", [v]) if matched(*v) => used = Some(c.at),
+                ("splice" | "sort" | "shift" | "reverse" | "push" | "unshift", _) => {
+                    reasons.push("unmodeled mutation of the right-hand snapshot".into())
+                }
+                _ => {}
+            }
+        } else if c.name == "add"
+            && c.args.first().is_some_and(|&v| matched(v))
+            && tr.calls.iter().any(|q| q.receiver == c.receiver && q.name == "has" && q.args == c.args)
+        {
+            used = Some(c.at);
+        }
+    }
+    if let Some(site) = used {
+        return (ConsumptionPolicy::SpliceMatched, Some(site.site(tr.p, "consume matched entry")));
+    }
+    if let Some(site) = pop {
+        return (
+            if swap { ConsumptionPolicy::SwapAndPop } else { ConsumptionPolicy::PopTailWithoutSwap },
+            Some(site.site(tr.p, "remove tail")),
+        );
+    }
+    (ConsumptionPolicy::RestartUnconsumed, None)
+}
 
 pub const MAX_CARDINALITY: usize = 4;
 pub const SET_CLASSES: u8 = 3;
@@ -21,8 +343,6 @@ pub const MAP_CLASSES: u8 = 4;
 pub const SET_TOTAL_COMPARISONS: u64 = 7_381;
 pub const MAP_TOTAL_COMPARISONS: u64 = 69_905;
 pub const MAX_COMPARISON_BUDGET: u64 = 80_000;
-
-const MAX_CASES: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Exact Multiset Oracle & Policy Simulation
@@ -307,7 +627,13 @@ pub fn prove_collection(kind: CollectionKind, fn_name: &str, policy: Consumption
 }
 
 /// Proves an extracted `EqualityUnitIr` across all of its `Set`/`Map` comparators.
+type ProofCache = BTreeMap<(CollectionKind, ConsumptionPolicy), CollectionProof>;
+
 pub fn prove_unit(unit: &EqualityUnitIr) -> Result<UnitProof, String> {
+    cached_proof(unit, &mut ProofCache::new())
+}
+
+fn cached_proof(unit: &EqualityUnitIr, cache: &mut ProofCache) -> Result<UnitProof, String> {
     if let Some(reason) = unit.unknown_reasons.first() {
         return Err(reason.clone());
     }
@@ -332,7 +658,12 @@ pub fn prove_unit(unit: &EqualityUnitIr) -> Result<UnitProof, String> {
     let mut shortest_witness: Option<EqualityWitness> = None;
 
     for comp in &unit.comparators {
-        let cp = prove_collection(comp.kind, &comp.fn_name, comp.policy);
+        let mut cp =
+            cache.entry((comp.kind, comp.policy)).or_insert_with(|| prove_collection(comp.kind, &comp.fn_name, comp.policy)).clone();
+        cp.fn_name.clone_from(&comp.fn_name);
+        if let Some(w) = &mut cp.shortest_witness {
+            w.fn_name.clone_from(&comp.fn_name);
+        }
         total_comparisons += cp.total_comparisons;
         if total_comparisons > MAX_COMPARISON_BUDGET {
             return Err(format!("comparison count {total_comparisons} exceeded {MAX_COMPARISON_BUDGET} cap"));
@@ -392,10 +723,6 @@ fn format_u64(n: u64) -> String {
     out.chars().rev().collect()
 }
 
-fn to_study_site(site: &EqualityMatchSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 fn collect_sites(unit: &EqualityUnitIr, primary_comp: Option<&CollectionComparatorIr>) -> Vec<StudySite> {
     let mut raw = Vec::new();
     if let Some(comp) = primary_comp {
@@ -426,13 +753,13 @@ fn collect_sites(unit: &EqualityUnitIr, primary_comp: Option<&CollectionComparat
     let mut out = Vec::new();
     for site in raw {
         if seen.insert((site.path.clone(), site.line, site.column), ()).is_none() {
-            out.push(to_study_site(&site));
+            out.push(site.clone());
         }
     }
     out
 }
 
-fn build_case(unit: &EqualityUnitIr, base_unit: Option<&EqualityUnitIr>, id: String) -> StudyCase {
+fn build_case(unit: &EqualityUnitIr, base_unit: Option<&EqualityUnitIr>, id: String, cache: &mut ProofCache) -> StudyCase {
     let source_digests = vec![(unit.path.clone(), unit.source_digest.clone())];
     let has_set = unit.comparators.iter().any(|c| c.kind == CollectionKind::Set);
     let has_map = unit.comparators.iter().any(|c| c.kind == CollectionKind::Map);
@@ -450,7 +777,7 @@ fn build_case(unit: &EqualityUnitIr, base_unit: Option<&EqualityUnitIr>, id: Str
         "Empty per-call comparison cache and read-only collection iteration".to_string(),
     ];
 
-    match prove_unit(unit) {
+    match cached_proof(unit, cache) {
         Err(reason) => {
             let sites = collect_sites(unit, unit.comparators.first());
             StudyCase {
@@ -508,7 +835,7 @@ fn build_case(unit: &EqualityUnitIr, base_unit: Option<&EqualityUnitIr>, id: Str
 
             let mut diff_json = serde_json::Value::Null;
             if let Some(base) = base_unit {
-                match prove_unit(base) {
+                match cached_proof(base, cache) {
                     Ok(base_proof) => {
                         let delta = proof.wrong_decisions as i64 - base_proof.wrong_decisions as i64;
                         observations.push(format!(
@@ -751,21 +1078,22 @@ fn build_case(unit: &EqualityUnitIr, base_unit: Option<&EqualityUnitIr>, id: Str
 /// Runs the exhaustive multiset-equality proof engine over `program` (with optional `before`
 /// program for `--diff` contrast).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_equality_match::extract_program(program);
+    let mut cache = ProofCache::new();
+    let head_ir = extract_program(program);
     let base_map: BTreeMap<(String, String), EqualityUnitIr> = before
-        .map(study_equality_match::extract_program)
-        .map(|ir| ir.units.into_iter().map(|u| ((u.path.clone(), u.entry_name.clone()), u)).collect())
+        .map(extract_program)
+        .map(|ir| ir.into_iter().map(|u| ((u.path.clone(), u.entry_name.clone()), u)).collect())
         .unwrap_or_default();
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for unit in head_ir.units.iter().take(MAX_CASES) {
+    for unit in &head_ir {
         let base_id = format!("equality-match:{}:{}", unit.path, unit.entry_name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
         let id = if *count == 1 { base_id } else { format!("{base_id}:L{}", unit.entry_site.line) };
         let base_unit = base_map.get(&(unit.path.clone(), unit.entry_name.clone()));
-        cases.push(build_case(unit, base_unit, id));
+        cases.push(build_case(unit, base_unit, id, &mut cache));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases

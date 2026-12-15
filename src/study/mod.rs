@@ -18,6 +18,7 @@ pub mod export_order;
 pub mod fields;
 pub mod form_redecode;
 pub mod half_open;
+pub(crate) mod heap_flow;
 pub mod histogram;
 pub mod hydration;
 pub mod invalidation;

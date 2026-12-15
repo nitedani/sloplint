@@ -1,6 +1,5 @@
 //! Pure Rust SQL Upsert Conflict-Action Lattice & Enumeration Prover (`--study upsert`).
 //!
-//! Operates 100% on the parser-free `UpsertProgramIr` produced by `src/front/study_upsert.rs`.
 //! For each fluent SQL upsert builder + formatter pair:
 //! 1. Models conflict resolution over independent unique targets and distinct non-key update
 //!    payloads under an ordered first-match contract (`M = 0` -> insert; otherwise first clause
@@ -16,14 +15,499 @@
 //!    targets, uncontrolled raw SQL interpolation, or unresolved/incompatible formatters, and
 //!    contrasts `base..head` revisions under `--diff`.
 
-use crate::front::study_upsert::{
-    self, ConcreteChainIr, ConflictActionKind, FormatterJoinMode, MAX_CLAUSES, MAX_TARGETS, SlotWriteMode, UpsertBuilderIr, UpsertSite,
-};
-use crate::model::Program;
+use super::heap_flow::{self, Kind, Origin, Trace, Value};
+use crate::model::{AllocKind, CalleeRef, Const, FileKind, FunctionId, Op, Piece, Program, Term};
+use crate::program::places::Body;
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_CASES: usize = 64;
+pub const MAX_TARGETS: usize = 8;
+pub const MAX_CLAUSES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConflictActionKind {
+    Ignore,
+    Update,
+}
+
+impl ConflictActionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Update => "update",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SlotWriteMode {
+    Overwrite,
+    Append,
+    Prepend,
+}
+
+impl SlotWriteMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overwrite => "overwrite",
+            Self::Append => "append",
+            Self::Prepend => "prepend",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FormatterJoinMode {
+    SingleSlot,
+    OrderedJoin,
+    ReversedTargetedJoin,
+    ReversedAllJoin,
+    Missing,
+    Opaque,
+}
+
+impl FormatterJoinMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SingleSlot => "single slot",
+            Self::OrderedJoin => "ordered join",
+            Self::ReversedTargetedJoin => "reversed targeted join",
+            Self::ReversedAllJoin => "reversed join",
+            Self::Missing => "missing formatter",
+            Self::Opaque => "opaque formatter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClauseWriteIr {
+    pub action: ConflictActionKind,
+    pub targeted: bool,
+    pub write_mode: SlotWriteMode,
+    pub site: StudySite,
+    pub unmodeled_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictMethodIr {
+    pub name: String,
+    pub writes: Vec<ClauseWriteIr>,
+    pub site: StudySite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatterIr {
+    pub path: String,
+    pub digest: String,
+    pub owner_name: String,
+    pub method_name: String,
+    pub join_mode: FormatterJoinMode,
+    pub site: StudySite,
+    pub unmodeled_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConcreteClauseCall {
+    pub method_name: String,
+    pub action: ConflictActionKind,
+    pub targets: Option<Vec<String>>,
+    pub payload_key: Option<String>,
+    pub unmodeled_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConcreteChainIr {
+    pub path: String,
+    pub digest: String,
+    pub site: StudySite,
+    pub calls: Vec<ConcreteClauseCall>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertBuilderIr {
+    pub path: String,
+    pub builder_name: String,
+    pub slot_path: Vec<String>,
+    pub methods: Vec<ConflictMethodIr>,
+    pub delegation_site: Option<StudySite>,
+    pub formatter: Option<FormatterIr>,
+    pub concrete_chains: Vec<ConcreteChainIr>,
+    pub source_digests: Vec<(String, String)>,
+    pub unknown_reasons: Vec<String>,
+}
+
+impl UpsertBuilderIr {
+    pub fn slot_display(&self) -> String {
+        self.slot_path.join(".")
+    }
+}
+
+fn sql_fragments(tr: &Trace, v: Value) -> String {
+    let parts = match &tr.values[v] {
+        Kind::Text(t) => vec![*t],
+        Kind::Parts(parts) => parts.iter().map(|&v| if let Kind::Text(t) = tr.values[v] { t } else { " ? " }).collect(),
+        _ => return String::new(),
+    };
+    parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+fn clause(tr: &Trace, v: Value, at: Origin, write_mode: SlotWriteMode) -> Option<ClauseWriteIr> {
+    let deps = tr.dependencies(v);
+    let mut unmodeled_reasons = vec![];
+    if tr.incomplete {
+        unmodeled_reasons.push("incomplete clause helper".into());
+    }
+    let mut found = None;
+    for &value in &deps {
+        if matches!(tr.values[value], Kind::Call(i) if matches!(tr.calls[i].name, "raw" | "unsafe" | "unsafeRaw")) {
+            unmodeled_reasons.push("uncontrolled raw SQL interpolation".into());
+        }
+        let sql = sql_fragments(tr, value);
+        if sql.is_empty() {
+            continue;
+        }
+        for phrase in ["on constraint", "collate", "nulls not distinct", "before insert", "instead of", "create trigger"] {
+            if sql.contains(phrase) {
+                unmodeled_reasons.push(format!("unmodeled SQL semantics for {}", phrase.to_ascii_uppercase()));
+            }
+        }
+        for (phrase, action) in [
+            ("do nothing", ConflictActionKind::Ignore),
+            ("or ignore", ConflictActionKind::Ignore),
+            ("do ignore", ConflictActionKind::Ignore),
+            ("do update", ConflictActionKind::Update),
+            ("on duplicate key update", ConflictActionKind::Update),
+        ] {
+            if let Some((prefix, _)) = sql.split_once(phrase) {
+                let targeted = prefix.contains(['?', '(']) || action == ConflictActionKind::Update;
+                found = Some((action, targeted));
+            }
+        }
+    }
+    let (action, targeted) = found?;
+    Some(ClauseWriteIr { action, targeted, write_mode, site: at.site(tr.p, write_mode.label()), unmodeled_reasons })
+}
+
+fn method_writes(tr: &Trace) -> BTreeMap<Vec<String>, Vec<ClauseWriteIr>> {
+    let mut writes = BTreeMap::<_, Vec<_>>::new();
+    let mut reset = BTreeSet::new();
+    let mut record = |cell, v, at, mode| {
+        if let Some(slot) = tr.path(cell)
+            && slot.len() >= 2
+        {
+            for value in tr.alternatives(v) {
+                if let Some(w) = clause(tr, value, at, mode) {
+                    writes.entry(slot.clone()).or_default().push(w);
+                }
+            }
+        }
+    };
+    for w in &tr.writes {
+        if !matches!(tr.values[w.cell], Kind::Field(..)) {
+            continue;
+        }
+        if matches!(tr.values[w.value], Kind::Object(AllocKind::Array)) {
+            if let Some(&(_, _, at)) = tr.spreads.iter().find(|&&(to, from, _)| to == w.value && tr.dependencies(from).contains(&w.cell)) {
+                for item in &tr.writes {
+                    if matches!(tr.values[item.cell], Kind::Index(base, _) if base == w.value) {
+                        let mode = if item.at.span.start > at.span.start { SlotWriteMode::Append } else { SlotWriteMode::Prepend };
+                        record(w.cell, item.value, w.at, mode);
+                    }
+                }
+                continue;
+            }
+            if !tr.dependencies(w.guard).contains(&w.cell) {
+                reset.insert(w.cell);
+            }
+        }
+        record(w.cell, w.value, w.at, SlotWriteMode::Overwrite);
+    }
+    for c in &tr.calls {
+        let mode = match c.name {
+            "push" | "unshift" if reset.contains(&c.receiver) => SlotWriteMode::Overwrite,
+            "push" => SlotWriteMode::Append,
+            "unshift" => SlotWriteMode::Prepend,
+            _ => continue,
+        };
+        for &arg in &c.args {
+            record(c.receiver, arg, c.at, mode);
+        }
+    }
+    writes
+}
+
+fn replacement_api(name: &str) -> bool {
+    ["set", "replace", "override", "reset", "overwrite"].iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|tail| tail.is_empty() || tail.starts_with('_') || tail.starts_with(char::is_uppercase))
+    })
+}
+
+fn formatter(tr: &Trace, slot: &[String], delegated: bool) -> Option<FormatterIr> {
+    for &(result, _) in &tr.returns {
+        let deps = tr.dependencies(result);
+        let Some(cell) = deps.iter().copied().find(|&v| {
+            matches!(tr.values[v], Kind::Field(_, k) if Some(k) == slot.last().map(String::as_str))
+                && (delegated || tr.path(v).as_deref() == Some(slot))
+        }) else {
+            continue;
+        };
+        let at = tr.origins[cell];
+        let mut mode = FormatterJoinMode::SingleSlot;
+        for c in &tr.calls {
+            if !deps.contains(&c.result) || c.name != "join" {
+                continue;
+            }
+            let joined = std::iter::once(c.receiver).chain(c.args.iter().copied()).find_map(|arg| {
+                let d = tr.dependencies(arg);
+                d.contains(&cell).then_some(d)
+            });
+            let Some(joined) = joined else { continue };
+            mode = FormatterJoinMode::OrderedJoin;
+            for r in &tr.calls {
+                if r.name != "reverse" || !joined.contains(&r.result) {
+                    continue;
+                }
+                let reversed = tr.dependencies(r.receiver);
+                if !reversed.contains(&cell) {
+                    continue;
+                }
+                mode = if tr.calls.iter().any(|q| q.name == "filter" && reversed.contains(&q.result)) {
+                    FormatterJoinMode::ReversedTargetedJoin
+                } else {
+                    FormatterJoinMode::ReversedAllJoin
+                };
+            }
+        }
+        let site = at.site(tr.p, "formatter slot read");
+        let p = tr.p;
+        let digest = heap_flow::digests(p, std::slice::from_ref(&site)).pop()?.1;
+        return Some(FormatterIr {
+            path: site.path.clone(),
+            digest,
+            owner_name: p.function(at.id).class.clone().unwrap_or_default(),
+            method_name: heap_flow::name(p, at.id).into(),
+            join_mode: mode,
+            site,
+            unmodeled_reasons: vec![],
+        });
+    }
+    None
+}
+
+fn find_formatter(p: &Program, methods: &[FunctionId], slot: &[String]) -> (Option<StudySite>, Option<FormatterIr>) {
+    for &id in methods {
+        let tr = Trace::new(p, id);
+        if tr.returns.iter().all(|&(v, _)| matches!(tr.values[v], Kind::This | Kind::Outer(_))) {
+            continue;
+        }
+        if let Some(fmt) = formatter(&tr, slot, false) {
+            return (None, Some(fmt));
+        }
+        for c in &tr.calls {
+            if c.at.id != id || !c.args.iter().any(|&a| tr.path(a).as_deref() == Some(&slot[..slot.len() - 1])) {
+                continue;
+            }
+            let site = Some(c.at.site(p, "delegate to formatter"));
+            let mut linked = super::order_flow::Trace::expanded(p);
+            let run = linked.run(id, None, &[]);
+            let target = linked.calls(run.events).find(|(_, call)| call.name == c.name).and_then(|(_, call)| call.target);
+            if let Some(target) = target {
+                return (site, formatter(&Trace::new(p, target), slot, true));
+            }
+            return (site, None);
+        }
+    }
+    (None, None)
+}
+
+fn extract_program(p: &Program) -> Vec<UpsertBuilderIr> {
+    let mut owners = BTreeMap::<_, Vec<_>>::new();
+    let mut candidates = BTreeSet::new();
+    let mut callers = BTreeMap::<_, Vec<_>>::new();
+    for (id, body) in heap_flow::functions(p) {
+        let f = p.function(id);
+        let file = p.calls.functions[id].0;
+        for &target in p.calls.targets[id].iter().flatten() {
+            callers.entry(target).or_default().push(id);
+        }
+        let sql = |a: u32| {
+            p.files[file].atoms[a as usize]
+                .split_whitespace()
+                .any(|word| ["nothing", "update", "ignore"].iter().any(|s| word.eq_ignore_ascii_case(s)))
+        };
+        if body.ops.iter().any(|o| match o {
+            Op::Call { callee: CalleeRef::Value(_), args, .. } => {
+                args.first().is_some_and(|a| body.locals[a.value as usize].tag == crate::model::TyTag::Array)
+            }
+            Op::Const { value: Const::String(a), .. } => sql(*a),
+            Op::Concat { parts, .. } => parts.iter().any(|part| matches!(part, Piece::Text(a) if sql(*a))),
+            _ => false,
+        }) {
+            candidates.insert(id);
+        }
+        if body.blocks.iter().any(|b| matches!(b.term, Term::Return(Some(_)))) {
+            owners.entry((file, f.class.as_deref(), f.parent)).or_default().push(id);
+        }
+    }
+    let mut pending: Vec<_> = candidates.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        if let Some(users) = callers.get(&id) {
+            pending.extend(users.iter().copied().filter(|u| candidates.insert(*u)));
+        }
+    }
+    let mut builders = vec![];
+    for ((file, class, parent), ids) in owners {
+        let mut slots = BTreeMap::<_, Vec<_>>::new();
+        for &id in &ids {
+            if !candidates.contains(&id) {
+                continue;
+            }
+            let tr = Trace::new(p, id);
+            if tr.returns.is_empty() || !tr.returns.iter().all(|&(v, _)| matches!(tr.values[v], Kind::This | Kind::Outer(_))) {
+                continue;
+            }
+            let name = heap_flow::name(p, id);
+            for (slot, writes) in method_writes(&tr) {
+                slots.entry(slot).or_default().push(ConflictMethodIr {
+                    name: name.into(),
+                    writes,
+                    site: Origin::function(p, id).site(p, "fluent conflict method"),
+                });
+            }
+        }
+        for (slot_path, methods) in slots {
+            if methods.len() < 2 {
+                continue;
+            }
+            let builder_name =
+                class.or_else(|| parent.map(|i| heap_flow::name(p, p.functions_of(file).start + i))).unwrap_or(&slot_path[0]).to_string();
+            let (delegation_site, formatter) = find_formatter(p, &ids, &slot_path);
+            let mut unknown_reasons = vec![];
+            if methods.iter().any(|m| replacement_api(&m.name)) {
+                unknown_reasons.push("deliberate replacement API may intentionally overwrite a clause".into());
+            }
+            if delegation_site.is_some() && formatter.is_none() {
+                unknown_reasons.push("could not link a unique conflict formatter".into());
+            }
+            let mut sites: Vec<_> = methods.iter().map(|m| m.site.clone()).collect();
+            sites.extend(methods.iter().flat_map(|m| m.writes.iter().map(|w| w.site.clone())));
+            sites.extend(formatter.iter().map(|f| f.site.clone()));
+            builders.push(UpsertBuilderIr {
+                path: p.files[file].path.to_string(),
+                builder_name,
+                slot_path,
+                methods,
+                delegation_site,
+                formatter,
+                concrete_chains: vec![],
+                source_digests: heap_flow::digests(p, &sites),
+                unknown_reasons,
+            });
+        }
+    }
+    if !builders.is_empty() {
+        concrete_chains(p, &mut builders);
+    }
+    builders
+}
+
+fn concrete_chains(p: &Program, builders: &mut [UpsertBuilderIr]) {
+    let mut owners = BTreeMap::<&str, Vec<(usize, ConflictActionKind)>>::new();
+    for (i, b) in builders.iter().enumerate() {
+        for m in &b.methods {
+            owners.entry(&m.name).or_default().push((i, m.writes[0].action));
+        }
+    }
+    let modules = p.files.iter().enumerate().filter_map(|(file, f)| {
+        if f.kind != FileKind::Source {
+            return None;
+        }
+        Some((Body::Module(file), f.initializer.as_ref()?))
+    });
+    let mut results = vec![];
+    for (owner, body) in modules.chain(heap_flow::functions(p).map(|(id, b)| (Body::Function(id), b))) {
+        let file = owner.file(p);
+        let facts = &p.files[file];
+        let mut chains = BTreeMap::<_, Vec<ConcreteClauseCall>>::new();
+        for (i, op) in body.ops.iter().enumerate() {
+            let Op::Call { to, callee, this: Some(receiver), args, .. } = op else { continue };
+            let (name, target) = match (owner, callee) {
+                (Body::Function(id), CalleeRef::Site(site)) => {
+                    (&*p.function(id).calls[*site as usize].name, p.calls.targets[id][*site as usize])
+                }
+                (_, CalleeRef::Member { key }) => (&*facts.atoms[*key as usize], None),
+                _ => continue,
+            };
+            let Some(candidates) = owners.get(name) else { continue };
+            let matched: Vec<_> = candidates
+                .iter()
+                .filter(|&&(idx, _)| {
+                    target.is_none_or(|id| {
+                        builders[idx].path == p.function_path(id).as_str()
+                            && p.function(id).class.as_ref().is_none_or(|c| *c == builders[idx].builder_name)
+                    })
+                })
+                .collect();
+            let &[&(idx, action)] = matched.as_slice() else { continue };
+            let mut chain = chains.remove(&(*receiver, idx)).unwrap_or_default();
+            let mut clause =
+                ConcreteClauseCall { method_name: name.into(), action, targets: None, payload_key: None, unmodeled_reason: None };
+            if let Some(first) = args.first() {
+                let source = |local| {
+                    body.ops.iter().position(|op| op.defines() == Some(local)).and_then(|i| {
+                        let span = body.spans[i];
+                        p.snapshot.text(&facts.path)?.get(span.start as usize..span.end as usize).map(str::to_owned)
+                    })
+                };
+                let properties = |object| {
+                    body.ops[..i].iter().filter_map(move |op| match op {
+                        Op::Store { base, key, from } if *base == object => Some((key, *from)),
+                        _ => None,
+                    })
+                };
+                let mut fields = properties(first.value);
+                if let Some((_, key)) = fields.next() {
+                    let targets: Vec<_> = properties(key).filter_map(|(_, item)| source(item)).collect();
+                    clause.targets = if targets.is_empty() { source(key).map(|x| vec![x]) } else { Some(targets) };
+                    clause.payload_key = fields.next().and_then(|(_, value)| source(value));
+                    if fields.next().is_some() {
+                        clause.unmodeled_reason = Some("additional clause options may restrict matching".into());
+                    }
+                } else {
+                    clause.targets = source(first.value).map(|x| vec![x]);
+                }
+            }
+            chain.push(clause);
+            chains.insert((*to, idx), chain);
+        }
+        for ((last, idx), calls) in chains {
+            if calls.len() < 2 {
+                continue;
+            }
+            let Some(index) = body.ops.iter().position(|op| op.defines() == Some(last)) else { continue };
+            let span = body.spans[index];
+            let path = facts.path.to_string();
+            let Some(text) = p.snapshot.text(&facts.path) else { continue };
+            let site = StudySite {
+                path: path.clone(),
+                line: span.line,
+                column: span.column,
+                label: format!("concrete fluent chain ({} conflict clauses)", calls.len()),
+                excerpt: text.get(span.start as usize..span.end as usize).unwrap_or_default().chars().take(180).collect(),
+            };
+            let digest = heap_flow::digests(p, std::slice::from_ref(&site)).pop().unwrap().1;
+            results.push((idx, ConcreteChainIr { path, digest, site, calls }));
+        }
+    }
+    for (idx, chain) in results {
+        let b = &mut builders[idx];
+        if !b.source_digests.iter().any(|(path, _)| *path == chain.path) {
+            b.source_digests.push((chain.path.clone(), chain.digest.clone()));
+        }
+        b.concrete_chains.push(chain);
+    }
+}
+
 const MODEL_KEYS: usize = 3;
 const MODEL_ALL_MASK: u8 = (1u8 << MODEL_KEYS) - 1; // 0b111 = 7
 
@@ -220,9 +704,6 @@ pub fn extract_transfer(builder: &UpsertBuilderIr) -> Result<BuilderTransfer, St
     let mut update_method_name: Option<String> = None;
 
     for m in &builder.methods {
-        if !m.is_chainable {
-            continue;
-        }
         for w in &m.writes {
             match (w.action, w.targeted) {
                 (ConflictActionKind::Ignore, true) => {
@@ -289,8 +770,8 @@ pub fn extract_transfer(builder: &UpsertBuilderIr) -> Result<BuilderTransfer, St
         targeted_update,
         targetless_update,
         join_mode,
-        ignore_method_name: ignore_method_name.unwrap_or_else(|| "onConflictDoNothing".to_string()),
-        update_method_name: update_method_name.unwrap_or_else(|| "onConflictDoUpdate".to_string()),
+        ignore_method_name: ignore_method_name.unwrap_or_default(),
+        update_method_name: update_method_name.unwrap_or_default(),
     })
 }
 
@@ -306,8 +787,28 @@ fn merge_write_mode(existing: Option<SlotWriteMode>, next: SlotWriteMode) -> Opt
 
 /// Enumerates the 3-key 8-mask conflict model for `builder` and evaluates any extracted concrete chains.
 pub fn prove_builder(builder: &UpsertBuilderIr) -> Result<UpsertProof, String> {
+    cached_proof(builder, &mut BTreeMap::new())
+}
+
+fn cached_proof(
+    builder: &UpsertBuilderIr,
+    cache: &mut BTreeMap<([Option<SlotWriteMode>; 4], FormatterJoinMode), UpsertProof>,
+) -> Result<UpsertProof, String> {
     let transfer = extract_transfer(builder)?;
-    let mut proof = prove_transfer(&transfer);
+    let key =
+        ([transfer.targeted_ignore, transfer.targetless_ignore, transfer.targeted_update, transfer.targetless_update], transfer.join_mode);
+    let mut proof = cache.entry(key).or_insert_with(|| prove_transfer(&transfer)).clone();
+    proof.transfer = transfer.clone();
+    if let Some(w) = &mut proof.shortest_witness {
+        w.chain_text = format_clause_chain(&w.wanted, &transfer);
+        w.description = format!(
+            "{}, conflict mask {} -> expected {}, actual {}",
+            w.chain_text,
+            format_mask(w.conflict_mask),
+            w.expected_action.label(),
+            w.actual_action.label()
+        );
+    }
     for chain in &builder.concrete_chains {
         proof.concrete_results.push(prove_concrete_chain(chain, &transfer));
     }
@@ -584,19 +1085,20 @@ type BaseBuilderEntry<'a> = (&'a UpsertBuilderIr, Result<UpsertProof, String>);
 
 /// Runs `--study upsert` against `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_upsert::extract_program(head);
-    if head_ir.builders.is_empty() {
+    let mut cache = BTreeMap::new();
+    let head_ir = extract_program(head);
+    if head_ir.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_upsert::extract_program);
+    let base_ir = base.map(extract_program);
     let mut base_by_full: BTreeMap<(String, String, String), BaseBuilderEntry<'_>> = BTreeMap::new();
     let mut base_by_class: BTreeMap<(String, String), BaseBuilderEntry<'_>> = BTreeMap::new();
     let mut base_by_slot: BTreeMap<(String, String), BaseBuilderEntry<'_>> = BTreeMap::new();
 
     if let Some(ref b_ir) = base_ir {
-        for bb in &b_ir.builders {
-            let res = prove_builder(bb);
+        for bb in b_ir {
+            let res = cached_proof(bb, &mut cache);
             let slot = bb.slot_display();
             base_by_full.insert((bb.path.clone(), bb.builder_name.clone(), slot.clone()), (bb, res.clone()));
             base_by_class.entry((bb.path.clone(), bb.builder_name.clone())).or_insert((bb, res.clone()));
@@ -606,8 +1108,8 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for b in head_ir.builders.iter().take(MAX_CASES) {
-        let proof_res = prove_builder(b);
+    for b in &head_ir {
+        let proof_res = cached_proof(b, &mut cache);
         let slot = b.slot_display();
         let base_match = base_by_full
             .get(&(b.path.clone(), b.builder_name.clone(), slot.clone()))
@@ -635,19 +1137,19 @@ fn build_case(
 
     let mut sites: Vec<StudySite> = Vec::new();
     for m in &builder.methods {
-        sites.push(to_study_site(&m.site));
+        sites.push(m.site.clone());
         for w in &m.writes {
-            sites.push(to_study_site(&w.site));
+            sites.push(w.site.clone());
         }
     }
     if let Some(ref del) = builder.delegation_site {
-        sites.push(to_study_site(del));
+        sites.push(del.clone());
     }
     if let Some(ref fmt) = builder.formatter {
-        sites.push(to_study_site(&fmt.site));
+        sites.push(fmt.site.clone());
     }
     for ch in &builder.concrete_chains {
-        sites.push(to_study_site(&ch.site));
+        sites.push(ch.site.clone());
     }
 
     let title = format!("SQL upsert conflict actions in `{}` (`{}`)", builder.builder_name, builder.slot_display());
@@ -945,10 +1447,6 @@ fn format_mask(mask: u8) -> String {
     format!("{{{}}}", mask_targets_plain(mask))
 }
 
-fn to_study_site(site: &UpsertSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 // ---------------------------------------------------------------------------
 // Pure-Rust Unit Tests
 // ---------------------------------------------------------------------------
@@ -956,7 +1454,6 @@ fn to_study_site(site: &UpsertSite) -> StudySite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_upsert::ConcreteClauseCall;
 
     fn drizzle_transfer(write: SlotWriteMode, join: FormatterJoinMode) -> BuilderTransfer {
         BuilderTransfer {
@@ -1057,7 +1554,7 @@ mod tests {
     fn concrete_chain_prover_respects_bounds_and_redundancy() {
         let overwrite = drizzle_transfer(SlotWriteMode::Overwrite, FormatterJoinMode::SingleSlot);
         let mk_site =
-            || UpsertSite { path: "src/app.ts".to_string(), line: 10, column: 2, label: "chain".to_string(), excerpt: "chain".to_string() };
+            || StudySite { path: "src/app.ts".to_string(), line: 10, column: 2, label: "chain".to_string(), excerpt: "chain".to_string() };
 
         // Redundant chain: targeted ignore followed by targetless ignore -> 0 behavioral differences!
         let redundant = ConcreteChainIr {

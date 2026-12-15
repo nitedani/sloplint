@@ -1,17 +1,438 @@
-//! Cache-Key Omission & Equivalence Prover (`--study memo`).
-//!
-//! Pure Rust two-call cold/warm equivalence prover over memoization IR extracted by
-//! `src/front/study_memo.rs`. Enumerates finite concrete inputs over key-bearing and omitted
-//! output-affecting options (`M <= 64`, up to `4,096` ordered pairs), proves
-//! `K(a) === K(b) ∧ cold(a) !== cold(b) ∧ warm(a, b) === cold(a)` (and its reverse `(b, a)`),
-//! detects lossy `Number(...) -> NaN` key collisions under `SameValueZero`, and verifies a
-//! synthesized key refinement eliminates every stale warm hit.
+//! Two-call cache equivalence over output-affecting inputs and SameValueZero keys.
 
-use crate::front::study_memo::{self, EffectKind, InputKind, LossyKeyIr, MemoInputIr, MemoSiteIr, OutputEffectIr};
-use crate::model::Program;
+use super::heap_flow::{self, Kind, Origin, Trace, UNKNOWN, Value};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{BinOp, CalleeRef, Key, Op, Program, Slot, TyTag, UnOp};
+use crate::program::places::{Place, Root, Selector};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CacheKind {
+    Map,
+    WeakMap,
+    Object,
+}
+
+impl CacheKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Map => "Map / LRU cache",
+            Self::WeakMap => "WeakMap cache",
+            Self::Object => "plain object cache",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InputKind {
+    Boolean,
+    String,
+    Number,
+    Enum,
+    Object,
+    Function,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MemoInputIr {
+    pub name: String,
+    pub local_name: String,
+    pub default_value: Option<String>,
+    pub kind: InputKind,
+    pub observed_literals: Vec<String>,
+    pub is_cache_bypass: bool,
+    pub in_cache_key: bool,
+    pub covered_by_parent_key: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EffectKind {
+    EarlyReturnGate,
+    ConditionalAppendOrWrite,
+    ConditionalReturn,
+    OutputField,
+    ComputationArg,
+    DirectValue,
+}
+
+impl EffectKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EarlyReturnGate => "early-return gate",
+            Self::ConditionalAppendOrWrite => "conditional append/mutation",
+            Self::ConditionalReturn => "conditional branch",
+            Self::OutputField => "output field",
+            Self::ComputationArg => "computation input",
+            Self::DirectValue => "direct value",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputEffectIr {
+    pub input_name: String,
+    pub kind: EffectKind,
+    pub target: String,
+    pub negated: bool,
+    pub compared_literal: Option<String>,
+    pub site: StudySite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LossyCoercionKind {
+    NumberToNaN,
+    UnaryPlusToNaN,
+    ParseIntToNaN,
+}
+
+impl LossyCoercionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NumberToNaN => "Number(...) coercion to NaN",
+            Self::UnaryPlusToNaN => "unary + coercion to NaN",
+            Self::ParseIntToNaN => "parseInt(...) coercion to NaN",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LossyKeyIr {
+    pub kind: LossyCoercionKind,
+    pub collapses_whole_key: bool,
+    pub collapsed_inputs: Vec<String>,
+    pub expr_text: String,
+    pub site: StudySite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoSiteIr {
+    pub key: String,
+    pub file_path: String,
+    pub source_digest: String,
+    pub function_name: String,
+    pub cache_name: String,
+    pub cache_kind: CacheKind,
+    pub key_var_name: Option<String>,
+    pub key_expr_text: String,
+    pub key_site: StudySite,
+    pub lookup_site: StudySite,
+    pub store_site: StudySite,
+    pub key_uses_json_stringify: bool,
+    pub key_helper_name: Option<String>,
+    pub inputs: Vec<MemoInputIr>,
+    pub bypass_guards: Vec<String>,
+    pub effects: Vec<OutputEffectIr>,
+    pub logging_only_inputs: Vec<String>,
+    pub lossy_key: Option<LossyKeyIr>,
+    pub unknown_reason: Option<String>,
+}
+
+struct Access {
+    cache: Value,
+    key: Value,
+    hit: Value,
+    guard: Value,
+    at: Origin,
+    kind: CacheKind,
+}
+
+fn extract_program(p: &Program) -> Vec<MemoSiteIr> {
+    let mut invalidated = BTreeSet::new();
+    let mut candidates = vec![];
+    for (id, body) in heap_flow::functions(p) {
+        let f = p.function(id);
+        if f.calls.iter().any(|c| matches!(c.name.as_str(), "delete" | "clear")) {
+            let tr = Trace::new(p, id);
+            for c in &tr.calls {
+                if matches!(c.name, "delete" | "clear")
+                    && let Kind::Outer(place) = &tr.values[c.receiver]
+                {
+                    invalidated.insert(place.clone());
+                }
+            }
+        }
+        if (f.calls.iter().any(|c| c.name == "get")
+            && (f.calls.iter().any(|c| c.name == "set") || p.calls.targets[id].iter().any(Option::is_some)))
+            || body.ops.iter().any(|op| matches!(op, Op::Store { key: Key::Dynamic(_), .. }))
+        {
+            candidates.push(id);
+        }
+    }
+    let mut sites = vec![];
+    for id in candidates {
+        let tr = Trace::new(p, id);
+        for c in &tr.calls {
+            if c.at.id != id || c.name != "get" || c.args.len() != 1 {
+                continue;
+            }
+            let lookup = Access { cache: c.receiver, key: c.args[0], hit: c.result, guard: c.guard, at: c.at, kind: CacheKind::Map };
+            if let Some(store) = tr.calls.iter().find(|s| {
+                s.receiver == c.receiver && s.name == "set" && s.args.len() == 2 && s.args[0] == lookup.key && s.result > c.result
+            }) && let Some(site) = memo_site(&tr, lookup, store.args[1], store.at, &invalidated)
+            {
+                sites.push(site);
+            }
+        }
+        for w in &tr.writes {
+            let Kind::Index(cache, key) = tr.values[w.cell] else { continue };
+            let Some(hit) = (0..w.cell).find(|&v| tr.same_slot(v, w.cell)) else { continue };
+            let lookup = Access { cache, key, hit, guard: UNKNOWN, at: tr.origins[hit], kind: CacheKind::Object };
+            if let Some(site) = memo_site(&tr, lookup, w.value, w.at, &invalidated) {
+                sites.push(site);
+            }
+        }
+    }
+    sites
+}
+
+fn cache_declaration(tr: &Trace, cache: Value, kind: CacheKind, invalidated: &BTreeSet<Place>) -> (CacheKind, Option<String>) {
+    let Kind::Outer(place) = &tr.values[cache] else { return (kind, None) };
+    if invalidated.contains(place) {
+        return (kind, Some("shared cache may be cleared or invalidated between calls".into()));
+    }
+    let Place(Root::Module(file), Selector::Field(name)) = place else { return (kind, None) };
+    let facts = &tr.p.files[*file];
+    let Some(body) = &facts.initializer else { return (kind, None) };
+    let atom = |a: u32| facts.atoms[a as usize].as_str();
+    for op in &body.ops {
+        let Op::StoreOuter { slot: Slot::Module(a), from } = *op else { continue };
+        if atom(a) != &**name {
+            continue;
+        }
+        let Some(Op::Call { callee, args, .. }) = body.ops.iter().find(|o| o.defines() == Some(from)) else { continue };
+        match callee {
+            CalleeRef::Global(a) if atom(*a) == "WeakMap" => return (CacheKind::WeakMap, None),
+            CalleeRef::Global(a) if atom(*a) == "Map" => continue,
+            _ => {}
+        }
+        for arg in args {
+            if body.ops.iter().any(|op| {
+                let Op::Store { base, from, .. } = op else { return false };
+                *base == arg.value && body.ops.iter().any(|op| matches!(op, Op::Closure {to,..} if to == from))
+            }) {
+                return (kind, Some("custom cache callback may change key equivalence".into()));
+            }
+        }
+    }
+    (kind, None)
+}
+
+fn parameter(tr: &Trace, v: Value) -> Option<usize> {
+    tr.alternatives(v).into_iter().find_map(|v| match tr.values[v] {
+        Kind::Input(i) if tr.origins[v].id == tr.root => Some(i as usize),
+        _ => None,
+    })
+}
+
+fn input(tr: &Trace, v: Value) -> Option<MemoInputIr> {
+    let (param, field) = match tr.values[v] {
+        Kind::Field(base, key) => (parameter(tr, base)?, Some(key)),
+        Kind::Input(i) if tr.origins[v].id == tr.root => (i as usize, None),
+        _ => return None,
+    };
+    let p = &tr.p.function(tr.root).params[param];
+    let name = field.or(p.name.as_deref())?.to_string();
+    let mut default_value = p.default.clone();
+    let mut local_name = name.clone();
+    if field.is_some() {
+        for (&value, &alias) in &tr.names {
+            if value == v {
+                local_name = alias.to_string();
+            }
+            if let Kind::Choice(_, a, b) = tr.values[value]
+                && (a == v || b == v)
+            {
+                local_name = alias.into();
+                default_value = match tr.values[if a == v { b } else { a }] {
+                    Kind::Bool(x) => Some(x.to_string()),
+                    Kind::Text(x) => Some(format!("'{x}'")),
+                    Kind::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
+            }
+        }
+    }
+    let tag = if field.is_none() { crate::program::places::Body::Function(tr.root).flow(tr.p)?.locals[param].tag } else { TyTag::Unknown };
+    let kind = match tag {
+        TyTag::Number => InputKind::Number,
+        TyTag::String => InputKind::String,
+        TyTag::Bool => InputKind::Boolean,
+        TyTag::PlainObject => InputKind::Object,
+        TyTag::Function => InputKind::Function,
+        _ if matches!(default_value.as_deref(), Some("true" | "false")) => InputKind::Boolean,
+        _ if default_value.as_ref().is_some_and(|s| s.starts_with(['\'', '"'])) => InputKind::String,
+        _ if default_value.as_ref().is_some_and(|s| s.parse::<f64>().is_ok()) => InputKind::Number,
+        _ => InputKind::Unknown,
+    };
+    Some(MemoInputIr {
+        name,
+        local_name,
+        default_value,
+        kind,
+        observed_literals: vec![],
+        is_cache_bypass: false,
+        in_cache_key: false,
+        covered_by_parent_key: false,
+    })
+}
+
+fn coercion(tr: &Trace, v: Value) -> Option<(LossyCoercionKind, Value)> {
+    match tr.values[v] {
+        Kind::Unary(UnOp::Plus, arg) => Some((LossyCoercionKind::UnaryPlusToNaN, arg)),
+        Kind::Call(i) => {
+            let c = &tr.calls[i];
+            let ResolvedTarget::Global { name, constructor: false } = c.target else { return None };
+            let kind = match name {
+                "Number" => LossyCoercionKind::NumberToNaN,
+                "parseInt" | "parseFloat" => LossyCoercionKind::ParseIntToNaN,
+                _ => return None,
+            };
+            Some((kind, *c.args.first()?))
+        }
+        _ => None,
+    }
+}
+
+fn memo_site(tr: &Trace, lookup: Access, cold: Value, store: Origin, invalidated: &BTreeSet<Place>) -> Option<MemoSiteIr> {
+    let p = tr.p;
+    let cache_name = tr.path(lookup.cache)?.join(".");
+    if !matches!(tr.values[lookup.cache], Kind::Outer(_) | Kind::Field(..))
+        || !tr.returns.iter().any(|&(v, g)| g != UNKNOWN && v == lookup.hit)
+        || !tr.returns.iter().any(|&(v, _)| v == cold || tr.alternatives(v).contains(&cold))
+    {
+        return None;
+    }
+    let (cache_kind, mut unknown_reason) = cache_declaration(tr, lookup.cache, lookup.kind, invalidated);
+    let key = lookup.key;
+    let key_deps = tr.dependencies(key);
+    // A hit controls whether we compute the value, but contributes nothing to the cold result.
+    let output = tr.dependencies_without(cold, lookup.hit);
+    let bypass = tr.dependencies(lookup.guard);
+    let key_helper = tr.calls.iter().find(|c| c.returned == Some(key));
+    let key_origin =
+        key_helper.map_or_else(|| if matches!(tr.values[key], Kind::Input(_)) { lookup.at } else { tr.origins[key] }, |c| c.at);
+    let key_site = key_origin.site(p, "cache key");
+    let key_uses_json_stringify = tr
+        .calls
+        .iter()
+        .any(|c| c.name == "stringify" && key_deps.contains(&c.result) && matches!(tr.values[c.receiver], Kind::Global("JSON")));
+    let mut inputs = vec![];
+    let mut effects = vec![];
+    let mut bypass_guards = vec![];
+    let mut logging_only_inputs = vec![];
+    let mut lossy_key = None;
+    let mut fields = BTreeSet::new();
+    for kind in &tr.values {
+        if let Kind::Field(base, _) = *kind
+            && let Some(i) = parameter(tr, base)
+        {
+            fields.insert(i);
+        }
+    }
+    for v in 1..tr.values.len() {
+        if matches!(tr.values[v], Kind::Input(i) if fields.contains(&(i as usize))) {
+            continue;
+        }
+        let Some(mut inp) = input(tr, v) else { continue };
+        inp.in_cache_key = key_deps.contains(&v);
+        inp.covered_by_parent_key = match tr.values[v] {
+            Kind::Field(base, _) if key_deps.contains(&base) => {
+                key == base
+                    || key_uses_json_stringify
+                        && (tr.calls.iter().any(|c| c.name == "stringify" && key_deps.contains(&c.result) && c.args.first() == Some(&base))
+                            || tr.spreads.iter().any(|&(to, from, _)| from == base && key_deps.contains(&to)))
+            }
+            _ => false,
+        };
+        inp.is_cache_bypass = bypass.contains(&v) && !inp.in_cache_key;
+        if inp.is_cache_bypass {
+            bypass_guards.push(inp.name.clone());
+        }
+        if output.contains(&v) {
+            let mut effect = EffectKind::DirectValue;
+            let mut site = tr.site(v, "output input");
+            if let Some(c) = tr
+                .calls
+                .iter()
+                .find(|c| output.contains(&c.receiver) && matches!(c.name, "push" | "set" | "add") && tr.dependencies(c.guard).contains(&v))
+            {
+                effect = if c.at.id != tr.root { EffectKind::EarlyReturnGate } else { EffectKind::ConditionalAppendOrWrite };
+                site = c.at.site(p, "conditional mutation");
+            } else if tr.branches.iter().any(|&(g, _)| tr.dependencies(g).contains(&v)) {
+                effect = EffectKind::ConditionalReturn;
+            }
+            effects.push(OutputEffectIr {
+                input_name: inp.name.clone(),
+                target: inp.name.clone(),
+                kind: effect,
+                negated: false,
+                compared_literal: None,
+                site,
+            });
+            if inp.in_cache_key && !matches!(inp.kind, InputKind::Number | InputKind::Boolean) {
+                for &coerced in &key_deps {
+                    let Some((kind, arg)) = coercion(tr, coerced) else { continue };
+                    if output.contains(&coerced) || !tr.dependencies(arg).contains(&v) {
+                        continue;
+                    }
+                    let loss = lossy_key.get_or_insert_with(|| LossyKeyIr {
+                        kind,
+                        collapses_whole_key: key == coerced || matches!(tr.values[key], Kind::Binary(BinOp::Add, ..)),
+                        collapsed_inputs: vec![],
+                        expr_text: key_site.excerpt.clone(),
+                        site: tr.site(coerced, "numeric coercion"),
+                    });
+                    loss.collapsed_inputs.push(inp.name.clone());
+                    break;
+                }
+            }
+        } else if !inp.in_cache_key
+            && !inp.is_cache_bypass
+            && tr.calls.iter().any(|c| tr.dependencies(c.guard).contains(&v) || c.receiver == v)
+        {
+            logging_only_inputs.push(inp.name.clone());
+        }
+        inputs.push(inp);
+    }
+    if tr.incomplete
+        || tr.calls.iter().any(|c| {
+            output.contains(&c.result)
+                && c.receiver == UNKNOWN
+                && matches!(c.target, ResolvedTarget::Unknown(_) | ResolvedTarget::Imported { .. })
+                && c.args.iter().any(|&a| parameter(tr, a).is_some() && !key_deps.contains(&a))
+        })
+    {
+        unknown_reason = Some("opaque computation may ignore or transform an input".into());
+    }
+    let file_path = p.function_path(tr.root).to_string();
+    let function_name = heap_flow::name(p, tr.root).to_string();
+    let lookup_site = lookup.at.site(p, "lookup");
+    let source_digest = heap_flow::digests(p, std::slice::from_ref(&lookup_site)).pop()?.1;
+    Some(MemoSiteIr {
+        key: format!("{file_path}:{function_name}:{cache_name}"),
+        file_path,
+        source_digest,
+        function_name,
+        cache_name,
+        cache_kind,
+        key_var_name: tr.names.get(&key).map(|s| s.to_string()),
+        key_expr_text: key_site.excerpt.clone(),
+        key_site,
+        lookup_site,
+        store_site: store.site(p, "store"),
+        key_uses_json_stringify,
+        key_helper_name: key_helper.map(|c| c.name.into()),
+        inputs,
+        bypass_guards,
+        effects,
+        logging_only_inputs,
+        lossy_key,
+        unknown_reason,
+    })
+}
 
 const MAX_CALL_VECTORS: usize = 64;
 
@@ -111,6 +532,16 @@ struct MemoInteractive {
     scenarios: Vec<MemoScenarioView>,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Contract {
+    inputs: Vec<MemoInputIr>,
+    effects: Vec<(String, EffectKind)>,
+    collapsed: Option<(bool, Vec<String>)>,
+}
+
+type ProofCache = BTreeMap<Contract, SiteEval>;
+
+#[derive(Clone)]
 struct SiteEval {
     status: StudyStatus,
     omitted_inputs: Vec<String>,
@@ -127,8 +558,8 @@ struct SiteEval {
 
 /// Runs the cache-key omission & equivalence prover over `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_sites = study_memo::extract_program(head);
-    let base_sites = base.map(study_memo::extract_program).unwrap_or_default();
+    let head_sites = extract_program(head);
+    let base_sites = base.map(extract_program).unwrap_or_default();
 
     let mut base_by_key: BTreeMap<&str, &MemoSiteIr> = BTreeMap::new();
     let mut base_by_fn: BTreeMap<(&str, &str), &MemoSiteIr> = BTreeMap::new();
@@ -137,17 +568,18 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
         base_by_fn.insert((bs.file_path.as_str(), bs.function_name.as_str()), bs);
     }
 
+    let mut cache = ProofCache::new();
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
     for site in &head_sites {
         let base_site =
             base_by_key.get(site.key.as_str()).or_else(|| base_by_fn.get(&(site.file_path.as_str(), site.function_name.as_str()))).copied();
-        cases.push(evaluate_site(site, base_site, &mut used_ids));
+        cases.push(evaluate_site(site, base_site, &mut used_ids, &mut cache));
     }
     cases
 }
 
-fn evaluate_memo(site: &MemoSiteIr) -> SiteEval {
+fn evaluate_memo(site: &MemoSiteIr, cache: &mut ProofCache) -> SiteEval {
     let omitted_effects = collect_omitted_effects(site);
     let mut omitted_inputs: Vec<String> = omitted_effects.iter().map(|e| e.input_name.clone()).collect();
     omitted_inputs.sort();
@@ -169,6 +601,19 @@ fn evaluate_memo(site: &MemoSiteIr) -> SiteEval {
         };
     }
 
+    let contract = Contract {
+        inputs: site.inputs.clone(),
+        effects: omitted_effects.iter().map(|e| (e.input_name.clone(), e.kind)).collect(),
+        collapsed: site.lossy_key.as_ref().map(|l| (l.collapses_whole_key, l.collapsed_inputs.clone())),
+    };
+    if let Some(mut proof) = cache.get(&contract).cloned() {
+        proof.omitted_effects = omitted_effects;
+        proof.lossy = site.lossy_key.clone();
+        if let Some(rep) = &mut proof.repair {
+            (rep.refined_key_expr, rep.code) = synthesize_key_refinement(site, &omitted_inputs);
+        }
+        return proof;
+    }
     let calls = enumerate_call_assignments(site, &omitted_inputs);
     let total_calls = calls.len();
     let total_pairs = total_calls * total_calls;
@@ -243,7 +688,7 @@ fn evaluate_memo(site: &MemoSiteIr) -> SiteEval {
 
     let status = if stale_pairs > 0 && witness.is_some() { StudyStatus::Witness } else { StudyStatus::ExhaustiveWithinScope };
 
-    SiteEval {
+    let proof = SiteEval {
         status,
         omitted_inputs,
         omitted_effects,
@@ -255,7 +700,9 @@ fn evaluate_memo(site: &MemoSiteIr) -> SiteEval {
         repeat_hit_controls,
         witness,
         repair,
-    }
+    };
+    cache.insert(contract, proof.clone());
+    proof
 }
 
 fn is_smaller_witness(calls: &[CallAssignment], current: Option<(usize, usize)>, i: usize, j: usize) -> bool {
@@ -287,13 +734,12 @@ fn enumerate_call_assignments(site: &MemoSiteIr, omitted_inputs: &[String]) -> V
     // Priority: (1) omitted output-affecting inputs, (2) lossy-collapsed inputs, (3) key-bearing inputs.
     let mut dims: Vec<(String, Vec<String>)> = Vec::new();
     let mut chosen = BTreeSet::new();
-    let is_sfc = looks_like_sfc_site(site);
 
     for name in omitted_inputs {
         if let Some(inp) = site.inputs.iter().find(|i| i.name == *name)
             && chosen.insert(inp.name.clone())
         {
-            dims.push((inp.name.clone(), domain_for_input(inp, is_sfc)));
+            dims.push((inp.name.clone(), domain_for_input(inp)));
         }
     }
 
@@ -302,7 +748,7 @@ fn enumerate_call_assignments(site: &MemoSiteIr, omitted_inputs: &[String]) -> V
             if let Some(inp) = site.inputs.iter().find(|i| i.name == *name)
                 && chosen.insert(inp.name.clone())
             {
-                dims.push((inp.name.clone(), domain_for_input(inp, is_sfc)));
+                dims.push((inp.name.clone(), domain_for_input(inp)));
             }
         }
     }
@@ -315,11 +761,11 @@ fn enumerate_call_assignments(site: &MemoSiteIr, omitted_inputs: &[String]) -> V
         if inp.is_cache_bypass || (!inp.in_cache_key && !inp.covered_by_parent_key) {
             continue;
         }
-        if matches!(inp.kind, InputKind::Object | InputKind::Function) && inp.name != "source" {
+        if matches!(inp.kind, InputKind::Object | InputKind::Function) {
             continue;
         }
         if chosen.insert(inp.name.clone()) {
-            dims.push((inp.name.clone(), domain_for_input(inp, is_sfc)));
+            dims.push((inp.name.clone(), domain_for_input(inp)));
         }
     }
 
@@ -328,7 +774,7 @@ fn enumerate_call_assignments(site: &MemoSiteIr, omitted_inputs: &[String]) -> V
         let mut values = BTreeMap::new();
         for inp in site.inputs.iter().take(3) {
             if !inp.is_cache_bypass {
-                let dom = domain_for_input(inp, is_sfc);
+                let dom = domain_for_input(inp);
                 values.insert(inp.name.clone(), dom.into_iter().next().unwrap_or_else(|| "'a'".to_owned()));
             }
         }
@@ -357,12 +803,7 @@ fn enumerate_call_assignments(site: &MemoSiteIr, omitted_inputs: &[String]) -> V
     assignments
 }
 
-fn looks_like_sfc_site(site: &MemoSiteIr) -> bool {
-    site.inputs.iter().any(|i| i.name == "ignoreEmpty" || i.name == "sourceMap")
-        || site.effects.iter().any(|e| e.target.contains("styles") || e.target.contains("descriptor"))
-}
-
-fn domain_for_input(inp: &MemoInputIr, is_sfc: bool) -> Vec<String> {
+fn domain_for_input(inp: &MemoInputIr) -> Vec<String> {
     match inp.kind {
         InputKind::Boolean => {
             if inp.default_value.as_deref() == Some("false") {
@@ -386,15 +827,7 @@ fn domain_for_input(inp: &MemoInputIr, is_sfc: bool) -> Vec<String> {
             let alt = if d == "0" { "1" } else { "0" };
             vec![d.to_owned(), alt.to_owned()]
         }
-        InputKind::String => {
-            if inp.name == "source" && is_sfc {
-                vec!["'<template>x</template><style></style>'".to_owned(), "'<template>y</template><style></style>'".to_owned()]
-            } else if inp.name == "filename" {
-                vec!["'App.vue'".to_owned(), "'Other.vue'".to_owned()]
-            } else {
-                vec!["'alpha'".to_owned(), "'beta'".to_owned()]
-            }
-        }
+        InputKind::String => vec!["'alpha'".into(), "'beta'".into()],
         InputKind::Object => vec!["{}".to_owned(), "{ custom: true }".to_owned()],
         InputKind::Function => vec!["defaultFn".to_owned(), "customFn".to_owned()],
         InputKind::Unknown => {
@@ -460,17 +893,8 @@ fn eval_cold(site: &MemoSiteIr, call: &CallAssignment, omitted_effects: &[Output
     if let Some(lossy) = &site.lossy_key {
         for name in &lossy.collapsed_inputs {
             if let Some(val) = call.values.get(name) {
-                let is_output_used = site.effects.iter().any(|e| e.input_name == *name)
-                    || matches!(name.as_str(), "source" | "input" | "code" | "text" | "filename");
-                if is_output_used {
-                    fields.insert(name.clone(), val.clone());
-                }
+                fields.insert(name.clone(), val.clone());
             }
-        }
-        if fields.is_empty()
-            && let Some((first_k, first_v)) = call.values.iter().next()
-        {
-            fields.insert(first_k.clone(), first_v.clone());
         }
     }
 
@@ -595,9 +1019,9 @@ fn synthesize_key_refinement(site: &MemoSiteIr, omitted_inputs: &[String]) -> (S
 // StudyCase construction
 // ---------------------------------------------------------------------------
 
-fn evaluate_site(site: &MemoSiteIr, base_site: Option<&MemoSiteIr>, used_ids: &mut BTreeSet<String>) -> StudyCase {
-    let head_eval = evaluate_memo(site);
-    let base_eval = base_site.map(evaluate_memo);
+fn evaluate_site(site: &MemoSiteIr, base_site: Option<&MemoSiteIr>, used_ids: &mut BTreeSet<String>, cache: &mut ProofCache) -> StudyCase {
+    let head_eval = evaluate_memo(site, cache);
+    let base_eval = base_site.map(|s| evaluate_memo(s, cache));
 
     let id = unique_id(site, used_ids);
     let title = format!("{} · {}", site.function_name, site.file_path);
@@ -821,7 +1245,7 @@ fn build_observations(site: &MemoSiteIr, head: &SiteEval, base: Option<&SiteEval
         }
     } else if head.status == StudyStatus::ExhaustiveWithinScope {
         if let Some(helper) = &site.key_helper_name {
-            obs.push(format!("Cache key delegates to inspectable local helper `{helper}`, covering every output-affecting input."));
+            obs.push(format!("Cache key delegates to inspectable helper `{helper}`, covering every output-affecting input."));
         } else if site.key_uses_json_stringify {
             obs.push(
                 "Cache key serializes input options via JSON.stringify, preserving equivalence across all enumerated calls.".to_owned(),
