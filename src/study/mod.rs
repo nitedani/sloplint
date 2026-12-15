@@ -3,6 +3,7 @@
 pub mod bindings;
 pub mod bodies;
 pub mod buffers;
+pub mod captured_constant;
 pub mod chunks;
 pub mod ci;
 pub mod clocks;

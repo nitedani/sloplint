@@ -358,6 +358,7 @@ pub static RULES: &[&Rule] = &[
     &flow_value::BROKEN_SORT_COMPARATOR,
     &call_site_ritual::RULE,
     &front::local::callback_pyramid::RULE,
+    &proofs::CAPTURED_GENERATED_CONSTANT,
     &cast_and_probe::RULE,
     &front::local::catastrophic_regex::RULE,
     &front::local::catch_falls_through::RULE,

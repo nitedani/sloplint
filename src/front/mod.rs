@@ -37,6 +37,7 @@ mod state;
 pub mod study_bindings;
 pub mod study_bodies;
 pub mod study_buffers;
+pub mod study_captured_constant;
 pub mod study_chunks;
 pub mod study_countdown;
 pub mod study_drain;

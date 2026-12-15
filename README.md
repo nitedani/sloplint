@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 44 whole-program offline proof engines, and 496 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
+`slopzero` is a pure-Rust static analyzer for TypeScript and JavaScript with a built-in TypeScript 7.1 type checker, cross-file dataflow and taint proofs, 45 whole-program offline proof engines, and 497 zero-config checks. Its refactor planner verifies multi-file patches against an in-memory copy of your repository before anything touches disk, with no AI service required.
 
 ```sh
 pnpm dlx slopzero
@@ -44,7 +44,7 @@ The standalone HTML report includes an offline **Patch** view with a cycle-break
 
 ## Whole-program offline proof engines
 
-All 44 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
+All 45 deterministic whole-program proof engines run **automatically on every `slopzero` scan** (and `absent-consumer-break` runs automatically on `--diff`) with zero extra flags, emitting findings only for mathematically proved bugs with concrete counterexamples and source sites:
 
 | Rule | What it proves offline |
 |---|---|
@@ -92,6 +92,7 @@ All 44 deterministic whole-program proof engines run **automatically on every `s
 | `thenable-slot-release` | Exhausts all 9,324 finite concurrency schedules (`C = 1..=3`, 1–4 jobs × 6 job classes × 2 settlement policies) to prove when a semaphore releases slots early on structural thenables or dropped thunk results |
 | `logical-clock-id-reuse` | Summarizes all 132 finite clock histories (42 behind, 84 ahead, 6 held) in O(1) to prove when bit-packed Snowflake / logical-clock ID generators skip sequence-exhaustion carry and emit duplicate packed IDs |
 | `exhausted-retry-input` | Proves retried STM/transactional one-shot `Iterable` exhaustion across 6,270 finite batch/retry matrices (and verifies 4-file snapshot consolidation via `Judge` plus an independent 800-trace symbolic equivalence oracle) |
+| `captured-generated-constant` | Evaluates emitted constant expressions across all 216 `(constant, local-shadowing environment, value/reciprocal observation)` decisions to prove when bare `undefined`, `NaN`, `Infinity`, or `-Infinity` identifiers capture local bindings or flip signed zero |
 
 ## How slopzero compares
 
@@ -125,4 +126,4 @@ Add [the review workflow](.github/workflows/slopzero.yml) to your default branch
 
 For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
-[Install and configure](docs/cli.md) · [496 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)
+[Install and configure](docs/cli.md) · [497 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

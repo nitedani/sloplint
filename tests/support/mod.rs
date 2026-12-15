@@ -140,6 +140,7 @@ pub fn run_proof_study(dir: &Path, engine: &str, diff: Option<&str>) -> serde_js
         "thenable-slot" => slopzero::study::thenable_slot::run(&head_program, base_ref),
         "logical-clock" => slopzero::study::logical_clock::run(&head_program, base_ref),
         "retry-input" => slopzero::study::retry_input::run(&head_program, base_ref),
+        "captured-constant" => slopzero::study::captured_constant::run(&head_program, base_ref),
         other => panic!("unknown proof engine `{other}`"),
     };
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
