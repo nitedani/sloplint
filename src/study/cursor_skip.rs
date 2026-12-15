@@ -1,7 +1,6 @@
 //! Pure-Rust Exact Finite Post-Flush Cursor-Skip Prover (`post-flush-cursor-skip`).
 //!
-//! Operates 100% on the parser-free `CursorSkipProgramIr` produced by
-//! `src/front/study_cursor_skip.rs`. Tracks each queued job `(id, is_pre)` and the actually
+//! Tracks each queued job `(id, is_pre)` and the actually
 //! executing main-queue prefix independently of the implementation's flush cursor across:
 //! - 3 scheduler phases (`PostFlush`, `Idle`, `Running` with active main job `ID 0`),
 //! - 2 drain policies (`NoDrain`, `ExplicitPreDrain`),
@@ -16,16 +15,402 @@
 //! - `StudyStatus::ExhaustiveWithinScope` when all `2,652` histories match the reference oracle,
 //! - `StudyStatus::Unknown` on soundness blockers (silent in default CLI).
 
-use crate::front::study_cursor_skip::{self, CursorSkipSchedulerIr, CursorSkipSite, StartOffsetExpr};
-use crate::model::Program;
+use super::heap_flow::{self, Call, Kind, Origin, Trace, Value};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{BinOp, Const, FileId, FlowBody, Local, Op, Program, Slot, UnOp};
+use crate::program::places::{Body, Place, Root, Selector};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StartOffsetExpr {
+    /// Unconditional `cursor + offset` (e.g., `flushIndex + 1`).
+    CursorPlus { offset: i32 },
+    /// Active-flag guarded `active ? cursor + active_offset : idle_const`.
+    GuardedCursorPlus { active_offset: i32, idle_const: i32 },
+    /// Constant start offset (e.g., `0`).
+    Constant(i32),
+}
+
+impl StartOffsetExpr {
+    pub const fn eval(self, cursor: i32, active: bool) -> i32 {
+        match self {
+            Self::CursorPlus { offset } => cursor.saturating_add(offset),
+            Self::GuardedCursorPlus { active_offset, idle_const } => {
+                if active {
+                    cursor.saturating_add(active_offset)
+                } else {
+                    idle_const
+                }
+            }
+            Self::Constant(c) => c,
+        }
+    }
+
+    pub fn describe(self) -> String {
+        match self {
+            Self::CursorPlus { offset: 0 } => "cursor".to_string(),
+            Self::CursorPlus { offset } if offset > 0 => format!("cursor + {offset}"),
+            Self::CursorPlus { offset } => format!("cursor - {}", offset.saturating_neg()),
+            Self::GuardedCursorPlus { active_offset: 0, idle_const } => format!("active ? cursor : {idle_const}"),
+            Self::GuardedCursorPlus { active_offset, idle_const } if active_offset > 0 => {
+                format!("active ? cursor + {active_offset} : {idle_const}")
+            }
+            Self::GuardedCursorPlus { active_offset, idle_const } => {
+                format!("active ? cursor - {} : {idle_const}", active_offset.saturating_neg())
+            }
+            Self::Constant(c) => c.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorSkipSchedulerIr {
+    pub path: String,
+    pub name: String,
+    pub source_digests: Vec<(String, String)>,
+    pub initial_cursor: i32,
+    pub post_reset_cursor: i32,
+    pub active_flag_during_post: bool,
+    pub insert_start: StartOffsetExpr,
+    pub pre_drain_start: StartOffsetExpr,
+    pub has_append_fast_path: bool,
+    pub sites: Vec<StudySite>,
+    pub unknown_reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Storage {
+    Binding(Place),
+    Member(FileId, String, String),
+}
+
+fn storage(tr: &Trace, v: Value) -> Option<Storage> {
+    match &tr.values[v] {
+        Kind::Outer(place) => Some(Storage::Binding(place.clone())),
+        Kind::Field(base, key) if matches!(tr.values[*base], Kind::This) => {
+            let id = tr.origins[*base].id;
+            Some(Storage::Member(tr.p.calls.functions[id].0, tr.p.function(id).class.clone()?, key.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn initial_number(b: &FlowBody, mut v: Local) -> Option<i32> {
+    let mut sign = 1.;
+    for op in b.ops.iter().rev() {
+        if op.defines() != Some(v) {
+            continue;
+        }
+        match *op {
+            Op::Const { value: Const::Number(n), .. } if n.fract() == 0. => return Some((n * sign) as i32),
+            Op::Unary { op: UnOp::Neg, a, .. } => {
+                sign = -sign;
+                v = a;
+            }
+            Op::Copy { from, .. } => v = from,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn initial_cursor(p: &Program, slot: &Storage) -> Option<i32> {
+    match slot {
+        Storage::Binding(Place(Root::Module(file), Selector::Field(key))) => {
+            let facts = &p.files[*file];
+            let body = facts.initializer.as_ref()?;
+            body.ops.iter().find_map(|op| match *op {
+                Op::StoreOuter { slot: Slot::Module(a), from } if facts.atoms[a as usize] == **key => initial_number(body, from),
+                _ => None,
+            })
+        }
+        Storage::Binding(Place(Root::Closure(id, _), Selector::Captured(l))) => initial_number(Body::Function(*id).flow(p)?, *l),
+        _ => None,
+    }
+}
+
+struct Start {
+    offset: StartOffsetExpr,
+    flag: Option<Storage>,
+    at: Origin,
+}
+
+fn start(tr: &Trace, mut v: Value, cursor: &Storage) -> Option<Start> {
+    if let Kind::Choice(_, arg, default) = tr.values[v]
+        && matches!(tr.values[arg], Kind::Input(_))
+    {
+        v = default;
+    }
+    let at = tr.origins[v];
+    let offset = |v: Value| match tr.values[v] {
+        Kind::Binary(BinOp::Add, a, b) if storage(tr, a).as_ref() == Some(cursor) => tr.integer(b),
+        Kind::Binary(BinOp::Add, a, b) if storage(tr, b).as_ref() == Some(cursor) => tr.integer(a),
+        Kind::Binary(BinOp::Sub, a, b) if storage(tr, a).as_ref() == Some(cursor) => tr.integer(b)?.checked_neg(),
+        _ => (storage(tr, v).as_ref() == Some(cursor)).then_some(0),
+    };
+    if let Kind::Choice(g, active, idle) = tr.values[v] {
+        let flag =
+            tr.terms(g).into_iter().find_map(|term| if let Kind::Unary(UnOp::Not, x) = tr.values[term] { storage(tr, x) } else { None })?;
+        return Some(Start {
+            offset: StartOffsetExpr::GuardedCursorPlus { active_offset: offset(active)?, idle_const: tr.integer(idle)? },
+            flag: Some(flag),
+            at,
+        });
+    }
+    let offset =
+        if let Some(n) = tr.integer(v) { StartOffsetExpr::Constant(n) } else { StartOffsetExpr::CursorPlus { offset: offset(v)? } };
+    Some(Start { offset, flag: None, at })
+}
+
+fn loop_bound(tr: &Trace, test: Value) -> Option<(Value, Value)> {
+    let (index, end) = tr.ascending(test)?;
+    let Kind::Field(queue, "length") = tr.values[end] else { return None };
+    Some((queue, index))
+}
+
+fn invoked(tr: &Trace, c: &Call) -> Option<(Value, Value)> {
+    if let Kind::Index(queue, index) = tr.values[c.callee] { Some((queue, index)) } else { None }
+}
+
+fn ascending_insertion(tr: &Trace, queue: Value, lo: Value, job: Value) -> bool {
+    let Some(hi) = tr.loops.iter().find_map(|&test| {
+        let (a, b) = tr.ascending(test)?;
+        (a == lo && tr.field(b, queue) == Some("length")).then_some(b)
+    }) else {
+        return false;
+    };
+    for (item, k) in tr.values.iter().enumerate() {
+        let Kind::Index(q, mid) = *k else { continue };
+        if q != queue {
+            continue;
+        }
+        let sum = match tr.values[mid] {
+            Kind::Binary(BinOp::UShr | BinOp::Shr, sum, shift) if tr.integer(shift) == Some(1) => sum,
+            Kind::Call(i) if tr.calls[i].name == "floor" && matches!(tr.values[tr.calls[i].receiver], Kind::Global("Math")) => {
+                let Some(&v) = tr.calls[i].args.first() else { continue };
+                let Kind::Binary(BinOp::Div, sum, two) = tr.values[v] else { continue };
+                if tr.integer(two) != Some(2) {
+                    continue;
+                }
+                sum
+            }
+            _ => continue,
+        };
+        if !matches!(tr.values[sum], Kind::Binary(BinOp::Add, x, y) if (x, y) == (lo, hi) || (x, y) == (hi, lo)) {
+            continue;
+        }
+        if !tr.updates.iter().any(|u| u.cell == hi && u.value == mid) {
+            continue;
+        }
+        let Some(advance) = tr
+            .updates
+            .iter()
+            .find(|u| u.cell == lo && matches!(tr.values[u.value], Kind::Binary(BinOp::Add, x, y) if x == mid && tr.integer(y) == Some(1)))
+        else {
+            continue;
+        };
+        let guards = tr.dependencies(advance.guard);
+        for &(test, _) in &tr.branches {
+            let Some((a, b)) = tr.ascending(test) else { continue };
+            if !guards.contains(&test) || test <= item {
+                continue;
+            }
+            let rank = |value, base| tr.alternatives(value).into_iter().find_map(|v| tr.field(v, base));
+            if let Some(key) = rank(a, item)
+                && rank(b, job) == Some(key)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scheduler(
+    tr: &Trace,
+    header: Value,
+    peers: &BTreeMap<Storage, Vec<(usize, usize)>>,
+    operations: &[Trace],
+) -> Option<CursorSkipSchedulerIr> {
+    let p = tr.p;
+    let (queue, position) = loop_bound(tr, header)?;
+    let (key, cursor) = (storage(tr, queue)?, storage(tr, position)?);
+    let peers = peers.get(&key)?;
+    let run = tr.calls.iter().find(|c| invoked(tr, c) == Some((queue, position)) && tr.terms(c.guard).contains(&header))?;
+    let increment = tr.writes.iter().find(|w| {
+        w.cell == position
+            && w.position > run.result
+            && matches!(tr.values[w.value], Kind::Binary(BinOp::Add, a, b) if a == position && tr.integer(b) == Some(1))
+    })?;
+    let reset = tr.writes.iter().find(|w| w.cell == position && w.position >= increment.position && tr.integer(w.value).is_some())?;
+    let post_reset_cursor = tr.integer(reset.value)?;
+    let mut sites = vec![reset.at.site(p, &format!("post-flush cursor reset (`cursor = {post_reset_cursor}`)"))];
+    let mut unknown_reasons = vec![];
+    let post = tr.calls.iter().find(|c| c.result >= reset.position && invoked(tr, c).is_some_and(|(q, _)| q != queue));
+    let clear = tr
+        .writes
+        .iter()
+        .find(|w| w.position >= reset.position && tr.field(w.cell, queue) == Some("length") && tr.integer(w.value) == Some(0));
+    let post_at = post.map_or(usize::MAX, |c| c.result);
+    if let Some(clear) = clear
+        && clear.position <= post_at
+    {
+        sites.push(clear.at.site(p, "main queue cleared"));
+    } else {
+        unknown_reasons.push("The main queue may still contain live jobs during post-flush callbacks".into());
+    }
+    if let Some(post) = post {
+        sites.push(post.at.site(p, "synchronous post-flush callback"));
+    } else {
+        unknown_reasons.push("No linked synchronous post-flush callback".into());
+    }
+    if !tr.calls.iter().any(|c| {
+        c.result > post_at
+            && c.target == ResolvedTarget::Function(tr.root)
+            && tr.dependencies(c.guard).iter().any(|&v| tr.field(v, queue) == Some("length"))
+    }) {
+        unknown_reasons.push("Missing re-drain of newly queued jobs".into());
+    }
+    let active = |flag: &Storage| {
+        tr.writes.iter().rev().find_map(|w| {
+            if w.position <= post_at
+                && storage(tr, w.cell).as_ref() == Some(flag)
+                && let Kind::Bool(value) = tr.values[w.value]
+            {
+                Some(value)
+            } else {
+                None
+            }
+        })
+    };
+    let mut insert = None;
+    let mut pre = None;
+    let mut has_append_fast_path = false;
+    for &(id, index) in peers {
+        let op = &operations[id];
+        let splice = &op.calls[index];
+        let q = splice.receiver;
+        match *splice.args.as_slice() {
+            [lo, zero, job] if op.integer(zero) == Some(0) => {
+                if ascending_insertion(op, q, lo, job) {
+                    insert = start(op, lo, &cursor);
+                    has_append_fast_path = op.calls.iter().any(|c| c.receiver == q && c.name == "push" && c.args.contains(&job));
+                }
+                if op.calls.iter().any(|c| {
+                    c.receiver != q
+                        && c.name == "push"
+                        && c.args.contains(&job)
+                        && op.terms(c.guard).into_iter().any(|v| storage(op, v).is_some_and(|flag| active(&flag) == Some(true)))
+                }) {
+                    unknown_reasons.push("Post-flush jobs are deferred to a separate queue".into());
+                }
+            }
+            [i, n]
+                if op.integer(n) == Some(1)
+                    && op.loops.iter().any(|&g| loop_bound(op, g) == Some((q, i)))
+                    && op.calls.iter().any(|c| c.result > splice.result && invoked(op, c) == Some((q, i))) =>
+            {
+                pre = start(op, i, &cursor);
+            }
+            _ => {}
+        }
+        if op.incomplete || op.writes.iter().any(|w| matches!(op.field(w.cell, q), Some("splice" | "push" | "sort"))) {
+            unknown_reasons.push("Incomplete or patched queue operations".into());
+        }
+    }
+    let mut flag = None;
+    for (role, start) in [("binary-search insertion", &insert), ("synchronous pre-drain", &pre)] {
+        if let Some(s) = start {
+            sites.push(s.at.site(p, &format!("{role} start (`{}`)", s.offset.describe())));
+            if let Some(f) = &s.flag
+                && flag.get_or_insert(f) != &f
+            {
+                unknown_reasons.push("Mismatched active flags".into());
+            }
+        } else {
+            unknown_reasons.push(format!("Missing {role} on this queue and cursor"));
+        }
+    }
+    let active_flag_during_post =
+        if let Some(flag) = flag {
+            if !tr.writes.iter().any(|w| {
+                w.position <= header && storage(tr, w.cell).as_ref() == Some(flag) && matches!(tr.values[w.value], Kind::Bool(true))
+            }) {
+                unknown_reasons.push("The active flag is not established by the flush loop".into());
+            }
+            active(flag).unwrap_or(false)
+        } else {
+            true
+        };
+    let file = p.calls.functions[tr.root].0;
+    let facts = &p.files[file];
+    if tr.incomplete
+        || facts.initializer.as_ref().is_some_and(|body| {
+            body.ops.iter().any(|op| matches!(op, Op::StoreOuter { slot: Slot::Module(a), .. } if facts.atoms[*a as usize] == "Array"))
+        })
+    {
+        unknown_reasons.push("Incomplete flush trace or shadowed Array".into());
+    }
+    let guarded = |s: &Option<Start>| s.as_ref().is_some_and(|s| s.flag.is_some());
+    let initial = initial_cursor(p, &cursor);
+    if initial.is_none() && !(guarded(&insert) && guarded(&pre)) {
+        unknown_reasons.push("Unknown initial cursor".into());
+    }
+    let offset = |s: Option<Start>| s.map_or(StartOffsetExpr::Constant(0), |s| s.offset);
+    Some(CursorSkipSchedulerIr {
+        path: facts.path.to_string(),
+        name: heap_flow::name(p, tr.root).to_string(),
+        source_digests: heap_flow::digests(p, &sites),
+        initial_cursor: initial.unwrap_or(0),
+        post_reset_cursor,
+        active_flag_during_post,
+        insert_start: offset(insert),
+        pre_drain_start: offset(pre),
+        has_append_fast_path,
+        sites,
+        unknown_reasons,
+    })
+}
+
+fn extract_program(p: &Program) -> Vec<CursorSkipSchedulerIr> {
+    let mut peers = BTreeMap::<_, Vec<_>>::new();
+    let mut operations = vec![];
+    for id in heap_flow::callers(p, |id, _| p.function(id).calls.iter().any(|c| c.name == "splice")) {
+        let tr = Trace::new(p, id);
+        for (index, c) in tr.calls.iter().enumerate() {
+            if c.name == "splice"
+                && let Some(slot) = storage(&tr, c.receiver)
+            {
+                peers.entry(slot).or_default().push((operations.len(), index));
+            }
+        }
+        operations.push(tr);
+    }
+    let mut result = vec![];
+    if peers.is_empty() {
+        return result;
+    }
+    for (id, b) in heap_flow::functions(p) {
+        if !b.order.iter().any(|&(_, head)| head) || !b.ops.iter().any(|op| matches!(op, Op::Store { .. } | Op::StoreOuter { .. })) {
+            continue;
+        }
+        let tr = Trace::new(p, id);
+        for &header in &tr.loops {
+            if tr.origins[header].id == id
+                && let Some(s) = scheduler(&tr, header, &peers, &operations)
+            {
+                result.push(s);
+            }
+        }
+    }
+    result
+}
 
 pub const MAX_JOBS: usize = 4;
 pub const WORDS_PER_MODE: usize = 442;
 pub const HISTORIES_PER_PHASE: usize = 884;
 pub const TOTAL_HISTORIES: usize = 2_652;
-const MAX_CASES: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Finite Scheduler Domain & Witness Types
@@ -79,7 +464,7 @@ impl QueuedJob {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CursorSkipModel {
     pub initial_cursor: i32,
     pub post_reset_cursor: i32,
@@ -187,11 +572,13 @@ pub struct CursorSkipProof {
 // Exact Bounded Scheduler Prover
 // ---------------------------------------------------------------------------
 
-pub fn prove_scheduler(ir: &CursorSkipSchedulerIr) -> Result<CursorSkipProof, String> {
+type Proofs = BTreeMap<CursorSkipModel, Result<CursorSkipProof, String>>;
+
+fn prove_scheduler(ir: &CursorSkipSchedulerIr, proofs: &mut Proofs) -> Result<CursorSkipProof, String> {
     if let Some(reason) = ir.unknown_reasons.first() {
         return Err(reason.clone());
     }
-    prove_model(&CursorSkipModel::from(ir))
+    proofs.entry(CursorSkipModel::from(ir)).or_insert_with_key(prove_model).clone()
 }
 
 /// Exhausts all `2,652` histories (`n = 1..=4`, all `n!` ID permutations, all `2^n` pre masks,
@@ -572,10 +959,6 @@ fn format_usize(n: usize) -> String {
 // StudyCase Builder & `--diff` Contrast
 // ---------------------------------------------------------------------------
 
-fn to_study_site(site: &CursorSkipSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 fn witness_json(w: &CursorSkipWitness) -> serde_json::Value {
     serde_json::json!({
         "phase": w.phase.label(),
@@ -592,7 +975,12 @@ fn witness_json(w: &CursorSkipWitness) -> serde_json::Value {
     })
 }
 
-fn build_case(scheduler: &CursorSkipSchedulerIr, base_scheduler: Option<&CursorSkipSchedulerIr>, id: String) -> StudyCase {
+fn build_case(
+    scheduler: &CursorSkipSchedulerIr,
+    base_scheduler: Option<&CursorSkipSchedulerIr>,
+    id: String,
+    proofs: &mut Proofs,
+) -> StudyCase {
     let scope = format!(
         "lengths n = 1..={MAX_JOBS}, all n! distinct ID permutations × 2^n pre-job masks ({WORDS_PER_MODE} words per phase/drain mode) × 3 phases (post, idle, running with active ID 0) × 2 drain policies (no-drain, explicit pre-drain) = {} histories ({} per phase)",
         format_usize(TOTAL_HISTORIES),
@@ -603,11 +991,11 @@ fn build_case(scheduler: &CursorSkipSchedulerIr, base_scheduler: Option<&CursorS
         "queued jobs carry distinct numeric IDs sorted ascending; no disposal, thrown exceptions, or nested recursive enqueue inside newly added jobs".to_string(),
         "main queue is empty during idle and post-flush phases after queue clearing, and holds one active main job (ID 0) at index 0 during the running phase".to_string(),
     ];
-    let sites: Vec<StudySite> = scheduler.sites.iter().map(to_study_site).collect();
+    let sites: Vec<StudySite> = scheduler.sites.clone();
 
-    let base_proof = base_scheduler.and_then(|bs| prove_scheduler(bs).ok());
+    let base_proof = base_scheduler.and_then(|bs| prove_scheduler(bs, proofs).ok());
 
-    match prove_scheduler(scheduler) {
+    match prove_scheduler(scheduler, proofs) {
         Err(reason) => {
             let interactive = serde_json::json!({
                 "status": "unknown",
@@ -899,15 +1287,14 @@ fn build_case(scheduler: &CursorSkipSchedulerIr, base_scheduler: Option<&CursorS
 /// Runs the exact finite post-flush cursor-skip prover over `program` (with optional `before`
 /// program for `--diff` contrast).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_cursor_skip::extract_program(program);
-    let base_map: BTreeMap<(String, String), CursorSkipSchedulerIr> = before
-        .map(study_cursor_skip::extract_program)
-        .map(|ir| ir.schedulers.into_iter().map(|s| ((s.path.clone(), s.name.clone()), s)).collect())
-        .unwrap_or_default();
+    let head_ir = extract_program(program);
+    let base_map: BTreeMap<(String, String), CursorSkipSchedulerIr> =
+        before.map(extract_program).map(|ir| ir.into_iter().map(|s| ((s.path.clone(), s.name.clone()), s)).collect()).unwrap_or_default();
 
+    let mut proofs = Proofs::new();
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for scheduler in head_ir.schedulers.iter().take(MAX_CASES) {
+    for scheduler in &head_ir {
         let base_id = format!("cursor-skip:{}:{}", scheduler.path, scheduler.name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
@@ -918,7 +1305,7 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
             format!("{base_id}:L{line}")
         };
         let base_scheduler = base_map.get(&(scheduler.path.clone(), scheduler.name.clone()));
-        cases.push(build_case(scheduler, base_scheduler, id));
+        cases.push(build_case(scheduler, base_scheduler, id, &mut proofs));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases

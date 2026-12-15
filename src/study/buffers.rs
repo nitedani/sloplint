@@ -1,20 +1,381 @@
 //! Hidden Backing-Buffer Retention Prover (`--study buffers`).
 //!
-//! 100% pure Rust backing-store root-graph and Pareto copy-schedule prover over
-//! `BufferRetentionIr` extracted by `src/front/study_buffers.rs`.
-//!
 //! Models each live view edge `(store_id, capacity, offset, length, retaining_queues)` across
 //! the canonical `128 x 65,536 B` multiplexed-chunk delivery scenario, computes exact reachable
 //! backing bytes `sum(capacity of distinct reachable stores)` in `O(V + E)`, enumerates all
 //! `2^k` ownership schedules (`k <= 12`) to identify Pareto-dominated partial copies, and
 //! contrasts `--diff base..head` retention changes.
 
-use crate::front::study_buffers::{self, BufferRetentionIr, BufferType, EnqueueOwnership, QueueTopology, ViewOp};
-use crate::model::Program;
+use super::heap_flow::{self, Call, Kind, Origin, Trace, Value as Slot};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{BinOp, CalleeRef, Op, Program};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BufferType {
+    NodeBuffer,
+    TypedArray,
+    ArrayBuffer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ViewOp {
+    Subarray,
+    NodeBufferSlice,
+    TypedArrayOverArrayBuffer,
+    BufferFromArrayBuffer,
+}
+
+impl ViewOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Subarray => "TypedArray.subarray() zero-copy view",
+            Self::NodeBufferSlice => "Buffer.prototype.slice() zero-copy view",
+            Self::TypedArrayOverArrayBuffer => "new TypedArray(buf.buffer, ...) zero-copy view",
+            Self::BufferFromArrayBuffer => "Buffer.from(buf.buffer, ...) zero-copy view",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CopyOp {
+    TypedArrayCopyCtor,
+    TypedArraySlice,
+    BufferFromCopy,
+    AllocAndCopy,
+    StructuredClone,
+    HelperCopy,
+}
+
+impl CopyOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TypedArrayCopyCtor => "new Uint8Array(view) owned copy",
+            Self::TypedArraySlice => "Uint8Array.prototype.slice() owned copy",
+            Self::BufferFromCopy => "Buffer.from(view) owned copy",
+            Self::AllocAndCopy => "fresh buffer allocation + copy",
+            Self::StructuredClone => "structuredClone(view) owned copy",
+            Self::HelperCopy => "ownership helper copy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EnqueueOwnership {
+    ZeroCopyView(ViewOp),
+    OwnedCopy(CopyOp),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QueueTopology {
+    /// Sibling queues (keyed Map / indexed array of queues or >=2 queues) share the same chunk store.
+    MultiQueueDemux,
+    /// Single persistent queue retaining slices from incoming chunks.
+    SingleQueue,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferRetentionIr {
+    pub id_key: String,
+    pub path: String,
+    pub function_name: String,
+    pub queue_name: String,
+    pub ownership: EnqueueOwnership,
+    pub topology: QueueTopology,
+    pub buffer_type: BufferType,
+    pub view_site: Option<StudySite>,
+    pub copy_site: Option<StudySite>,
+    pub enqueue_site: StudySite,
+    pub source_digests: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy)]
+struct Bytes {
+    kind: BufferType,
+    view: Option<(Origin, ViewOp)>,
+    copy: Option<(Origin, CopyOp)>,
+}
+
+impl Bytes {
+    fn plain(kind: BufferType) -> Self {
+        Self { kind, view: None, copy: None }
+    }
+    fn view(kind: BufferType, at: Origin, op: ViewOp) -> Self {
+        Self { kind, view: Some((at, op)), copy: None }
+    }
+    fn copied(mut self, kind: BufferType, at: Origin, op: CopyOp) -> Self {
+        self.kind = kind;
+        self.copy = Some((at, op));
+        self
+    }
+    fn borrowed(&self) -> bool {
+        self.view.is_some() && self.copy.is_none()
+    }
+}
+
+fn binary_type(name: &str) -> Option<BufferType> {
+    match name.split('<').next()? {
+        "Buffer" => Some(BufferType::NodeBuffer),
+        "ArrayBuffer" | "SharedArrayBuffer" => Some(BufferType::ArrayBuffer),
+        k if heap_flow::typed_array(k) || matches!(k, "DataView" | "ArrayBufferView") => Some(BufferType::TypedArray),
+        _ => None,
+    }
+}
+
+fn whole_view(tr: &Trace, guard: Slot, view: Slot) -> bool {
+    let (mut offset, mut length) = (false, false);
+    for term in tr.terms(guard) {
+        let Kind::Binary(BinOp::StrictEq | BinOp::Eq, a, b) = tr.values[term] else { continue };
+        for (x, y) in [(a, b), (b, a)] {
+            offset |= tr.field(x, view) == Some("byteOffset") && tr.integer(y) == Some(0);
+            length |= tr.field(x, view) == Some("byteLength")
+                && matches!(tr.values[y], Kind::Field(buf, "byteLength") if tr.field(buf, view) == Some("buffer"));
+        }
+    }
+    offset && length
+}
+
+fn bytes_call(tr: &Trace, c: &Call, values: &[Option<Bytes>]) -> Option<Bytes> {
+    use BufferType::*;
+    let input = |v: Slot| values[v];
+    let first = c.args.first().copied();
+    if let ResolvedTarget::Global { name, constructor } = c.target {
+        if name == "structuredClone" {
+            let from = input(first?)?;
+            return Some(from.copied(from.kind, c.at, CopyOp::StructuredClone));
+        }
+        let kind = binary_type(name)?;
+        if !constructor || kind == ArrayBuffer {
+            return Some(Bytes::plain(kind));
+        }
+        return Some(match first.and_then(input) {
+            Some(data) if data.kind == ArrayBuffer => Bytes::view(kind, c.at, ViewOp::TypedArrayOverArrayBuffer),
+            Some(data) => data.copied(kind, c.at, CopyOp::TypedArrayCopyCtor),
+            None => Bytes::plain(kind),
+        });
+    }
+    if !matches!(c.target, ResolvedTarget::Method { .. }) {
+        return None;
+    }
+    if matches!(tr.values[c.receiver], Kind::Global("Buffer")) {
+        return match c.name {
+            "from" => Some(match input(first?) {
+                Some(data) if data.kind == ArrayBuffer => Bytes::view(NodeBuffer, c.at, ViewOp::BufferFromArrayBuffer),
+                Some(data) => data.copied(NodeBuffer, c.at, CopyOp::BufferFromCopy),
+                None => Bytes::plain(NodeBuffer),
+            }),
+            "alloc" | "allocUnsafe" | "allocUnsafeSlow" => Some(Bytes::plain(NodeBuffer)),
+            _ => None,
+        };
+    }
+    match c.name {
+        "subarray" => {
+            let source = input(c.receiver);
+            if source.is_none()
+                && let Kind::Input(i) = tr.values[c.receiver]
+                && tr.p.function(tr.origins[c.receiver].id).params.get(i as usize)?.type_text.is_some()
+            {
+                return None;
+            }
+            let kind = source.map_or(TypedArray, |data| data.kind);
+            Some(Bytes::view(kind, c.at, ViewOp::Subarray))
+        }
+        "slice" => {
+            let source = input(c.receiver)?;
+            Some(if source.kind == NodeBuffer {
+                Bytes::view(NodeBuffer, c.at, ViewOp::NodeBufferSlice)
+            } else {
+                source.copied(source.kind, c.at, CopyOp::TypedArraySlice)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn ownership(tr: &Trace) -> Vec<Option<Bytes>> {
+    let mut values = vec![None; tr.values.len()];
+    for (v, k) in tr.values.iter().enumerate() {
+        values[v] = match *k {
+            Kind::Input(i) => {
+                tr.p.function(tr.origins[v].id)
+                    .params
+                    .get(i as usize)
+                    .and_then(|param| param.type_text.as_deref())
+                    .and_then(binary_type)
+                    .map(Bytes::plain)
+            }
+            Kind::Field(_, "buffer") => Some(Bytes::plain(BufferType::ArrayBuffer)),
+            Kind::Call(i) => {
+                let c = &tr.calls[i];
+                if let [arg, ..] = c.args.as_slice()
+                    && matches!(c.name, "copy" | "set")
+                {
+                    let (from, to) = if c.name == "copy" { (c.receiver, *arg) } else { (*arg, c.receiver) };
+                    if let (Some(data), Some(dest)) = (values[from], values[to])
+                        && data.borrowed()
+                        && dest.view.is_none()
+                    {
+                        values[to] = Some(data.copied(dest.kind, c.at, CopyOp::AllocAndCopy));
+                    }
+                }
+                bytes_call(tr, c, &values)
+            }
+            Kind::Choice(g, a, b) => {
+                let first_guard = tr.first_guards.get(&v).copied().unwrap_or_default();
+                let mut options = [(a, first_guard), (b, g)]
+                    .into_iter()
+                    .filter_map(|(slot, guard)| Some((slot, guard, values[slot]?)))
+                    .collect::<Vec<_>>();
+                options.sort_by_key(|(_, _, data)| !data.borrowed());
+                match options.as_slice() {
+                    [(view, guard, raw), (_, _, copy)] if raw.borrowed() && copy.copy.is_some() && whole_view(tr, *guard, *view) => {
+                        Some(raw.copied(copy.kind, tr.origins[v], CopyOp::HelperCopy))
+                    }
+                    _ => options.first().map(|(_, _, data)| *data),
+                }
+            }
+            _ => None,
+        }
+    }
+    values
+}
+
+fn persistent(tr: &Trace, v: Slot) -> Option<(String, QueueTopology)> {
+    use QueueTopology::*;
+    match tr.values[v] {
+        Kind::Field(base, key) => {
+            let (path, topology) = persistent(tr, base)?;
+            Some((format!("{path}.{key}"), topology))
+        }
+        Kind::Index(base, _) => Some((format!("{}[*]", persistent(tr, base)?.0), MultiQueueDemux)),
+        Kind::Call(i) if tr.calls[i].name == "get" => {
+            Some((format!("{}.get(*)", persistent(tr, tr.calls[i].receiver)?.0), MultiQueueDemux))
+        }
+        Kind::Choice(_, a, b) => persistent(tr, a).or_else(|| persistent(tr, b)),
+        Kind::This | Kind::Outer(_) => Some((tr.path(v)?.join("."), SingleQueue)),
+        Kind::Input(i) => {
+            // Internal helpers get their queue lifetime from the actual argument at each call.
+            let function = tr.p.function(tr.origins[v].id);
+            if function.exported_as.is_empty() && function.class.is_none() {
+                return None;
+            }
+            let ty = function.params.get(i as usize)?.type_text.as_deref()?;
+            (ty.ends_with("[]") || ty.starts_with("Array<") || ty.starts_with("Map<")).then_some((tr.path(v)?.join("."), SingleQueue))
+        }
+        _ => None,
+    }
+}
+
+fn retained(tr: &Trace, values: &[Option<Bytes>], v: Slot) -> Option<Bytes> {
+    let mut pending = vec![v];
+    let mut seen = BTreeSet::new();
+    let mut copied = None;
+    while let Some(v) = pending.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if let Some(data) = values[v] {
+            if data.borrowed() {
+                return Some(data);
+            }
+            if data.copy.is_some() {
+                copied = Some(data)
+            }
+        } else if matches!(tr.values[v], Kind::Object(_)) {
+            pending.extend(
+                tr.writes.iter().filter_map(|w| {
+                    matches!(tr.values[w.cell], Kind::Field(base, _) | Kind::Index(base, _) if base == v).then_some(w.value)
+                }),
+            );
+        }
+    }
+    copied
+}
+
+fn extract_program(p: &Program) -> Vec<BufferRetentionIr> {
+    let candidates = heap_flow::callers(p, |id, b| {
+        let atoms = &p.files[p.calls.functions[id].0].atoms;
+        b.ops.iter().any(|op| {
+            let Op::Call { callee, .. } = op else { return false };
+            let key = match *callee {
+                CalleeRef::Site(i) => p.function(id).calls[i as usize].name.as_str(),
+                CalleeRef::Global(a) | CalleeRef::Member { key: a } => &atoms[a as usize],
+                _ => return false,
+            };
+            matches!(key, "subarray" | "slice" | "from" | "DataView") || heap_flow::typed_array(key)
+        })
+    });
+    let mut results = BTreeMap::new();
+    for id in candidates {
+        let tr = Trace::new(p, id);
+        if tr.incomplete {
+            continue;
+        }
+        let values = ownership(&tr);
+        let mut record = |at: Origin, queue: Slot, payload: Slot, keyed: bool| {
+            let data = retained(&tr, &values, payload)?;
+            let (queue_name, mut topology) = persistent(&tr, queue)?;
+            if keyed {
+                topology = QueueTopology::MultiQueueDemux
+            }
+            let ownership = if let Some((_, copy)) = data.copy {
+                EnqueueOwnership::OwnedCopy(copy)
+            } else {
+                EnqueueOwnership::ZeroCopyView(data.view?.1)
+            };
+            let enqueue_site = at.site(p, &format!("enqueue into `{queue_name}`"));
+            let view_site = data.view.map(|(at, op)| at.site(p, op.label()));
+            let copy_site = data.copy.map(|(at, op)| at.site(p, op.label()));
+            let sites: Vec<_> = std::iter::once(&enqueue_site).chain(&view_site).chain(&copy_site).cloned().collect();
+            let function_name = heap_flow::name(p, at.id).to_owned();
+            let path = enqueue_site.path.clone();
+            let key = (path.clone(), at.span.start);
+            let ir = BufferRetentionIr {
+                id_key: format!("{path}::{function_name}::{queue_name}"),
+                path,
+                function_name,
+                queue_name,
+                ownership,
+                topology,
+                buffer_type: data.kind,
+                view_site,
+                copy_site,
+                enqueue_site,
+                source_digests: heap_flow::digests(p, &sites),
+            };
+            if data.borrowed() {
+                results.insert(key, ir);
+            } else {
+                results.entry(key).or_insert(ir);
+            }
+            Some(())
+        };
+        for c in &tr.calls {
+            if !matches!(c.target, ResolvedTarget::Method { .. }) {
+                continue;
+            }
+            match (c.name, c.args.as_slice()) {
+                ("set", [_, payload]) if values[c.receiver].is_none() => {
+                    record(c.at, c.receiver, *payload, true);
+                }
+                ("push" | "unshift" | "append" | "add" | "enqueue", args) => {
+                    for &arg in args {
+                        record(c.at, c.receiver, arg, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for w in &tr.writes {
+            if let Kind::Index(queue, _) = tr.values[w.cell] {
+                record(w.at, queue, w.value, true);
+            }
+        }
+    }
+    results.into_values().collect()
+}
 
 pub const CANONICAL_CHUNKS: u32 = 128;
 pub const CANONICAL_CHUNK_CAPACITY: u64 = 65_536;
@@ -23,7 +384,6 @@ pub const SMALL_PAYLOAD_BYTES: u32 = 1;
 pub const LARGE_PAYLOAD_DEMUX: u32 = 65_519;
 pub const LARGE_PAYLOAD_SINGLE: u32 = 65_525;
 pub const MAX_PARETO_QUEUES: usize = 12;
-const MAX_CASES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StoreId(pub u32);
@@ -331,8 +691,8 @@ fn schedule_identity(topology: QueueTopology, mask: u16, all_mask: u16) -> (Stri
 
 /// Runs the `--study buffers` hidden backing-buffer retention prover against `head` (and optional `base`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_sites = study_buffers::extract_program(head);
-    let base_sites = base.map(study_buffers::extract_program).unwrap_or_default();
+    let head_sites = extract_program(head);
+    let base_sites = base.map(extract_program).unwrap_or_default();
 
     let demux_proof = prove_topology(QueueTopology::MultiQueueDemux);
     let single_proof = prove_topology(QueueTopology::SingleQueue);
@@ -346,7 +706,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for ir in head_sites.iter().take(MAX_CASES) {
+    for ir in &head_sites {
         let proof = match ir.topology {
             QueueTopology::MultiQueueDemux => &demux_proof,
             QueueTopology::SingleQueue => &single_proof,
@@ -455,32 +815,9 @@ fn build_case(
     let title = format!("Backing-buffer retention in {} ({}:{})", ir.function_name, ir.path, ir.enqueue_site.line);
     let headline = build_headline(ir, proof, diff.as_ref());
 
-    let mut sites = Vec::new();
-    if let Some(vs) = &ir.view_site {
-        sites.push(StudySite {
-            path: vs.path.clone(),
-            line: vs.line,
-            column: vs.column,
-            label: vs.label.clone(),
-            excerpt: vs.excerpt.clone(),
-        });
-    }
-    if let Some(cs) = &ir.copy_site {
-        sites.push(StudySite {
-            path: cs.path.clone(),
-            line: cs.line,
-            column: cs.column,
-            label: cs.label.clone(),
-            excerpt: cs.excerpt.clone(),
-        });
-    }
-    sites.push(StudySite {
-        path: ir.enqueue_site.path.clone(),
-        line: ir.enqueue_site.line,
-        column: ir.enqueue_site.column,
-        label: ir.enqueue_site.label.clone(),
-        excerpt: ir.enqueue_site.excerpt.clone(),
-    });
+    let mut sites = vec![ir.enqueue_site.clone()];
+    sites.extend(ir.view_site.clone());
+    sites.extend(ir.copy_site.clone());
 
     let payload = proof.zero_copy.reachability.payload_bytes;
     let reachable_zero = proof.zero_copy.reachability.reachable_backing_bytes;
@@ -598,7 +935,7 @@ fn build_case(
         status,
         scope,
         assumptions,
-        source_digests: vec![(ir.path.clone(), ir.source_digest.clone())],
+        source_digests: ir.source_digests.clone(),
         sites,
         summary_metrics,
         input,

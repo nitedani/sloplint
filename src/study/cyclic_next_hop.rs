@@ -1,9 +1,6 @@
 //! Pure-Rust Exact IEEE-754 Binary64 Floyd-Warshall + Reconstruction Prover
 //! (`cyclic-next-hop-reconstruction`).
 //!
-//! Operates 100% on the parser-free `CyclicNextHopProgramIr` produced by
-//! `src/front/study_cyclic_next_hop.rs`.
-//!
 //! Exhaustively enumerates the deduplicated 1,105-graph domain (`1` 0-edge + `96` 1-edge +
 //! `624` 2-edge + `384` 3-edge subsets of `{a->b: x, b->a: -x, a->z: y}` over all 6 permutations
 //! of 3 nodes and `x, y ∈ {0.1, 0.01, 0.2, 0.3, 1.0, 16.0, 2^53, 2^54}`), simulates exact IEEE-754
@@ -16,12 +13,466 @@
 //! soundness blockers (bounded/visited walkers, callbacks, non-binary64 domains, or non-all-pairs
 //! algorithms).
 
-use crate::front::study_cyclic_next_hop::{
-    self, AdditionOrder, CyclicNextHopSite, CyclicNextHopSolverIr, NumericDomain, ReconstructionMode, TiePolicy,
-};
-use crate::model::Program;
+use super::heap_flow::{self, Kind, Origin, Trace, UNKNOWN, Value, Write};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{AllocKind, BinOp, Key, Op, Program, UnOp};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatrixLayout {
+    /// Flat 1D array of length `n * n`, indexed as `row * n + col` (or cached `rowOffset + col`).
+    FlatRowMajor,
+    /// Nested 2D array `mat[row][col]`.
+    Nested2D,
+}
+
+impl MatrixLayout {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FlatRowMajor => "flat row-major (i * n + j)",
+            Self::Nested2D => "nested 2D (mat[i][j])",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericDomain {
+    /// Standard ECMAScript `number` / `Float64Array` (IEEE-754 binary64).
+    Binary64,
+    /// Integer typed array (`Int32Array`, etc.) or explicit integer coercion (`| 0`, `Math.trunc`).
+    Integer,
+    /// `BigInt` / `BigInt64Array` / `BigUint64Array`.
+    BigInt,
+    /// Non-binary64 numeric domain (for example `Float32Array` or custom object arithmetic).
+    Other,
+}
+
+impl NumericDomain {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Binary64 => "IEEE-754 binary64",
+            Self::Integer => "integer",
+            Self::BigInt => "BigInt",
+            Self::Other => "non-binary64",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AdditionOrder {
+    /// `dist[i][k] + dist[k][j]`
+    IKPlusKJ,
+    /// `dist[k][j] + dist[i][k]`
+    KJPlusIK,
+}
+
+impl AdditionOrder {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::IKPlusKJ => "dist[i][k] + dist[k][j]",
+            Self::KJPlusIK => "dist[k][j] + dist[i][k]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TiePolicy {
+    /// Strict `<` (`candidate < dist[i][j]` or `dist[i][j] > candidate`).
+    StrictLess,
+    /// Non-strict `<=` (`candidate <= dist[i][j]` or `dist[i][j] >= candidate`).
+    LessOrEqual,
+}
+
+impl TiePolicy {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StrictLess => "strict <",
+            Self::LessOrEqual => "non-strict <=",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedGuardKind {
+    HopLimit,
+    VisitedSet,
+}
+
+impl BoundedGuardKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HopLimit => "explicit hop limit",
+            Self::VisitedSet => "visited-vertex guard",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconstructionMode {
+    /// `while (curr !== dst) { curr = next[curr][dst]; ... }` without visited check or hop limit.
+    StatelessNextHopLoop,
+    /// Next-hop loop guarded by a visited tracker or explicit hop limit.
+    BoundedOrVisitedNextHop { kind: BoundedGuardKind },
+    /// Immutable intermediate-node tree stored during relaxation and expanded via an explicit LIFO stack.
+    ImmutablePathTreeStack { left_first: bool, prunes_cycles: bool },
+}
+
+impl ReconstructionMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StatelessNextHopLoop => "stateless-next-hop-loop",
+            Self::BoundedOrVisitedNextHop { kind: BoundedGuardKind::HopLimit } => "hop-bounded-next-hop-loop",
+            Self::BoundedOrVisitedNextHop { kind: BoundedGuardKind::VisitedSet } => "visited-guarded-next-hop-loop",
+            Self::ImmutablePathTreeStack { left_first: true, prunes_cycles: true } => {
+                "immutable-path-tree-stack (left-first, cycle-pruning)"
+            }
+            Self::ImmutablePathTreeStack { left_first: true, prunes_cycles: false } => "immutable-path-tree-stack (left-first)",
+            Self::ImmutablePathTreeStack { left_first: false, .. } => "immutable-path-tree-stack (reversed right-first)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CyclicNextHopSolverIr {
+    pub path: String,
+    pub source_digests: Vec<(String, String)>,
+    pub fn_name: String,
+    pub fn_site: StudySite,
+    pub dist_init_site: StudySite,
+    pub relax_loop_site: StudySite,
+    pub relax_update_site: StudySite,
+    pub neg_diag_site: Option<StudySite>,
+    pub recon_loop_site: Option<StudySite>,
+    pub layout: MatrixLayout,
+    pub numeric_domain: NumericDomain,
+    pub addition_order: AdditionOrder,
+    pub tie_policy: TiePolicy,
+    pub has_diagonal_zero_init: bool,
+    pub has_negative_diagonal_guard: bool,
+    pub requires_next_ik_defined: bool,
+    pub reconstruction: Option<ReconstructionMode>,
+    pub unknown_reasons: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    table: Value,
+    row: Value,
+    col: Value,
+    stride: Option<Value>,
+}
+
+fn cell(tr: &Trace, v: Value) -> Option<Cell> {
+    let Kind::Index(base, index) = tr.values[v] else { return None };
+    if let Kind::Index(table, row) = tr.values[base] {
+        return Some(Cell { table, row, col: index, stride: None });
+    }
+    let Kind::Binary(BinOp::Add, a, b) = tr.values[index] else { return None };
+    for (offset, col) in [(a, b), (b, a)] {
+        if let Kind::Binary(BinOp::Mul, row, size) = tr.values[offset] {
+            return Some(Cell { table: base, row, col, stride: Some(size) });
+        }
+    }
+    None
+}
+
+fn domain(tr: &Trace, mut table: Value) -> NumericDomain {
+    while let Kind::Call(i) = tr.values[table] {
+        let c = &tr.calls[i];
+        if let ResolvedTarget::Global { name, constructor: true } = c.target {
+            return match name {
+                "Float64Array" | "Array" => NumericDomain::Binary64,
+                "Float32Array" | "Float16Array" => NumericDomain::Other,
+                "BigInt64Array" | "BigUint64Array" => NumericDomain::BigInt,
+                n if heap_flow::typed_array(n) => NumericDomain::Integer,
+                _ => NumericDomain::Other,
+            };
+        }
+        match c.name {
+            "fill" => table = c.receiver,
+            "from" if matches!(tr.values[c.receiver], Kind::Global("Array")) => table = c.callback_result.unwrap_or(UNKNOWN),
+            _ => return NumericDomain::Other,
+        }
+    }
+    if matches!(tr.values[table], Kind::Object(AllocKind::Array)) { NumericDomain::Binary64 } else { NumericDomain::Other }
+}
+
+struct Relaxation {
+    distance: Cell,
+    pivot: Value,
+    addition: AdditionOrder,
+    tie: TiePolicy,
+    outer: Value,
+}
+
+fn relaxation(tr: &Trace, w: &Write) -> Option<Relaxation> {
+    let distance = cell(tr, w.cell)?;
+    let Kind::Binary(BinOp::Add, a, b) = tr.values[w.value] else { return None };
+    let (a, b) = (cell(tr, a)?, cell(tr, b)?);
+    let order = |x: Cell, y: Cell| x == Cell { col: y.row, ..distance } && y == Cell { row: x.col, ..distance };
+    let (pivot, addition) = if order(a, b) {
+        (a.col, AdditionOrder::IKPlusKJ)
+    } else if order(b, a) {
+        (b.col, AdditionOrder::KJPlusIK)
+    } else {
+        return None;
+    };
+    let terms = tr.terms(w.guard);
+    let tie = terms.iter().find_map(|&g| {
+        let (candidate, prior, tie) = match tr.values[g] {
+            Kind::Binary(BinOp::Le, x, y) | Kind::Binary(BinOp::Ge, y, x) => (x, y, TiePolicy::LessOrEqual),
+            _ => {
+                let (x, y) = tr.ascending(g)?;
+                (x, y, TiePolicy::StrictLess)
+            }
+        };
+        (candidate == w.value && cell(tr, prior) == Some(distance)).then_some(tie)
+    })?;
+    let mut size = distance.stride;
+    let mut loops = tr.loops.iter().copied().filter(|v| terms.contains(v));
+    let mut outer = None;
+    for index in [pivot, distance.row, distance.col] {
+        let cond = loops.find(|&v| tr.ascending(v).is_some_and(|(x, _)| x == index))?;
+        let (_, bound) = tr.ascending(cond)?;
+        if *size.get_or_insert(bound) != bound
+            || tr.integer(index) != Some(0)
+            || !tr.updates.iter().any(|u| {
+                u.cell == index && matches!(tr.values[u.value], Kind::Binary(BinOp::Add, x, y) if x == index && tr.integer(y) == Some(1))
+            })
+        {
+            return None;
+        }
+        outer.get_or_insert(cond);
+    }
+    Some(Relaxation { distance, pivot, addition, tie, outer: outer? })
+}
+
+fn walker(tr: &Trace, table: Cell, after: usize) -> Option<(Origin, ReconstructionMode)> {
+    for w in &tr.updates {
+        let Some(read) = cell(tr, w.value) else { continue };
+        if read.table != table.table || read.stride != table.stride || read.row != w.cell || w.value < after {
+            continue;
+        }
+        let terms = tr.terms(w.guard);
+        let Some(test) = terms.iter().find_map(|&v| {
+            let Kind::Unary(UnOp::Not, g) = tr.values[v] else { return None };
+            let Kind::Binary(BinOp::Eq | BinOp::StrictEq, x, y) = tr.values[g] else { return None };
+            (tr.loops.contains(&g) && ((x, y) == (read.row, read.col) || (y, x) == (read.row, read.col))).then_some(g)
+        }) else {
+            continue;
+        };
+        let in_loop = |guard| tr.terms(guard).iter().any(|&v| matches!(tr.values[v], Kind::Unary(UnOp::Not, g) if g == test));
+        let vertex = |v| v == w.value || v == w.cell;
+        // An early return/break contributes the negation of its test to the continuing path.
+        let mut checks = terms
+            .into_iter()
+            .map(|v| match tr.values[v] {
+                Kind::Unary(UnOp::Not, g) => g,
+                _ => v,
+            })
+            .filter(|&v| v > test);
+        let visited = tr
+            .calls
+            .iter()
+            .any(|c| matches!(c.name, "has" | "includes" | "indexOf") && in_loop(c.guard) && c.args.iter().any(|&a| vertex(a)))
+            || checks.clone().any(|v| {
+                tr.dependencies_without(v, w.value).into_iter().any(|x| matches!(tr.values[x], Kind::Index(_, index) if vertex(index)))
+            });
+        let bounded = checks.any(|v| matches!(tr.values[v], Kind::Binary(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..)));
+        let mode = if visited {
+            ReconstructionMode::BoundedOrVisitedNextHop { kind: BoundedGuardKind::VisitedSet }
+        } else if bounded {
+            ReconstructionMode::BoundedOrVisitedNextHop { kind: BoundedGuardKind::HopLimit }
+        } else {
+            ReconstructionMode::StatelessNextHopLoop
+        };
+        if tr.writes.iter().any(|w| cell(tr, w.cell).is_some_and(|c| c.table == table.table) && in_loop(w.guard)) {
+            return None;
+        }
+        return Some((tr.origins[test], mode));
+    }
+    None
+}
+
+fn tree_walk(tr: &Trace, table: Cell, pivot: Value, object: Value) -> Option<(Origin, ReconstructionMode)> {
+    let fields = tr.properties(object);
+    let branch = |side| fields.iter().find_map(|(&k, &v)| (cell(tr, v) == Some(side)).then_some(k));
+    let left = branch(Cell { col: pivot, ..table })?;
+    let right = branch(Cell { row: pivot, ..table })?;
+    let target = fields.iter().find_map(|(&k, &v)| (v == table.col).then_some(k));
+    for pop in &tr.calls {
+        if pop.name != "pop"
+            || !tr.writes.iter().any(|w| {
+                matches!(tr.values[w.cell], Kind::Index(base, _) if base == pop.receiver)
+                    && cell(tr, w.value).is_some_and(|read| read.table == table.table && read.stride == table.stride)
+            })
+        {
+            continue;
+        }
+        let header = tr
+            .terms(pop.guard)
+            .into_iter()
+            .find(|&v| tr.loops.contains(&v) && tr.dependencies(v).iter().any(|&x| tr.field(x, pop.receiver) == Some("length")))?;
+        let pushes: Vec<_> = tr
+            .calls
+            .iter()
+            .filter(|c| c.name == "push" && c.receiver == pop.receiver && c.result > pop.result)
+            .flat_map(|c| &c.args)
+            .map(|&v| tr.field(v, pop.result))
+            .collect();
+        let left_first = if pushes == [Some(right), Some(left)] {
+            true
+        } else if pushes == [Some(left), Some(right)] {
+            false
+        } else {
+            return None;
+        };
+        let prunes_cycles = tr.branches.iter().any(|&(v, _)| {
+            matches!(tr.values[v], Kind::Binary(BinOp::StrictEq | BinOp::Eq, x, y)
+            if tr.integer(y) == Some(-1) && matches!(tr.values[x], Kind::Index(_, idx) if target.is_some() && tr.field(idx, pop.result) == target))
+        });
+        return Some((tr.origins[header], ReconstructionMode::ImmutablePathTreeStack { left_first, prunes_cycles }));
+    }
+    None
+}
+
+fn solver(tr: &Trace, w: &Write, r: Relaxation) -> Option<CyclicNextHopSolverIr> {
+    let p = tr.p;
+    let d = r.distance;
+    let (update, table) = tr.writes.iter().find_map(|other| {
+        let dest = cell(tr, other.cell)?;
+        (dest.table != d.table && dest == Cell { table: dest.table, ..d } && other.guard == w.guard).then_some((other, dest))
+    })?;
+    let leg = Cell { col: r.pivot, ..table };
+    let walk = if cell(tr, update.value) == Some(leg) {
+        walker(tr, table, update.position)
+    } else {
+        tr.alternatives(update.value).into_iter().find_map(|v| tree_walk(tr, table, r.pivot, v))
+    };
+    let requires_next_ik_defined = tr.terms(update.guard).iter().any(|&v| {
+        matches!(tr.values[v], Kind::Unary(UnOp::Not, g)
+        if matches!(tr.values[g], Kind::Binary(BinOp::StrictEq | BinOp::Eq, a, b) if cell(tr, a) == Some(leg) && tr.integer(b) == Some(-1)))
+    });
+    let diagonal = |v| cell(tr, v).is_some_and(|c| c.table == d.table && c.row == c.col && c.stride == d.stride);
+    let has_diagonal_zero_init =
+        tr.writes.iter().any(|init| init.position <= r.outer && diagonal(init.cell) && tr.integer(init.value) == Some(0));
+    let guard = tr.branches.iter().find_map(|&(v, at)| {
+        let (x, y) = tr.ascending(v)?;
+        (v > update.position && diagonal(x) && tr.integer(y) == Some(0) && tr.exits.iter().any(|&g| tr.terms(g).contains(&v))).then_some(at)
+    });
+    let mut unknown_reasons = vec![];
+    if !has_diagonal_zero_init {
+        unknown_reasons.push("Missing zero diagonal initialization".into());
+    }
+    let excludes_negative = tr.writes.iter().any(|init| {
+        init.position <= r.outer
+            && cell(tr, init.cell).is_some_and(|c| c.table == d.table)
+            && tr.terms(init.guard).into_iter().any(|term| {
+                let test = match tr.values[term] {
+                    Kind::Unary(UnOp::Not, g) => g,
+                    _ => term,
+                };
+                matches!(tr.values[test],
+                    Kind::Binary(BinOp::Lt | BinOp::Ge, x, y) | Kind::Binary(BinOp::Gt | BinOp::Le, y, x)
+                        if x == init.value && tr.integer(y) == Some(0))
+            })
+    });
+    if excludes_negative {
+        unknown_reasons.push("Negative edges excluded by the weighting contract".into());
+    }
+    if tr.incomplete || tr.calls.iter().any(|c| c.result > r.outer && matches!(tr.values[c.callee], Kind::Input(_))) {
+        unknown_reasons.push("Opaque callback or incomplete solver trace".into());
+    }
+    let fn_site = Origin::function(p, tr.root).site(p, "all-pairs shortest-path solver");
+    let mut solver = CyclicNextHopSolverIr {
+        path: fn_site.path.clone(),
+        fn_name: heap_flow::name(p, tr.root).into(),
+        source_digests: vec![],
+        fn_site,
+        dist_init_site: tr.site(d.table, "distance matrix initialization"),
+        relax_loop_site: tr.site(r.outer, "Floyd-Warshall triple k/i/j relaxation loop"),
+        relax_update_site: w.at.site(p, "binary64 relaxation update"),
+        neg_diag_site: guard.map(|at| at.site(p, "negative-diagonal cycle check")),
+        recon_loop_site: walk.map(|(at, _)| at.site(p, "path reconstruction loop")),
+        layout: if d.stride.is_some() { MatrixLayout::FlatRowMajor } else { MatrixLayout::Nested2D },
+        numeric_domain: domain(tr, d.table),
+        addition_order: r.addition,
+        tie_policy: r.tie,
+        has_diagonal_zero_init,
+        has_negative_diagonal_guard: guard.is_some(),
+        requires_next_ik_defined,
+        reconstruction: walk.map(|(_, mode)| mode),
+        unknown_reasons,
+    };
+    solver.source_digests = heap_flow::digests(p, &collect_sites(&solver));
+    Some(solver)
+}
+
+fn single_source(tr: &Trace) -> Option<CyclicNextHopSolverIr> {
+    let fill = tr
+        .calls
+        .iter()
+        .find(|c| c.name == "fill" && c.args.first().is_some_and(|&a| matches!(tr.values[a], Kind::Number(n) if n == f64::INFINITY)))?;
+    let write = tr.writes.iter().find(|w| {
+        matches!(tr.values[w.cell], Kind::Index(t, _) if t == fill.receiver || t == fill.result)
+            && matches!(tr.values[w.value], Kind::Binary(BinOp::Add, ..))
+            && tr.terms(w.guard).iter().any(|&g| tr.ascending(g).is_some())
+    })?;
+    let walk = tr.updates.iter().find(|u| u.position > write.position && matches!(tr.values[u.value], Kind::Index(_, i) if i == u.cell))?;
+    let p = tr.p;
+    let fn_site = Origin::function(p, tr.root).site(p, "shortest-path walker");
+    let site = write.at.site(p, "non-all-pairs relaxation");
+    Some(CyclicNextHopSolverIr {
+        path: fn_site.path.clone(),
+        fn_name: heap_flow::name(p, tr.root).into(),
+        source_digests: heap_flow::digests(p, std::slice::from_ref(&fn_site)),
+        fn_site,
+        dist_init_site: fill.at.site(p, "distance array initialization"),
+        relax_loop_site: site.clone(),
+        relax_update_site: site,
+        neg_diag_site: None,
+        recon_loop_site: Some(walk.at.site(p, "path reconstruction loop")),
+        layout: MatrixLayout::FlatRowMajor,
+        numeric_domain: domain(tr, fill.receiver),
+        addition_order: AdditionOrder::IKPlusKJ,
+        tie_policy: TiePolicy::StrictLess,
+        has_diagonal_zero_init: false,
+        has_negative_diagonal_guard: false,
+        requires_next_ik_defined: false,
+        reconstruction: None,
+        unknown_reasons: vec!["Non-all-pairs shortest-path walker".into()],
+    })
+}
+
+fn extract_program(p: &Program) -> Vec<CyclicNextHopSolverIr> {
+    let mut solvers = BTreeMap::new();
+    for id in heap_flow::callers(p, |_, b| b.ops.iter().any(|op| matches!(op, Op::Store { key: Key::Dynamic(_), .. }))) {
+        let Some(body) = p.files[p.calls.functions[id].0].flows[p.calls.functions[id].1].as_ref() else { continue };
+        if !body.order.iter().any(|&(_, head)| head) {
+            continue;
+        }
+        let mut tr = Trace::new(p, id);
+        if tr.loops.len() < 2 {
+            continue;
+        }
+        tr.returned_closures();
+        let mut found = false;
+        for w in &tr.writes {
+            if let Some(r) = relaxation(&tr, w)
+                && let Some(s) = solver(&tr, w, r)
+            {
+                let key = (s.dist_init_site.path.clone(), s.dist_init_site.line, s.dist_init_site.column, w.at.id, w.at.span.start);
+                solvers.entry(key).or_insert(s);
+                found = true;
+            }
+        }
+        if !found && let Some(s) = single_source(&tr) {
+            solvers.insert((s.path.clone(), s.fn_site.line, s.fn_site.column, id, 0), s);
+        }
+    }
+    solvers.into_values().collect()
+}
 
 pub const VERTEX_COUNT: usize = 3;
 pub const MAX_EDGE_COUNT: usize = 3;
@@ -31,13 +482,12 @@ pub const MAX_WITNESS_NODES: usize = 128;
 pub const DOMAIN_WEIGHTS: [f64; 8] = [0.1, 0.01, 0.2, 0.3, 1.0, 16.0, 9_007_199_254_740_992.0, 18_014_398_509_481_984.0];
 
 const PERMS: [(usize, usize, usize); 6] = [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)];
-const MAX_CASES: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Exact IEEE-754 Binary64 Floyd-Warshall & Path Reconstruction Simulation
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SimMode {
     StatelessNextHop,
     ImmutableTree { left_first: bool, prunes_cycles: bool },
@@ -346,7 +796,9 @@ pub fn prove_mode(mode: SimMode, addition_order: AdditionOrder, requires_next_ik
     }
 }
 
-pub fn prove_solver(solver: &CyclicNextHopSolverIr) -> Result<ProofResult, String> {
+type Proofs = BTreeMap<(SimMode, AdditionOrder, bool), ProofResult>;
+
+fn prove_solver(solver: &CyclicNextHopSolverIr, proofs: &mut Proofs) -> Result<ProofResult, String> {
     if !solver.unknown_reasons.is_empty() {
         return Err(solver.unknown_reasons.join("; "));
     }
@@ -373,7 +825,9 @@ pub fn prove_solver(solver: &CyclicNextHopSolverIr) -> Result<ProofResult, Strin
         }
     };
 
-    let result = prove_mode(mode, solver.addition_order, solver.requires_next_ik_defined);
+    let result = proofs
+        .entry((mode, solver.addition_order, solver.requires_next_ik_defined))
+        .or_insert_with(|| prove_mode(mode, solver.addition_order, solver.requires_next_ik_defined));
 
     // Independently re-verify the shortest witness before returning a Witness verdict.
     if let Some(ref w) = result.shortest_witness {
@@ -383,16 +837,12 @@ pub fn prove_solver(solver: &CyclicNextHopSolverIr) -> Result<ProofResult, Strin
         }
     }
 
-    Ok(result)
+    Ok(result.clone())
 }
 
 // ---------------------------------------------------------------------------
 // StudyCase Builder & Program Entry Point
 // ---------------------------------------------------------------------------
-
-fn to_study_site(site: &CyclicNextHopSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
 
 fn format_u64(n: u64) -> String {
     let s = n.to_string();
@@ -410,24 +860,24 @@ fn collect_sites(solver: &CyclicNextHopSolverIr) -> Vec<StudySite> {
     let mut sites = Vec::new();
     // Primary finding anchor: reconstruction loop when present, else relaxation update.
     if let Some(ref recon) = solver.recon_loop_site {
-        sites.push(to_study_site(recon));
+        sites.push(recon.clone());
     } else {
-        sites.push(to_study_site(&solver.relax_update_site));
+        sites.push(solver.relax_update_site.clone());
     }
-    sites.push(to_study_site(&solver.dist_init_site));
-    sites.push(to_study_site(&solver.relax_loop_site));
+    sites.push(solver.dist_init_site.clone());
+    sites.push(solver.relax_loop_site.clone());
     if solver.recon_loop_site.is_some() {
-        sites.push(to_study_site(&solver.relax_update_site));
+        sites.push(solver.relax_update_site.clone());
     }
     if let Some(ref neg) = solver.neg_diag_site {
-        sites.push(to_study_site(neg));
+        sites.push(neg.clone());
     }
     sites
 }
 
-fn build_case(solver: &CyclicNextHopSolverIr, base_solver: Option<&CyclicNextHopSolverIr>, id: String) -> StudyCase {
+fn build_case(solver: &CyclicNextHopSolverIr, base_solver: Option<&CyclicNextHopSolverIr>, id: String, proofs: &mut Proofs) -> StudyCase {
     let sites = collect_sites(solver);
-    let source_digests = vec![(solver.path.clone(), solver.source_digest.clone())];
+    let source_digests = solver.source_digests.clone();
     let scope = format!(
         "Exhaustive IEEE-754 binary64 Floyd-Warshall + path reconstruction over {} deduplicated 0..=3-edge graphs on 3 vertices (weights {{0.1, 0.01, 0.2, 0.3, 1, 16, 2^53, 2^54}}, <= {} expanded witness nodes)",
         format_u64(TOTAL_DOMAIN_GRAPHS),
@@ -445,7 +895,7 @@ fn build_case(solver: &CyclicNextHopSolverIr, base_solver: Option<&CyclicNextHop
         format!("Reconstruction mode: {}.", solver.reconstruction.map_or("unresolved", ReconstructionMode::label)),
     ];
 
-    match prove_solver(solver) {
+    match prove_solver(solver, proofs) {
         Err(reason) => {
             let interactive = serde_json::json!({
                 "status": "unknown",
@@ -501,7 +951,7 @@ fn build_case(solver: &CyclicNextHopSolverIr, base_solver: Option<&CyclicNextHop
 
             let mut diff_json = serde_json::Value::Null;
             if let Some(base) = base_solver {
-                match prove_solver(base) {
+                match prove_solver(base, proofs) {
                     Ok(base_proof) => {
                         let delta = proof.failing_graphs as i64 - base_proof.failing_graphs as i64;
                         observations.push(format!(
@@ -724,21 +1174,22 @@ fn build_case(solver: &CyclicNextHopSolverIr, base_solver: Option<&CyclicNextHop
 /// Runs the exact binary64 Floyd-Warshall + path reconstruction proof engine over `program`
 /// (with optional `before` program for `--diff` contrast).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_cyclic_next_hop::extract_program(program);
+    let head_ir = extract_program(program);
     let base_map: BTreeMap<(String, String), CyclicNextHopSolverIr> = before
-        .map(study_cyclic_next_hop::extract_program)
-        .map(|ir| ir.solvers.into_iter().map(|s| ((s.path.clone(), s.fn_name.clone()), s)).collect())
+        .map(extract_program)
+        .map(|ir| ir.into_iter().map(|s| ((s.path.clone(), s.fn_name.clone()), s)).collect())
         .unwrap_or_default();
 
+    let mut proofs = Proofs::new();
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for solver in head_ir.solvers.iter().take(MAX_CASES) {
+    for solver in &head_ir {
         let base_id = format!("cyclic-next-hop:{}:{}", solver.path, solver.fn_name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
         let id = if *count == 1 { base_id } else { format!("{base_id}:L{}", solver.fn_site.line) };
         let base_solver = base_map.get(&(solver.path.clone(), solver.fn_name.clone()));
-        cases.push(build_case(solver, base_solver, id));
+        cases.push(build_case(solver, base_solver, id, &mut proofs));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases

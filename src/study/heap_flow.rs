@@ -7,7 +7,7 @@ use crate::flow::{
     interp::Cx,
     observe::{self, ResolvedTarget},
 };
-use crate::model::{AllocKind, BinOp, CalleeRef, Const, FlowBody, FunctionId, Key, Local, Op, Piece, Program, Slot, Term, Test, UnOp};
+use crate::model::{AllocKind, BinOp, CalleeRef, Cmp, Const, FlowBody, FunctionId, Key, Local, Op, Piece, Program, Slot, Term, Test, UnOp};
 use crate::program::places::{Body, Place, Root, Selector};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +44,7 @@ impl Origin {
 #[derive(Debug)]
 pub(super) enum Kind<'p> {
     Unknown,
+    Undefined,
     Input(Local),
     This,
     Outer(Place),
@@ -66,6 +67,7 @@ pub(super) enum Kind<'p> {
 #[derive(Debug)]
 pub(super) struct Call<'p> {
     pub name: &'p str,
+    pub callee: Value,
     pub receiver: Value,
     pub args: Vec<Value>,
     pub target: ResolvedTarget<'p>,
@@ -78,6 +80,7 @@ pub(super) struct Call<'p> {
 
 #[derive(Debug)]
 pub(super) struct Write {
+    pub position: usize,
     pub cell: Value,
     pub value: Value,
     pub guard: Value,
@@ -97,8 +100,12 @@ pub(super) struct Trace<'p> {
     pub origins: Vec<Origin>,
     pub names: BTreeMap<Value, &'p str>,
     pub writes: Vec<Write>,
+    pub updates: Vec<Write>,
+    pub loops: BTreeSet<Value>,
+    pub first_guards: BTreeMap<Value, Value>,
     pub calls: Vec<Call<'p>>,
     pub branches: Vec<(Value, Origin)>,
+    pub exits: Vec<Value>,
     pub returns: Vec<(Value, Value)>,
     pub spreads: Vec<(Value, Value, Origin)>,
     pub incomplete: bool,
@@ -116,8 +123,12 @@ impl<'p> Trace<'p> {
             origins: vec![Origin::function(p, root)],
             names: BTreeMap::new(),
             writes: vec![],
+            updates: vec![],
+            loops: BTreeSet::new(),
+            first_guards: BTreeMap::new(),
             calls: vec![],
             branches: vec![],
+            exits: vec![],
             returns: vec![],
             spreads: vec![],
             incomplete: false,
@@ -325,7 +336,8 @@ impl<'p> Trace<'p> {
         let mut incoming = vec![None; body.blocks.len()];
         incoming[0] = Some(State { locals, guard: inherited });
         let mut result = None;
-        for &(block, _) in &body.order {
+        let mut return_guard = UNKNOWN;
+        for &(block, loop_head) in &body.order {
             let block = block as usize;
             let Some(mut state) = incoming[block].take() else { continue };
             if let Some(g) = resume[block] {
@@ -337,30 +349,59 @@ impl<'p> Trace<'p> {
                 let op = &body.ops[index as usize];
                 let v = self.transfer(&cx, index, at, &state);
                 if let Some(l) = op.defines() {
+                    let previous = state.locals[l as usize];
+                    if previous != UNKNOWN && previous != v && body.locals[l as usize].name.is_some() {
+                        self.updates.push(Write { position: self.values.len(), cell: previous, value: v, guard: state.guard, at });
+                    }
                     state.locals[l as usize] = v;
                     self.bind(&cx, l, v);
                 }
             }
             let at = Origin { id, span: b.span };
             let mut successors = vec![];
+            if matches!(b.term, Term::Return(_) | Term::Throw(_)) {
+                self.exits.push(state.guard);
+            }
             match b.term {
                 Term::Return(Some(l)) => {
                     let v = state.locals[l as usize];
                     if id == self.root {
                         self.returns.push((v, state.guard));
                     }
-                    result = Some(self.join(at, state.guard, result.unwrap_or(UNKNOWN), v));
+                    let joined = self.join(at, state.guard, result.unwrap_or(UNKNOWN), v);
+                    if result.is_some() && Some(joined) != result && joined != v {
+                        self.first_guards.insert(joined, return_guard);
+                    }
+                    result = Some(joined);
+                    return_guard = state.guard;
                 }
                 Term::Branch { on, ref test, then, otherwise } => {
                     let a = state.locals[on as usize];
                     let condition = match *test {
                         Test::Call(i) => body.ops[i as usize].defines().map_or(a, |l| state.locals[l as usize]),
-                        Test::Eq { other, .. } => self.node(at, Kind::Binary(BinOp::Eq, a, state.locals[other as usize])),
+                        Test::Eq { other, strict } => {
+                            self.node(at, Kind::Binary(if strict { BinOp::StrictEq } else { BinOp::Eq }, a, state.locals[other as usize]))
+                        }
+                        Test::Undefined => {
+                            let absent = self.node(at, Kind::Undefined);
+                            self.node(at, Kind::Binary(BinOp::StrictEq, a, absent))
+                        }
                         Test::InstanceOf(class) => self.node(at, Kind::Binary(BinOp::InstanceOf, a, state.locals[class as usize])),
                         Test::In { key } => self.node(at, Kind::Binary(BinOp::In, state.locals[key as usize], a)),
-                        Test::Compare(_, other) => self.node(at, Kind::Parts(vec![a, state.locals[other as usize]])),
+                        Test::Compare(cmp, other) => {
+                            let op = match cmp {
+                                Cmp::Lt => BinOp::Lt,
+                                Cmp::Le => BinOp::Le,
+                                Cmp::Gt => BinOp::Gt,
+                                Cmp::Ge => BinOp::Ge,
+                            };
+                            self.node(at, Kind::Binary(op, a, state.locals[other as usize]))
+                        }
                         _ => a,
                     };
+                    if loop_head {
+                        self.loops.insert(condition);
+                    }
                     self.branches.push((condition, at));
                     if let Some(join) = joins[block] {
                         resume[join].get_or_insert(state.guard);
@@ -378,7 +419,11 @@ impl<'p> Trace<'p> {
                 let target = &mut incoming[to as usize];
                 if let Some(other) = target {
                     for (v, &next) in other.locals.iter_mut().zip(&state.locals) {
-                        *v = self.join(at, g, *v, next);
+                        let joined = self.join(at, g, *v, next);
+                        if joined != *v && joined != next {
+                            self.first_guards.insert(joined, other.guard);
+                        }
+                        *v = joined;
                     }
                     other.guard = self.join(at, UNKNOWN, other.guard, g);
                 } else {
@@ -407,6 +452,8 @@ impl<'p> Trace<'p> {
         let guard = state.guard;
         let kind = match &cx.body.ops[index as usize] {
             Op::Copy { from, .. } | Op::Assert { from, .. } => return get(*from),
+            Op::Await { of, .. } => return get(*of),
+            Op::Const { value: Const::Undefined, .. } => Kind::Undefined,
             Op::Const { value: Const::String(a), .. } => Kind::Text(cx.atom(*a)),
             Op::Const { value: Const::Bool(b), .. } => Kind::Bool(*b),
             Op::Const { value: Const::Number(n), .. } => Kind::Number(*n),
@@ -414,9 +461,8 @@ impl<'p> Trace<'p> {
             Op::Closure { function, .. } => Kind::Closure(self.p.functions_of(cx.file).start + function),
             Op::LoadOuter { slot, .. } => return self.outer(cx, at, slot),
             Op::StoreOuter { slot, from } => {
-                if let Some(place) = Place::binding(self.p, cx.file, slot, None) {
-                    self.outer.insert(place, get(*from));
-                }
+                let cell = self.outer(cx, at, slot);
+                self.writes.push(Write { position: self.values.len(), cell, value: get(*from), guard, at });
                 return UNKNOWN;
             }
             Op::Load { base, key, .. } => {
@@ -430,7 +476,7 @@ impl<'p> Trace<'p> {
             }
             Op::Store { base, key, from } => {
                 let cell = self.cell(at, cx, &state.locals, *base, key);
-                self.writes.push(Write { cell, value: get(*from), guard, at });
+                self.writes.push(Write { position: self.values.len(), cell, value: get(*from), guard, at });
                 return UNKNOWN;
             }
             Op::Spread { to, from, .. } => {
@@ -473,6 +519,7 @@ impl<'p> Trace<'p> {
                 let result = self.node(at, Kind::Call(i));
                 self.calls.push(Call {
                     name,
+                    callee: if let CalleeRef::Value(l) = callee { get(*l) } else { UNKNOWN },
                     receiver,
                     args: args.clone(),
                     target,
@@ -486,6 +533,13 @@ impl<'p> Trace<'p> {
                     && !new
                 {
                     self.invoke(f, receiver, &args, guard)
+                } else if name == "from"
+                    && matches!(self.values[receiver], Kind::Global("Array"))
+                    && let Some(&cb) = args.get(1)
+                    && let Kind::Closure(f) = self.values[cb]
+                {
+                    self.calls[i].callback_result = self.invoke(f, UNKNOWN, &[], guard);
+                    None
                 } else if matches!(name, "forEach" | "every" | "some" | "find" | "findIndex" | "map" | "filter")
                     && let Some(&cb) = args.first()
                     && let Kind::Closure(f) = self.values[cb]
@@ -547,4 +601,115 @@ fn branch_joins(body: &FlowBody) -> Vec<Option<usize>> {
         rank[block as usize] = i;
     }
     joins
+}
+
+// Collect calling contexts as well as definitions: arguments can identify the shared table or queue.
+pub(super) fn callers(p: &Program, mut seed: impl FnMut(FunctionId, &FlowBody) -> bool) -> BTreeSet<FunctionId> {
+    let mut pending = vec![];
+    let mut incoming = BTreeMap::<_, Vec<_>>::new();
+    for (id, body) in functions(p) {
+        if seed(id, body) {
+            pending.push(id);
+        }
+        for &target in p.calls.targets[id].iter().flatten() {
+            incoming.entry(target).or_default().push(id);
+        }
+        let facts = &p.files[p.calls.functions[id].0];
+        let mut cx = None;
+        for (i, op) in body.ops.iter().enumerate() {
+            let span = body.spans[i];
+            if matches!(op, Op::Call { this: Some(_), .. })
+                && facts.oracle_types.get(&(span.start, span.end)).is_some_and(|ty| ty.callee.is_some())
+                && let Some(cx) = cx.get_or_insert_with(|| Cx::new(p, &p.summaries, id))
+                && let ResolvedTarget::Function(target) = observe::target(cx, i as u32)
+            {
+                incoming.entry(target).or_default().push(id);
+            }
+        }
+    }
+    let mut result = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if result.insert(id)
+            && let Some(users) = incoming.remove(&id)
+        {
+            pending.extend(users);
+        }
+    }
+    result
+}
+
+impl<'p> Trace<'p> {
+    pub fn integer(&self, v: Value) -> Option<i32> {
+        match self.values[v] {
+            Kind::Number(n) if f64::from(n as i32) == n => Some(n as i32),
+            Kind::Unary(UnOp::Neg, a) => self.integer(a)?.checked_neg(),
+            _ => None,
+        }
+    }
+
+    pub fn field(&self, v: Value, base: Value) -> Option<&'p str> {
+        if let Kind::Field(b, key) = self.values[v]
+            && b == base
+        {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    pub fn properties(&self, object: Value) -> BTreeMap<&'p str, Value> {
+        self.writes.iter().filter_map(|w| Some((self.field(w.cell, object)?, w.value))).collect()
+    }
+
+    pub fn terms(&self, guard: Value) -> Vec<Value> {
+        let mut pending = vec![guard];
+        let mut terms = vec![];
+        while let Some(v) = pending.pop() {
+            if let Kind::Parts(parts) = &self.values[v] {
+                pending.extend(parts);
+            } else if v != UNKNOWN {
+                terms.push(v);
+            }
+        }
+        terms
+    }
+
+    pub fn ascending(&self, v: Value) -> Option<(Value, Value)> {
+        match self.values[v] {
+            Kind::Binary(BinOp::Lt, a, b) | Kind::Binary(BinOp::Gt, b, a) => Some((a, b)),
+            _ => None,
+        }
+    }
+
+    pub fn returned_closures(&mut self) {
+        let mut closures = BTreeSet::new();
+        for &(value, _) in &self.returns {
+            for v in std::iter::once(value).chain(self.properties(value).into_values()) {
+                if let Kind::Closure(id) = self.values[v] {
+                    closures.insert(id);
+                }
+            }
+        }
+        for id in closures {
+            self.invoke(id, UNKNOWN, &[], UNKNOWN);
+        }
+    }
+}
+
+pub(super) fn typed_array(name: &str) -> bool {
+    matches!(
+        name,
+        "Uint8Array"
+            | "Int8Array"
+            | "Uint8ClampedArray"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Float16Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
+    )
 }
