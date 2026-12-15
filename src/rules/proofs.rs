@@ -687,3 +687,14 @@ proof_rule!(
     "deleting a key from a ternary search tree prunes a branch that still holds another key",
     "prune a reconstructed child only when its terminal value and all three child links are absent"
 );
+
+proof_rule!(
+    REENTRANT_REVIVER_PATH_POLLUTION,
+    "reentrant-reviver-path-pollution",
+    P1,
+    Correctness,
+    Shape,
+    study::reviver_pollution::run,
+    "a deferred JSON/wire-protocol reviver invokes a nested parser sharing its outer deferred queue and writes back through a multi-segment path setter without placeholder identity or own-property prototype-key isolation, allowing reachable writes to Object.prototype or String.prototype",
+    "isolate nested metadata parsing from the outer deferred queue (use plain JSON.parse or a reentrancy depth guard), verify own-property placeholder identity (`slot === entry`) before writing, and require Object.hasOwn plus __proto__/constructor/prototype guards in the path setter"
+);

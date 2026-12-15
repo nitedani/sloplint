@@ -612,6 +612,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::REDUNDANT_TYPE_CONSTITUENT,
     &flow_protocol::REENTRANT_ACQUIRE,
     &proofs::REENTRANT_ONCE_CALLBACK,
+    &proofs::REENTRANT_REVIVER_PATH_POLLUTION,
     &front::local::pillar2_bugs::REGEXP_UNESCAPED_DYNAMIC_INPUT,
     &front::typecheck::REJECT_NON_ERROR,
     &flow_react::RENDER_PHASE_IMPURITY_OR_REF_ACCESS,

@@ -39,6 +39,7 @@ pub mod replay;
 pub mod response_completion;
 pub mod restart;
 pub mod retry_input;
+pub mod reviver_pollution;
 pub mod route_match;
 pub mod same_value;
 pub mod schema;

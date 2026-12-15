@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 505 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 506 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 175 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 176 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 40 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -609,6 +609,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `orphaned-response-completion` | P1 | shape | async | An HTTP/streaming response handler whose outer completion promise only resolves on `finish`, leaving premature client disconnects permanently pending after the inner writer swallows `AbortError` |
 | `post-flush-cursor-skip` | P1 | shape | correctness | A job scheduler that clears its main queue and resets its flush cursor to `0` instead of `-1` before invoking post-flush callbacks, protecting empty slot `0` so synchronous pre-drains skip job `0` and binary insertion misorders queued jobs |
 | `reentrant-once-callback` | P1 | local | lifecycle | A one-shot callback that only stops in `finally`, letting synchronous reentrant triggers invoke it twice |
+| `reentrant-reviver-path-pollution` | P1 | shape | correctness | A deferred JSON/wire-protocol reviver invoking a nested parser sharing its outer deferred queue and writing back via a multi-segment path setter without placeholder identity or own-property prototype-key guards, permitting writes to `Object.prototype` or `String.prototype` |
 | `replacement-template-drift` | P1 | shape | correctness | Passing a serialized value as a string replacement argument to `String.prototype.replace`/`replaceAll` triggers ECMAScript `GetSubstitution` (`$$`, `$&`, `$'`, `` $` ``) and corrupts configured inputs |
 | `reused-equality-match` | P1 | local | correctness | Structural `Set` or `Map` equality that reuses matched right-hand entries or pops the tail without swapping in the matched index |
 | `route-hook-pathname-mismatch` | P1 | shape | correctness | Route selection and active-state hooks percent-decoding pathnames inconsistently or splitting `%2F` |
