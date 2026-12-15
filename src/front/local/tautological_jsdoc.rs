@@ -89,7 +89,7 @@ fn singular(word: String) -> String {
 
 fn documented_name<'a>(cx: &Cx<'_, 'a>, node: oxc_semantic::NodeId) -> Option<&'a str> {
     let span = oxc_span::GetSpan::span(&cx.semantic.nodes().kind(node));
-    cx.nodes().filter(|n| cx.within(n.id(), span)).find_map(|n| match n.kind() {
+    cx.in_span(span).find_map(|n| match n.kind() {
         AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => cx.function_name(n.id()),
         _ => None,
     })

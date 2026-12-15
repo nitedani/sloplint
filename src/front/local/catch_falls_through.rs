@@ -1,8 +1,8 @@
 use super::{Cx, is_function};
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{AssignmentTarget, Expression, Statement};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, Span};
 
@@ -24,20 +24,20 @@ pub static RULE: Rule = Rule {
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
     let nodes = cx.semantic.nodes();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::TryStatement) {
         let AstKind::TryStatement(t) = node.kind() else { continue };
         let Some(handler) = &t.handler else { continue };
         // A `catch` that records the failure in another variable leaves the check to the code after it.
-        let records = cx.nodes().any(|n| matches!(n.kind(), AstKind::AssignmentExpression(e) if handler.span.contains_inclusive(e.span)));
+        let records = cx.in_span(handler.span).any(|n| matches!(n.kind(), AstKind::AssignmentExpression(_)));
         if records || handler.body.body.iter().any(leaves) {
             continue;
         }
         let function = cx.enclosing_function(node.id());
         let mut reported = false;
-        for inner in cx.nodes() {
+        for inner in cx.in_span(t.block.span) {
             let AstKind::AssignmentExpression(e) = inner.kind() else { continue };
             let AssignmentTarget::AssignmentTargetIdentifier(id) = &e.left else { continue };
-            if reported || !t.block.span.contains_inclusive(e.span) || cx.enclosing_function(inner.id()) != function {
+            if reported || cx.enclosing_function(inner.id()) != function {
                 continue;
             }
             let Some(symbol) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else { continue };

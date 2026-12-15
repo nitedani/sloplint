@@ -4,8 +4,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, Expression, JSXAttributeItem, JSXAttributeName};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use std::collections::BTreeMap;
 
@@ -25,11 +25,11 @@ pub static RULE: Rule = Rule {
 };
 
 fn check<'a>(cx: &Cx<'_, 'a>, out: &mut Vec<Finding>) {
-    if !cx.nodes().any(|n| matches!(n.kind(), AstKind::JSXElement(_) | AstKind::JSXFragment(_))) {
+    if !cx.has_jsx() {
         return;
     }
     let mut returned: BTreeMap<NodeId, Vec<&'a Expression<'a>>> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ReturnStatement) {
         if let AstKind::ReturnStatement(r) = node.kind()
             && let Some(argument) = &r.argument
             && let Some(function) = cx.enclosing_function(node.id())
@@ -37,7 +37,7 @@ fn check<'a>(cx: &Cx<'_, 'a>, out: &mut Vec<Finding>) {
             returned.entry(function).or_default().push(argument);
         }
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         if !matches!(super::callee_name(&call.callee), Some("map" | "flatMap")) || !call.callee.is_member_expression() {
             continue;

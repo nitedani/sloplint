@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 use std::collections::BTreeMap;
 
@@ -24,7 +24,7 @@ const MAX_OPERATORS: usize = 3;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let mut operators: BTreeMap<usize, (oxc_semantic::NodeId, usize)> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::LogicalExpression) {
         let AstKind::LogicalExpression(e) = node.kind() else { continue };
         if e.operator.is_coalesce() {
             continue;

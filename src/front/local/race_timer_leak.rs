@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "race-timer-leak",
@@ -21,7 +21,7 @@ use oxc_ast::ast::Expression;
 use oxc_span::GetSpan;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(race) = node.kind() else { continue };
         let Expression::StaticMemberExpression(callee) = race.callee.get_inner_expression() else { continue };
         if callee.property.name != "race" || super::root_name(&callee.object) != Some("Promise") {
@@ -32,10 +32,10 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if scope.source_text(cx.text()).contains("clearTimeout") {
             continue;
         }
-        for timer in cx.nodes() {
+        for timer in cx.in_span(race.span) {
             let AstKind::CallExpression(call) = timer.kind() else { continue };
             let starts_timer = matches!(call.callee.get_inner_expression(), Expression::Identifier(id) if id.name == "setTimeout");
-            if !starts_timer || !race.span.contains_inclusive(call.span) {
+            if !starts_timer {
                 continue;
             }
             if !matches!(cx.parent(timer.id()).1, AstKind::VariableDeclarator(_) | AstKind::AssignmentExpression(_)) {

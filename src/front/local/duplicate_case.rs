@@ -4,7 +4,7 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::front::fingerprint;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
@@ -23,7 +23,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::SwitchStatement) {
         let AstKind::SwitchStatement(s) = node.kind() else { continue };
         let mut seen: Vec<(u64, &str, u32)> = Vec::new();
         for case in &s.cases {

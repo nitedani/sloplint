@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "try-named-throws",
@@ -20,7 +20,7 @@ pub static RULE: Rule = Rule {
 use super::is_function;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ThrowStatement) {
         let AstKind::ThrowStatement(_) = node.kind() else { continue };
         let Some(function) = cx.enclosing_function(node.id()) else { continue };
         let span = cx.semantic.nodes().kind(node.id());

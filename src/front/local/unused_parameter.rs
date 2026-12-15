@@ -17,17 +17,14 @@ pub static RULE: Rule = Rule {
     run: Run::Local(check),
     rewitness: None,
 };
-use super::{function_statements, is_function};
+use super::function_statements;
 use oxc_ast::ast::Statement;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let overloaded = cx.overloaded_names();
     let scoping = cx.semantic.scoping();
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let kind = node.kind();
-        if !is_function(&kind) {
-            continue;
-        }
         let params = match &kind {
             AstKind::Function(f) if f.body.is_some() && !f.declare => &f.params,
             AstKind::ArrowFunctionExpression(f) => &f.params,

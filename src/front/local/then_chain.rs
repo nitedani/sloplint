@@ -2,8 +2,8 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{CallExpression, ChainElement, Expression};
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "then-chain",
@@ -24,7 +24,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.kind != FileKind::Source {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Some((method, receiver)) = link(call) else { continue };
         let mut parents =

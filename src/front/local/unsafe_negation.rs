@@ -4,8 +4,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{BinaryOperator, Expression, UnaryOperator};
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
@@ -24,7 +24,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::BinaryExpression) {
         let AstKind::BinaryExpression(b) = node.kind() else { continue };
         if !matches!(b.operator, BinaryOperator::In | BinaryOperator::Instanceof) {
             continue;

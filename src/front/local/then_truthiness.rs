@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, TSType, TSTypeName};
+use oxc_ast::{AstKind, AstType};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{LogicalOperator, UnaryOperator};
 
@@ -22,7 +22,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::StaticMemberExpression) {
         let AstKind::StaticMemberExpression(member) = node.kind() else { continue };
         if member.property.name != "then" || !is_open_receiver(cx, &member.object) {
             continue;

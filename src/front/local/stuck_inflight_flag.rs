@@ -22,7 +22,7 @@ use oxc_ast::ast::{Expression, Statement};
 use oxc_span::GetSpan;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let kind = node.kind();
         let Some(statements) = function_statements(&kind) else { continue };
         let function = Some(node.id());
@@ -38,9 +38,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             let set = &statements[set_idx];
             let in_function =
                 |n: &oxc_semantic::AstNode| cx.enclosing_function(n.id()) == function && n.kind().span().start > set.span().end;
-            let waits = cx.nodes().any(|n| in_function(n) && matches!(n.kind(), AstKind::AwaitExpression(_)));
+            let waits = cx.in_span(kind.span()).any(|n| in_function(n) && matches!(n.kind(), AstKind::AwaitExpression(_)));
             let resets: Vec<oxc_semantic::NodeId> = cx
-                .nodes()
+                .in_span(kind.span())
                 .filter(|n| {
                     in_function(n) && matches!(n.kind(), AstKind::ExpressionStatement(s) if is_assignment(cx, &s.expression, flag, false))
                 })
@@ -80,10 +80,8 @@ fn all_between_caught_without_exit(
             return false;
         }
         let span = t.span();
-        !cx.nodes().any(|n| {
-            cx.enclosing_function(n.id()) == function
-                && span.contains_inclusive(n.kind().span())
-                && matches!(n.kind(), AstKind::ReturnStatement(_) | AstKind::ThrowStatement(_))
+        !cx.in_span(span).any(|n| {
+            cx.enclosing_function(n.id()) == function && matches!(n.kind(), AstKind::ReturnStatement(_) | AstKind::ThrowStatement(_))
         })
     })
 }

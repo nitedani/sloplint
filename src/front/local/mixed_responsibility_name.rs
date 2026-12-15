@@ -106,10 +106,7 @@ const VERBS: &[&str] = &[
 ];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
-        if !super::is_function(&node.kind()) {
-            continue;
-        }
+    for node in cx.functions() {
         let Some(name) = cx.function_name(node.id()) else { continue };
         let words = words(name);
         let actions: Vec<&str> =

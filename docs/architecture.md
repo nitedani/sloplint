@@ -23,6 +23,12 @@ The call passes an empty object. Reading `profile` returns `undefined`, so readi
 4. [Follow the value](../src/program/semantics.rs). Track the argument into the parameter, then follow the property reads. Keep calls with different inputs separate where the analysis can distinguish them.
 5. [Report the evidence](../src/output.rs). Each finding has a rule, a location and a stable key. A trace can also show the input and the path to the failing operation.
 
+## What the proof engines share
+
+The front end turns each function into a [flow body](../src/model/flow.rs) of operations and branches. The [linked program](../src/model.rs) gives each function an ID. A [summary](../src/program/summaries.rs) records what a call can change, return or throw. When functions call each other, a change to one summary sends its callers back for another pass.
+
+The [proof engines](../src/study/) share four ways to follow a call. They trace [text](../src/study/word_flow.rs), [values](../src/study/value_flow.rs), [shared objects](../src/study/heap_flow.rs) and [event order](../src/study/order_flow.rs). Each uses the same [call targets](../src/flow/observe.rs) and flow bodies without parsing the source again. For example, the [UTF-8 check](../src/study/chunks.rs) follows a chunk into a decoding helper, then tests where a split can corrupt a character.
+
 ## What changed on a branch?
 
 A [diff scan](cli.md#review-a-change) analyzes both snapshots using the base configuration and allowlist. It can catch a new failure in an unchanged function when a caller changes elsewhere.

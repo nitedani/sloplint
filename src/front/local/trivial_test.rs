@@ -5,8 +5,8 @@ use super::{Cx, assertion, callee_chain, is_test_call, root_name};
 use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, CallExpression, Expression};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
@@ -57,7 +57,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.kind != FileKind::Test {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         if !is_test_call(call) {
             continue;
@@ -70,7 +70,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         };
         let (mut asserts, mut runs_code) = (false, false);
-        for inner in cx.nodes().filter(|n| within(n.kind().span(), body)) {
+        for inner in cx.in_span(body) {
             match inner.kind() {
                 AstKind::CallExpression(c) if is_assertion(c) => asserts = true,
                 AstKind::CallExpression(c) => {

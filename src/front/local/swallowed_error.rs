@@ -268,8 +268,8 @@ fn rethrows(cx: &Cx, clause: &CatchClause) -> bool {
     let Some(cfg) = cx.semantic.cfg() else { return false };
     let nodes = cx.semantic.nodes();
     let owner = cx.enclosing_function(clause.node_id.get());
-    cx.nodes().any(|node| {
-        matches!(node.kind(), AstKind::ThrowStatement(s) if clause.body.span.contains_inclusive(s.span))
+    cx.in_span(clause.body.span).any(|node| {
+        matches!(node.kind(), AstKind::ThrowStatement(_))
             && cx.enclosing_function(node.id()) == owner
             && !cfg.basic_block(nodes.cfg_id(node.id())).is_unreachable()
     })

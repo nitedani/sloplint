@@ -17,14 +17,10 @@ pub static RULE: Rule = Rule {
     run: Run::Local(check),
     rewitness: None,
 };
-use super::is_function;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let kind = node.kind();
-        if !is_function(&kind) {
-            continue;
-        }
         let (is_async, returns) = match &kind {
             AstKind::Function(f) => (f.r#async, f.return_type.as_ref().map(|t| oxc_span::GetSpan::span(&t.type_annotation))),
             AstKind::ArrowFunctionExpression(f) => (f.r#async, f.return_type.as_ref().map(|t| oxc_span::GetSpan::span(&t.type_annotation))),

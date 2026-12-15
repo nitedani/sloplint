@@ -34,7 +34,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         .filter_map(|n| Some((cx.function_symbol(n.id())?, n.id())))
         .filter(|(symbol, _)| cx.only_calls(*symbol).is_some_and(|calls| calls.len() == 1))
         .collect();
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let Some(statements) = super::function_statements(&node.kind()) else { continue };
         let mut called: Vec<(SymbolId, Span)> = Vec::new();
         for statement in statements {
@@ -91,9 +91,8 @@ fn is_micro(cx: &Cx, function: NodeId) -> bool {
     let lines = cx.span(span.end, span.end).line - cx.span(span.start, span.start).line + 1;
     let name = cx.function_name(function).unwrap_or_default();
     let symbol = cx.function_symbol(function);
-    let busy = cx.nodes().any(|n| {
-        let inside = n.id() != function && span.contains_inclusive(n.kind().span());
-        inside
+    let busy = cx.in_span(span).any(|n| {
+        n.id() != function
             && match n.kind() {
                 AstKind::IfStatement(_)
                 | AstKind::ConditionalExpression(_)

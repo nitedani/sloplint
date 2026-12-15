@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, BindingPattern, Expression, ObjectPropertyKind};
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "dropped-error-cause",
@@ -20,7 +20,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ThrowStatement) {
         let AstKind::ThrowStatement(throw) = node.kind() else { continue };
         let Expression::NewExpression(new) = throw.argument.get_inner_expression() else { continue };
         let clause = cx.ancestors(node.id()).take_while(|(_, k)| !super::is_function(k)).find_map(|(_, k)| match k {

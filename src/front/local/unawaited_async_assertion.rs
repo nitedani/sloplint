@@ -1,7 +1,7 @@
 use super::{Cx, callee_chain};
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "unawaited-async-assertion",
@@ -57,11 +57,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if !cx.is_test() {
         return;
     }
-    let playwright = cx.nodes().any(|n| {
+    let playwright = cx.of_kind(AstType::ImportDeclaration).any(|n| {
         matches!(n.kind(), AstKind::ImportDeclaration(d)
             if matches!(d.source.value.as_str(), Some("@playwright/test" | "playwright/test")))
     });
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let chain = callee_chain(&call.callee);
         let asynchronous = match chain.first() {

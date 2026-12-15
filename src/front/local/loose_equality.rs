@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "loose-equality",
@@ -20,7 +20,7 @@ pub static RULE: Rule = Rule {
 use oxc_ast::ast::{BinaryOperator, Expression, UnaryOperator};
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::BinaryExpression) {
         let AstKind::BinaryExpression(b) = node.kind() else { continue };
         if !matches!(b.operator, BinaryOperator::Equality | BinaryOperator::Inequality) {
             continue;

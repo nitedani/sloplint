@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "low-cohesion-class",
@@ -37,7 +37,7 @@ struct Group<'a> {
 }
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::Class) {
         let AstKind::Class(class) = node.kind() else { continue };
         let mut methods: Vec<(&str, oxc_span::Span)> = Vec::new();
         let mut fields: BTreeSet<&str> = BTreeSet::new();
@@ -71,9 +71,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             n
         }
         for (method, span) in &methods {
-            for inner in cx.nodes() {
+            for inner in cx.in_span(*span) {
                 let AstKind::StaticMemberExpression(m) = inner.kind() else { continue };
-                if !span.contains_inclusive(m.span) || !matches!(m.object.get_inner_expression(), Expression::ThisExpression(_)) {
+                if !matches!(m.object.get_inner_expression(), Expression::ThisExpression(_)) {
                     continue;
                 }
                 let member = m.property.name.as_str();

@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "uncleared-interval",
@@ -19,7 +19,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         if let AstKind::CallExpression(call) = node.kind()
             && super::callee_name(&call.callee) == Some("setInterval")
             && matches!(cx.parent(node.id()).1, AstKind::ExpressionStatement(_))

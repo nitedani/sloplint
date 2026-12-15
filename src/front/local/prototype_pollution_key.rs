@@ -4,8 +4,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression, ForStatementLeft};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::SymbolId;
 use oxc_span::GetSpan;
 
@@ -36,7 +36,7 @@ pub(crate) fn check(cx: &Cx, out: &mut Vec<Finding>) {
         Expression::Identifier(id) => id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()),
         _ => None,
     };
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::AssignmentExpression) {
         let AstKind::AssignmentExpression(a) = node.kind() else { continue };
         let AssignmentTarget::ComputedMemberExpression(m) = &a.left else { continue };
         if is_primitive_literal(&a.right) {
@@ -282,7 +282,7 @@ fn guarded(cx: &Cx, span: oxc_span::Span, assign_node: oxc_semantic::NodeId, key
     if allowlisted {
         return true;
     }
-    cx.nodes().filter(|n| span.contains_inclusive(n.kind().span())).any(|n| match n.kind() {
+    cx.in_span(span).any(|n| match n.kind() {
         AstKind::StringLiteral(s) => s.value.as_str().is_some_and(|v| KEYS.contains(&v)),
         AstKind::CallExpression(call) => super::callee_chain(&call.callee).iter().any(|name| {
             let name = name.to_ascii_lowercase();

@@ -5,8 +5,8 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::rules::lexicon;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, IfStatement, Statement, TSSignature, TSType, TSTypeName};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_syntax::operator::{LogicalOperator, UnaryOperator};
 
@@ -28,7 +28,7 @@ pub static RULE: Rule = Rule {
 const BOUNDARY_PREFIXES: &[&str] = &["parse", "validate", "is"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::IfStatement) {
         let AstKind::IfStatement(statement) = node.kind() else { continue };
         if statement.alternate.is_some() || !is_silent_exit(&statement.consequent) || !tests_presence(cx, &statement.test) {
             continue;

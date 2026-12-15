@@ -21,7 +21,7 @@ pub static RULE: Rule = Rule {
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let overloaded = cx.overloaded_names();
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let Some(params) = own_params(&node.kind()) else { continue };
         let last = params.items.len().saturating_sub(1);
         let options_then_more = params

@@ -1,7 +1,7 @@
 use super::{Cx, assertion, is_test_call};
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 use std::collections::BTreeMap;
 
 pub static RULE: Rule = Rule {
@@ -25,7 +25,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
     // Per test block: (its node, assertions, weak ones).
     let mut tests: BTreeMap<usize, (oxc_semantic::NodeId, usize, usize)> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Some(a) = assertion(call) else { continue };
         let test = cx.ancestors(node.id()).find(|(_, k)| matches!(k, AstKind::CallExpression(c) if is_test_call(c)));

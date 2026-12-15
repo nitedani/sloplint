@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run, lexicon};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression, ObjectPropertyKind};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
 
@@ -26,7 +26,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let bin = cx.is_bin();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(callee) = &call.callee else { continue };
         if !lexicon::LISTENS.contains(&callee.property.name.as_str()) {
@@ -65,11 +65,9 @@ fn returns_disposer(cx: &Cx, function: NodeId) -> bool {
         return body.get_inner_expression().is_function();
     }
     let span = cx.semantic.nodes().kind(function).span();
-    cx.nodes().any(|n| match n.kind() {
+    cx.in_span(span).any(|n| match n.kind() {
         AstKind::ReturnStatement(r) => {
-            span.contains_inclusive(r.span)
-                && r.argument.as_ref().is_some_and(|a| a.get_inner_expression().is_function())
-                && cx.enclosing_function(n.id()) == Some(function)
+            r.argument.as_ref().is_some_and(|a| a.get_inner_expression().is_function()) && cx.enclosing_function(n.id()) == Some(function)
         }
         _ => false,
     })

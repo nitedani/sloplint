@@ -5,8 +5,8 @@ use super::{Cx, words};
 use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, Statement};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
 use oxc_syntax::operator::{LogicalOperator, UnaryOperator};
@@ -50,7 +50,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.kind != FileKind::Source {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ReturnStatement) {
         let AstKind::ReturnStatement(statement) = node.kind() else { continue };
         if !statement.argument.as_ref().is_some_and(is_empty_string) || formats_text(cx, node.id()) {
             continue;

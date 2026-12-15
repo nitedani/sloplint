@@ -5,8 +5,8 @@
 use super::{Cx, is_function};
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Expression, Statement, TSType};
+use oxc_ast::{AstKind, AstType};
 use oxc_cfg::graph::Direction;
 use oxc_cfg::graph::visit::EdgeRef;
 use oxc_cfg::{BlockNodeId, EdgeType, InstructionKind};
@@ -37,7 +37,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::VariableDeclarator) {
         let AstKind::VariableDeclarator(d) = node.kind() else { continue };
         let Some(Expression::CallExpression(call)) = d.init.as_ref().map(|e| e.get_inner_expression()) else { continue };
         let Some(method) = super::callee_name(&call.callee).filter(|m| matches!(*m, "getReader" | "tee" | "clone")) else { continue };
@@ -167,7 +167,7 @@ fn drained_exit(cx: &Cx, member: NodeId) -> Option<NodeId> {
 fn finally_guarded(cx: &Cx, symbol: SymbolId) -> Vec<Span> {
     let releases: Vec<Span> =
         cx.semantic.scoping().get_resolved_references(symbol).map(|r| cx.semantic.nodes().kind(r.node_id()).span()).collect();
-    cx.nodes()
+    cx.of_kind(AstType::TryStatement)
         .filter_map(|n| match n.kind() {
             AstKind::TryStatement(t) => {
                 let finalizer = t.finalizer.as_ref()?.span;

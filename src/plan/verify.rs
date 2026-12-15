@@ -781,7 +781,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let base_cycles = trials.cycles;
     let dag_ref = &plan.dag;
     let pool_view = PoolView { cx, proposals: &proposals, patches: &patches, metas: &metas };
-    let max_full_judges = if cx.budget.is_limited() { 2 } else { cores.div_ceil(8).clamp(2, 4) };
+    let max_full_judges = full_judge_limit(cx);
     let run_judge = |ids: &[usize], patch: &Patch, allow_full: bool| {
         let started = Instant::now();
         let mut reg_paths = BTreeSet::new();
@@ -1976,6 +1976,10 @@ fn prerequisites(
     })
 }
 
+fn full_judge_limit(cx: &PlanCx) -> usize {
+    if cx.budget.is_limited() { 2 } else { rayon::current_num_threads().div_ceil(8).clamp(2, 4) }
+}
+
 type Attempt = (Vec<usize>, BTreeMap<RepoPath, u128>, Vec<Edit>);
 
 /// Generate on the committed candidate revision. Re-open selection with all
@@ -2058,8 +2062,6 @@ fn discover(
         }
     }
 
-    // Evaluate distinct discovery candidates in parallel across available cores instead of
-    // blocking the main thread sequentially.
     struct JudgedCandidate {
         elapsed: Option<Duration>,
         cache_entry: Option<(Revision, Result<Observation, Blocker>)>,
@@ -2068,8 +2070,11 @@ fn discover(
     let judge_ref = &trials.judge;
     let base_cycles = trials.cycles;
     let seen_ref = &trials.seen;
+    // Waiting on the checker pool can run another queued rebuild on the same stack.
+    let chunk = candidates.len().div_ceil(full_judge_limit(cx)).max(1);
     let judged: Vec<JudgedCandidate> = candidates
         .par_iter()
+        .with_min_len(chunk)
         .map(|cand| {
             if cx.budget.expired() {
                 return JudgedCandidate { elapsed: None, cache_entry: None, clears: Vec::new() };

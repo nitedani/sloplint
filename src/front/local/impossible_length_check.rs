@@ -3,8 +3,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{BinaryOperator, Expression};
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "impossible-length-check",
@@ -22,7 +22,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::BinaryExpression) {
         let AstKind::BinaryExpression(b) = node.kind() else { continue };
         let (count, operator) = match (counted(cx, &b.left), counted(cx, &b.right)) {
             (Some(name), None) if is_zero(&b.right) => (name, b.operator),

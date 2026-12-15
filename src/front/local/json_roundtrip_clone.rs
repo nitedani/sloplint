@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "json-roundtrip-clone",
@@ -23,7 +23,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.kind != crate::model::FileKind::Source {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let inner = call.arguments.first().and_then(Argument::as_expression).map(Expression::get_inner_expression);
         if is_json(call, "parse") && matches!(inner, Some(Expression::CallExpression(c)) if is_json(c, "stringify")) {

@@ -26,7 +26,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() || cx.semantic.source_type().is_typescript_definition() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let Some(params) = own_params(&node.kind()) else { continue };
         if !cx.is_exported_function(node.id()) {
             continue;

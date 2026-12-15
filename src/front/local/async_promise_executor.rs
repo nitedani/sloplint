@@ -4,8 +4,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "async-promise-executor",
@@ -24,7 +24,7 @@ pub static RULE: Rule = Rule {
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::NewExpression) {
         let AstKind::NewExpression(new) = node.kind() else { continue };
         let Expression::Identifier(callee) = new.callee.get_inner_expression() else { continue };
         let global = callee.reference_id.get().is_none_or(|r| scoping.get_reference(r).symbol_id().is_none());

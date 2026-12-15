@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{ChainElement, Expression, LogicalOperator};
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
@@ -26,7 +26,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::LogicalExpression) {
         let AstKind::LogicalExpression(logical) = node.kind() else { continue };
         if !matches!(logical.operator, LogicalOperator::Coalesce | LogicalOperator::Or) || !is_empty(&logical.right) {
             continue;
@@ -39,7 +39,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         let home = cx.enclosing_function(node.id());
         // A plain read of the same first two steps, in the same function, says the path is there.
-        let plain = cx.nodes().find(|n| {
+        let plain = cx.of_kind(AstType::StaticMemberExpression).find(|n| {
             let AstKind::StaticMemberExpression(m) = n.kind() else { return false };
             let Some((r, p, 0)) = path(&m.object, Some(m.property.name.as_str())) else { return false };
             r == root && p.len() >= 2 && p[0] == steps[0] && cx.enclosing_function(n.id()) == home && !in_chain(cx, n.id())

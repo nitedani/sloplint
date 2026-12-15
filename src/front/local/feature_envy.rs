@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, MethodDefinitionKind, TSType};
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,7 +49,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
     let scoping = cx.semantic.scoping();
     let nodes = cx.semantic.nodes();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::MethodDefinition) {
         let AstKind::MethodDefinition(method) = node.kind() else { continue };
         let name = super::key_name(&method.key).unwrap_or_default();
         if method.r#static

@@ -2,7 +2,7 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::front::react::Hooks;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "derived-state-effect",
@@ -40,7 +40,7 @@ const OUTSIDE: &[&str] = &[
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let hooks = Hooks::new(cx);
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         if hooks.name(cx, &call.callee) != Some("useEffect") || call.arguments.len() < 2 {
             continue;

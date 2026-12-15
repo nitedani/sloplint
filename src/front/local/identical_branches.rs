@@ -73,7 +73,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 fn narrows(cx: &Cx, test: &Expression, branch: Span) -> bool {
     let branch = branch.source_text(cx.text());
     let mut narrowed = Vec::new();
-    for node in cx.nodes().filter(|n| test.span().contains_inclusive(n.kind().span())) {
+    for node in cx.in_span(test.span()) {
         let subject = match node.kind() {
             AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => Some(&u.argument),
             AstKind::BinaryExpression(b) if matches!(b.operator, BinaryOperator::Instanceof) => Some(&b.left),

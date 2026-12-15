@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, AssignmentTarget, Expression, SimpleAssignmentTarget};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::{GetSpan, Span};
 
@@ -25,15 +25,14 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ForOfStatement) {
         let AstKind::ForOfStatement(loop_) = node.kind() else { continue };
         if loop_.r#await {
             continue;
         }
         let body = loop_.body.span();
-        let mut awaits = cx.nodes().filter(|n| {
-            matches!(n.kind(), AstKind::AwaitExpression(_)) && cx.within(n.id(), body) && own_loop(cx, n.id()) == Some(node.id())
-        });
+        let mut awaits =
+            cx.in_span(body).filter(|n| matches!(n.kind(), AstKind::AwaitExpression(_)) && own_loop(cx, n.id()) == Some(node.id()));
         let Some(first_await) = awaits.next() else { continue };
         let ordered = write_target(cx, first_await.id(), loop_.span).is_some_and(|target| {
             let (statement, kind) = cx.parent(first_await.id());
@@ -101,7 +100,7 @@ fn carries_value(cx: &Cx, loop_id: NodeId, loop_span: Span, body: Span) -> bool 
             !loop_span.contains_inclusive(declared)
         })
     };
-    cx.nodes().filter(|n| cx.within(n.id(), body)).any(|n| match n.kind() {
+    cx.in_span(body).any(|n| match n.kind() {
         AstKind::AssignmentExpression(e) => matches!(&e.left, AssignmentTarget::AssignmentTargetIdentifier(id) if outside(id)),
         AstKind::UpdateExpression(e) => matches!(&e.argument, SimpleAssignmentTarget::AssignmentTargetIdentifier(id) if outside(id)),
         AstKind::BreakStatement(_) | AstKind::ReturnStatement(_) => {

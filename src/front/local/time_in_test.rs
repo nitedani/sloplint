@@ -1,8 +1,8 @@
 use super::{Cx, callee_chain, is_test_call};
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run, lexicon};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::{GetSpan, Span};
 
@@ -30,7 +30,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         .filter(|n| matches!(n.kind(), AstKind::CallExpression(c) if super::callee_name(&c.callee).is_some_and(|f| lexicon::FAKE_TIMERS.contains(&f))))
         .map(|n| scope(cx, n.id()))
         .collect();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Some(name) = super::callee_name(&call.callee) else { continue };
         let Some(delay) = lexicon::waits(name).map(|i| call.arguments.get(i)) else { continue };

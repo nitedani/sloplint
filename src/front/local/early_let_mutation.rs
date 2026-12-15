@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{AssignmentOperator, AssignmentTarget, Expression, Statement, VariableDeclarationKind};
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
@@ -22,7 +22,7 @@ pub static RULE: Rule = Rule {
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::VariableDeclaration) {
         let AstKind::VariableDeclaration(declaration) = node.kind() else { continue };
         let [declarator] = declaration.declarations.as_slice() else { continue };
         if declaration.kind != VariableDeclarationKind::Let || declarator.init.is_some() {
@@ -39,10 +39,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let simple = [then, other].iter().all(|value| {
             let span = value.span();
             !matches!(value.without_parentheses(), Expression::ConditionalExpression(_))
-                && !cx.nodes().any(|n| {
-                    span.contains_inclusive(n.kind().span())
-                        && (matches!(n.kind(), AstKind::AwaitExpression(_) | AstKind::YieldExpression(_))
-                            || matches!(n.kind(), AstKind::IdentifierReference(r) if r.name == name))
+                && !cx.in_span(span).any(|n| {
+                    matches!(n.kind(), AstKind::AwaitExpression(_) | AstKind::YieldExpression(_))
+                        || matches!(n.kind(), AstKind::IdentifierReference(r) if r.name == name)
                 })
         });
         let home = cx.enclosing_function(node.id());

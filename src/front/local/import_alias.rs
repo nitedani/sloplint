@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::ModuleExportName;
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -91,12 +91,12 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
     // Per imported name, the modules it is imported from.
     let mut sources: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ImportSpecifier) {
         let AstKind::ImportSpecifier(s) = node.kind() else { continue };
         let AstKind::ImportDeclaration(declaration) = cx.parent(node.id()).1 else { continue };
         sources.entry(s.imported.name().as_str()).or_default().insert(declaration.source.value.as_str());
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ImportSpecifier) {
         let AstKind::ImportSpecifier(s) = node.kind() else { continue };
         let ModuleExportName::IdentifierName(imported) = &s.imported else { continue };
         let (imported, local) = (imported.name.as_str(), s.local.name.as_str());

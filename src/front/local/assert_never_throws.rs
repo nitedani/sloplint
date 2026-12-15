@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "assert-never-throws",
@@ -20,10 +20,11 @@ pub static RULE: Rule = Rule {
 use super::{function_statements, is_function};
 use oxc_ast::ast::TSType;
 use oxc_span::GetSpan;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    let mut throws = std::collections::BTreeSet::new();
-    for node in cx.nodes() {
+    let mut throws = BTreeSet::new();
+    for node in cx.of_kinds([AstType::ThrowStatement, AstType::ExpressionStatement, AstType::CallExpression]) {
         let leaves = match node.kind() {
             AstKind::ThrowStatement(_) => true,
             // `new Uint8Array(data)` as a statement: built only for the error it throws.
@@ -33,43 +34,34 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             }),
             _ => false,
         };
-        if leaves && let Some(f) = cx.enclosing_function(node.id()) {
-            throws.insert(f);
-        }
-    }
-    // Propagate throwing/asserting inside inline callbacks (e.g. `items.forEach(() => assertUsage(...))`)
-    // up to their enclosing helper function before inter-function call propagation.
-    for node in cx.nodes() {
-        let kind = node.kind();
-        if !is_function(&kind) || throws.contains(&node.id()) {
-            continue;
-        }
-        let has_throwing_nested = cx.nodes().any(|n| {
-            is_function(&n.kind()) && n.id() != node.id() && kind.span().contains_inclusive(n.kind().span()) && throws.contains(&n.id())
-        });
-        if has_throwing_nested {
-            throws.insert(node.id());
+        // A direct check in a nested callback also guards its enclosing helpers.
+        if leaves {
+            throws.extend(cx.ancestors(node.id()).filter_map(|(id, kind)| is_function(&kind).then_some(id)));
         }
     }
     // A function of this file that calls one that throws checks through it: `assertX() { checkY() }`.
-    loop {
-        let throwing: std::collections::BTreeSet<&str> = throws.iter().filter_map(|f| cx.function_name(*f)).collect();
-        let before = throws.len();
-        for node in cx.nodes() {
+    if !throws.is_empty() {
+        let mut callers = BTreeMap::<_, Vec<_>>::new();
+        for node in cx.of_kind(AstType::CallExpression) {
             if let AstKind::CallExpression(c) = node.kind()
-                && super::callee_name(&c.callee).is_some_and(|n| throwing.contains(n))
+                && let Some(name) = super::callee_name(&c.callee)
                 && let Some(f) = cx.enclosing_function(node.id())
             {
-                throws.insert(f);
+                callers.entry(name).or_default().push(f);
             }
         }
-        if throws.len() == before {
-            break;
+        let mut work: Vec<_> = throws.iter().copied().collect();
+        while let Some(f) = work.pop() {
+            if let Some(name) = cx.function_name(f)
+                && let Some(users) = callers.remove(name)
+            {
+                work.extend(users.into_iter().filter(|id| throws.insert(*id)));
+            }
         }
     }
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let kind = node.kind();
-        if !is_function(&kind) || throws.contains(&node.id()) || function_statements(&kind).is_none_or(<[_]>::is_empty) {
+        if throws.contains(&node.id()) || function_statements(&kind).is_none_or(<[_]>::is_empty) {
             continue;
         }
         let Some(name) = cx.function_name(node.id()) else { continue };
@@ -83,15 +75,10 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             _ => false,
         };
         let named = |prefix: &str| name.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_uppercase));
-        let inner_helpers = cx.nodes().any(|n| {
-            matches!(n.kind(), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_))
-                && n.id() != node.id()
-                && kind.span().contains_inclusive(n.kind().span())
-                && throws.contains(&n.id())
-        });
         // `assertWarning`, `assertInfo`: by convention these log.
         let logs = ["Warning", "Warn", "Info", "Log"].iter().any(|w| name.ends_with(w));
-        if (named("assert") || named("ensure") && asserts_signature) && !inner_helpers && !logs {
+        if (named("assert") || named("ensure") && asserts_signature) && !logs && !cx.in_span(kind.span()).any(|n| throws.contains(&n.id()))
+        {
             out.push(cx.finding(&RULE, node.id(), format!("`{name}` never throws, so it checks nothing")));
         }
     }

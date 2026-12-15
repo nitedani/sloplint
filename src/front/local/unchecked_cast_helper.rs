@@ -17,7 +17,7 @@ pub static RULE: Rule = Rule {
     run: Run::Local(check),
     rewitness: None,
 };
-use super::{function_statements, is_function};
+use super::function_statements;
 use crate::model::FileKind;
 use oxc_ast::ast::{ArrowFunctionBody, Expression, Statement, TSType};
 
@@ -25,11 +25,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.kind != FileKind::Source {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let kind = node.kind();
-        if !is_function(&kind) {
-            continue;
-        }
         let params = match kind {
             AstKind::Function(f) => &f.params,
             AstKind::ArrowFunctionExpression(f) => &f.params,

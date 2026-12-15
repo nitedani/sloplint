@@ -1,4 +1,4 @@
-use super::{Cx, function_statements, is_function};
+use super::{Cx, function_statements};
 use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
@@ -30,11 +30,8 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.kind != FileKind::Source {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let kind = node.kind();
-        if !is_function(&kind) {
-            continue;
-        }
         let Some(statements) = function_statements(&kind) else { continue };
         let span = kind.span();
         let stub = match statements {

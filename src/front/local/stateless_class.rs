@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{ClassElement, Expression, MethodDefinitionKind};
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
@@ -23,7 +23,7 @@ pub static RULE: Rule = Rule {
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
     let nodes = cx.semantic.nodes();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::Class) {
         let AstKind::Class(class) = node.kind() else { continue };
         let Some(symbol) = class.id.as_ref().and_then(|id| id.symbol_id.get()) else { continue };
         if class.heritage.is_some()
@@ -50,9 +50,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
                 _ => stateful = true,
             }
         }
-        let uses_this = |span: oxc_span::Span| {
-            cx.nodes().any(|n| matches!(n.kind(), AstKind::ThisExpression(_)) && span.contains_inclusive(n.kind().span()))
-        };
+        let uses_this = |span: oxc_span::Span| cx.in_span(span).any(|n| matches!(n.kind(), AstKind::ThisExpression(_)));
         let shape = match (statics, instance.as_slice()) {
             _ if stateful => continue,
             (s, []) if s > 0 => "only static methods",

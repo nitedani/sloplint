@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "predicate-returns-non-boolean",
@@ -17,15 +17,11 @@ pub static RULE: Rule = Rule {
     run: Run::Local(check),
     rewitness: None,
 };
-use super::is_function;
 use oxc_ast::ast::{Expression, TSType};
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let kind = node.kind();
-        if !is_function(&kind) {
-            continue;
-        }
         let Some(name) = cx.function_name(node.id()) else { continue };
         let predicate =
             ["is", "has", "can", "should"].iter().any(|p| name.strip_prefix(p).is_some_and(|rest| rest.starts_with(char::is_uppercase)));
@@ -38,7 +34,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             _ => None,
         };
         let declared = annotation.map(|t| &t.type_annotation).is_some_and(non_boolean_type);
-        let returned = cx.nodes().any(|n| {
+        let returned = cx.of_kind(AstType::ReturnStatement).any(|n| {
             matches!(n.kind(), AstKind::ReturnStatement(r) if r.argument.as_ref().is_some_and(non_boolean_literal))
                 && cx.enclosing_function(n.id()) == Some(node.id())
         });

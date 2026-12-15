@@ -2,8 +2,8 @@ use super::{Cx, is_env};
 use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::Expression;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "test-mode-branch",
@@ -27,7 +27,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.kind != FileKind::Source {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::StaticMemberExpression) {
         let AstKind::StaticMemberExpression(m) = node.kind() else { continue };
         if !is_env(&m.object) {
             continue;

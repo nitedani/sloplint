@@ -28,10 +28,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let exported = exported_names(cx);
-    for node in cx.nodes() {
-        if !super::is_function(&node.kind()) {
-            continue;
-        }
+    for node in cx.functions() {
         let public =
             cx.ancestors(node.id()).any(|(_, k)| matches!(k, AstKind::ExportDeclaration(_) | AstKind::ExportDefaultDeclaration(_)))
                 || cx.function_name(node.id()).is_some_and(|n| exported.contains(n));
@@ -69,12 +66,8 @@ fn returns_function(cx: &Cx, function: oxc_semantic::NodeId) -> bool {
         e => e.is_function(),
     };
     let span = cx.semantic.nodes().kind(function).span();
-    cx.nodes().any(|n| match n.kind() {
-        AstKind::ReturnStatement(r) => {
-            span.contains_inclusive(r.span)
-                && r.argument.as_ref().is_some_and(is_function)
-                && cx.enclosing_function(n.id()) == Some(function)
-        }
+    cx.in_span(span).any(|n| match n.kind() {
+        AstKind::ReturnStatement(r) => r.argument.as_ref().is_some_and(is_function) && cx.enclosing_function(n.id()) == Some(function),
         _ => false,
     })
 }

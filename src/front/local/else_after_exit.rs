@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Declaration, Statement};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::{GetSpan, Span};
 
@@ -22,7 +22,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::IfStatement) {
         let AstKind::IfStatement(s) = node.kind() else { continue };
         let Some(Statement::BlockStatement(otherwise)) = &s.alternate else { continue };
         if otherwise.body.len() < 2 || !exits(&s.consequent) || otherwise.body.last().is_some_and(exits) {

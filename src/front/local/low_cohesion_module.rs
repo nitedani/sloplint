@@ -3,8 +3,8 @@ use crate::finding::{Finding, Witness};
 use crate::model::{FileFacts, Function, ModuleReferences};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_allocator::Allocator;
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind, Expression, Statement, VariableDeclarationKind};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,7 +112,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         }
         i
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::IdentifierReference) {
         let AstKind::IdentifierReference(reference) = node.kind() else { continue };
         let Some(symbol) = cx.index().symbol(reference) else { continue };
         let (Some(target), Some(from)) = (owner.get(&symbol), parts.iter().position(|p| p.span.contains_inclusive(reference.span))) else {

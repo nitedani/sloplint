@@ -48,7 +48,7 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | `slopzero --only floating-promise,swallowed-error` | Only the named rules |
 | `slopzero --budget none` | Check every candidate fix with no time limit |
 
-Every enabled rule — including all 30 whole-program offline proof engines — always runs by default and every finding is always reported in full. `--budget` (`20s` default, `60s`, `1m`, `500ms`, or `none`) bounds how long slopzero spends checking candidate fixes; it never drops findings and never changes the exit code.
+Every enabled rule runs by default, including all 57 whole-program offline proof engines. The `absent-consumer-break` check runs on a diff. The `--budget` option (`20s` by default, `60s`, `1m`, `500ms` or `none`) limits time spent checking candidate fixes. The report still includes every finding in full and the exit code stays the same.
 
 Use `--fix --dry-run` to preview planned file modifications, additions, deletions and line counts without writing to disk. Use `--patch <FILE>` to export the composed diff for `git apply` without mutating the working tree. Add `--fix-rules <RULES>` (comma-separated or repeated) to restrict `--fix` or `--patch` to verified moves for those rules.
 

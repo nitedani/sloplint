@@ -2,7 +2,7 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::front::react::{Hooks, uncancelled_async_set};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "effect-fetch-setstate",
@@ -21,7 +21,7 @@ pub static RULE: Rule = Rule {
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let hooks = Hooks::new(cx);
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         if let AstKind::CallExpression(call) = node.kind()
             && hooks.name(cx, &call.callee) == Some("useEffect")
             && uncancelled_async_set(cx, &hooks, call)

@@ -463,7 +463,7 @@ fn process_exit(cx: &Cx, node: NodeId, call: &CallExpression, out: &mut Vec<Find
     let scoping = cx.semantic.scoping();
     let reads_parameter = |test: &Expression| {
         let span = test.span();
-        cx.nodes().filter(|n| span.contains_inclusive(n.kind().span())).any(|n| match n.kind() {
+        cx.in_span(span).any(|n| match n.kind() {
             AstKind::IdentifierReference(id) => scoping.get_reference(id.reference_id()).symbol_id().is_some_and(|symbol| {
                 super::is_parameter(cx, symbol) && cx.enclosing_function(scoping.symbol_declaration(symbol)) == Some(function)
             }),

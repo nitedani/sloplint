@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "local-symbol-key",
@@ -22,7 +22,7 @@ use oxc_span::GetSpan;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ComputedMemberExpression) {
         let AstKind::ComputedMemberExpression(m) = node.kind() else { continue };
         let global = matches!(m.object.get_inner_expression(), Expression::Identifier(id) if matches!(id.name.as_str(), "globalThis" | "window" | "global" | "self" | "process"));
         let Expression::Identifier(key) = m.expression.get_inner_expression() else { continue };

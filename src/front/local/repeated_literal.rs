@@ -5,8 +5,8 @@ use super::Cx;
 use crate::finding::{Finding, Witness};
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, TSLiteral};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
 use oxc_syntax::operator::UnaryOperator;
@@ -46,7 +46,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         })
         .collect();
     let mut copies: BTreeMap<&str, Vec<NodeId>> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::StringLiteral) {
         let AstKind::StringLiteral(literal) = node.kind() else { continue };
         let Some(value) = literal.value.as_str() else { continue };
         if value.chars().count() < MIN_LENGTH || value.contains('/') || value.trim().is_empty() || typed.contains(value) {

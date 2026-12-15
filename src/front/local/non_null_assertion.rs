@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{ComputedMemberExpression, Expression, IdentifierReference, Statement, TSType, TSTypeName};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{ContentEq, GetSpan};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
@@ -26,7 +26,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::TSNonNullExpression) {
         let AstKind::TSNonNullExpression(assertion) = node.kind() else { continue };
         if let Expression::ComputedMemberExpression(index) = assertion.expression.get_inner_expression()
             && (regex_match(cx, &index.object) || checked_index(cx, node.id(), index))

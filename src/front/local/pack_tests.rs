@@ -4,8 +4,8 @@ use super::{Cx, callee_chain};
 use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::pack_rule;
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, CallExpression, Expression, FormalParameters, ImportOrExportKind, Statement};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::{GetSpan, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -236,7 +236,16 @@ pub fn walk(cx: &Cx, out: &mut Vec<Finding>) {
     let mut registrations = Vec::new();
     let (mut expects, mut snapshots, mut mocks, mut exports) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut imported = BTreeSet::new();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([
+        AstType::CallExpression,
+        AstType::ImportDeclaration,
+        AstType::ExpressionStatement,
+        AstType::ExportDeclaration,
+        AstType::ExportNamedDeclaration,
+        AstType::ExportFromDeclaration,
+        AstType::ExportDefaultDeclaration,
+        AstType::ExportAllDeclaration,
+    ]) {
         match node.kind() {
             AstKind::CallExpression(call) => {
                 let chain = callee_chain(&call.callee);
@@ -450,7 +459,7 @@ fn conditional_expect(cx: &Cx, node: NodeId, roles: &BTreeMap<NodeId, Role>, see
 /// the test computed, not the mode or the table row it runs with.
 fn reads_local(cx: &Cx, condition: Span, body: Span) -> bool {
     let scoping = cx.semantic.scoping();
-    cx.nodes().filter(|n| condition.contains_inclusive(n.kind().span())).any(|n| {
+    cx.in_span(condition).any(|n| {
         let AstKind::IdentifierReference(id) = n.kind() else { return false };
         let Some(symbol) = scoping.get_reference(id.reference_id()).symbol_id() else { return false };
         let declaration = scoping.symbol_declaration(symbol);
@@ -647,7 +656,7 @@ fn hoisted_factory(cx: &Cx, call: &CallExpression, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
     let root = scoping.root_scope_id();
     let mut reported = BTreeSet::new();
-    for node in cx.nodes().filter(|n| span.contains_inclusive(n.kind().span())) {
+    for node in cx.in_span(span) {
         let AstKind::IdentifierReference(id) = node.kind() else { continue };
         let reference = scoping.get_reference(id.reference_id());
         let Some(symbol) = reference.symbol_id().filter(|_| !reference.is_type()) else { continue };

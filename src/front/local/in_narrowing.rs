@@ -6,8 +6,8 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, TSType, TSTypeAnnotation, TSTypeName};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::GetSpan;
 
@@ -30,7 +30,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.kind != FileKind::Source {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::BinaryExpression) {
         let AstKind::BinaryExpression(binary) = node.kind() else { continue };
         let (Expression::StringLiteral(property), Expression::Identifier(subject)) =
             (binary.left.get_inner_expression(), binary.right.get_inner_expression())

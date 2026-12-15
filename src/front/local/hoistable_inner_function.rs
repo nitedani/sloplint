@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "hoistable-inner-function",
@@ -17,13 +17,12 @@ pub static RULE: Rule = Rule {
     run: Run::Local(check),
     rewitness: None,
 };
-use oxc_span::GetSpan;
 
 const MIN_LINES: u32 = 5;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::Function) {
         let AstKind::Function(f) = node.kind() else { continue };
         let (Some(id), Some(scope)) = (&f.id, f.scope_id.get()) else { continue };
         if !f.is_declaration() || cx.enclosing_function(node.id()).is_none() {
@@ -33,22 +32,17 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if lines < MIN_LINES {
             continue;
         }
-        let captures = cx.nodes().any(|n| {
-            if !f.span.contains_inclusive(n.kind().span()) {
-                return false;
-            }
-            match n.kind() {
-                AstKind::ThisExpression(_) => true,
-                AstKind::IdentifierReference(r) => {
-                    if r.name == "arguments" {
-                        return true;
-                    }
-                    let Some(symbol) = r.reference_id.get().and_then(|rid| scoping.get_reference(rid).symbol_id()) else { return false };
-                    let declared = scoping.symbol_scope_id(symbol);
-                    declared != scoping.root_scope_id() && !scoping.scope_ancestors(declared).any(|s| s == scope)
+        let captures = cx.in_span(f.span).any(|n| match n.kind() {
+            AstKind::ThisExpression(_) => true,
+            AstKind::IdentifierReference(r) => {
+                if r.name == "arguments" {
+                    return true;
                 }
-                _ => false,
+                let Some(symbol) = r.reference_id.get().and_then(|rid| scoping.get_reference(rid).symbol_id()) else { return false };
+                let declared = scoping.symbol_scope_id(symbol);
+                declared != scoping.root_scope_id() && !scoping.scope_ancestors(declared).any(|s| s == scope)
             }
+            _ => false,
         });
         if !captures {
             out.push(cx.finding(&RULE, node.id(), format!("`{}` uses nothing of the function around it", id.name)));

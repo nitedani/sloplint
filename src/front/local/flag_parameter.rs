@@ -28,7 +28,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
     let scoping = cx.semantic.scoping();
     let nodes = cx.semantic.nodes();
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let Some(params) = own_params(&node.kind()) else { continue };
         let Some(calls) = cx.function_symbol(node.id()).and_then(|s| cx.only_calls(s)) else { continue };
         let Some(statements) = super::function_statements(&node.kind()) else { continue };
@@ -79,9 +79,9 @@ fn branches(statement: &Statement, test: Span) -> Option<(Span, Span)> {
 
 /// The names of the functions called inside `span`.
 fn callees<'a>(cx: &Cx<'_, 'a>, span: Span) -> BTreeSet<&'a str> {
-    cx.nodes()
+    cx.in_span(span)
         .filter_map(|n| match n.kind() {
-            AstKind::CallExpression(call) if span.contains_inclusive(call.span) => super::callee_name(&call.callee),
+            AstKind::CallExpression(call) => super::callee_name(&call.callee),
             _ => None,
         })
         .collect()

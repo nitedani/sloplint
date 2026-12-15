@@ -5,8 +5,8 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{ArrayExpressionElement, Expression, NewExpression};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::{GetSpan, Span};
 
@@ -29,7 +29,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.kind != FileKind::Source {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::NewExpression) {
         let AstKind::NewExpression(new) = node.kind() else { continue };
         let Some(what) = constant_allocation(cx, new) else { continue };
         let Some(looped) = enclosing_loop(cx, node.id()) else { continue };
@@ -101,14 +101,12 @@ fn enclosing_loop(cx: &Cx, node: NodeId) -> Option<Span> {
 /// build a different one.
 fn reads_inside(cx: &Cx, new: &NewExpression, looped: Span) -> bool {
     let scoping = cx.semantic.scoping();
-    cx.nodes().any(|n| {
+    cx.in_span(new.span).any(|n| {
         let AstKind::IdentifierReference(id) = n.kind() else { return false };
-        let inside_new = new.span.start <= id.span.start && id.span.end <= new.span.end;
         let declared = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id());
-        inside_new
-            && declared.is_some_and(|s| {
-                let at = scoping.symbol_span(s);
-                looped.start <= at.start && at.end <= looped.end
-            })
+        declared.is_some_and(|s| {
+            let at = scoping.symbol_span(s);
+            looped.start <= at.start && at.end <= looped.end
+        })
     })
 }

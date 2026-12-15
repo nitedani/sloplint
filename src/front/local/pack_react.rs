@@ -5,8 +5,8 @@ use crate::finding::Finding;
 use crate::front::react::Hooks;
 use crate::model::FileKind;
 use crate::rules::{Rule, pack_rule};
-use oxc_ast::AstKind;
 use oxc_ast::ast::*;
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::GetSpan;
 use oxc_syntax::operator::LogicalOperator;
@@ -169,7 +169,15 @@ pack_rule!(
 /// The pack's one walk over the file.
 pub fn walk<'a>(cx: &Cx<'_, 'a>, out: &mut Vec<Finding>) {
     let file = File::new(cx);
-    for node in cx.nodes() {
+    for node in cx.of_kinds([
+        AstType::NewExpression,
+        AstType::CallExpression,
+        AstType::ObjectExpression,
+        AstType::Class,
+        AstType::ExportDeclaration,
+        AstType::JSXElement,
+        AstType::JSXExpressionContainer,
+    ]) {
         match node.kind() {
             AstKind::NewExpression(new) if is_global(cx, &new.callee, "Promise") => executor_return(cx, &new.arguments, out),
             AstKind::CallExpression(call) => {
@@ -217,7 +225,7 @@ impl<'a> File<'a> {
         };
         let mut memos = BTreeSet::new();
         let mut contexts = BTreeSet::new();
-        for node in cx.nodes() {
+        for node in cx.of_kind(AstType::VariableDeclarator) {
             let AstKind::VariableDeclarator(d) = node.kind() else { continue };
             let Some(Expression::CallExpression(call)) = d.init.as_ref().map(Expression::get_inner_expression) else { continue };
             let Some(symbol) = d.id.get_binding_identifier().and_then(|id| id.symbol_id.get()) else { continue };
@@ -280,7 +288,7 @@ fn callback<'a>(argument: Option<&'a Argument<'a>>) -> Option<(NodeId, Option<&'
 /// The values the function's own `return` statements give, nested functions aside.
 fn returned_values<'s, 'a>(cx: &'s Cx<'_, 'a>, function: NodeId) -> impl Iterator<Item = (NodeId, &'a Expression<'a>)> + 's {
     let span = cx.semantic.nodes().kind(function).span();
-    cx.nodes().filter(move |n| span.contains_inclusive(n.kind().span())).filter_map(move |n| match n.kind() {
+    cx.in_span(span).filter_map(move |n| match n.kind() {
         AstKind::ReturnStatement(r) if cx.enclosing_function(n.id()) == Some(function) => r.argument.as_ref().map(|a| (n.id(), a)),
         _ => None,
     })
@@ -608,7 +616,7 @@ impl<'a> File<'a> {
     /// The function keeps state a remount loses: it calls a hook, or renders a form field.
     fn holds_state(&self, cx: &Cx<'_, 'a>, function: NodeId) -> bool {
         let span = cx.semantic.nodes().kind(function).span();
-        cx.nodes().filter(|n| span.contains_inclusive(n.kind().span())).any(|n| match n.kind() {
+        cx.in_span(span).any(|n| match n.kind() {
             AstKind::CallExpression(call) => cx.enclosing_function(n.id()) == Some(function) && self.hooks.name(cx, &call.callee).is_some(),
             AstKind::JSXOpeningElement(o) => matches!(intrinsic(o), Some("input" | "textarea" | "select")),
             _ => false,
@@ -729,7 +737,7 @@ impl<'a> File<'a> {
                 }
                 Some("render") => {
                     let render = m.value.node_id.get();
-                    for node in cx.nodes() {
+                    for node in cx.in_span(m.value.span) {
                         let AstKind::CallExpression(call) = node.kind() else { continue };
                         let Some(member) = call.callee.get_inner_expression().as_member_expression() else { continue };
                         if prop(member) == Some("setState")

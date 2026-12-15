@@ -29,7 +29,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let scoping = cx.semantic.scoping();
-    let has_jsx = cx.nodes().any(|n| matches!(n.kind(), AstKind::JSXElement(_) | AstKind::JSXFragment(_)));
+    let has_jsx = cx.has_jsx();
     for symbol in scoping.symbol_ids() {
         let name = scoping.symbol_name(symbol);
         let flags = scoping.symbol_flags(symbol);

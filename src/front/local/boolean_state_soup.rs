@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, AssignmentTarget, BindingPattern, Expression, Statement};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use oxc_span::{GetSpan, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +37,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     // Per owner (a component function or a class), its flags and every write to them.
     let mut flags: BTreeMap<NodeId, BTreeSet<String>> = BTreeMap::new();
     let mut setters: BTreeMap<String, (NodeId, String)> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::VariableDeclarator, AstType::PropertyDefinition]) {
         match node.kind() {
             AstKind::VariableDeclarator(d) => {
                 let (BindingPattern::ArrayPattern(pair), Some(Expression::CallExpression(call))) = (&d.id, &d.init) else { continue };
@@ -65,8 +65,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             _ => {}
         }
     }
+    if flags.values().all(|owned| owned.len() < CELLS) {
+        return;
+    }
     let mut transitions: BTreeMap<NodeId, Vec<Transition>> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::BlockStatement, AstType::FunctionBody]) {
         let statements = match node.kind() {
             AstKind::BlockStatement(b) => &b.body,
             AstKind::FunctionBody(b) => &b.statements,
@@ -96,7 +99,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
     // Every write to each flag, literal or not, inside a run or not.
     let mut writes: BTreeMap<(NodeId, String), usize> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::CallExpression, AstType::AssignmentExpression]) {
         let key = match node.kind() {
             AstKind::CallExpression(call) => match &call.callee {
                 Expression::Identifier(callee) => setters.get(callee.name.as_str()).cloned(),
@@ -172,5 +175,5 @@ fn flag_write(
 
 /// The innermost class around `span`.
 fn class_of(cx: &Cx, span: Span) -> Option<NodeId> {
-    cx.nodes().filter(|n| matches!(n.kind(), AstKind::Class(c) if c.span.contains_inclusive(span))).last().map(|n| n.id())
+    cx.of_kind(AstType::Class).filter(|n| matches!(n.kind(), AstKind::Class(c) if c.span.contains_inclusive(span))).last().map(|n| n.id())
 }

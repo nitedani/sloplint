@@ -26,8 +26,8 @@ const ARRAY_METHODS: &[&str] = &["map", "filter", "flatMap", "forEach", "reduce"
 const STRUCTURE: &[&str] = &["describe", "it", "test", "suite", "context", "beforeEach", "afterEach", "beforeAll", "afterAll", "bench"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
-        if !super::is_function(&node.kind()) || !counts(cx, node.id()) {
+    for node in cx.functions() {
+        if !counts(cx, node.id()) {
             continue;
         }
         let outer = cx.ancestors(node.id()).filter(|(id, k)| super::is_function(k) && counts(cx, *id)).count();

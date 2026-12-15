@@ -1,8 +1,8 @@
 use super::{Cx, words};
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::SymbolId;
 
 pub static RULE: Rule = Rule {
@@ -23,7 +23,7 @@ pub static RULE: Rule = Rule {
 const NAMES: &[&str] = &["undo", "undos", "rollback", "rollbacks", "unsend", "cleanups", "compensations"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::VariableDeclarator) {
         let AstKind::VariableDeclarator(d) = node.kind() else { continue };
         let Some(id) = d.id.get_binding_identifier() else { continue };
         let is_array = matches!(d.init.as_ref().map(|e| e.get_inner_expression()), Some(Expression::ArrayExpression(_)));

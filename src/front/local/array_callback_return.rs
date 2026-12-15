@@ -3,8 +3,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, Expression, Statement};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::NodeId;
 use std::collections::BTreeMap;
 
@@ -54,7 +54,7 @@ pub(super) struct Callback<'a> {
 
 pub(super) fn callbacks<'a>(cx: &Cx<'_, 'a>) -> Vec<Callback<'a>> {
     let mut returns: BTreeMap<NodeId, (u32, u32)> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ReturnStatement) {
         if let AstKind::ReturnStatement(r) = node.kind()
             && let Some(function) = cx.enclosing_function(node.id())
         {
@@ -63,7 +63,7 @@ pub(super) fn callbacks<'a>(cx: &Cx<'_, 'a>) -> Vec<Callback<'a>> {
         }
     }
     let mut out = Vec::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else { continue };
         let method = member.property.name.as_str();

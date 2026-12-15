@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 use std::collections::BTreeSet;
 
@@ -52,7 +52,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if mocked.len() < MOCKS {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(test) = node.kind() else { continue };
         let Some(body) = test.arguments.iter().rev().find_map(|a| match a.as_expression() {
             Some(Expression::ArrowFunctionExpression(f)) => Some(f.span),

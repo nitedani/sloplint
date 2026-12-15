@@ -291,6 +291,14 @@ impl<'s, 'a> Cx<'s, 'a> {
         })
     }
 
+    fn functions(&self) -> impl Iterator<Item = &'s AstNode<'a>> + '_ {
+        self.of_kinds([AstType::Function, AstType::ArrowFunctionExpression])
+    }
+
+    fn has_jsx(&self) -> bool {
+        self.of_kinds([AstType::JSXElement, AstType::JSXFragment]).next().is_some()
+    }
+
     fn node_at(&self, span: oxc_span::Span) -> Option<NodeId> {
         self.in_span(span).find(|node| node.span() == span).map(AstNode::id)
     }
@@ -520,7 +528,7 @@ impl<'s, 'a> Cx<'s, 'a> {
     /// Names of overload signatures: a function or method of that name with a body implements them.
     pub fn overloaded_names(&self) -> std::collections::BTreeSet<&'a str> {
         let mut names = std::collections::BTreeSet::new();
-        for node in self.nodes() {
+        for node in self.of_kinds([AstType::Function, AstType::MethodDefinition]) {
             match node.kind() {
                 AstKind::Function(f) if f.body.is_none() => names.extend(f.id.as_ref().map(|id| id.name.as_str())),
                 AstKind::MethodDefinition(m) if m.value.body.is_none() => {

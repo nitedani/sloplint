@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "duplicate-settlement",
@@ -20,7 +20,7 @@ pub static RULE: Rule = Rule {
 use oxc_ast::ast::{Argument, Expression, Statement};
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::NewExpression) {
         let AstKind::NewExpression(new) = node.kind() else { continue };
         if !matches!(new.callee.get_inner_expression(), Expression::Identifier(id) if id.name == "Promise") {
             continue;
@@ -32,7 +32,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         };
         let settlers: Vec<&str> =
             params.items.iter().take(2).filter_map(|p| p.pattern.get_binding_identifier()).map(|id| id.name.as_str()).collect();
-        for inner in cx.nodes() {
+        for inner in cx.of_kinds([AstType::BlockStatement, AstType::FunctionBody]) {
             let statements: &[Statement] = match inner.kind() {
                 AstKind::BlockStatement(b) => &b.body,
                 AstKind::FunctionBody(b) => &b.statements,

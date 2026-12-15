@@ -10,6 +10,8 @@ use crate::model::{Effects, FunctionId, MutationKind, Op, Pending, Program, Summ
 use rayon::prelude::*;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Summarize only `roots` and the functions they transitively reach through calls and closures.
 /// Unreached slots stay `Summary::default()`.
@@ -55,57 +57,15 @@ pub fn compute_reached(program: &Program, roots: &BTreeSet<FunctionId>) -> Vec<S
         dense.insert(id, i);
     }
     let sub_edges: Vec<Vec<usize>> = nodes.iter().map(|id| adj[id].iter().map(|t| dense[t]).collect()).collect();
-    let components = crate::graph::scc(&sub_edges);
-    let mut component_of = vec![0usize; nodes.len()];
-    for (c, members) in components.iter().enumerate() {
-        for &m in members {
-            component_of[m] = c;
-        }
-    }
-    let mut level = vec![0usize; components.len()];
-    for (c, members) in components.iter().enumerate() {
-        level[c] = members
-            .iter()
-            .flat_map(|&m| &sub_edges[m])
-            .map(|&callee| component_of[callee])
-            .filter(|&d| d != c)
-            .map(|d| level[d] + 1)
-            .max()
-            .unwrap_or(0);
-    }
-    let mut levels: Vec<Vec<usize>> = vec![Vec::new(); level.iter().max().map_or(0, |l| l + 1)];
-    for (c, l) in level.iter().enumerate() {
-        levels[*l].push(c);
-    }
-    let named = calls::named(&program.files, graph);
+    let mut components = crate::graph::scc(&sub_edges);
     let mut full_edges = vec![Vec::new(); total];
     for (id, out) in adj {
         full_edges[id] = out;
     }
-    let mut summaries = vec![Summary::default(); total];
-    for components_here in levels {
-        let (single, cyclic): (Vec<usize>, Vec<usize>) = components_here
-            .into_iter()
-            .partition(|&c| components[c].len() == 1 && !sub_edges[components[c][0]].contains(&components[c][0]));
-        let done: Vec<(FunctionId, Summary)> = single
-            .par_iter()
-            .map(|&c| {
-                let id = nodes[components[c][0]];
-                (id, summarize(program, &summaries, id, named[id]))
-            })
-            .collect();
-        for (id, summary) in done {
-            summaries[id] = summary;
-        }
-        for c in cyclic {
-            let members: Vec<FunctionId> = components[c].iter().map(|&m| nodes[m]).collect();
-            iterate(program, &mut summaries, &members, &named, &full_edges);
-        }
+    for id in components.iter_mut().flatten() {
+        *id = nodes[*id];
     }
-    for &id in &nodes {
-        summaries[id].forwards_to = calls::forwards_to(&program.files, graph, id);
-    }
-    summaries
+    solve(program, &full_edges, components, vec![Summary::default(); total], |_| true)
 }
 
 pub fn update(
@@ -116,34 +76,10 @@ pub fn update(
     new_to_old_fn: Option<&[Option<FunctionId>]>,
 ) -> Vec<Summary> {
     let graph = &program.calls;
-    let named = calls::named(&program.files, graph);
     let edges = edges(program);
     let components = crate::graph::scc(&edges);
-    // A component's level is one more than its callees' highest, so components of one level read only
-    // finished summaries and run in parallel.
-    let mut component_of = vec![0usize; edges.len()];
-    for (c, members) in components.iter().enumerate() {
-        for &m in members {
-            component_of[m] = c;
-        }
-    }
-    let mut level = vec![0usize; components.len()];
-    for (c, members) in components.iter().enumerate() {
-        level[c] = members
-            .iter()
-            .flat_map(|&m| &edges[m])
-            .map(|&callee| component_of[callee])
-            .filter(|&d| d != c)
-            .map(|d| level[d] + 1)
-            .max()
-            .unwrap_or(0);
-    }
-    let mut levels: Vec<Vec<usize>> = vec![Vec::new(); level.iter().max().map_or(0, |l| l + 1)];
-    for (c, l) in level.iter().enumerate() {
-        levels[*l].push(c);
-    }
     let mut extra_dirty = Vec::new();
-    let mut summaries: Vec<_> = graph
+    let summaries: Vec<_> = graph
         .functions
         .iter()
         .enumerate()
@@ -174,29 +110,168 @@ pub fn update(
         })
         .collect();
     dirty.extend(extra_dirty);
-    for components_here in levels {
-        let (single, cyclic): (Vec<usize>, Vec<usize>) = components_here
-            .into_iter()
-            .filter(|&c| components[c].iter().any(|&id| dirty.contains(&graph.functions[id].0)))
-            .partition(|&c| components[c].len() == 1 && !edges[components[c][0]].contains(&components[c][0]));
-        let done: Vec<(FunctionId, Summary)> = single
-            .par_iter()
-            .map(|&c| {
-                let id = components[c][0];
-                (id, summarize(program, &summaries, id, named[id]))
-            })
-            .collect();
-        for (id, summary) in done {
-            summaries[id] = summary;
-        }
-        for c in cyclic {
-            iterate(program, &mut summaries, &components[c], &named, &edges);
-        }
+    solve(program, &edges, components, summaries, |id| dirty.contains(&graph.functions[id].0))
+}
+
+#[derive(Default)]
+struct Component {
+    members: Vec<FunctionId>,
+    inputs: Vec<(FunctionId, bool)>,
+    dirty: bool,
+    callers: Vec<usize>,
+    remaining: AtomicUsize,
+    recursive: bool,
+}
+
+struct Solver<'a> {
+    program: &'a Program,
+    edges: &'a [Vec<FunctionId>],
+    named: Vec<Effects>,
+    tasks: Vec<Component>,
+    initial: &'a [Summary],
+    done: Vec<OnceLock<Summary>>,
+    scratch: Vec<Mutex<Vec<Summary>>>,
+}
+
+fn solve(
+    program: &Program,
+    edges: &[Vec<FunctionId>],
+    components: Vec<Vec<FunctionId>>,
+    mut summaries: Vec<Summary>,
+    dirty: impl Fn(FunctionId) -> bool,
+) -> Vec<Summary> {
+    let mut owner = vec![None; edges.len()];
+    let mut tasks: Vec<_> = components
+        .into_iter()
+        .enumerate()
+        .map(|(c, members)| {
+            for &id in &members {
+                owner[id] = Some(c);
+            }
+            let recursive = members.len() > 1 || edges[members[0]].contains(&members[0]);
+            let dirty = members.iter().copied().any(&dirty);
+            Component { members, recursive, dirty, ..Component::default() }
+        })
+        .collect();
+    // A type-checker target outside the call graph sees only summaries already visible at this depth.
+    let mut order = vec![(0, 0); tasks.len()];
+    for (c, task) in tasks.iter().enumerate() {
+        let depth = task
+            .members
+            .iter()
+            .flat_map(|&id| &edges[id])
+            .filter_map(|&id| owner[id])
+            .filter(|&callee| callee != c)
+            .map(|callee| order[callee].0 + 1)
+            .max()
+            .unwrap_or(0);
+        order[c] = (depth, if task.recursive { c + 1 } else { 0 });
     }
-    for (id, summary) in summaries.iter_mut().enumerate() {
-        summary.forwards_to = calls::forwards_to(&program.files, graph, id);
+    let mut ready = Vec::new();
+    for c in 0..tasks.len() {
+        if !tasks[c].dirty {
+            continue;
+        }
+        let mut inputs = Vec::new();
+        for &id in &tasks[c].members {
+            inputs.extend_from_slice(&edges[id]);
+            let (file, index) = program.calls.functions[id];
+            let facts = &program.files[file];
+            if !facts.oracle_types.is_empty()
+                && let Some(Some(body)) = facts.flows.get(index)
+            {
+                for (op, span) in body.ops.iter().zip(&body.spans) {
+                    if matches!(op, Op::Call { .. })
+                        && let Some(decl) = facts.oracle_types.get(&(span.start, span.end)).and_then(|answer| answer.callee)
+                        && let Some(target) = crate::front::oracle::implementation(program, decl)
+                    {
+                        inputs.push(target);
+                    }
+                }
+            }
+        }
+        inputs.sort_unstable();
+        inputs.dedup();
+        let mut remaining = 0;
+        for id in inputs {
+            if owner[id] == Some(c) {
+                continue;
+            }
+            let dependency = owner[id].filter(|&d| tasks[d].dirty && order[d] < order[c]);
+            if let Some(callee) = dependency {
+                tasks[callee].callers.push(c);
+                remaining += 1;
+            }
+            tasks[c].inputs.push((id, dependency.is_some()));
+        }
+        if remaining == 0 {
+            ready.push(c);
+        }
+        tasks[c].remaining = AtomicUsize::new(remaining);
     }
+    let solver = Solver {
+        program,
+        edges,
+        tasks,
+        named: calls::named(&program.files, &program.calls),
+        initial: &summaries,
+        done: (0..edges.len()).map(|_| OnceLock::new()).collect(),
+        scratch: (0..rayon::current_num_threads()).map(|_| Mutex::new(Vec::new())).collect(),
+    };
+    rayon::scope(|scope| {
+        ready.into_par_iter().for_each(|c| solver.run(scope, c));
+    });
+    let done = solver.done;
+    summaries.par_iter_mut().zip(done).enumerate().for_each(|(id, (summary, done))| {
+        if let Some(result) = done.into_inner() {
+            *summary = result;
+        }
+        if owner[id].is_some() {
+            summary.forwards_to = calls::forwards_to(&program.files, &program.calls, id);
+        }
+    });
     summaries
+}
+
+impl Solver<'_> {
+    fn run<'s>(&'s self, scope: &rayon::Scope<'s>, c: usize) {
+        let task = &self.tasks[c];
+        let id = task.members[0];
+        if !task.recursive && !task.inputs.iter().any(|&(_, updated)| updated) {
+            self.publish(id, summarize(self.program, self.initial, id, self.named[id]));
+        } else {
+            // The interpreter indexes a dense slice by function ID. Reuse its storage on this worker.
+            let mut local = self.scratch[rayon::current_thread_index().unwrap()].lock().unwrap();
+            let last = task.inputs.last().map_or(0, |&(id, _)| id).max(*task.members.last().unwrap());
+            if local.len() <= last {
+                local.resize_with(last + 1, Summary::default);
+            }
+            for &(input, updated) in &task.inputs {
+                let value = if updated { self.done[input].get().expect("callee finished") } else { &self.initial[input] };
+                local[input].clone_from(value);
+            }
+            if task.recursive {
+                for &member in &task.members {
+                    local[member].clone_from(&self.initial[member]);
+                }
+                iterate(self.program, &mut local, &task.members, &self.named, self.edges);
+                for &member in &task.members {
+                    self.publish(member, std::mem::take(&mut local[member]));
+                }
+            } else {
+                self.publish(id, summarize(self.program, &local, id, self.named[id]));
+            }
+        }
+        for &caller in &task.callers {
+            if self.tasks[caller].remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                scope.spawn(move |scope| self.run(scope, caller));
+            }
+        }
+    }
+
+    fn publish(&self, id: FunctionId, summary: Summary) {
+        self.done[id].set(summary).expect("one component per function");
+    }
 }
 
 /// Iterates one recursive component to its fixed point in callee-first DFS postorder so long
@@ -469,6 +544,37 @@ mod tests {
 
     fn of(bits: &[Effects]) -> Effects {
         bits.iter().fold(Effects::default(), |all, bit| all.with(*bit))
+    }
+
+    #[test]
+    fn independent_cycles_publish_the_same_summaries_in_either_pool() {
+        let p = program(&[(
+            "src/a.ts",
+            "
+            function a(n: number) { if (n) b(n - 1) }
+            function b(n: number) { console.log(n); a(n) }
+            function c(n: number) { if (n) d(n - 1) }
+            function d(n: number) { if (!n) throw new Error(); c(n) }
+            export function both(n: number) { a(n); c(n) }
+            export function forward(n: number) { return both(n) }
+            export function unused() { console.log(0) }
+        ",
+        )]);
+        let forward = id(&p, "forward");
+        let roots = [forward].into_iter().collect();
+        let solve = |threads| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let full = super::update(&p, None, &mut [0].into_iter().collect(), None, None);
+                (full, super::compute_reached(&p, &roots))
+            })
+        };
+        let (full, reached) = solve(1);
+        assert!(full[id(&p, "a")].effects.has(Effects::IO));
+        assert!(full[id(&p, "c")].effects.has(Effects::THROWS));
+        assert_eq!(full[forward].forwards_to, Some(id(&p, "both")));
+        assert_eq!(reached[forward], full[forward]);
+        assert_eq!(reached[id(&p, "unused")], Default::default());
+        assert_eq!(solve(4), (full, reached));
     }
 
     #[test]

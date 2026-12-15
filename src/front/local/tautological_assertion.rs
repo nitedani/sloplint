@@ -2,8 +2,8 @@ use super::{Cx, assertion};
 use crate::finding::Finding;
 use crate::front::fingerprint;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, Expression};
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
@@ -25,7 +25,7 @@ const EQUALITY: &[&str] = &["toBe", "toEqual", "toStrictEqual"];
 const ASSERT_EQUALITY: &[&str] = &["equal", "strictEqual", "deepEqual", "deepStrictEqual", "notEqual", "notStrictEqual"];
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let passes = match assertion(call) {
             Some(a) if EQUALITY.contains(&a.matcher) => {
@@ -89,16 +89,15 @@ fn is_literal(e: &Expression) -> bool {
 fn same_expression(cx: &Cx, a: &Expression, b: &Expression) -> bool {
     let (a, b) = (a.get_inner_expression(), b.get_inner_expression());
     let invokes = || {
-        cx.nodes().any(|n| {
-            let invocation = matches!(
+        cx.in_span(a.span()).any(|n| {
+            matches!(
                 n.kind(),
                 AstKind::CallExpression(_)
                     | AstKind::NewExpression(_)
                     | AstKind::AwaitExpression(_)
                     | AstKind::YieldExpression(_)
                     | AstKind::TaggedTemplateExpression(_)
-            );
-            invocation && a.span().contains_inclusive(n.kind().span())
+            )
         })
     };
     a.span() != b.span() && fingerprint::content(cx.semantic, a.node_id()) == fingerprint::content(cx.semantic, b.node_id()) && !invokes()

@@ -30,7 +30,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let overloaded = cx.overloaded_names();
-    for node in cx.nodes() {
+    for node in cx.functions() {
         let Some(params) = super::mixed_positional_options::own_params(&node.kind()) else { continue };
         if params.rest.is_some() || !cx.is_exported_function(node.id()) || cx.signature_is_imposed(node.id(), &overloaded) {
             continue;

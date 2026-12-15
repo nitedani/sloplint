@@ -5,8 +5,8 @@
 use super::{Cx, callee_name};
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, BinaryOperator, Expression};
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "raw-sql",
@@ -39,7 +39,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         .filter(|(_, body)| body.trim_start().starts_with("raw:"))
         .map(|(comment, _)| cx.span(comment.span.start, comment.span.end).line)
         .collect();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Some(name) = callee_name(&call.callee) else { continue };
         let Some(text) = call.arguments.first().and_then(Argument::as_expression).and_then(spliced) else { continue };

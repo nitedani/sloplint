@@ -4,7 +4,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "template-curly-in-string",
@@ -27,7 +27,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
     let scoping = cx.semantic.scoping();
     let nodes = cx.semantic.nodes();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::StringLiteral) {
         let AstKind::StringLiteral(literal) = node.kind() else { continue };
         let raw = literal.span.source_text(cx.text());
         if !raw.starts_with(['\'', '"']) {

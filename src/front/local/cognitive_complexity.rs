@@ -27,8 +27,8 @@ pub static RULE: Rule = Rule {
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     let max = cx.max(&RULE);
-    for node in cx.nodes() {
-        if !super::is_function(&node.kind()) || !has_body(&node.kind()) {
+    for node in cx.functions() {
+        if !has_body(&node.kind()) {
             continue;
         }
         let score = score(cx, node.id());

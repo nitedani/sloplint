@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 use oxc_syntax::operator::LogicalOperator;
 
@@ -21,7 +21,7 @@ pub static RULE: Rule = Rule {
 };
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ConditionalExpression) {
         let AstKind::ConditionalExpression(inner) = node.kind() else { continue };
         let nested = match cx.parent(node.id()).1 {
             AstKind::ConditionalExpression(outer) if outer.test.span().contains_inclusive(inner.span) => false,

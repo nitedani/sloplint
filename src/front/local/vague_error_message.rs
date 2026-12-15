@@ -1,7 +1,7 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 
 pub static RULE: Rule = Rule {
     id: "vague-error-message",
@@ -40,7 +40,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.kind != FileKind::Source {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::NewExpression) {
         let AstKind::NewExpression(new) = node.kind() else { continue };
         let Expression::Identifier(class) = new.callee.get_inner_expression() else { continue };
         let thrown = match cx.parent(node.id()).1 {

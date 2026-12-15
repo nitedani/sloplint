@@ -1,8 +1,8 @@
 use super::Cx;
 use crate::finding::{Finding, Witness};
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{CatchClause, Expression, Statement};
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
@@ -25,7 +25,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let scoping = cx.semantic.scoping();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CatchClause) {
         let AstKind::CatchClause(clause) = node.kind() else { continue };
         if !logs_and_rethrows(clause) {
             continue;
