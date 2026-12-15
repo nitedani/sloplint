@@ -75,6 +75,8 @@ Run `slopzero --study <name>` (or `--study all --format html`) to run determinis
 | `route-match` | Proves route-selection vs active-state hook pathname percent-decoding parity across the 135-path matrix (lost matches, changed captures, and `%2F` preservation) |
 | `removal` | Proves keyed handle-registry stale removal identity and subscriber observation soundness via bounded handle-history BFS (`<= 4,096` states) |
 | `countdown` | Proves multi-chunk clamped `setTimeout` countdown termination and elapsed-time reset cycles across the 24-point canonical grid |
+| `invalidation` | Proves reactive Proxy read-trap to array-length write-trap invalidation fidelity across 89,440 `(L, d, i)` triples × string/numeric writes |
+| `export-order` | Proves ordered `package.json#exports` condition reachability (shadowed `types` branches after `default`) and build-hook generator drift |
 
 ## How slopzero compares
 
