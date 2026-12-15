@@ -7,6 +7,7 @@ pub mod chunks;
 pub mod ci;
 pub mod clocks;
 pub mod consumer;
+pub mod countdown;
 pub mod drain;
 pub mod fields;
 pub mod hydration;
@@ -63,6 +64,7 @@ pub enum StudyKind {
     #[value(name = "route-match")]
     RouteMatch,
     Removal,
+    Countdown,
     All,
 }
 
@@ -94,6 +96,7 @@ impl StudyKind {
             Self::Sourcemaps => "sourcemaps",
             Self::RouteMatch => "route-match",
             Self::Removal => "removal",
+            Self::Countdown => "countdown",
             Self::All => "all",
         }
     }
@@ -208,6 +211,7 @@ pub fn run(
         StudyKind::Sourcemaps => sourcemaps::run(head, base),
         StudyKind::RouteMatch => route_match::run(head, base),
         StudyKind::Removal => removal::run(head, base),
+        StudyKind::Countdown => countdown::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -234,6 +238,7 @@ pub fn run(
             all.extend(sourcemaps::run(head, base));
             all.extend(route_match::run(head, base));
             all.extend(removal::run(head, base));
+            all.extend(countdown::run(head, base));
             all
         }
     };
