@@ -8,7 +8,7 @@ use crate::front::oracle::consumer::{
     AssignabilityCheck, ConsumerDiagnostic, ExportedApi, SignatureInfo, check_bidirectional_assignability, check_virtual_consumers,
     check_virtual_consumers_with_paths, extract_exported_apis, is_import_or_env_error, is_semantic_type_error, relative_import_specifier,
 };
-use crate::model::{Program, RepoPath};
+use crate::model::{Liveness, Program, RepoPath};
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,6 +123,14 @@ fn discover_changed_exports(base: &Program, head: &Program) -> Vec<ChangedExport
         let Some(base_api) = base_apis.get(key) else { continue };
         if signatures_equal(&base_api.signatures, &head_api.signatures) {
             continue;
+        }
+        // Only exports exposed on a package entrypoint (or in a repo with no declared roots) can
+        // break an absent downstream consumer; closed internal modules have all callers in-repo.
+        if !head.roots.is_empty() && head_api.package_specifier.is_none() {
+            let Some(entry_file) = head.file(&head_api.entry_path) else { continue };
+            if !head.roots.contains(&entry_file) && !head.templated[entry_file] && head.liveness[entry_file] != Liveness::Unknown {
+                continue;
+            }
         }
         let decl_key = (head_api.decl_path.clone(), head_api.decl_name.clone());
         let priority = entry_priority(head_api);
