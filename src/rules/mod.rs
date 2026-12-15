@@ -807,6 +807,7 @@ pub static RULES: &[&Rule] = &[
     &front::typecheck::USELESS_DEFAULT_ASSIGNMENT,
     &proofs::UTF8_CHUNK_BOUNDARY_CORRUPTION,
     &front::local::vague_error_message::RULE,
+    &proofs::VALUED_BRANCH_PRUNING,
     &front::local::pack_bindings::VAR_CLOSURE_IN_LOOP,
     &front::local::variable_shadowing::RULE,
     &front::local::pack_react::VOID_DOM_ELEMENT_WITH_CHILDREN,

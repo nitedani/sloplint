@@ -48,6 +48,7 @@ pub mod sourcemaps;
 pub mod spent_throttle;
 pub mod subscribe_gap;
 pub mod thenable_slot;
+pub mod trie_pruning;
 pub mod upsert;
 pub mod wake;
 

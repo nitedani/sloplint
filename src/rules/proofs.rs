@@ -1,4 +1,4 @@
-//! Bridges the 49 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -675,4 +675,15 @@ proof_rule!(
     study::spent_throttle::run,
     "a trailing-delivery one-shot timer throttle re-enters its wrapper on exact deadline delivery without clearing the spent timer handle first (or clears it only after re-entry), stranding buffered updates with zero live timers while work remains open",
     "clear the stored timer handle before re-entering the throttle wrapper in the setTimeout callback (or use an inclusive `now - last >= ms` elapsed check)"
+);
+
+proof_rule!(
+    VALUED_BRANCH_PRUNING,
+    "valued-branch-pruning",
+    P1,
+    Correctness,
+    Local,
+    study::trie_pruning::run,
+    "deleting a key from a ternary search tree prunes a branch that still holds another key",
+    "prune a reconstructed child only when its terminal value and all three child links are absent"
 );

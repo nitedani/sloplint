@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 504 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 505 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -8,7 +8,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 
 | Category | Rules | For example |
 |---|---|---|
-| correctness | 174 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
+| correctness | 175 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
 | async | 40 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
@@ -486,6 +486,7 @@ One walk per pack over a file's syntax, a rule per node kind; `type-only-import-
 | `unsafe-iframe-sandbox` | P1 | local | correctness | `<iframe sandbox="allow-scripts allow-same-origin">`: together they let the framed page remove its own sandbox |
 | `unsafe-optional-chaining` | P1 | local | correctness | `a?.b + 1`, `const { x } = a?.b` or `new a?.B()`: the chain yields `undefined` where a value is required |
 | `unstable-nested-component` | P1 | local | lifecycle | A component defined inside another component's body: each render creates a new type, so React remounts it and loses its state |
+| `valued-branch-pruning` | P1 | local | correctness | Deleting a key from a ternary search tree prunes a branch that still holds another key |
 | `var-closure-in-loop` | P1 | local | correctness | A closure created in a loop that captures a `var` the loop changes: every closure sees the last value |
 | `void-dom-element-with-children` | P1 | local | correctness | `<img>`, `<input>` or `<br>` with children or `dangerouslySetInnerHTML`: React throws |
 | `accumulating-spread-in-loop` | P2 | local | readability | `acc = { ...acc, [k]: v }` or `acc = [...acc, x]` in a loop or `reduce`: each step copies everything so far, quadratic time |
