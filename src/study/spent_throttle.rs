@@ -1,7 +1,6 @@
 //! Pure-Rust Exact Finite Timer-Schedule Prover (`spent-throttle-handle`).
 //!
-//! Operates 100% on the parser-free `SpentThrottleProgramIr` produced by
-//! `src/front/study_spent_throttle.rs`. Exhausts the exact finite timer-schedule domain for any
+//! Exhausts the exact finite timer-schedule domain for any
 //! extracted trailing-delivery one-shot timer throttle wrapper with positive window `W` (ms):
 //! - `1..=4` update calls (`1 + 5 + 25 + 125 = 156` arrival schedules per delivery delay),
 //! - inter-call gaps `{0, 1, W - 1, W, W + 1}` ms with first call normalized to `T + 0` and
@@ -22,10 +21,10 @@
 //! - `StudyStatus::ExhaustiveWithinScope` when all `468` schedules drain with zero stranded updates,
 //! - `StudyStatus::Unknown` on soundness blockers or cap exhaustion (silent in default CLI).
 
-use crate::front::study_spent_throttle::{
-    self, CallbackClearOrdering, ElapsedComparison, HandleGuardShape, SpentThrottleIr, SpentThrottleSite,
-};
-use crate::model::Program;
+use super::order_flow::{self, Call, Initializer, Kind, Trace, Value};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{BinOp, CalleeRef, Const, FunctionId, Key, Op, Program, Term, Test, UnOp};
+use crate::program::places::Body;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
 
@@ -36,13 +35,123 @@ pub const SCHEDULES_PER_DELAY: usize = 156;
 pub const TOTAL_SCHEDULES: usize = 468;
 pub const MAX_EVENTS: usize = 14;
 pub const DELIVERY_SKEWS: [i64; NUM_DELAYS] = [0, 1, 4];
-const MAX_CASES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ElapsedComparison {
+    /// Strict inequality: `now - last > ms` (false at exact deadline `T + ms`).
+    StrictGt,
+    /// Inclusive inequality: `now - last >= ms` (true at exact deadline `T + ms`).
+    Gte,
+}
+
+impl ElapsedComparison {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StrictGt => "now - last > ms",
+            Self::Gte => "now - last >= ms",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HandleGuardShape {
+    /// `timer ??= setTimeout(...)`, `timer ||= setTimeout(...)`, or `if (!timer) timer = setTimeout(...)`.
+    NullishAssign,
+    /// Unconditional `timer = setTimeout(...)` (or debounce `clearTimeout(timer); timer = setTimeout(...)`).
+    UnconditionalRearm,
+}
+
+impl HandleGuardShape {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NullishAssign => "nullish-assignment / !handle guard",
+            Self::UnconditionalRearm => "unconditional rearm",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CallbackClearOrdering {
+    /// Timer callback clears the stored handle before re-entering the throttle wrapper.
+    ClearBeforeReentry,
+    /// Timer callback re-enters the throttle wrapper without clearing the handle; only the dispatch branch clears it.
+    ClearOnlyOnDispatchBranch,
+    /// Timer callback re-enters the throttle wrapper first and clears the stored handle only after re-entry returns.
+    ClearAfterReentry,
+    /// Stored handle is never cleared in either the callback or the dispatch branch.
+    NoClear,
+}
+
+impl CallbackClearOrdering {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ClearBeforeReentry => "clear-before-reentry",
+            Self::ClearOnlyOnDispatchBranch => "clear-only-on-dispatch-branch",
+            Self::ClearAfterReentry => "clear-after-reentry",
+            Self::NoClear => "no-clear",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ClockSource {
+    DateNow,
+    PerformanceNow,
+    GlobalFallbackNow,
+}
+
+impl ClockSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DateNow => "Date.now()",
+            Self::PerformanceNow => "performance.now()",
+            Self::GlobalFallbackNow => "performance.now() / Date.now()",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimerSource {
+    GlobalSetTimeout,
+    SafeTimerAdapter { helper_name: String, adapter_path: Option<String> },
+}
+
+impl TimerSource {
+    pub fn label(&self) -> String {
+        match self {
+            Self::GlobalSetTimeout => "global setTimeout".to_string(),
+            Self::SafeTimerAdapter { helper_name, adapter_path: Some(p) } => {
+                format!("safe timer adapter `{helper_name}` ({p})")
+            }
+            Self::SafeTimerAdapter { helper_name, adapter_path: None } => {
+                format!("safe timer adapter `{helper_name}`")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpentThrottleIr {
+    pub path: String,
+    pub name: String,
+    pub source_digests: Vec<(String, String)>,
+    pub window_ms: i64,
+    pub clock_source: ClockSource,
+    pub timer_source: TimerSource,
+    pub elapsed_cmp: ElapsedComparison,
+    pub guard_shape: HandleGuardShape,
+    pub clear_ordering: CallbackClearOrdering,
+    pub dispatch_clears_timer: bool,
+    pub trailing_obligation: String,
+    pub sites: Vec<StudySite>,
+    pub unknown_reasons: Vec<String>,
+}
 
 // ---------------------------------------------------------------------------
 // Finite Schedule Domain & Witness Types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ThrottleModel {
     pub window_ms: i64,
     pub elapsed_cmp: ElapsedComparison,
@@ -111,10 +220,14 @@ pub struct SpentThrottleProof {
 // ---------------------------------------------------------------------------
 
 pub fn prove_wrapper(wrapper: &SpentThrottleIr) -> Result<SpentThrottleProof, String> {
+    cached(&mut ProofCache::new(), wrapper)
+}
+
+fn cached(cache: &mut ProofCache, wrapper: &SpentThrottleIr) -> Result<SpentThrottleProof, String> {
     if let Some(reason) = wrapper.unknown_reasons.first() {
         return Err(reason.clone());
     }
-    prove_model(ThrottleModel::from_ir(wrapper))
+    cache.entry(ThrottleModel::from_ir(wrapper)).or_insert_with_key(|&m| prove_model(m)).clone()
 }
 
 /// Evaluates all `468` finite schedules (`1..=4` calls over gaps `{0, 1, W-1, W, W+1}` ×
@@ -370,11 +483,313 @@ fn replay_witness_trace(model: ThrottleModel, times: &[i64], skew: i64) -> Vec<S
 // StudyCase Builder & `--diff` Contrast
 // ---------------------------------------------------------------------------
 
-fn to_study_site(site: &SpentThrottleSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
+fn clock(t: &Trace, v: Value) -> Option<ClockSource> {
+    let Kind::Call(i) = t.values[t.resolve(v)] else { return None };
+    let c = t.events[i].call()?;
+    let global = if let Some(base) = c.receiver {
+        if c.name != "now" {
+            return None;
+        }
+        match t.values[base] {
+            Kind::Global(name) => name,
+            Kind::Field(host, name) if matches!(t.values[host], Kind::Global("globalThis" | "window")) => name,
+            _ => return None,
+        }
+    } else {
+        let init = t.initializer(t.cell(c.callee?))?;
+        let Op::Load { base, key: Key::Static(k), .. } = *init.op()? else { return None };
+        if t.p.files[init.file].atoms[k as usize] != "now" {
+            return None;
+        }
+        init.at(base).global()?
+    };
+    match global {
+        "Date" => Some(ClockSource::DateNow),
+        "performance" => Some(ClockSource::PerformanceNow),
+        _ => None,
+    }
 }
 
-fn build_case(wrapper: &SpentThrottleIr, base_wrapper: Option<&SpentThrottleIr>, id: String) -> StudyCase {
+fn timer_source(t: &Trace, c: &Call, key: &str) -> Option<(TimerSource, Option<StudySite>)> {
+    if matches!(c.binding, ResolvedTarget::Global { name, constructor: false } if name == key)
+        || (c.name == key && c.receiver.is_some_and(|r| matches!(t.values[r], Kind::Global("globalThis" | "window"))))
+    {
+        return Some((TimerSource::GlobalSetTimeout, None));
+    }
+    let init = t.initializer(t.cell(c.callee?))?;
+    if init.global() == Some(key) {
+        return Some((TimerSource::GlobalSetTimeout, None));
+    }
+    let Op::Load { base, key: Key::Static(k), .. } = *init.op()? else { return None };
+    if t.p.files[init.file].atoms[k as usize] != key {
+        return None;
+    }
+    if matches!(init.at(base).global(), Some("globalThis" | "window")) {
+        return Some((TimerSource::GlobalSetTimeout, None));
+    }
+    let Op::Call { callee: CalleeRef::Value(fun), .. } = *init.at(base).op()? else { return None };
+    let adapter = init.at(fun).function()?;
+    let mut trace = Trace::lifecycle(t.p);
+    let run = trace.run(adapter, None, &[]);
+    let value = trace.property(run.result?, key)?;
+    let Kind::Field(source, field) = trace.values[trace.resolve(value)] else { return None };
+    let global = |v| matches!(trace.values[trace.resolve(v)], Kind::Global("globalThis"));
+    let choices = trace.choices(source);
+    if field != key
+        || !choices.iter().any(|&v| global(v))
+        || !choices.iter().all(|&v| global(v) || matches!(trace.values[trace.resolve(v)], Kind::Indexed(base, _) if global(base)))
+    {
+        return None;
+    }
+    let site = trace.events[run.events.last()?].site(t.p, "one-shot timer adapter");
+    Some((
+        TimerSource::SafeTimerAdapter { helper_name: order_flow::name(t.p, adapter).into(), adapter_path: Some(site.path.clone()) },
+        Some(site),
+    ))
+}
+
+struct Elapsed {
+    now: Value,
+    last: Value,
+    window: Value,
+    comparison: ElapsedComparison,
+}
+
+impl Elapsed {
+    fn from_guard(t: &Trace, v: Value, holds: bool) -> Option<Self> {
+        let Kind::Binary(op, a, b) = t.values[t.resolve(v)] else { return None };
+        let (a, b, strict) = match (op, holds) {
+            (BinOp::Gt, true) | (BinOp::Le, false) => (a, b, true),
+            (BinOp::Ge, true) | (BinOp::Lt, false) => (a, b, false),
+            (BinOp::Lt, true) | (BinOp::Ge, false) => (b, a, true),
+            (BinOp::Le, true) | (BinOp::Gt, false) => (b, a, false),
+            _ => return None,
+        };
+        let comparison = if strict { ElapsedComparison::StrictGt } else { ElapsedComparison::Gte };
+        let (now, last, window) = match (t.values[t.resolve(a)], t.values[t.resolve(b)]) {
+            (Kind::Binary(BinOp::Sub, now, last), _) => (now, last, b),
+            (_, Kind::Binary(BinOp::Add, last, window)) => (a, last, window),
+            _ => return None,
+        };
+        Some(Self { now, last: t.cell(last), window, comparison })
+    }
+
+    fn on_branch(&self, t: &Trace, i: usize, dispatch: bool) -> bool {
+        t.events[i].guards.iter().any(|&(v, holds)| {
+            Self::from_guard(t, v, holds == dispatch)
+                .is_some_and(|other| other.last == self.last && t.same(other.now, self.now) && t.same(other.window, self.window))
+        })
+    }
+}
+
+fn window(t: &Trace, v: Value) -> Option<i64> {
+    let mut duration = t.number(v).or_else(|| t.constant(v).map(|(n, _)| n));
+    if duration.is_none()
+        && let Kind::Binding(factory, index) = t.values[t.cell(v)]
+    {
+        let param = t.p.function(factory).params.get(index as usize)?;
+        let file = t.p.calls.functions[factory].0;
+        if let Some(body) = &t.p.files[file].initializer {
+            let init = Initializer { p: t.p, file, body, local: 0 };
+            duration = body.ops.iter().find_map(|op| {
+                let Op::Call { callee: CalleeRef::Value(f), args, .. } = op else { return None };
+                if init.at(*f).function() != Some(factory) {
+                    return None;
+                }
+                let Op::Const { value: Const::Number(n), .. } = *init.at(args.get(index as usize)?.value).op()? else { return None };
+                Some(n)
+            });
+        }
+        // A symbolic window has the same five gap classes for every integer W > 1.
+        duration = duration.or_else(|| param.default.as_ref()?.parse().ok()).or(Some(100.));
+    }
+    duration.filter(|n| n.fract() == 0. && *n > 1. && *n <= i32::MAX as f64).map(|n| n as i64)
+}
+
+fn wrapper_ref(t: &Trace, id: FunctionId, v: Value) -> bool {
+    if let Some(target) = t.closure(v) {
+        return target == id;
+    }
+    match t.values[t.cell(v)] {
+        Kind::Binding(owner, _) if order_flow::parent(t.p, id) == Some(owner) => t.p.function(id).name.as_deref() == Some(t.label(v)),
+        _ => false,
+    }
+}
+
+fn callback(t: &Trace, id: FunctionId, call: &Call, handle: Value, dispatch_clear: bool) -> Option<(CallbackClearOrdering, bool)> {
+    use CallbackClearOrdering::*;
+    let arg = *call.args.first()?;
+    let default = if dispatch_clear { ClearOnlyOnDispatchBranch } else { NoClear };
+    let forwarded = |trace: &Trace, args: &[Value]| {
+        (0..t.p.function(id).params.len() as u32)
+            .any(|l| t.parameter(id, l).is_some_and(|p| args.iter().any(|&v| trace.depends_on(v, p, trace.events.len()))))
+    };
+    if wrapper_ref(t, id, arg) {
+        return Some((default, forwarded(t, &call.args[2..])));
+    }
+    if let Kind::Call(i) = t.values[t.resolve(arg)] {
+        let bound = t.events[i].call()?;
+        if bound.name == "bind" && wrapper_ref(t, id, bound.receiver?) {
+            return Some((default, forwarded(t, &bound.args) || forwarded(t, &call.args[2..])));
+        }
+    }
+    let mut tick = t.clone();
+    let run = tick.run_until(t.closure(arg)?, id);
+    let (entry, reenter) = tick.calls(run.events.clone()).find(|(_, c)| {
+        c.target == Some(id) || matches!(c.name, "apply" | "call") && c.receiver.is_some_and(|r| wrapper_ref(&tick, id, r))
+    })?;
+    let order = match tick.writes(run.events).find(|&(_, slot, v)| slot == handle && tick.nullish(v)) {
+        Some((clear, _, _)) if clear < entry => ClearBeforeReentry,
+        Some(_) => ClearAfterReentry,
+        None => default,
+    };
+    Some((order, forwarded(&tick, &reenter.args)))
+}
+
+fn past(t: &Trace, cell: Value) -> bool {
+    let Some(init) = t.initializer(cell) else { return false };
+    match init.op() {
+        Some(Op::Const { value: Const::Undefined | Const::Null, .. }) => true,
+        Some(Op::Unary { op: UnOp::Neg, a, .. }) => {
+            init.at(*a).global() == Some("Infinity") || matches!(init.at(*a).op(), Some(Op::Const { value: Const::Number(_), .. }))
+        }
+        _ => t.constant(cell).is_some_and(|(n, _)| n <= 0.),
+    }
+}
+
+fn wrapper(t: &Trace, id: FunctionId, update: usize, elapsed: Elapsed) -> Option<SpentThrottleIr> {
+    let p = t.p;
+    let end = t.events.len();
+    let dispatch = |i| elapsed.on_branch(t, i, true);
+    t.calls(0..end).find(|(i, c)| {
+        dispatch(*i)
+            && (c.receiver.or(c.callee).is_some_and(|v| t.shared(id, t.cell(v))) || c.target.is_some())
+            && timer_source(t, c, "clearTimeout").is_none()
+    })?;
+    let name = order_flow::name(p, order_flow::parent(p, id).unwrap_or(id)).to_owned();
+    let mut reasons = vec![];
+    let clock_source = clock(t, elapsed.now).unwrap_or_else(|| {
+        reasons.push("unknown or shadowed clock source".into());
+        ClockSource::DateNow
+    });
+    let window_ms = window(t, elapsed.window).unwrap_or_else(|| {
+        reasons.push("unresolved or invalid throttle window".into());
+        100
+    });
+    if !past(t, elapsed.last) {
+        reasons.push("last dispatch timestamp is not initialized to a past sentinel".into());
+    }
+    if t.events[update].guards.iter().any(|&(v, _)| matches!(t.values[t.cell(v)], Kind::Field(_, "aborted"))) {
+        reasons.push("throttle work can be explicitly cancelled".into());
+    }
+    let mut sites = vec![t.events[update].root_site(p, "elapsed-time dispatch")];
+    let mut timer = TimerSource::GlobalSetTimeout;
+    let mut guard_shape = HandleGuardShape::NullishAssign;
+    let mut clear_ordering = CallbackClearOrdering::ClearBeforeReentry;
+    let mut dispatch_clears_timer = false;
+    let mut trailing_obligation = "unverified trailing-delivery obligation";
+    let schedule = t.writes(0..end).find_map(|(i, handle, v)| {
+        let Kind::Call(reg) = t.values[t.resolve(v)] else { return None };
+        let call = t.events[reg].call()?;
+        (t.shared(id, handle) && call.args.len() >= 2 && elapsed.on_branch(t, i, false)).then_some((i, handle, reg, call))
+    });
+    if let Some((i, handle, reg, call)) = schedule {
+        sites.insert(0, t.events[i].root_site(p, "deferred one-shot timer registration"));
+        if t.events[reg].depth() > 0 {
+            sites.push(t.events[reg].site(p, "timer helper"));
+        }
+        if let Some((source, site)) = timer_source(t, call, "setTimeout") {
+            timer = source;
+            sites.extend(site);
+        } else {
+            reasons.push("unverified one-shot timer registration".into());
+        }
+        if !t.same(call.args[1], elapsed.window) && window(t, call.args[1]) != Some(window_ms) {
+            reasons.push("timer delay differs from throttle window".into());
+        }
+        if !t.events[i].guards.iter().any(|&(v, holds)| !holds && t.cell(v) == handle) {
+            guard_shape = HandleGuardShape::UnconditionalRearm;
+        }
+        let dispatch_clear = t.writes(0..end).any(|(j, cell, v)| cell == handle && t.nullish(v) && dispatch(j));
+        for (j, c) in t.calls(0..end) {
+            if dispatch(j) && c.args.first().is_some_and(|&a| t.cell(a) == handle) {
+                if timer_source(t, c, "clearTimeout").is_some() {
+                    dispatch_clears_timer = true;
+                } else if c.target.is_none() {
+                    reasons.push("unverified timer cancellation".into());
+                }
+            }
+        }
+        if let Some((order, forwards)) = callback(t, id, call, handle, dispatch_clear) {
+            clear_ordering = order;
+            if forwards {
+                trailing_obligation = "wrapper buffers call arguments for deferred trailing delivery";
+            } else if t.calls(0..end).any(|(j, c)| dispatch(j) && c.name == "clear") {
+                trailing_obligation = "dispatch drains buffered updates";
+            } else {
+                reasons.push("missing trailing-delivery obligation evidence".into());
+            }
+        } else {
+            reasons.push("timer callback does not re-enter the wrapper".into());
+        }
+    } else {
+        reasons.push("leading-only throttle without deferred trailing setTimeout".into());
+    }
+    Some(SpentThrottleIr {
+        path: p.function_path(id).to_string(),
+        name,
+        source_digests: order_flow::digests(p, &sites),
+        window_ms,
+        clock_source,
+        timer_source: timer,
+        elapsed_cmp: elapsed.comparison,
+        guard_shape,
+        clear_ordering,
+        dispatch_clears_timer,
+        trailing_obligation: trailing_obligation.into(),
+        sites,
+        unknown_reasons: reasons,
+    })
+}
+
+fn extract(p: &Program) -> Vec<SpentThrottleIr> {
+    let mut out = vec![];
+    for (id, b) in order_flow::functions(p) {
+        if !b.ops.iter().any(|op| matches!(op, Op::StoreOuter { .. } | Op::Store { .. })) {
+            continue;
+        }
+        let compares = b.blocks.iter().any(|block| matches!(block.term, Term::Branch { test: Test::Compare(..), .. }))
+            || p.calls.targets[id].iter().flatten().any(|&target| {
+                Body::Function(target).flow(p).is_some_and(|body| {
+                    body.ops.iter().any(|op| matches!(op, Op::Binary { op: BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le, .. }))
+                })
+            });
+        if !compares {
+            continue;
+        }
+        let mut t = Trace::lifecycle(p);
+        let run = t.run(id, None, &[]);
+        for (i, cell, value) in t.writes(run.events) {
+            if !t.shared(id, cell)
+                || !(matches!(t.values[t.resolve(value)], Kind::Call(_)) || t.calls(0..i).any(|(_, c)| c.returned == Some(value)))
+            {
+                continue;
+            }
+            if let Some(elapsed) = t.events[i].guards.iter().find_map(|&(v, holds)| {
+                let elapsed = Elapsed::from_guard(&t, v, holds)?;
+                (cell == elapsed.last && t.same(elapsed.now, value)).then_some(elapsed)
+            }) && let Some(candidate) = wrapper(&t, id, i, elapsed)
+            {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+type ProofCache = BTreeMap<ThrottleModel, Result<SpentThrottleProof, String>>;
+
+fn build_case(cache: &mut ProofCache, wrapper: &SpentThrottleIr, base_wrapper: Option<&SpentThrottleIr>, id: String) -> StudyCase {
     let w = wrapper.window_ms;
     let scope = format!(
         "1..={MAX_CALLS} update calls over gaps {{0, 1, {}, {}, {}}} ms × 3 delivery delays {{{}, {}, {}}} ms = {TOTAL_SCHEDULES} schedules ({SCHEDULES_PER_DELAY} per delay, <= {MAX_EVENTS} events, 1 live timer)",
@@ -394,11 +809,11 @@ fn build_case(wrapper: &SpentThrottleIr, base_wrapper: Option<&SpentThrottleIr>,
         "exact deadline delivery at T + ms is a legal timer schedule; due callbacks win ties against same-millisecond updates".to_string(),
         "violation concerns the wrapper's promised trailing delivery while work remains open without further updates (an explicit end-of-run flush or later update may still flush later)".to_string(),
     ];
-    let sites: Vec<StudySite> = wrapper.sites.iter().map(to_study_site).collect();
+    let sites: Vec<StudySite> = wrapper.sites.clone();
 
-    let base_proof = base_wrapper.and_then(|bw| prove_wrapper(bw).ok());
+    let base_proof = base_wrapper.and_then(|bw| cached(cache, bw).ok());
 
-    match prove_wrapper(wrapper) {
+    match cached(cache, wrapper) {
         Err(reason) => {
             let interactive = serde_json::json!({
                 "status": "unknown",
@@ -666,15 +1081,14 @@ fn build_case(wrapper: &SpentThrottleIr, base_wrapper: Option<&SpentThrottleIr>,
 /// Runs the exact finite timer-schedule prover over `program` (with optional `before`
 /// program for `--diff` comparison).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_spent_throttle::extract_program(program);
-    let base_map: BTreeMap<(String, String), SpentThrottleIr> = before
-        .map(study_spent_throttle::extract_program)
-        .map(|ir| ir.wrappers.into_iter().map(|w| ((w.path.clone(), w.name.clone()), w)).collect())
-        .unwrap_or_default();
+    let head_ir = extract(program);
+    let mut cache = ProofCache::new();
+    let base_map: BTreeMap<(String, String), SpentThrottleIr> =
+        before.map(extract).map(|ir| ir.into_iter().map(|w| ((w.path.clone(), w.name.clone()), w)).collect()).unwrap_or_default();
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for wrapper in head_ir.wrappers.iter().take(MAX_CASES) {
+    for wrapper in head_ir.iter() {
         let base_id = format!("spent-throttle:{}:{}", wrapper.path, wrapper.name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
@@ -685,7 +1099,7 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
             format!("{base_id}:L{line}")
         };
         let base_wrapper = base_map.get(&(wrapper.path.clone(), wrapper.name.clone()));
-        cases.push(build_case(wrapper, base_wrapper, id));
+        cases.push(build_case(&mut cache, wrapper, base_wrapper, id));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases

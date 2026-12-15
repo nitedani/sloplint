@@ -52,11 +52,14 @@ pub(super) fn global_users<'a>(p: &'a Program, global: &'a str) -> impl Iterator
 
 // Start with platform calls and walk back to the callers that may supply their arguments.
 pub(super) fn callers(p: &Program, global: &str) -> BTreeMap<FunctionId, Vec<FunctionId>> {
-    let mut incoming = BTreeMap::<_, Vec<_>>::new();
-    let mut pending: Vec<_> = global_users(p, global).collect();
+    callers_of(p, global_users(p, global).collect())
+}
+
+pub(super) fn callers_of(p: &Program, mut pending: Vec<FunctionId>) -> BTreeMap<FunctionId, Vec<FunctionId>> {
     if pending.is_empty() {
         return BTreeMap::new();
     }
+    let mut incoming = BTreeMap::<_, Vec<_>>::new();
     for (id, _) in functions(p) {
         for &target in p.calls.targets[id].iter().flatten() {
             incoming.entry(target).or_default().push(id);
@@ -71,6 +74,10 @@ pub(super) fn callers(p: &Program, global: &str) -> BTreeMap<FunctionId, Vec<Fun
         }
     }
     selected
+}
+
+pub(super) fn parent(p: &Program, id: FunctionId) -> Option<FunctionId> {
+    Some(p.functions_of(p.calls.functions[id].0).start + p.function(id).parent?)
 }
 
 pub(super) fn name(p: &Program, id: FunctionId) -> &str {
@@ -129,6 +136,8 @@ pub(super) fn declaring_class(p: &Program, id: FunctionId) -> Option<Class> {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Kind<'p> {
     Unknown,
+    Object,
+    Nullish,
     Binding(FunctionId, Local),
     Global(&'p str),
     Field(Value, &'p str),
@@ -196,6 +205,46 @@ impl<'p> Event<'p> {
 
     pub fn block(&self) -> BlockId {
         self.path.last().unwrap().block
+    }
+
+    pub fn stored_name<'a>(&self, p: &'a Program) -> Option<&'a str> {
+        let body = self.flow(p);
+        let from = match body.ops.get(self.path.last()?.at as usize)? {
+            Op::Store { from, .. } | Op::StoreOuter { from, .. } => *from,
+            _ => return None,
+        };
+        let name = body.locals[from as usize].name?;
+        Some(&p.files[p.calls.functions[self.id()].0].atoms[name as usize])
+    }
+
+    pub fn receiver_tag(&self, p: &Program) -> Option<crate::model::TyTag> {
+        let cx = Cx::new(p, &p.summaries, self.id())?;
+        let at = self.path.last()?.at;
+        let Op::Call { this: Some(base), .. } = cx.body.ops[at as usize] else { return None };
+        let span = cx.body.spans[cx.definition(base, at)? as usize];
+        Some(cx.facts.oracle_types.get(&(span.start, span.end))?.tag)
+    }
+
+    pub fn in_loop(&self, p: &Program) -> bool {
+        self.path.iter().any(|point| {
+            let body = Body::Function(point.id).flow(p).unwrap();
+            let mut work: Vec<_> = body.successors(point.block).collect();
+            let mut seen = BTreeSet::new();
+            while let Some(block) = work.pop() {
+                if block == point.block {
+                    return true;
+                }
+                if seen.insert(block) {
+                    work.extend(body.successors(block));
+                }
+            }
+            false
+        })
+    }
+
+    pub fn on_edge(&self, branch: &Self, block: BlockId) -> bool {
+        let depth = branch.depth();
+        self.path.get(depth).is_some_and(|p| p.id == branch.id() && p.block == block && self.path[..depth] == branch.path[..depth])
     }
 
     pub fn root_block(&self) -> BlockId {
@@ -321,8 +370,12 @@ impl<'p> Trace<'p> {
     }
 
     pub fn run_until(&mut self, callback: FunctionId, stop: FunctionId) -> Run {
+        self.run_stopping_at(callback, None, stop)
+    }
+
+    pub fn run_stopping_at(&mut self, callback: FunctionId, receiver: Option<Value>, stop: FunctionId) -> Run {
         self.active.insert(stop);
-        let run = self.run(callback, None, &[]);
+        let run = self.run(callback, receiver, &[]);
         self.active.remove(&stop);
         run
     }
@@ -368,6 +421,32 @@ impl<'p> Trace<'p> {
 
     pub fn cell(&self, v: Value) -> Value {
         if let Kind::Read { cell, .. } = self.values[v] { cell } else { v }
+    }
+
+    pub fn nullish(&self, value: Value) -> bool {
+        matches!(self.values[self.resolve(value)], Kind::Nullish | Kind::Global("undefined"))
+    }
+
+    pub fn module_binding(&self, cell: Value) -> Option<(FileId, &str)> {
+        use crate::program::places::{Root, Selector};
+        let (place, _) = self.outer.iter().find(|&(_, &candidate)| candidate == cell)?;
+        let Place(Root::Module(file), Selector::Field(key)) = place else { return None };
+        Some((*file, key))
+    }
+
+    // Only storage outside this invocation can be overwritten by the next invocation.
+    pub fn shared(&self, id: FunctionId, cell: Value) -> bool {
+        match self.values[cell] {
+            Kind::Field(base, _) | Kind::Indexed(base, _) => self.shared(id, base),
+            Kind::Binding(owner, local) => {
+                if owner == id {
+                    return Body::Function(id).flow(self.p).is_some_and(|b| local == b.this());
+                }
+                std::iter::successors(parent(self.p, id), |&f| parent(self.p, f)).any(|f| f == owner)
+            }
+            Kind::Unknown => self.module_binding(cell).is_some(),
+            _ => false,
+        }
     }
 
     pub fn closure(&self, v: Value) -> Option<FunctionId> {
@@ -532,6 +611,8 @@ impl<'p> Trace<'p> {
         }
         let entry = locals.clone();
         let mut defs = BTreeMap::new();
+        // Repeated reads at the same join must address the same object fields.
+        let mut joins = BTreeMap::new();
         let mut result = None;
         let mut reachable = BTreeSet::from([0]);
         for &(block, _) in &body.order {
@@ -580,7 +661,9 @@ impl<'p> Trace<'p> {
                             Def::Entry => Some(entry[l as usize]),
                             Def::Op(i) => defs.get(&i).copied(),
                         });
-                        if let Some(v) = values.reduce(|a, b| if a == b { a } else { self.fresh(Kind::Choice(a, b)) }) {
+                        if let Some(v) = values.reduce(|a, b| {
+                            if a == b { a } else { *joins.entry((l, a, b)).or_insert_with(|| self.fresh(Kind::Choice(a, b))) }
+                        }) {
                             locals[l as usize] = v;
                             if self.lifecycle && body.locals[l as usize].captured {
                                 self.versions.insert(self.bindings[&(id, l)], v);
@@ -646,6 +729,8 @@ impl<'p> Trace<'p> {
     fn transfer(&mut self, cx: &Cx<'p>, at: u32, locals: &[Value]) -> Option<Value> {
         let get = |l: Local| locals[l as usize];
         let kind = match cx.body.ops[at as usize] {
+            Op::Const { value: Const::Undefined | Const::Null, .. } if self.lifecycle => Kind::Nullish,
+            Op::Alloc { kind: crate::model::AllocKind::Object, .. } if self.lifecycle => Kind::Object,
             Op::Const { value: Const::Bool(v), .. } => Kind::Bool(v),
             Op::Const { value: Const::Number(0.0), .. } => Kind::Zero,
             Op::Alloc { to, kind: crate::model::AllocKind::Array } if self.expand_async => {
@@ -699,6 +784,10 @@ impl<'p> Trace<'p> {
                 let Kind::Call(i) = self.values[self.resolve(get(base))] else { return None };
                 let init = self.closure(*self.events[i].call()?.args.first()?)?;
                 return self.invoke(init, None, &[]);
+            }
+            Op::Load { base, key: Key::Index(i), .. } if self.lifecycle => {
+                let key = self.fresh(Kind::Number(f64::from(i)));
+                Kind::Indexed(self.resolve(get(base)), key)
             }
             Op::Spread { from, shallow: false, .. } if self.expand_async => Kind::Spread(get(from)),
             Op::Iterate { of, .. } => {
@@ -882,7 +971,7 @@ impl Trace<'_> {
                         pending.extend(call.receiver);
                     }
                 }
-                Kind::Unknown => {
+                Kind::Unknown | Kind::Object => {
                     for (_, field, source) in self.writes(range.clone()) {
                         if matches!(self.values[field], Kind::Field(base, _) if base == v) {
                             pending.push(source)
@@ -1018,9 +1107,15 @@ pub(super) struct Paths<'a, 'p> {
 
 impl<'a, 'p> Paths<'a, 'p> {
     pub fn new(trace: &'a Trace<'p>, root: FunctionId) -> Self {
+        Self::for_run(trace, root, 0..trace.events.len())
+    }
+
+    pub fn for_run(trace: &'a Trace<'p>, root: FunctionId, range: Range<usize>) -> Self {
         let mut paths = Self { trace, frames: BTreeMap::from([(0, root)]), blocks: BTreeMap::new(), positions: vec![] };
         let mut stack = vec![0];
-        for (i, e) in trace.events.iter().enumerate() {
+        paths.positions.resize(range.start, Cursor { frame: 0, block: 0, offset: 0 });
+        for i in range {
+            let e = &trace.events[i];
             stack.truncate(e.depth() + 1);
             if e.depth() == stack.len() {
                 stack.push(i);
@@ -1084,6 +1179,76 @@ impl<'a, 'p> Paths<'a, 'p> {
                 return vec![];
             }
             cursor = self.positions[cursor.frame - 1];
+        }
+    }
+}
+
+// An initializer uses the same linked storage address as a read in a later invocation.
+#[derive(Clone, Copy)]
+pub(super) struct Initializer<'p> {
+    pub p: &'p Program,
+    pub file: FileId,
+    pub body: &'p FlowBody,
+    pub local: Local,
+}
+
+impl<'p> Initializer<'p> {
+    pub fn module(p: &'p Program, file: FileId, key: &str) -> Option<Self> {
+        let body = Body::Module(file).flow(p)?;
+        let mut writes = body.ops.iter().filter_map(|op| match *op {
+            Op::StoreOuter { slot: Slot::Module(name), from } if p.files[file].atoms[name as usize] == key => Some(from),
+            _ => None,
+        });
+        let local = writes.next()?;
+        writes.next().is_none().then_some(Self { p, file, body, local })
+    }
+
+    pub fn at(self, local: Local) -> Self {
+        Self { local, ..self }
+    }
+
+    pub fn op(mut self) -> Option<&'p Op> {
+        let mut seen = BTreeSet::new();
+        while seen.insert(self.local) {
+            let mut defs = self.body.ops.iter().filter(|op| op.defines() == Some(self.local));
+            let op = defs.next()?;
+            if defs.next().is_some() {
+                return None;
+            }
+            match *op {
+                Op::Copy { from, .. } | Op::Assert { from, .. } => self.local = from,
+                _ => return Some(op),
+            }
+        }
+        None
+    }
+
+    pub fn global(self) -> Option<&'p str> {
+        let Op::LoadOuter { slot: Slot::Global(a), .. } = *self.op()? else { return None };
+        Some(&self.p.files[self.file].atoms[a as usize])
+    }
+
+    pub fn function(self) -> Option<FunctionId> {
+        use crate::program::places::{Root, Selector};
+        let init = if let Op::LoadOuter { slot, .. } = self.op()? {
+            let Place(Root::Module(file), Selector::Field(name)) = Place::binding(self.p, self.file, slot, None)? else { return None };
+            Self::module(self.p, file, &name)?
+        } else {
+            self
+        };
+        let Op::Closure { function, .. } = *init.op()? else { return None };
+        Some(self.p.functions_of(init.file).start + function)
+    }
+}
+
+impl<'p> Trace<'p> {
+    pub fn initializer(&self, cell: Value) -> Option<Initializer<'p>> {
+        if let Kind::Binding(id, local) = self.values[cell] {
+            let body = Body::Function(id).flow(self.p)?;
+            Some(Initializer { p: self.p, file: self.p.calls.functions[id].0, body, local })
+        } else {
+            let (file, name) = self.module_binding(cell)?;
+            Initializer::module(self.p, file, name)
         }
     }
 }
