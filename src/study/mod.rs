@@ -11,6 +11,7 @@ pub mod countdown;
 pub mod drain;
 pub mod fields;
 pub mod hydration;
+pub mod invalidation;
 pub mod leases;
 pub mod limits;
 pub mod memo;
@@ -65,6 +66,7 @@ pub enum StudyKind {
     RouteMatch,
     Removal,
     Countdown,
+    Invalidation,
     All,
 }
 
@@ -97,6 +99,7 @@ impl StudyKind {
             Self::RouteMatch => "route-match",
             Self::Removal => "removal",
             Self::Countdown => "countdown",
+            Self::Invalidation => "invalidation",
             Self::All => "all",
         }
     }
@@ -212,6 +215,7 @@ pub fn run(
         StudyKind::RouteMatch => route_match::run(head, base),
         StudyKind::Removal => removal::run(head, base),
         StudyKind::Countdown => countdown::run(head, base),
+        StudyKind::Invalidation => invalidation::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -239,6 +243,7 @@ pub fn run(
             all.extend(route_match::run(head, base));
             all.extend(removal::run(head, base));
             all.extend(countdown::run(head, base));
+            all.extend(invalidation::run(head, base));
             all
         }
     };

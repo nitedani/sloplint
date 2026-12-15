@@ -62,6 +62,7 @@ fn study_modes_render_text_json_html_and_compact_html_with_exit_0() {
         "route-match",
         "removal",
         "countdown",
+        "invalidation",
         "all",
     ] {
         let text_out = slopzero(td.path(), &["--study", kind]);

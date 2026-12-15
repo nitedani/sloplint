@@ -38,6 +38,7 @@ pub mod study_countdown;
 pub mod study_drain;
 pub mod study_fields;
 pub mod study_hydration;
+pub mod study_invalidation;
 pub mod study_leases;
 pub mod study_limits;
 pub mod study_memo;
