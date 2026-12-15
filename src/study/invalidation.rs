@@ -1,7 +1,6 @@
 //! Pure Rust Concrete Grid Reactive Array-Length Invalidation Prover (`--study invalidation`).
 //!
-//! Operates 100% on the parser-free `InvalidationProgramIr` extracted by
-//! `src/front/study_invalidation.rs`. For each reactive Proxy read-trap (`get` -> `track`)
+//! For each reactive Proxy read-trap (`get` -> `track`)
 //! joined to write-trap array-length dispatch (`set` -> `Reflect.set` + `trigger`),
 //! exhaustively checks every `(L, d, i)` triple for `L = 1..=64`, `0 <= d < L`, `0 <= i < L`
 //! (`89,440` triples per right-hand representation x 2 representations = `178,880 <= 200,000`
@@ -12,7 +11,7 @@
 //! (`IsLessThan`, ECMA-262 §7.2.13) faithfully on `(String(i), String(d))` vs `(String(i), Number(d))`,
 //! and computes missed deletions and excess invalidations separately.
 
-use crate::front::study_invalidation::{self, CoercionKind, CompareOp, InvalidationPipelineIr, InvalidationSite};
+use super::value_flow;
 use crate::model::Program;
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,7 +21,89 @@ pub const MAX_LENGTH: usize = 64;
 /// Exact grid cardinality per representation: sum_{L=1}^{64} L^2 = 89,440.
 pub const GRID_TRIPLES_PER_REPR: usize = 89_440;
 pub const MAX_DECISIONS: usize = 200_000;
-const MAX_CASES: usize = 64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CompareOp {
+    Ge,
+    Gt,
+    Le,
+    Lt,
+}
+
+impl CompareOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ge => ">=",
+            Self::Gt => ">",
+            Self::Le => "<=",
+            Self::Lt => "<",
+        }
+    }
+
+    pub fn flip(self) -> Self {
+        match self {
+            Self::Ge => Self::Le,
+            Self::Gt => Self::Lt,
+            Self::Le => Self::Ge,
+            Self::Lt => Self::Gt,
+        }
+    }
+
+    pub fn negate(self) -> Self {
+        match self {
+            Self::Ge => Self::Lt,
+            Self::Gt => Self::Le,
+            Self::Le => Self::Gt,
+            Self::Lt => Self::Ge,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoercionKind {
+    /// Raw uncoerced value (including erased TypeScript assertions like `v as number`).
+    Raw { has_type_assertion: bool, assertion_excerpt: Option<String> },
+    /// Runtime numeric coercion proven equivalent to ECMA-262 ToNumber on canonical decimals `0..64`.
+    Numeric { mechanism: String, helper_site: Option<StudySite> },
+    /// Unresolved or unmodeled coercion helper/expression — forces `StudyStatus::Unknown`.
+    Opaque { reason: String, site: Option<StudySite> },
+}
+
+impl CoercionKind {
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Self::Numeric { .. })
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Raw { has_type_assertion: true, assertion_excerpt: Some(ex) } => {
+                format!("raw string/value (`{ex}`, TS assertion erased at runtime)")
+            }
+            Self::Raw { has_type_assertion: true, assertion_excerpt: None } => {
+                "raw string/value (TS type assertion erased at runtime)".to_string()
+            }
+            Self::Raw { has_type_assertion: false, .. } => "raw uncoerced value".to_string(),
+            Self::Numeric { mechanism, .. } => format!("numeric ({mechanism})"),
+            Self::Opaque { reason, .. } => format!("opaque ({reason})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidationPipelineIr {
+    pub handler_path: String,
+    pub trigger_path: String,
+    pub getter_name: String,
+    pub setter_name: String,
+    pub track_name: String,
+    pub trigger_name: String,
+    pub dep_map_name: String,
+    pub compare_op: Option<CompareOp>,
+    pub key_coercion: CoercionKind,
+    pub length_coercion: CoercionKind,
+    pub blocking_reasons: Vec<String>,
+    pub sites: Vec<StudySite>,
+    pub source_digests: Vec<(String, String)>,
+}
 
 // ---------------------------------------------------------------------------
 // Pure Rust Concrete Grid Prover
@@ -102,7 +183,7 @@ impl InvalidationProof {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ComparisonSpec {
     pub op: CompareOp,
     pub lhs_numeric: bool,
@@ -134,7 +215,7 @@ pub fn eval_js_comparison(spec: ComparisonSpec, index: (usize, &str), new_len: (
     }
 }
 
-pub fn prove_pipeline(pipe: &InvalidationPipelineIr) -> Result<InvalidationProof, String> {
+fn comparison(pipe: &InvalidationPipelineIr) -> Result<ComparisonSpec, String> {
     if !pipe.blocking_reasons.is_empty() {
         return Err(pipe.blocking_reasons.join("; "));
     }
@@ -148,7 +229,18 @@ pub fn prove_pipeline(pipe: &InvalidationPipelineIr) -> Result<InvalidationProof
         return Err("missing lowerable array-length index comparison predicate".to_string());
     };
 
-    let spec = ComparisonSpec { op, lhs_numeric: pipe.key_coercion.is_numeric(), rhs_numeric: pipe.length_coercion.is_numeric() };
+    Ok(ComparisonSpec { op, lhs_numeric: pipe.key_coercion.is_numeric(), rhs_numeric: pipe.length_coercion.is_numeric() })
+}
+
+type Cache = BTreeMap<ComparisonSpec, Result<InvalidationProof, String>>;
+
+fn cached(cache: &mut Cache, pipe: &InvalidationPipelineIr) -> Result<InvalidationProof, String> {
+    let spec = comparison(pipe)?;
+    cache.entry(spec).or_insert_with(|| prove_pipeline(pipe)).clone()
+}
+
+pub fn prove_pipeline(pipe: &InvalidationPipelineIr) -> Result<InvalidationProof, String> {
+    let spec = comparison(pipe)?;
     let decimal_strs: Vec<String> = (0..MAX_LENGTH).map(|n| n.to_string()).collect();
 
     let string_stats = scan_grid_for_repr(spec, WriteRepr::StringDecimal, &decimal_strs);
@@ -223,14 +315,7 @@ fn scan_grid_for_repr(spec: ComparisonSpec, repr: WriteRepr, decimal_strs: &[Str
 }
 
 fn replay_witness(pipe: &InvalidationPipelineIr, w: &InvalidationWitness) -> Option<bool> {
-    if !pipe.blocking_reasons.is_empty()
-        || matches!(pipe.length_coercion, CoercionKind::Opaque { .. })
-        || matches!(pipe.key_coercion, CoercionKind::Opaque { .. })
-    {
-        return None;
-    }
-    let op = pipe.compare_op?;
-    let spec = ComparisonSpec { op, lhs_numeric: pipe.key_coercion.is_numeric(), rhs_numeric: pipe.length_coercion.is_numeric() };
+    let spec = comparison(pipe).ok()?;
     let idx_str = w.tracked_index.to_string();
     let new_str = w.new_length.to_string();
     Some(eval_js_comparison(spec, (w.tracked_index, &idx_str), (w.new_length, &new_str), w.repr))
@@ -243,8 +328,9 @@ fn replay_witness(pipe: &InvalidationPipelineIr, w: &InvalidationWitness) -> Opt
 type BasePipeEntry<'a> = (&'a InvalidationPipelineIr, Result<InvalidationProof, String>);
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_invalidation::extract_program(head);
-    let base_ir = base.map(study_invalidation::extract_program);
+    let mut cache = Cache::new();
+    let head_ir = value_flow::invalidations(head);
+    let base_ir = base.map(value_flow::invalidations);
 
     let mut base_by_full: BTreeMap<(String, String, String, String), BasePipeEntry<'_>> = BTreeMap::new();
     let mut base_by_trigger: BTreeMap<(String, String), BasePipeEntry<'_>> = BTreeMap::new();
@@ -252,15 +338,15 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
     let mut single_base: Option<BasePipeEntry<'_>> = None;
 
     if let Some(ref b_ir) = base_ir {
-        for bp in &b_ir.pipelines {
-            let res = prove_pipeline(bp);
+        for bp in b_ir {
+            let res = cached(&mut cache, bp);
             base_by_full.insert(
                 (bp.trigger_path.clone(), bp.trigger_name.clone(), bp.handler_path.clone(), bp.setter_name.clone()),
                 (bp, res.clone()),
             );
             base_by_trigger.entry((bp.trigger_path.clone(), bp.trigger_name.clone())).or_insert((bp, res.clone()));
             base_by_names.entry((bp.trigger_name.clone(), bp.setter_name.clone())).or_insert((bp, res.clone()));
-            if b_ir.pipelines.len() == 1 {
+            if b_ir.len() == 1 {
                 single_base = Some((bp, res));
             }
         }
@@ -268,14 +354,14 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for pipe in head_ir.pipelines.iter().take(MAX_CASES) {
-        let fallback_single = if head_ir.pipelines.len() == 1 { single_base.as_ref() } else { None };
+    for pipe in &head_ir {
+        let fallback_single = if head_ir.len() == 1 { single_base.as_ref() } else { None };
         let base_match = base_by_full
             .get(&(pipe.trigger_path.clone(), pipe.trigger_name.clone(), pipe.handler_path.clone(), pipe.setter_name.clone()))
             .or_else(|| base_by_trigger.get(&(pipe.trigger_path.clone(), pipe.trigger_name.clone())))
             .or_else(|| base_by_names.get(&(pipe.trigger_name.clone(), pipe.setter_name.clone())))
             .or(fallback_single);
-        cases.push(build_case(pipe, base.is_some(), base_match, &mut used_ids));
+        cases.push(build_case(&mut cache, pipe, base.is_some(), base_match, &mut used_ids));
     }
 
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
@@ -283,6 +369,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 }
 
 fn build_case(
+    cache: &mut Cache,
     pipe: &InvalidationPipelineIr,
     has_base: bool,
     base_match: Option<&BasePipeEntry<'_>>,
@@ -299,7 +386,7 @@ fn build_case(
     let title = format!("Reactive array-length invalidation: `{}` -> `{}` (`{}`)", pipe.setter_name, pipe.trigger_name, pipe.dep_map_name);
     let sites = collect_sites(pipe);
 
-    match prove_pipeline(pipe) {
+    match cached(cache, pipe) {
         Err(reason) => build_unknown_case(id, title, pipe, reason, sites),
         Ok(proof) => build_proved_case(id, title, pipe, &proof, has_base, base_match, sites),
     }
@@ -653,7 +740,7 @@ fn action_word(notified: bool) -> &'static str {
 fn collect_sites(pipe: &InvalidationPipelineIr) -> Vec<StudySite> {
     let mut out = Vec::new();
     for s in &pipe.sites {
-        let converted = to_study_site(s);
+        let converted = s.clone();
         if !out.iter().any(|x: &StudySite| {
             x.path == converted.path && x.line == converted.line && x.column == converted.column && x.label == converted.label
         }) {
@@ -661,10 +748,6 @@ fn collect_sites(pipe: &InvalidationPipelineIr) -> Vec<StudySite> {
         }
     }
     out
-}
-
-fn to_study_site(site: &InvalidationSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
 }
 
 // ---------------------------------------------------------------------------

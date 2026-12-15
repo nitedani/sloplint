@@ -1,7 +1,6 @@
 //! Pure-Rust Bounded Thenable-Admission Safety Prover (`thenable-slot-release`).
 //!
-//! Operates 100% on the parser-free `ThenableSlotProgramIr` produced by
-//! `src/front/study_thenable_slot.rs`. Explores the exact finite schedule domain:
+//! Explores the exact finite schedule domain:
 //! - capacities `C = 1..=3`,
 //! - queued job sequences of length `1..=4` over 6 job classes (synchronous value, synchronous
 //!   throw, native fulfilling `Promise`, native rejecting `Promise`, structural fulfilling
@@ -17,7 +16,7 @@
 //!   at every job start,
 //! - `StudyStatus::Unknown` on soundness blockers (silent in default CLI).
 
-use crate::front::study_thenable_slot::{self, SlotRetentionPolicy, ThenableSlotDispatcherIr, ThenableSlotSite};
+use super::value_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
@@ -27,7 +26,38 @@ pub const MAX_JOBS: usize = 4;
 pub const NUM_JOB_CLASSES: usize = 6;
 pub const SCHEDULES_PER_CAPACITY: usize = 3_108;
 pub const TOTAL_SCHEDULES: usize = 9_324;
-const MAX_CASES: usize = 64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SlotRetentionPolicy {
+    /// Normalizes every returned value via `Promise.resolve(...)`, structural `.then` check,
+    /// or `await` + `finally`, holding the slot for both native promises and structural thenables.
+    NormalizeAll,
+    /// Guards slot retention with `result instanceof Promise` and decrements the active counter
+    /// in the fallback branch, releasing the slot early on any structural thenable (`{ then }`).
+    InstanceOfPromiseOnly,
+    /// Drops the thunk return value (e.g. `Promise.resolve(void next.thunk())`) or decrements the
+    /// active counter before assimilating the returned promise/thenable.
+    DropResultBeforeAssimilation,
+}
+
+impl SlotRetentionPolicy {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NormalizeAll => "Promise.resolve / structural thenable assimilation",
+            Self::InstanceOfPromiseOnly => "instanceof Promise guard with early else-branch release",
+            Self::DropResultBeforeAssimilation => "dropped thunk return value / early release before assimilation",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThenableSlotDispatcherIr {
+    pub path: String,
+    pub name: String,
+    pub source_digests: Vec<(String, String)>,
+    pub retention_policy: SlotRetentionPolicy,
+    pub sites: Vec<StudySite>,
+    pub unknown_reasons: Vec<String>,
+}
 
 // ---------------------------------------------------------------------------
 // Finite Schedule Domain & Witness Types
@@ -139,11 +169,13 @@ pub struct ThenableSlotProof {
 // Exact Bounded Admission-Safety Explorer
 // ---------------------------------------------------------------------------
 
-pub fn prove_dispatcher(dispatcher: &ThenableSlotDispatcherIr) -> Result<ThenableSlotProof, String> {
+type Cache = BTreeMap<SlotRetentionPolicy, ThenableSlotProof>;
+
+fn cached(cache: &mut Cache, dispatcher: &ThenableSlotDispatcherIr) -> Result<ThenableSlotProof, String> {
     if let Some(reason) = dispatcher.unknown_reasons.first() {
         return Err(reason.clone());
     }
-    Ok(prove_policy(dispatcher.retention_policy))
+    Ok(cache.entry(dispatcher.retention_policy).or_insert_with(|| prove_policy(dispatcher.retention_policy)).clone())
 }
 
 /// Evaluates all `9,324` schedules (`C = 1..=3`, word lengths `1..=4`, 6 job classes,
@@ -337,11 +369,12 @@ fn format_usize(n: usize) -> String {
     out
 }
 
-fn to_study_site(site: &ThenableSlotSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
-fn build_case(dispatcher: &ThenableSlotDispatcherIr, base_dispatcher: Option<&ThenableSlotDispatcherIr>, id: String) -> StudyCase {
+fn build_case(
+    cache: &mut Cache,
+    dispatcher: &ThenableSlotDispatcherIr,
+    base_dispatcher: Option<&ThenableSlotDispatcherIr>,
+    id: String,
+) -> StudyCase {
     let scope = format!(
         "capacities C = 1..={MAX_CAPACITY}, queued job sequences of length 1..={MAX_JOBS} over {NUM_JOB_CLASSES} job classes (sync value, sync throw, native fulfilling/rejecting Promise, structural fulfilling/rejecting thenable) × 2 settlement policies = {} schedules ({} per capacity)",
         format_usize(TOTAL_SCHEDULES),
@@ -352,11 +385,11 @@ fn build_case(dispatcher: &ThenableSlotDispatcherIr, base_dispatcher: Option<&Th
         "admission API accepts PromiseLike<T> / structural thenable results and FIFO queue serves waiting entries in arrival order".to_string(),
         "each async job remains pending until external settlement; synchronous values and synchronous throws finish before the next dispatch".to_string(),
     ];
-    let sites: Vec<StudySite> = dispatcher.sites.iter().map(to_study_site).collect();
+    let sites: Vec<StudySite> = dispatcher.sites.clone();
 
-    let base_proof = base_dispatcher.and_then(|bd| prove_dispatcher(bd).ok());
+    let base_proof = base_dispatcher.and_then(|bd| cached(cache, bd).ok());
 
-    match prove_dispatcher(dispatcher) {
+    match cached(cache, dispatcher) {
         Err(reason) => {
             let interactive = serde_json::json!({
                 "status": "unknown",
@@ -597,15 +630,16 @@ fn build_case(dispatcher: &ThenableSlotDispatcherIr, base_dispatcher: Option<&Th
 /// Runs the bounded thenable-admission safety prover over `program` (with optional `before`
 /// program for `--diff` comparison).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_thenable_slot::extract_program(program);
+    let mut cache = Cache::new();
+    let head_ir = value_flow::dispatchers(program);
     let base_map: BTreeMap<(String, String), ThenableSlotDispatcherIr> = before
-        .map(study_thenable_slot::extract_program)
-        .map(|ir| ir.dispatchers.into_iter().map(|d| ((d.path.clone(), d.name.clone()), d)).collect())
+        .map(value_flow::dispatchers)
+        .map(|ir| ir.into_iter().map(|d| ((d.path.clone(), d.name.clone()), d)).collect())
         .unwrap_or_default();
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for dispatcher in head_ir.dispatchers.iter().take(MAX_CASES) {
+    for dispatcher in &head_ir {
         let base_id = format!("thenable-slot:{}:{}", dispatcher.path, dispatcher.name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
@@ -616,7 +650,7 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
             format!("{base_id}:L{line}")
         };
         let base_dispatcher = base_map.get(&(dispatcher.path.clone(), dispatcher.name.clone()));
-        cases.push(build_case(dispatcher, base_dispatcher, id));
+        cases.push(build_case(&mut cache, dispatcher, base_dispatcher, id));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases

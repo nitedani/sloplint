@@ -1,6 +1,5 @@
 //! Pure Rust Exact Piecewise-Affine DST Elapsed-Time Arithmetic Prover (`dst-elapsed-time-drift`).
 //!
-//! Operates 100% on the parser-free `ElapsedProgramIr` produced by `src/front/study_elapsed.rs`.
 //! Places an isolated offset transition at epoch `0` with post-transition offset `j` (`W(t) = t`
 //! for `t < 0`, `W(t) = t + j` for `t >= 0`), splits `t ∈ [-2D, 2D]` (`345,600,001` integer ms)
 //! into exact slope-1 affine intervals across `7` offset jumps × `4` elapsed units × `6` signed
@@ -9,13 +8,13 @@
 //! shortest concrete counterexample (`StudyStatus::Witness`), exhaustive soundness within scope
 //! (`StudyStatus::ExhaustiveWithinScope`), or `StudyStatus::Unknown` on soundness blockers.
 
-use crate::front::study_elapsed::{
-    self, DisambiguationMode, ElapsedArithmeticIr, ElapsedPlacement, ElapsedSite, ElapsedUnit, MAX_CUTS_PER_OP, MAX_INTERVAL_CELLS,
-};
+use super::value_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
 
+const MAX_CUTS_PER_OP: usize = 64;
+const MAX_INTERVAL_CELLS: usize = 8_192;
 pub const MS_PER_DAY: i64 = 86_400_000;
 pub const DOMAIN_LO: i64 = -2 * MS_PER_DAY;
 pub const DOMAIN_HI_INCLUSIVE: i64 = 2 * MS_PER_DAY;
@@ -26,7 +25,140 @@ pub const DAY_SHIFTS: [i64; 3] = [0, 1, -1];
 pub const SIGNED_AMOUNTS: [i64; 6] = [1, -1, 2, -2, 24, -24];
 pub const OFFSET_JUMPS: [i64; 7] = [-3_600_000, 3_600_000, -1_800_000, 1_800_000, -7_200_000, 7_200_000, 0];
 
-const MAX_CASES: usize = 64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ElapsedUnit {
+    Milliseconds,
+    Seconds,
+    Minutes,
+    Hours,
+    Days,
+}
+
+impl ElapsedUnit {
+    pub const SUBDAY: [Self; 4] = [Self::Milliseconds, Self::Seconds, Self::Minutes, Self::Hours];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Milliseconds => 0,
+            Self::Seconds => 1,
+            Self::Minutes => 2,
+            Self::Hours => 3,
+            Self::Days => 4,
+        }
+    }
+
+    pub const fn canonical_ms(self) -> i64 {
+        match self {
+            Self::Milliseconds => 1,
+            Self::Seconds => 1_000,
+            Self::Minutes => 60_000,
+            Self::Hours => 3_600_000,
+            Self::Days => MS_PER_DAY,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Milliseconds => "milliseconds",
+            Self::Seconds => "seconds",
+            Self::Minutes => "minutes",
+            Self::Hours => "hours",
+            Self::Days => "days",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Milliseconds => "ms",
+            Self::Seconds => "s",
+            Self::Minutes => "min",
+            Self::Hours => "h",
+            Self::Days => "d",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DisambiguationMode {
+    Compatible,
+    Earlier,
+    Later,
+    Reject,
+}
+
+impl DisambiguationMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compatible => "compatible",
+            Self::Earlier => "earlier",
+            Self::Later => "later",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ElapsedPlacement {
+    /// Elapsed units execute inside the projected wall-clock wrapper alongside calendar parts:
+    /// `inverse(W(t) + s + days * DAY)`.
+    ProjectedWall,
+    /// Elapsed units execute on UTC epoch first, returning immediately when no calendar part is
+    /// present, otherwise projecting `t + s` onto wall clock for calendar parts.
+    EpochThenConditionalWall,
+    /// Elapsed units execute on UTC epoch first, then always run through the projected wall-clock
+    /// wrapper even when no calendar part is present (corrupting instants inside repeated hours).
+    EpochThenUnconditionalWall,
+    /// Elapsed units execute directly on UTC epoch with no wall-clock wrapper.
+    EpochOnly,
+}
+
+impl ElapsedPlacement {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ProjectedWall => "projected-wall",
+            Self::EpochThenConditionalWall => "epoch-then-conditional-wall",
+            Self::EpochThenUnconditionalWall => "epoch-then-unconditional-wall",
+            Self::EpochOnly => "epoch-only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitMultiplierIr {
+    pub unit: ElapsedUnit,
+    /// Extracted integer millisecond multiplier per unit (`None` if absent or non-constant).
+    pub multiplier_ms: Option<i64>,
+    /// True when this unit is applied inside a projected wall-clock wrapper rather than on UTC epoch.
+    pub on_wall: bool,
+    /// True when the source clips or rounds the elapsed amount before scaling.
+    pub has_fractional_clipping: bool,
+    pub site: Option<StudySite>,
+}
+
+impl UnitMultiplierIr {
+    pub(super) fn absent(unit: ElapsedUnit) -> Self {
+        Self { unit, multiplier_ms: None, on_wall: false, has_fractional_clipping: false, site: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElapsedArithmeticIr {
+    pub path: String,
+    pub source_digests: Vec<(String, String)>,
+    pub fn_name: String,
+    pub site: StudySite,
+    pub elapsed_wrapper_site: Option<StudySite>,
+    pub wall_wrapper_site: Option<StudySite>,
+    pub projection_site: Option<StudySite>,
+    pub inverse_site: Option<StudySite>,
+    pub early_return_site: Option<StudySite>,
+    pub placement: ElapsedPlacement,
+    pub disambiguation: DisambiguationMode,
+    pub units: Vec<UnitMultiplierIr>,
+    pub handles_days: bool,
+    pub day_site: Option<StudySite>,
+    pub unknown_reasons: Vec<String>,
+}
 
 // ---------------------------------------------------------------------------
 // Exact Piecewise-Affine Transition Model
@@ -117,6 +249,12 @@ impl ElapsedProof {
     }
 }
 
+impl ElapsedArithmeticIr {
+    fn active_units(&self) -> Vec<(ElapsedUnit, i64, bool)> {
+        self.units.iter().filter_map(|u| u.multiplier_ms.map(|m| (u.unit, m, u.on_wall))).collect()
+    }
+}
+
 /// Proves an extracted `ElapsedArithmeticIr` across all integer milliseconds `[-2D, 2D]` via exact
 /// piecewise-affine interval splitting, returning `Err(reason)` if a soundness blocker applies.
 pub fn prove_operation(op: &ElapsedArithmeticIr) -> Result<ElapsedProof, String> {
@@ -127,8 +265,7 @@ pub fn prove_operation(op: &ElapsedArithmeticIr) -> Result<ElapsedProof, String>
         return Err("disambiguation mode `reject` throws on DST gaps/folds rather than selecting an instant".to_string());
     }
 
-    let active_units: Vec<(ElapsedUnit, i64, bool)> =
-        op.units.iter().filter_map(|u| u.multiplier_ms.map(|m| (u.unit, m, u.on_wall))).collect();
+    let active_units = op.active_units();
     if active_units.is_empty() {
         return Err("no statically resolvable elapsed units extracted".to_string());
     }
@@ -288,10 +425,6 @@ fn jump_description(jump_ms: i64) -> String {
     }
 }
 
-fn to_study_site(site: &ElapsedSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 fn collect_sites(op: &ElapsedArithmeticIr) -> Vec<StudySite> {
     let mut raw = Vec::new();
     raw.push(op.site.clone());
@@ -317,15 +450,25 @@ fn collect_sites(op: &ElapsedArithmeticIr) -> Vec<StudySite> {
     let mut out = Vec::new();
     for site in raw {
         if seen.insert((site.path.clone(), site.line, site.column), ()).is_none() {
-            out.push(to_study_site(&site));
+            out.push(site);
         }
     }
     out
 }
 
-fn build_case(op: &ElapsedArithmeticIr, base_op: Option<&ElapsedArithmeticIr>, id: String) -> StudyCase {
+type Cache = BTreeMap<(ElapsedPlacement, DisambiguationMode, bool, Vec<(ElapsedUnit, i64, bool)>), Result<ElapsedProof, String>>;
+
+fn cached(cache: &mut Cache, op: &ElapsedArithmeticIr) -> Result<ElapsedProof, String> {
+    if let Some(reason) = op.unknown_reasons.first() {
+        return Err(reason.clone());
+    }
+    let key = (op.placement, op.disambiguation, op.handles_days, op.active_units());
+    cache.entry(key).or_insert_with(|| prove_operation(op)).clone()
+}
+
+fn build_case(cache: &mut Cache, op: &ElapsedArithmeticIr, base_op: Option<&ElapsedArithmeticIr>, id: String) -> StudyCase {
     let sites = collect_sites(op);
-    let source_digests = vec![(op.path.clone(), op.source_digest.clone())];
+    let source_digests = op.source_digests.clone();
     let scope = format!(
         "Isolated offset transition at epoch 0, integer ms t in [-2D, 2D] ({} points) x 7 offset jumps x {} elapsed units x 6 signed amounts x {} day shifts",
         format_u64(DOMAIN_POINTS),
@@ -339,7 +482,7 @@ fn build_case(op: &ElapsedArithmeticIr, base_op: Option<&ElapsedArithmeticIr>, i
     ];
     let rates_ms: Vec<Option<i64>> = op.units.iter().map(|u| u.multiplier_ms).collect();
 
-    match prove_operation(op) {
+    match cached(cache, op) {
         Err(reason) => StudyCase {
             study: "elapsed".to_string(),
             id,
@@ -382,7 +525,7 @@ fn build_case(op: &ElapsedArithmeticIr, base_op: Option<&ElapsedArithmeticIr>, i
             )];
 
             if let Some(base) = base_op {
-                match prove_operation(base) {
+                match cached(cache, base) {
                     Ok(base_proof) => {
                         observations.push(format!(
                             "Base-to-head diff: {} -> {} wrong decisions (out of {}).",
@@ -588,21 +731,22 @@ fn build_case(op: &ElapsedArithmeticIr, base_op: Option<&ElapsedArithmeticIr>, i
 /// Runs the exact DST elapsed-time arithmetic proof engine over `program` (with optional `before`
 /// program for `--diff` comparison).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_elapsed::extract_program(program);
+    let mut cache = Cache::new();
+    let head_ir = value_flow::elapsed(program);
     let base_map: BTreeMap<(String, String), ElapsedArithmeticIr> = before
-        .map(study_elapsed::extract_program)
-        .map(|ir| ir.operations.into_iter().map(|op| ((op.path.clone(), op.fn_name.clone()), op)).collect())
+        .map(value_flow::elapsed)
+        .map(|ir| ir.into_iter().map(|op| ((op.path.clone(), op.fn_name.clone()), op)).collect())
         .unwrap_or_default();
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for op in head_ir.operations.iter().take(MAX_CASES) {
+    for op in &head_ir {
         let base_id = format!("elapsed:{}:{}", op.path, op.fn_name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
         let id = if *count == 1 { base_id } else { format!("{base_id}:L{}", op.site.line) };
         let base_op = base_map.get(&(op.path.clone(), op.fn_name.clone()));
-        cases.push(build_case(op, base_op, id));
+        cases.push(build_case(&mut cache, op, base_op, id));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases
@@ -611,14 +755,13 @@ pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::front::study_elapsed::UnitMultiplierIr;
 
-    fn mk_site(label: &str) -> ElapsedSite {
-        ElapsedSite { path: "src/date.ts".to_string(), line: 10, column: 1, label: label.to_string(), excerpt: label.to_string() }
+    fn mk_site(label: &str) -> StudySite {
+        StudySite { path: "src/date.ts".to_string(), line: 10, column: 1, label: label.to_string(), excerpt: label.to_string() }
     }
 
     fn mk_op(placement: ElapsedPlacement, rates: [i64; 4], on_wall: bool) -> ElapsedArithmeticIr {
-        let units = [
+        let units = vec![
             UnitMultiplierIr {
                 unit: ElapsedUnit::Milliseconds,
                 multiplier_ms: Some(rates[0]),
@@ -650,7 +793,7 @@ mod tests {
         ];
         ElapsedArithmeticIr {
             path: "src/date.ts".to_string(),
-            source_digest: "fnv1a:0000000000000000".to_string(),
+            source_digests: vec![("src/date.ts".into(), "fnv1a:0000000000000000".into())],
             fn_name: "add".to_string(),
             site: mk_site("add"),
             elapsed_wrapper_site: None,
@@ -660,13 +803,9 @@ mod tests {
             early_return_site: None,
             placement,
             disambiguation: DisambiguationMode::Compatible,
-            direction: 1,
             units,
             handles_days: true,
             day_site: Some(mk_site("days")),
-            has_weeks: true,
-            has_months: true,
-            has_years: true,
             unknown_reasons: Vec::new(),
         }
     }
