@@ -1,9 +1,36 @@
 //! Compare the cached starts after a splice with the ends of separators in the edited document.
 
-use super::{StudyCase, StudyStatus};
-use crate::front::study_line_break::{self, Document, Invalidation};
+use super::{StudyCase, StudySite, StudyStatus, word_flow};
 use crate::model::Program;
 use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Invalidation {
+    None,
+    LeftOrRightJoin,
+    LeftAndRightJoin,
+    LeftOnly,
+    RightOnly,
+}
+
+impl Invalidation {
+    pub(super) fn rebuilds(self, left: bool, right: bool) -> bool {
+        match self {
+            Self::None => false,
+            Self::LeftOrRightJoin => left || right,
+            Self::LeftAndRightJoin => left && right,
+            Self::LeftOnly => left,
+            Self::RightOnly => right,
+        }
+    }
+}
+
+pub(crate) struct Document {
+    pub id: String,
+    pub source_digests: Vec<(String, String)>,
+    pub sites: Vec<StudySite>,
+    pub policy: Result<Invalidation, &'static str>,
+}
 
 fn words(len: usize) -> impl Iterator<Item = String> {
     (0..3_usize.pow(len as u32)).map(move |mut n| {
@@ -89,14 +116,7 @@ impl Proof {
             (true, true) => 3,
             (false, false) => 4,
         };
-        let rebuild = match policy {
-            Invalidation::None => false,
-            Invalidation::LeftOrRightJoin => left || right,
-            Invalidation::LeftAndRightJoin => left && right,
-            Invalidation::LeftOnly => left,
-            Invalidation::RightOnly => right,
-        };
-        let got = if rebuild { scan(&edited) } else { splice(old, i, j, insert) };
+        let got = if policy.rebuilds(left, right) { scan(&edited) } else { splice(old, i, j, insert) };
         let want = expected(&edited);
         for count in [&mut self.total, &mut self.groups[group]] {
             count.edits += 1;
@@ -147,7 +167,7 @@ fn report(doc: Document, proof: Option<&Proof>, base: Option<&Proof>) -> StudyCa
         status: StudyStatus::Unknown,
         scope: "Documents of length 0–4 and inserts of length 0–3 over CR, LF and x".into(),
         assumptions: vec!["One ordered edit with neither endpoint inside an existing CRLF pair".into()],
-        source_digests: vec![(doc.sites[0].path.clone(), doc.digest)],
+        source_digests: doc.source_digests,
         sites: doc.sites,
         summary_metrics: vec![],
         input: String::new(),
@@ -184,12 +204,11 @@ fn report(doc: Document, proof: Option<&Proof>, base: Option<&Proof>) -> StudyCa
 }
 
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let docs = study_line_break::extract(program);
+    let docs = word_flow::line_break(program);
     if docs.is_empty() {
         return vec![];
     }
-    let base: BTreeMap<_, _> =
-        before.into_iter().flat_map(study_line_break::extract).filter_map(|d| Some((d.id, d.policy.ok()?))).collect();
+    let base: BTreeMap<_, _> = before.into_iter().flat_map(word_flow::line_break).filter_map(|d| Some((d.id, d.policy.ok()?))).collect();
     let mut proofs = BTreeMap::new();
     for doc in &docs {
         for &policy in doc.policy.iter().chain(base.get(&doc.id)) {

@@ -1,12 +1,11 @@
 //! Exhaustive 341-word FormData / URLSearchParams Codec Fidelity Prover (`--study fields`).
 //!
-//! 100% pure Rust over `FieldsCodecIr` extracted by `src/front/study_fields.rs`.
 //! Enumerates all `1 + 4 + 16 + 64 + 256 = 341` multi-value entry sequences of length `0..=4`
 //! over `{pet, tag} x {dog, cat}`, replays `(encode, decode)` with exact JS property-insertion
 //! and `FormData.append` / `FormData.set` semantics, and classifies `getAll` loss vs global
 //! iteration-order reordering.
 
-use crate::front::study_fields::{self, ContainerKind, DecoderStrategy, EncoderStrategy, FieldsCodecIr};
+use super::word_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde::Serialize;
@@ -16,7 +15,57 @@ use std::collections::{BTreeMap, BTreeSet};
 const KEYS: [&str; 2] = ["pet", "tag"];
 const ALPHABET: [(&str, &str); 4] = [("pet", "dog"), ("pet", "cat"), ("tag", "dog"), ("tag", "cat")];
 const MAX_WORD_LEN: usize = 4;
-const MAX_CASES: usize = 32;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ContainerKind {
+    FormData,
+    UrlSearchParams,
+}
+
+impl ContainerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FormData => "FormData",
+            Self::UrlSearchParams => "URLSearchParams",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EncoderStrategy {
+    LastWriteRecord,
+    FirstWriteRecord,
+    ArrayPromotionRecord,
+    OrderedPairs,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DecoderStrategy {
+    RecordSingleAppend,
+    RecordArrayFlattenAppend,
+    RecordArrayFlattenSet,
+    PairsAppend,
+    PairsSet,
+    UrlSearchParamsInit,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldsCodecIr {
+    pub id_key: String,
+    pub name: String,
+    pub container: ContainerKind,
+    pub path: String,
+    pub source_digests: Vec<(String, String)>,
+    pub encoder_strategy: EncoderStrategy,
+    pub decoder_strategy: DecoderStrategy,
+    pub encoder_site: StudySite,
+    pub decoder_site: StudySite,
+    pub guard_site: Option<StudySite>,
+    pub encoder_note: Option<String>,
+    pub decoder_note: Option<String>,
+    pub filters_string_only: bool,
+}
 
 /// One entry in a finite test word, retaining its 1-based occurrence index per key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,28 +126,43 @@ pub struct CodecProof {
 
 /// Runs the `--study fields` codec fidelity prover against `head` (and optional `base` for diffing).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_codecs = study_fields::extract_program(head);
-    let base_codecs = base.map(study_fields::extract_program).unwrap_or_default();
-
+    let codecs = word_flow::fields(head);
+    if codecs.is_empty() {
+        return vec![];
+    }
+    let before = base.map(word_flow::fields).unwrap_or_default();
     let words = enumerate_words();
-    let array_promo_proof = prove_pair(&words, EncoderStrategy::ArrayPromotionRecord, DecoderStrategy::RecordArrayFlattenAppend);
-    let ordered_pairs_proof = prove_pair(&words, EncoderStrategy::OrderedPairs, DecoderStrategy::PairsAppend);
-
-    let mut base_by_id: BTreeMap<&str, (&FieldsCodecIr, Option<CodecProof>)> = BTreeMap::new();
-    let mut base_by_path: BTreeMap<(&str, ContainerKind), (&FieldsCodecIr, Option<CodecProof>)> = BTreeMap::new();
-    for bc in &base_codecs {
-        let proof = prove_if_known(&words, bc.encoder_strategy, bc.decoder_strategy);
-        base_by_id.insert(bc.id_key.as_str(), (bc, proof.clone()));
-        base_by_path.insert((bc.path.as_str(), bc.container), (bc, proof));
+    let promotion = (EncoderStrategy::ArrayPromotionRecord, DecoderStrategy::RecordArrayFlattenAppend);
+    let pairs = (EncoderStrategy::OrderedPairs, DecoderStrategy::PairsAppend);
+    let model = |c: &FieldsCodecIr| (c.encoder_strategy, c.decoder_strategy);
+    let mut proofs = BTreeMap::new();
+    for key in codecs.iter().chain(&before).map(model).chain([promotion, pairs]) {
+        if key.0 != EncoderStrategy::Unknown && key.1 != DecoderStrategy::Unknown {
+            proofs.entry(key).or_insert_with(|| prove_pair(&words, key.0, key.1));
+        }
     }
-
+    let mut by_id = BTreeMap::new();
+    let mut by_path = BTreeMap::new();
+    for c in &before {
+        by_id.insert(&c.id_key, model(c));
+        by_path.insert((&c.path, c.container), model(c));
+    }
     let mut used_ids = BTreeSet::new();
-    let mut cases = Vec::new();
-    for codec in head_codecs.iter().take(MAX_CASES) {
-        let base_match = base_by_id.get(codec.id_key.as_str()).or_else(|| base_by_path.get(&(codec.path.as_str(), codec.container)));
-        cases.push(build_case(codec, &words, base.is_some(), base_match, &array_promo_proof, &ordered_pairs_proof, &mut used_ids));
-    }
-    cases
+    codecs
+        .iter()
+        .map(|codec| {
+            let old = by_id.get(&codec.id_key).or_else(|| by_path.get(&(&codec.path, codec.container)));
+            build_case(
+                codec,
+                proofs.get(&model(codec)),
+                base.is_some(),
+                old.and_then(|k| proofs.get(k)),
+                &proofs[&promotion],
+                &proofs[&pairs],
+                &mut used_ids,
+            )
+        })
+        .collect()
 }
 
 /// Enumerates all `1 + 4 + 16 + 64 + 256 = 341` sequences of length `0..=4` over
@@ -134,13 +198,6 @@ fn tag_occurrences(pairs: Vec<(&'static str, &'static str)>) -> Vec<WordEntry> {
             WordEntry { key, occurrence: counts[slot], value }
         })
         .collect()
-}
-
-fn prove_if_known(words: &[Vec<WordEntry>], enc: EncoderStrategy, dec: DecoderStrategy) -> Option<CodecProof> {
-    if enc == EncoderStrategy::Unknown || dec == DecoderStrategy::Unknown {
-        return None;
-    }
-    Some(prove_pair(words, enc, dec))
 }
 
 /// Exhaustively replays `(encoder, decoder)` over every word in `words`.
@@ -496,9 +553,9 @@ fn make_witness(word: &[WordEntry], replay: &ReplayResult) -> WordWitness {
 
 fn build_case(
     codec: &FieldsCodecIr,
-    words: &[Vec<WordEntry>],
+    proof: Option<&CodecProof>,
     has_base: bool,
-    base_match: Option<&(&FieldsCodecIr, Option<CodecProof>)>,
+    base_match: Option<&CodecProof>,
     array_promo_proof: &CodecProof,
     ordered_pairs_proof: &CodecProof,
     used_ids: &mut BTreeSet<String>,
@@ -511,33 +568,8 @@ fn build_case(
         suffix += 1;
     }
 
-    let proof = prove_if_known(words, codec.encoder_strategy, codec.decoder_strategy);
-
-    let mut sites = vec![
-        StudySite {
-            path: codec.encoder_site.path.clone(),
-            line: codec.encoder_site.line,
-            column: codec.encoder_site.column,
-            label: codec.encoder_site.label.clone(),
-            excerpt: codec.encoder_site.excerpt.clone(),
-        },
-        StudySite {
-            path: codec.decoder_site.path.clone(),
-            line: codec.decoder_site.line,
-            column: codec.decoder_site.column,
-            label: codec.decoder_site.label.clone(),
-            excerpt: codec.decoder_site.excerpt.clone(),
-        },
-    ];
-    if let Some(gs) = &codec.guard_site {
-        sites.push(StudySite {
-            path: gs.path.clone(),
-            line: gs.line,
-            column: gs.column,
-            label: gs.label.clone(),
-            excerpt: gs.excerpt.clone(),
-        });
-    }
+    let mut sites = vec![codec.encoder_site.clone(), codec.decoder_site.clone()];
+    sites.extend(codec.guard_site.clone());
 
     let mut assumptions = vec![
         format!(
@@ -572,7 +604,7 @@ fn build_case(
             status: StudyStatus::Unknown,
             scope,
             assumptions,
-            source_digests: vec![(codec.path.clone(), codec.source_digest.clone())],
+            source_digests: codec.source_digests.clone(),
             sites,
             summary_metrics: vec![
                 ("Container".to_string(), codec.container.as_str().to_string()),
@@ -594,8 +626,8 @@ fn build_case(
         StudyStatus::ExhaustiveWithinScope
     };
 
-    let diff_note = build_diff_note(has_base, base_match, &proof);
-    let headline = build_headline(codec, &proof, diff_note.as_ref());
+    let diff_note = build_diff_note(has_base, base_match, proof);
+    let headline = build_headline(codec, proof, diff_note.as_ref());
 
     let mut summary_metrics = vec![
         ("Repeated-key getAll loss".to_string(), format!("{} / {}", proof.repeated_key_getall_lost, proof.repeated_key_total)),
@@ -607,7 +639,7 @@ fn build_case(
         summary_metrics.push(("Diff vs base".to_string(), dn.metric.clone()));
     }
 
-    let (input, observations) = build_observations(codec, &proof, diff_note.as_ref());
+    let (input, observations) = build_observations(codec, proof, diff_note.as_ref());
     let interactive = build_interactive(codec);
 
     let coverage = if status == StudyStatus::Witness {
@@ -635,7 +667,7 @@ fn build_case(
         status,
         scope,
         assumptions,
-        source_digests: vec![(codec.path.clone(), codec.source_digest.clone())],
+        source_digests: codec.source_digests.clone(),
         sites,
         summary_metrics,
         input,
@@ -653,11 +685,11 @@ struct DiffNote {
     observation: String,
 }
 
-fn build_diff_note(has_base: bool, base_match: Option<&(&FieldsCodecIr, Option<CodecProof>)>, head_proof: &CodecProof) -> Option<DiffNote> {
+fn build_diff_note(has_base: bool, base_match: Option<&CodecProof>, head_proof: &CodecProof) -> Option<DiffNote> {
     if !has_base {
         return None;
     }
-    let Some((_, Some(base_proof))) = base_match else {
+    let Some(base_proof) = base_match else {
         if head_proof.repeated_key_getall_lost > 0 {
             return Some(DiffNote {
                 is_regression: true,

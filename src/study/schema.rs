@@ -7,15 +7,89 @@
 //! `384` wrong-kind controls (`null`, number, array across all `128` schemas) and `576` control
 //! pairs (`512` open/open + `64` symmetric closed/closed).
 
-use crate::front::study_schema::{
-    self, ExporterPolicy, IntersectionIssuePolicy, ObjectPolicySupport, SchemaCompositionIr, SchemaOpaqueBlocker, SchemaSite,
-};
+use super::word_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_CASES: usize = 32;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ObjectPolicySupport {
+    /// Importer constructs both closed (`additionalProperties: false`) and open object schemas.
+    ClosedAndOpen,
+    /// Importer only constructs open objects (never enforces `additionalProperties: false`).
+    OpenOnly,
+    /// Importer only constructs closed/strict objects (no open object branch).
+    ClosedOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IntersectionIssuePolicy {
+    /// Preserves every member's rejections (`L OR R`), including `unrecognized_keys`.
+    IndependentConjunction,
+    /// Filters `unrecognized_keys` to keys rejected by both branches (`L AND R`), or suppresses
+    /// `unrecognized_keys` when the sibling branch accepts the key / has no key rejection.
+    IntersectUnrecognizedKeys,
+    /// Conditional `L AND R` filter guarded by an independence flag; `flag_enabled_by_importer`
+    /// records whether the linked `allOf` importer satisfies that guard.
+    IntersectUnlessIndependent { flag_enabled_by_importer: bool },
+    /// Merges both branches' allowed key sets into one shape before validating extra keys.
+    MergedAllowedKeys,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExporterPolicy {
+    /// No reachable schema exporter found.
+    None,
+    /// Emits `{ allOf: [export(left), export(right)] }` preserving each member's closed/open policy.
+    PreserveAllOf,
+    /// Emits `allOf` but strips/omits `additionalProperties: false` on intersection members.
+    StripMemberClosedInAllOf,
+    /// Flattens intersection objects into a single merged object whose `additionalProperties` is open
+    /// whenever either operand is open.
+    FlattenOpenObject,
+    /// Flattens intersection objects into a single closed object with merged `properties`
+    /// (`K_closed ∪ K_open`, `additionalProperties: false`).
+    FlattenClosedMergedProperties,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaOpaqueBlocker {
+    pub site: StudySite,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaCompositionIr {
+    pub id_key: String,
+    pub importer_path: String,
+    pub importer_name: String,
+    pub importer_digest: String,
+    pub validator_path: String,
+    pub validator_name: String,
+    pub validator_digest: String,
+    pub exporter_path: Option<String>,
+    pub exporter_name: Option<String>,
+    pub exporter_digest: Option<String>,
+
+    pub dialect: String,
+    pub object_policy: ObjectPolicySupport,
+    pub importer_sets_independent: bool,
+    pub importer_flag_detail: Option<String>,
+    pub validator_policy: IntersectionIssuePolicy,
+    pub validator_rejects_wrong_kind: bool,
+    pub validator_detail: String,
+    pub exporter_policy: ExporterPolicy,
+    pub exporter_detail: Option<String>,
+
+    pub importer_site: StudySite,
+    pub allof_fold_site: StudySite,
+    pub validator_site: StudySite,
+    pub issue_merge_site: Option<StudySite>,
+    pub exporter_site: Option<StudySite>,
+    pub opaque_blocker: Option<SchemaOpaqueBlocker>,
+}
+
 const KEY_NAMES: [&str; 3] = ["a", "b", "c"];
 const KEY_SUBSETS: u8 = 8; // 2^3 subsets over {a, b, c}
 
@@ -285,28 +359,47 @@ impl SchemaProof {
 
 /// Runs the `--study schema` prover against `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_irs = study_schema::extract_program(head);
-    let base_irs = base.map(study_schema::extract_program).unwrap_or_default();
-
-    let mut base_by_key: BTreeMap<&str, (&SchemaCompositionIr, Option<SchemaProof>)> = BTreeMap::new();
-    let mut base_by_paths: BTreeMap<(&str, &str), (&SchemaCompositionIr, Option<SchemaProof>)> = BTreeMap::new();
-    for ir in &base_irs {
-        let proof = if ir.opaque_blocker.is_none() { Some(prove_composition(ir)) } else { None };
-        base_by_key.insert(ir.id_key.as_str(), (ir, proof.clone()));
-        base_by_paths.insert((ir.importer_path.as_str(), ir.validator_path.as_str()), (ir, proof));
+    let pipelines = word_flow::schema(head);
+    let before = base.map(word_flow::schema).unwrap_or_default();
+    let mut proofs = BTreeMap::new();
+    for ir in pipelines.iter().chain(&before).filter(|ir| ir.opaque_blocker.is_none()) {
+        let proof = proofs.entry(ir.model()).or_insert_with(|| prove_composition(ir));
+        if proof.has_disagreement() && ir.object_policy == ObjectPolicySupport::ClosedAndOpen {
+            proofs.entry(ir.repaired_model()).or_insert_with(|| {
+                let mut fixed = ir.clone();
+                (_, fixed.validator_policy, fixed.exporter_policy, _) = ir.repaired_model();
+                prove_composition(&fixed)
+            });
+        }
     }
-
-    let mut cases = Vec::new();
+    let mut by_key = BTreeMap::new();
+    let mut by_paths = BTreeMap::new();
+    for ir in &before {
+        let proof = ir.opaque_blocker.is_none().then(|| &proofs[&ir.model()]);
+        by_key.insert(&ir.id_key, proof);
+        by_paths.insert((&ir.importer_path, &ir.validator_path), proof);
+    }
     let mut used_ids = BTreeSet::new();
+    pipelines
+        .iter()
+        .map(|ir| {
+            let old = by_key.get(&ir.id_key).or_else(|| by_paths.get(&(&ir.importer_path, &ir.validator_path)));
+            build_case(ir, &proofs, base.is_some(), old.copied(), &mut used_ids)
+        })
+        .collect()
+}
 
-    for ir in head_irs.iter().take(MAX_CASES) {
-        let proof = if ir.opaque_blocker.is_none() { Some(prove_composition(ir)) } else { None };
-        let base_match =
-            base_by_key.get(ir.id_key.as_str()).or_else(|| base_by_paths.get(&(ir.importer_path.as_str(), ir.validator_path.as_str())));
-        cases.push(build_case(ir, proof.as_ref(), base.is_some(), base_match, &mut used_ids));
+type Model = (ObjectPolicySupport, IntersectionIssuePolicy, ExporterPolicy, bool);
+
+impl SchemaCompositionIr {
+    fn model(&self) -> Model {
+        (self.object_policy, self.validator_policy, self.exporter_policy, self.validator_rejects_wrong_kind)
     }
 
-    cases
+    fn repaired_model(&self) -> Model {
+        let export = if self.exporter_policy == ExporterPolicy::None { ExporterPolicy::None } else { ExporterPolicy::PreserveAllOf };
+        (self.object_policy, IntersectionIssuePolicy::IndependentConjunction, export, self.validator_rejects_wrong_kind)
+    }
 }
 
 /// Exhaustively proves acceptance-boundary equivalence for a single extracted schema pipeline.
@@ -496,9 +589,9 @@ pub fn prove_composition(ir: &SchemaCompositionIr) -> SchemaProof {
 
 fn build_case(
     ir: &SchemaCompositionIr,
-    proof: Option<&SchemaProof>,
+    proofs: &BTreeMap<Model, SchemaProof>,
     has_base: bool,
-    base_match: Option<&(&SchemaCompositionIr, Option<SchemaProof>)>,
+    base_match: Option<Option<&SchemaProof>>,
     used_ids: &mut BTreeSet<String>,
 ) -> StudyCase {
     let base_id = format!("schema:{}:{:05}:{:04}", ir.importer_path, ir.allof_fold_site.line, ir.allof_fold_site.column);
@@ -509,12 +602,12 @@ fn build_case(
         suffix += 1;
     }
 
-    let mut sites = vec![to_study_site(&ir.importer_site), to_study_site(&ir.allof_fold_site), to_study_site(&ir.validator_site)];
+    let mut sites = vec![ir.importer_site.clone(), ir.allof_fold_site.clone(), ir.validator_site.clone()];
     if let Some(merge_site) = &ir.issue_merge_site {
-        sites.push(to_study_site(merge_site));
+        sites.push(merge_site.clone());
     }
     if let Some(exp_site) = &ir.exporter_site {
-        sites.push(to_study_site(exp_site));
+        sites.push(exp_site.clone());
     }
 
     let mut digest_map = BTreeMap::new();
@@ -528,14 +621,7 @@ fn build_case(
     if let Some(blocker) = &ir.opaque_blocker {
         return build_unknown_case(id, ir, blocker, sites, source_digests);
     }
-    let Some(proof) = proof else {
-        let blocker = SchemaOpaqueBlocker {
-            kind: study_schema::SchemaOpaqueBlockerKind::UnresolvedCombinator,
-            site: ir.allof_fold_site.clone(),
-            detail: "schema composition semantics could not be statically resolved".to_string(),
-        };
-        return build_unknown_case(id, ir, &blocker, sites, source_digests);
-    };
+    let proof = &proofs[&ir.model()];
 
     let has_bug = proof.has_disagreement();
     let status = if has_bug { StudyStatus::Witness } else { StudyStatus::ExhaustiveWithinScope };
@@ -667,7 +753,7 @@ fn build_case(
         observations.push(format!("Diff contrast vs base: {note}."));
     }
 
-    let alternatives = build_alternatives(ir, proof);
+    let alternatives = build_alternatives(ir, proof, proofs);
     let interactive = (ir.object_policy == ObjectPolicySupport::ClosedAndOpen).then(|| build_interactive(ir, proof));
 
     let scope = if ir.object_policy == ObjectPolicySupport::ClosedAndOpen {
@@ -715,7 +801,7 @@ fn build_unknown_case(
     mut sites: Vec<StudySite>,
     source_digests: Vec<(String, String)>,
 ) -> StudyCase {
-    sites.push(to_study_site(&blocker.site));
+    sites.push(blocker.site.clone());
     StudyCase {
         study: "schema".to_string(),
         id,
@@ -742,7 +828,7 @@ fn build_unknown_case(
     }
 }
 
-fn build_alternatives(ir: &SchemaCompositionIr, proof: &SchemaProof) -> Vec<StudyAlternative> {
+fn build_alternatives(ir: &SchemaCompositionIr, proof: &SchemaProof, proofs: &BTreeMap<Model, SchemaProof>) -> Vec<StudyAlternative> {
     let mut current_outcome = vec![
         format!("Imported composite false accepts: {}/{}", proof.composite_false_accepts, proof.invalid_total),
         format!("Valid inputs agreed: {}/{}", proof.valid_composite_agreed, proof.valid_total),
@@ -780,12 +866,7 @@ fn build_alternatives(ir: &SchemaCompositionIr, proof: &SchemaProof) -> Vec<Stud
     }];
 
     if proof.has_disagreement() && ir.object_policy == ObjectPolicySupport::ClosedAndOpen {
-        let mut repaired_ir = ir.clone();
-        repaired_ir.validator_policy = IntersectionIssuePolicy::IndependentConjunction;
-        if repaired_ir.exporter_policy != ExporterPolicy::None {
-            repaired_ir.exporter_policy = ExporterPolicy::PreserveAllOf;
-        }
-        let repaired = prove_composition(&repaired_ir);
+        let repaired = &proofs[&ir.repaired_model()];
         let mut rep_outcome = vec![
             format!("Imported composite false accepts: {}/{}", repaired.composite_false_accepts, repaired.invalid_total),
             format!("Valid inputs agreed: {}/{}", repaired.valid_composite_agreed, repaired.valid_total),
@@ -903,17 +984,13 @@ fn build_interactive(ir: &SchemaCompositionIr, proof: &SchemaProof) -> Value {
     })
 }
 
-fn compute_diff_note(
-    has_base: bool,
-    base_match: Option<&(&SchemaCompositionIr, Option<SchemaProof>)>,
-    head_proof: &SchemaProof,
-) -> Option<String> {
+fn compute_diff_note(has_base: bool, base_match: Option<Option<&SchemaProof>>, head_proof: &SchemaProof) -> Option<String> {
     if !has_base {
         return None;
     }
     let head_fa = head_proof.max_false_accepts();
     let total = head_proof.invalid_total;
-    let Some((_, base_proof_opt)) = base_match else {
+    let Some(base_proof_opt) = base_match else {
         return Some(if head_fa > 0 {
             format!("regression: new schema composition in head with {head_fa}/{total} false accepts")
         } else {
@@ -931,10 +1008,6 @@ fn compute_diff_note(
     } else {
         Some(format!("unchanged vs base ({head_fa}/{total} false accepts)"))
     }
-}
-
-fn to_study_site(site: &SchemaSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
 }
 
 fn verdict_word(accepts: bool) -> &'static str {
@@ -967,7 +1040,7 @@ mod tests {
 
     fn synthetic_ir(validator_policy: IntersectionIssuePolicy, exporter_policy: ExporterPolicy) -> SchemaCompositionIr {
         let site =
-            SchemaSite { path: "src/schema.ts".to_string(), line: 1, column: 1, label: "test".to_string(), excerpt: "test".to_string() };
+            StudySite { path: "src/schema.ts".to_string(), line: 1, column: 1, label: "test".to_string(), excerpt: "test".to_string() };
         SchemaCompositionIr {
             id_key: "test".to_string(),
             importer_path: "src/from.ts".to_string(),

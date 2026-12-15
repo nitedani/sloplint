@@ -1,10 +1,12 @@
 //! Follow words and their encoding layers through linked bodies. Each study asks for its own sinks.
 
 use super::StudySite;
+use super::fields::{ContainerKind, DecoderStrategy, EncoderStrategy, FieldsCodecIr};
 use super::form_redecode::{Decoder, FormCodecPairIr, SecondDecodeMode};
 use super::hydration::{
     BranchOrder, ClientWalkerIr, EmittedMarkerIr, HydrationProgramIr, LenCmpOp, MarkerPattern, MarkerPred, ServerEmitterGroupIr,
 };
+use super::line_break::{Document, Invalidation};
 use super::metric_quoting::{Branch, Emitter, Encoder};
 use super::negotiation::{
     ExactGuardScope, ExactOverrideGuard, FallbackPolicy, LinkedParserIr, NegotiationModel, NegotiationProgramIr, NegotiationSelectorIr,
@@ -21,6 +23,7 @@ use super::route_match::{
     self, CaptureRestore, LocationSourceId, MalformedHandler, MatcherSpec, PathOp, PathnameReaderIr, ReaderRole, RouteMatchProgramIr,
     SegmentOp, TrailingSlashMode,
 };
+use super::schema::{ExporterPolicy, IntersectionIssuePolicy, ObjectPolicySupport, SchemaCompositionIr, SchemaOpaqueBlocker};
 use super::sourcemaps::{
     AdvertisedOffsetIr, CmpOp, CoordExpr, EvalSinkKind, ExplicitSourceMapIr, LookupApiKind, PrefixPieceIr, SourcemapProgramIr,
     StackRewriterIr, WrapperEvaluatorIr,
@@ -47,6 +50,9 @@ enum Demand {
     Route,
     Hydration,
     Negotiation,
+    Fields,
+    Schema,
+    Lines,
 }
 
 impl Demand {
@@ -64,13 +70,16 @@ impl Demand {
             "__tests__",
         ];
         facts.kind == FileKind::Source
-            && (matches!(self, Self::Form | Self::Replacement | Self::Metric)
+            && (matches!(self, Self::Form | Self::Fields | Self::Lines | Self::Replacement | Self::Metric)
                 || !facts.path.as_str().split('/').any(|s| NON_PROD.contains(&s)))
     }
 
     fn modified(self, base: &str, key: &str) -> bool {
         let api = if base == "globalThis" { key } else { base };
         match self {
+            Self::Fields => matches!(api, "Array" | "Object" | "FormData" | "URLSearchParams"),
+            Self::Schema => matches!(api, "Array" | "Object" | "Set"),
+            Self::Lines => matches!(api, "Math" | "String" | "Array"),
             Self::Route => matches!(api, "String" | "RegExp" | "decodeURIComponent" | "decodeURI"),
             Self::Hydration => matches!(api, "String" | "JSON" | "Number"),
             Self::Negotiation => matches!(api, "String" | "Set" | "Array"),
@@ -145,6 +154,10 @@ enum Value {
     Entry(RangeSource),
     MediaField(RangeSource),
     ExactSet(ExactGuardScope, bool),
+    Column(Column),
+    Schema(SchemaWord),
+    Line(std::rc::Rc<Line>),
+    Undefined,
 }
 
 impl Value {
@@ -212,6 +225,10 @@ struct Observations {
     routes: Routes,
     markers: Markers,
     media: Media,
+    codec: Codec,
+    composition: Composition,
+    edit: Edit,
+    scanners: BTreeMap<FunctionId, Site>,
 }
 
 struct Trace<'p> {
@@ -270,18 +287,24 @@ fn input(program: &Program, id: FunctionId, local: Local) -> Value {
     }
 }
 
+impl<'p> Trace<'p> {
+    fn new(program: &'p Program, demand: Demand) -> Self {
+        Self {
+            program,
+            demand,
+            stack: vec![],
+            bindings: BTreeMap::new(),
+            fields: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            out: Observations::default(),
+            calls: vec![],
+            dependencies: BTreeSet::new(),
+        }
+    }
+}
+
 fn trace(program: &Program, demand: Demand) -> Observations {
-    let mut trace = Trace {
-        program,
-        demand,
-        stack: vec![],
-        bindings: BTreeMap::new(),
-        fields: BTreeMap::new(),
-        seen: BTreeSet::new(),
-        out: Observations::default(),
-        calls: vec![],
-        dependencies: BTreeSet::new(),
-    };
+    let mut trace = Trace::new(program, demand);
     let mut roots = BTreeSet::new();
     let mut callers = BTreeMap::<FunctionId, Vec<FunctionId>>::new();
     for (id, &(file, _)) in program.calls.functions.iter().enumerate() {
@@ -291,6 +314,7 @@ fn trace(program: &Program, demand: Demand) -> Observations {
         }
         let function = program.function(id);
         let relevant = match demand {
+            Demand::Fields | Demand::Schema | Demand::Lines => unreachable!("contract roots are selected at the boundary"),
             Demand::Route => {
                 member(program, Body::Function(id), &["pathname"])
                     || function.calls.iter().any(|c| matches!(c.name.as_str(), "match" | "exec" | "test"))
@@ -365,12 +389,7 @@ fn trace(program: &Program, demand: Demand) -> Observations {
         return trace.out;
     }
     // A caller can supply a literal host, a form field, or an already escaped description.
-    let mut pending: Vec<_> = roots.iter().copied().collect();
-    while let Some(id) = pending.pop() {
-        if let Some(users) = callers.get(&id) {
-            pending.extend(users.iter().copied().filter(|u| roots.insert(*u)));
-        }
-    }
+    extend_callers(&mut roots, &callers);
     for (file, facts) in program.files.iter().enumerate() {
         if demand.accepts(facts) && !trace.seen.contains(&Body::Module(file)) {
             trace.visit(Body::Module(file), &[]);
@@ -388,7 +407,10 @@ fn trace(program: &Program, demand: Demand) -> Observations {
 impl Trace<'_> {
     fn outer(&mut self, file: FileId, slot: &Slot) -> Value {
         if let Slot::Import { import, name } = *slot
-            && matches!(self.demand, Demand::Hydration | Demand::Route | Demand::Negotiation)
+            && matches!(
+                self.demand,
+                Demand::Hydration | Demand::Route | Demand::Negotiation | Demand::Fields | Demand::Schema | Demand::Lines
+            )
         {
             if self.program.files[file].atoms[name as usize] == "*" {
                 return Value::Namespace(file, import);
@@ -503,7 +525,8 @@ impl Trace<'_> {
             self.out.markers.origins.clear();
         }
         self.stack.push(owner);
-        if matches!(self.demand, Demand::Route | Demand::Hydration | Demand::Negotiation) {
+        if matches!(self.demand, Demand::Route | Demand::Hydration | Demand::Negotiation | Demand::Fields | Demand::Schema | Demand::Lines)
+        {
             self.dependencies.insert(file);
         }
         if self.demand == Demand::Redaction {
@@ -517,6 +540,9 @@ impl Trace<'_> {
         let atom = |a: u32| facts.atoms[a as usize].as_str();
         let mut locals = vec![Value::Unknown; body.locals.len()];
         if let Body::Function(id) = owner {
+            if self.demand == Demand::Lines {
+                locals[body.this() as usize] = line(Line::This);
+            }
             if self.demand == Demand::Redaction
                 && let Some(class) = enclosing_class(p, id)
             {
@@ -524,6 +550,12 @@ impl Trace<'_> {
             }
             for i in 0..Local::from(body.params) {
                 let mut v = args.get(i as usize).cloned().unwrap_or_else(|| {
+                    if self.demand == Demand::Schema && i >= 2 && composing(args) {
+                        return Value::Undefined;
+                    }
+                    if matches!(self.demand, Demand::Lines | Demand::Schema) {
+                        return Value::Input(id, i);
+                    }
                     if self.demand == Demand::Sourcemap {
                         if let Some(number) =
                             p.function(id).params.get(i as usize).and_then(|param| param.default.as_ref()).and_then(|d| d.parse().ok())
@@ -549,11 +581,12 @@ impl Trace<'_> {
         let mut branches = BTreeMap::new();
         let sampling = self.demand == Demand::Negotiation && self.out.media.sampling;
         let mut active = BTreeSet::new();
-        if sampling {
+        let branching = sampling || matches!(self.demand, Demand::Schema | Demand::Fields);
+        if branching {
             active.insert(0);
         }
         for &(block, _) in &body.order {
-            if sampling && !active.contains(&block) {
+            if branching && !active.contains(&block) {
                 continue;
             }
             for (at, op) in body.block_ops(block) {
@@ -567,12 +600,22 @@ impl Trace<'_> {
                 if self.demand == Demand::Redaction {
                     self.out.logs.observe(p, site, op, &locals);
                 }
+                let contract = match self.demand {
+                    Demand::Fields => self.codec_op(cx.as_ref(), site, op, &locals),
+                    Demand::Schema => self.schema_op(site, op, &locals),
+                    Demand::Lines => self.line_op(site, op, &locals),
+                    _ => None,
+                };
                 let next = match *op {
+                    _ if let Some(value) = contract => value,
+                    Op::Const { value: Const::Undefined, .. } if matches!(self.demand, Demand::Schema | Demand::Lines) => Value::Undefined,
                     Op::Const { value: Const::Number(n), .. }
                         if n.fract() == 0.
                             && matches!(
                                 self.demand,
-                                Demand::Pointer
+                                Demand::Lines
+                                    | Demand::Schema
+                                    | Demand::Pointer
                                     | Demand::Redaction
                                     | Demand::Sourcemap
                                     | Demand::Hydration
@@ -678,12 +721,21 @@ impl Trace<'_> {
                 } else {
                     next
                 };
+                let next = if self.demand == Demand::Lines && local.name.is_none() {
+                    line_merge(body, block, &branches, &locals[to as usize], next)
+                } else {
+                    next
+                };
                 let old = &mut locals[to as usize];
                 if sampling {
                     if let Value::MediaField(RangeSource::Iteration(i)) = next {
                         self.out.media.read = Some(i);
                     }
                     *old = next;
+                    continue;
+                }
+                if self.demand == Demand::Schema && matches!(old, Value::Schema(SchemaWord::Issues(_))) && matches!(next, Value::Buffer(_))
+                {
                     continue;
                 }
                 if self.demand == Demand::Route
@@ -708,6 +760,34 @@ impl Trace<'_> {
                 }
             }
             let term = &body.blocks[block as usize].term;
+            if self.demand == Demand::Fields {
+                if let Term::Branch { on, test: Test::InstanceOf(class), then, .. } = *term
+                    && matches!(locals[on as usize], Value::Input(_, 0))
+                    && let Value::Global(name) = &locals[class as usize]
+                    && let Some(kind) = container(name)
+                {
+                    self.out.codec.narrowed = Some(kind);
+                    locals[on as usize] = Value::Column(Column::Source);
+                    active.insert(then);
+                } else {
+                    active.extend(body.successors(block));
+                }
+            }
+            if self.demand == Demand::Schema {
+                if let Term::Branch { on, test, .. } = term
+                    && matches!(locals[*on as usize], Value::Schema(SchemaWord::Additional))
+                    && matches!(test, Test::Truthy | Test::Eq { .. })
+                {
+                    self.out.composition.mixed = true;
+                }
+                if let Term::Branch { on, test, then, otherwise } = term
+                    && let Some(holds) = schema_test(&locals, *on, test)
+                {
+                    active.insert(if holds { *then } else { *otherwise });
+                } else {
+                    active.extend(body.successors(block));
+                }
+            }
             if sampling {
                 if let Term::Branch { on, test, then, otherwise } = term {
                     let check = branch_value(body, &locals, *on, test, |op, a, b| self.out.media.binary(op, a, b));
@@ -720,6 +800,15 @@ impl Trace<'_> {
                 } else {
                     active.extend(body.successors(block));
                 }
+            }
+            if self.demand == Demand::Lines
+                && let Term::Branch { on, test, .. } = term
+            {
+                let condition = match test {
+                    Test::Undefined => line_binary(BinOp::Eq, &locals[*on as usize], &Value::Undefined),
+                    _ => branch_value(body, &locals, *on, test, line_binary),
+                };
+                branches.insert(block, condition);
             }
             if self.demand == Demand::Hydration
                 && let Term::Branch { on, test, .. } = term
@@ -758,6 +847,12 @@ impl Trace<'_> {
         {
             self.walker(cx, &branches, &locals);
             self.marker_template(&result);
+        }
+        if self.demand == Demand::Lines {
+            self.out.edit.branches.insert(owner, branches);
+        }
+        if self.demand == Demand::Schema && composing(args) {
+            self.validator(&result);
         }
         if self.demand == Demand::Route {
             result = self.path_return(owner, args, result, &locals);
@@ -810,6 +905,9 @@ impl Trace<'_> {
             && !args.iter().any(|a| a.spread)
         {
             if self.stack.contains(&Body::Function(id)) {
+                if self.demand == Demand::Schema && matches!(first, Value::Schema(SchemaWord::Side(_))) {
+                    return first.clone();
+                }
                 if self.demand == Demand::Redaction {
                     self.out.logs.walk().recursive = true;
                 }
@@ -831,6 +929,12 @@ impl Trace<'_> {
             {
                 self.out.media.read = Some(*i);
                 self.selector(site, MediaPredicate::Pair(id, matches!(a, Value::MediaField(_))));
+            }
+            if self.demand == Demand::Lines {
+                return self.line_invoke(site, id, &inputs);
+            }
+            if self.demand == Demand::Schema && composing(&inputs) {
+                self.out.composition.fold.get_or_insert(site);
             }
             let returned = self.visit(Body::Function(id), &inputs);
             if matches!(callee_value, Value::Function(_)) && matches!(returned, Value::Serialized(..)) {
@@ -862,6 +966,9 @@ impl Trace<'_> {
                     return v;
                 }
             }
+            Demand::Fields => return self.codec_call(&call),
+            Demand::Schema => return self.schema_call(&call),
+            Demand::Lines => return self.line_call(&call),
             Demand::Route => return self.route_call(&call),
             Demand::Hydration => return self.marker_call(&call),
             Demand::Negotiation => return self.media_call(&call),
@@ -3656,4 +3763,1314 @@ impl Trace<'_> {
 
 pub(super) fn negotiation(p: &Program) -> NegotiationProgramIr {
     NegotiationProgramIr { selectors: trace(p, Demand::Negotiation).media.selectors.into_values().collect() }
+}
+
+// A boundary can delegate every operation to another module.
+fn callers_of(p: &Program, mut roots: BTreeSet<FunctionId>) -> BTreeSet<FunctionId> {
+    let mut callers = BTreeMap::<_, Vec<_>>::new();
+    for (id, targets) in p.calls.targets.iter().enumerate() {
+        for &target in targets.iter().flatten() {
+            callers.entry(target).or_default().push(id);
+        }
+    }
+    extend_callers(&mut roots, &callers);
+    roots
+}
+
+fn extend_callers(roots: &mut BTreeSet<FunctionId>, callers: &BTreeMap<FunctionId, Vec<FunctionId>>) {
+    let mut pending: Vec<_> = roots.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        if let Some(users) = callers.get(&id) {
+            pending.extend(users.iter().copied().filter(|u| roots.insert(*u)));
+        }
+    }
+}
+
+fn contract_files(p: &Program, demand: Demand) -> impl Iterator<Item = FileId> {
+    p.files.iter().enumerate().filter(move |(_, f)| demand.accepts(f)).map(|(i, _)| i)
+}
+
+fn sources(p: &Program, files: &BTreeSet<FileId>) -> Vec<(String, String)> {
+    files.iter().map(|&id| digest(p, id)).collect()
+}
+
+fn container(name: &str) -> Option<ContainerKind> {
+    match name {
+        "FormData" => Some(ContainerKind::FormData),
+        "URLSearchParams" => Some(ContainerKind::UrlSearchParams),
+        _ => None,
+    }
+}
+
+fn typed_container(p: &Program, id: FunctionId) -> Option<ContainerKind> {
+    let name = p.function(id).params.first()?.type_text.as_deref()?;
+    let f = &p.files[p.calls.functions[id].0];
+    if f.types.iter().any(|d| d.name == name) || f.decls.iter().any(|d| d.names.iter().any(|n| n == name)) {
+        return None;
+    }
+    container(name)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Column {
+    Source,
+    Keys,
+    Entries,
+    Record,
+    Pair(bool),
+    Key,
+    Item(bool),
+    Bucket(Site),
+    Values(Site),
+    Selected(Site, EncoderStrategy),
+    Scalar,
+    Encoded(Site, EncoderStrategy),
+}
+
+#[derive(Default)]
+struct Codec {
+    narrowed: Option<ContainerKind>,
+    writes: BTreeMap<Site, (Site, EncoderStrategy)>,
+    projections: BTreeMap<Site, (Site, EncoderStrategy)>,
+    outputs: BTreeMap<Site, (ContainerKind, DecoderStrategy)>,
+    guard: Option<(Site, ContainerKind)>,
+    strings: bool,
+}
+
+impl Trace<'_> {
+    fn codec_op(&mut self, cx: Option<&Cx>, site: Site, op: &Op, locals: &[Value]) -> Option<Value> {
+        use Column::*;
+        let get = |i: Local| &locals[i as usize];
+        let codec = &mut self.out.codec;
+        let column = match *op {
+            Op::Binary { op: BinOp::InstanceOf, b, .. } => {
+                if let Value::Global(name) = get(b)
+                    && let Some(kind) = container(name)
+                {
+                    codec.guard = Some((site, kind));
+                }
+                return None;
+            }
+            Op::Iterate { of, .. } => match get(of) {
+                Value::Column(Keys) => Key,
+                Value::Column(Record) => Pair(true),
+                Value::Column(Values(read)) => Selected(*read, EncoderStrategy::ArrayPromotionRecord),
+                Value::Column(Item(true)) => Scalar,
+                Value::Column(Source | Entries) | Value::Input(..) => Pair(false),
+                _ => return None,
+            },
+            Op::Load { base, ref key, .. } => match (get(base), key) {
+                (Value::Column(Pair(_)), crate::model::Key::Index(0)) => Key,
+                (Value::Column(Pair(record)), crate::model::Key::Index(1)) => Item(*record),
+                (Value::Object(s), crate::model::Key::Dynamic(k)) if get(*k) == &Value::Column(Key) => Bucket(*s),
+                (Value::Input(..), crate::model::Key::Dynamic(k)) if get(*k) == &Value::Column(Key) => Item(true),
+                _ => return None,
+            },
+            Op::Store { base, key: crate::model::Key::Dynamic(k), from } if get(k) == &Value::Column(Key) => {
+                let Value::Object(s) = get(base) else { return None };
+                let cx = cx?;
+                let mut first = cx.body.blocks.iter().any(|block| {
+                    let Term::Branch { on, test: Test::In { key }, otherwise, .. } = block.term else { return false };
+                    get(on) == get(base) && get(key) == get(k) && cx.body.blocks[otherwise as usize].ops.contains(&site.op)
+                });
+                for g in observe::guards(cx, site.op) {
+                    first |= match *g.test {
+                        Test::In { key } => !g.holds && get(key) == get(k) && get(g.on) == get(base),
+                        Test::Undefined | Test::Nullish => g.holds && get(g.on) == &Value::Column(Bucket(*s)),
+                        Test::Truthy => !g.holds && get(g.on) == &Value::Column(Bucket(*s)),
+                        _ => false,
+                    };
+                    codec.strings |= matches!(*g.test, Test::TypeOf(a) if cx.atom(a) == "string" && g.holds);
+                }
+                let strategy = match get(from) {
+                    Value::Column(Selected(_, strategy)) => *strategy,
+                    Value::Column(Item(false)) if first => EncoderStrategy::FirstWriteRecord,
+                    Value::Column(Item(false)) => EncoderStrategy::LastWriteRecord,
+                    Value::Column(Values(_)) => EncoderStrategy::ArrayPromotionRecord,
+                    Value::Buffer(b)
+                        if self
+                            .out
+                            .buffers
+                            .get(b)
+                            .is_some_and(|items| items == &[Value::Column(Bucket(*s)), Value::Column(Item(false))]) =>
+                    {
+                        EncoderStrategy::ArrayPromotionRecord
+                    }
+                    _ => EncoderStrategy::Unknown,
+                };
+                codec.writes.insert(*s, (site, strategy));
+                return None;
+            }
+            Op::Spread { from, shallow: false, .. } if matches!(get(from), Value::Column(Source | Entries)) => {
+                Encoded(site, EncoderStrategy::OrderedPairs)
+            }
+            _ => return None,
+        };
+        Some(Value::Column(column))
+    }
+
+    fn codec_call(&mut self, c: &Invocation) -> Value {
+        use Column::*;
+        let site = c.site;
+        let first = c.arg(0);
+        if c.new && c.global == Some("Set") && *first == Value::Column(Keys) {
+            return first.clone();
+        }
+        if c.new
+            && let Some(kind) = c.global.and_then(container)
+        {
+            let strategy = if kind == ContainerKind::UrlSearchParams && matches!(first, Value::Input(..)) {
+                DecoderStrategy::UrlSearchParamsInit
+            } else {
+                DecoderStrategy::Unknown
+            };
+            self.out.codec.outputs.insert(site, (kind, strategy));
+            return Value::Form(site);
+        }
+        let column = match (c.namespace(), c.method, c.recv) {
+            (Some("Object"), Some("fromEntries"), _) if matches!(first, Value::Column(Source | Entries)) => {
+                Encoded(site, EncoderStrategy::LastWriteRecord)
+            }
+            (Some("Array"), Some("from"), _) if matches!(first, Value::Column(Source | Entries)) && c.inputs.len() == 1 => {
+                Encoded(site, EncoderStrategy::OrderedPairs)
+            }
+            (Some("Object"), Some("entries"), _) if matches!(first, Value::Input(..)) => Record,
+            (Some("Object"), Some("keys"), _) if matches!(first, Value::Input(..)) => Keys,
+            (Some("Object"), Some("create"), _) if *first == Value::Null => return Value::Object(site),
+            (_, Some("entries"), Value::Column(Source)) => Entries,
+            (_, Some("keys"), Value::Column(Source)) => Keys,
+            (_, Some("get"), Value::Column(Source)) if *first == Value::Column(Key) => Selected(site, EncoderStrategy::FirstWriteRecord),
+            (_, Some("getAll"), Value::Column(Source)) if *first == Value::Column(Key) => Values(site),
+            (_, Some("forEach" | "map"), recv) if let Value::Function(id) = first => {
+                let args = match recv {
+                    Value::Column(Source) => vec![Value::Column(Item(false)), Value::Column(Key)],
+                    Value::Column(Entries) | Value::Input(..) => vec![Value::Column(Pair(false))],
+                    Value::Column(Record) => vec![Value::Column(Pair(true))],
+                    Value::Column(Keys) => vec![Value::Column(Key)],
+                    Value::Column(Values(read)) => vec![Value::Column(Selected(*read, EncoderStrategy::ArrayPromotionRecord))],
+                    Value::Column(Item(true)) => vec![Value::Column(Scalar)],
+                    _ => return Value::Unknown,
+                };
+                return self.visit(Body::Function(*id), &args);
+            }
+            (_, Some("push"), Value::Column(Bucket(s))) if *first == Value::Column(Item(false)) => {
+                self.out.codec.writes.insert(*s, (site, EncoderStrategy::ArrayPromotionRecord));
+                return Value::Unknown;
+            }
+            (_, Some("push"), Value::Buffer(Buffer::Array(s)))
+                if let Value::Buffer(pair) = first
+                    && self.out.buffers.get(pair).is_some_and(|v| v == &[Value::Column(Key), Value::Column(Item(false))]) =>
+            {
+                self.out.codec.writes.insert(*s, (site, EncoderStrategy::OrderedPairs));
+                return Value::Unknown;
+            }
+            (_, Some(op @ ("set" | "append")), Value::Form(s)) if *first == Value::Column(Key) => {
+                if let Some((_, dec)) = self.out.codec.outputs.get_mut(s) {
+                    let item = match c.arg(1) {
+                        Value::Column(Selected(read, strategy)) => {
+                            self.out.codec.projections.insert(*s, (*read, *strategy));
+                            &Value::Column(Scalar)
+                        }
+                        value => value,
+                    };
+                    *dec = match (item, op) {
+                        (Value::Column(Item(false)), "set") => DecoderStrategy::PairsSet,
+                        (Value::Column(Item(false)), _) => DecoderStrategy::PairsAppend,
+                        (Value::Column(Scalar | Item(true)), "set") => DecoderStrategy::RecordArrayFlattenSet,
+                        (Value::Column(Scalar), _) => DecoderStrategy::RecordArrayFlattenAppend,
+                        (Value::Column(Item(true)), _) if *dec == DecoderStrategy::RecordArrayFlattenAppend => *dec,
+                        (Value::Column(Item(true)), _) => DecoderStrategy::RecordSingleAppend,
+                        _ => DecoderStrategy::Unknown,
+                    }
+                }
+                return Value::Unknown;
+            }
+            _ => return Value::Unknown,
+        };
+        Value::Column(column)
+    }
+}
+
+struct Endpoint {
+    id: FunctionId,
+    site: Site,
+    files: BTreeSet<FileId>,
+    strings: bool,
+}
+
+pub(super) fn fields(p: &Program) -> Vec<FieldsCodecIr> {
+    let candidates: BTreeSet<_> = contract_files(p, Demand::Fields)
+        .flat_map(|file| p.functions_of(file))
+        .filter(|&id| {
+            typed_container(p, id).is_some()
+                || Body::Function(id).flow(p).is_some_and(|b| {
+                    b.ops.iter().any(|op| match op {
+                        Op::Call { new: true, callee: CalleeRef::Global(a), .. } | Op::LoadOuter { slot: Slot::Global(a), .. } => {
+                            container(&p.files[p.calls.functions[id].0].atoms[*a as usize]).is_some()
+                        }
+                        _ => false,
+                    })
+                })
+        })
+        .collect();
+    if candidates.is_empty() {
+        return vec![];
+    }
+    let roots = callers_of(p, candidates);
+    let mut trace = Trace::new(p, Demand::Fields);
+    let mut result = Vec::new();
+    for file in roots.iter().map(|&id| p.calls.functions[id].0).collect::<BTreeSet<_>>() {
+        trace.visit(Body::Module(file), &[]);
+        let mut groups = BTreeMap::<Option<Site>, Vec<FunctionId>>::new();
+        let mut owners = BTreeMap::new();
+        for ((object, _), v) in &trace.fields {
+            if let Value::Function(id) = v
+                && object.body.file(p) == file
+            {
+                owners.insert(*id, *object);
+            }
+        }
+        for id in p.functions_of(file) {
+            let f = p.function(id);
+            if f.parent.is_none() && !f.params.is_empty() && (owners.contains_key(&id) || roots.contains(&id) || !f.exported_as.is_empty())
+            {
+                groups.entry(owners.get(&id).copied()).or_default().push(id);
+            }
+        }
+        for (group, ids) in groups {
+            if !ids.iter().any(|id| roots.contains(id)) {
+                continue;
+            }
+            let mut guard = None;
+            let mut encoders = vec![];
+            let mut decoders = vec![];
+            for id in ids {
+                let owner = Body::Function(id);
+                let Some(body) = owner.flow(p) else { continue };
+                if body.ops.is_empty() {
+                    continue;
+                }
+                let typed = typed_container(p, id);
+                let kind = typed.or(guard.map(|(_, kind)| kind));
+                let arg = if typed.is_some() || (guard.is_some() && !body.ops.iter().any(|o| matches!(o, Op::Call { new: true, .. }))) {
+                    Value::Column(Column::Source)
+                } else {
+                    Value::Input(id, 0)
+                };
+                trace.out.codec = Codec::default();
+                let returned = trace.visit(owner, &[arg]);
+                let codec = &trace.out.codec;
+                if let Some(g) = codec.guard
+                    && group.is_some()
+                {
+                    guard = Some(g);
+                    continue;
+                }
+                let endpoint = |site| Endpoint { id, site, files: trace.dependencies.clone(), strings: codec.strings };
+                if let Value::Form(s) = returned
+                    && let Some(&(kind, dec)) = codec.outputs.get(&s)
+                {
+                    if typed == Some(kind)
+                        && let Some(&(read, strategy)) = codec.projections.get(&s)
+                    {
+                        encoders.push((endpoint(read), kind, strategy));
+                    }
+                    decoders.push((endpoint(s), kind, dec));
+                    continue;
+                }
+                let Some(kind) = kind.or(codec.narrowed) else { continue };
+                let (site, enc) = match returned {
+                    Value::Column(Column::Encoded(s, enc)) => (s, enc),
+                    Value::Object(s) | Value::Buffer(Buffer::Array(s)) if codec.writes.contains_key(&s) => codec.writes[&s],
+                    _ if group.is_some() => (Site::new(owner, 0), EncoderStrategy::Unknown),
+                    _ => continue,
+                };
+                encoders.push((endpoint(site), kind, enc));
+            }
+            for (enc, kind, encoder_strategy) in encoders {
+                let Some((dec, _, decoder_strategy)) =
+                    decoders.iter().filter(|(_, k, _)| *k == kind).min_by_key(|(d, _, _)| (d.id < enc.id, d.id.abs_diff(enc.id)))
+                else {
+                    continue;
+                };
+                let files = enc.files.union(&dec.files).copied().collect::<BTreeSet<_>>();
+                let name = if enc.id == dec.id {
+                    p.function(enc.id).label().to_string()
+                } else {
+                    format!("{}/{}", p.function(enc.id).label(), p.function(dec.id).label())
+                };
+                let path = p.files[file].path.to_string();
+                result.push(FieldsCodecIr {
+                    id_key: format!("{path}::{name}"),
+                    name,
+                    container: kind,
+                    path,
+                    source_digests: sources(p, &files),
+                    encoder_strategy,
+                    decoder_strategy: if files.is_disjoint(&trace.out.hazards) { *decoder_strategy } else { DecoderStrategy::Unknown },
+                    encoder_site: evidence(p, enc.site, "Encode the field entries"),
+                    decoder_site: evidence(p, dec.site, "Reconstruct the field container"),
+                    guard_site: guard.map(|(site, _)| evidence(p, site, "Select the field container")),
+                    encoder_note: None,
+                    decoder_note: None,
+                    filters_string_only: enc.strings,
+                });
+            }
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SchemaWord {
+    Document,
+    Additional,
+    Parts,
+    Side(u8),
+    Projected(u8),
+    Issues(u8),
+    Set(u8),
+}
+
+fn composing(args: &[Value]) -> bool {
+    matches!(args, [Value::Schema(SchemaWord::Side(a)),Value::Schema(SchemaWord::Side(b)),..] if a!=b)
+}
+
+fn schema_test(locals: &[Value], on: Local, test: &Test) -> Option<bool> {
+    let v = &locals[on as usize];
+    match (test, v) {
+        (Test::Truthy, Value::Flag(b)) => Some(*b),
+        (Test::Nullish | Test::Undefined | Test::Truthy, Value::Undefined) => Some(!matches!(test, Test::Truthy)),
+        (Test::Nullish | Test::Undefined, Value::Object(_)) => Some(false),
+        (Test::Eq { other, .. }, Value::Flag(_) | Value::Literal(_))
+            if matches!(locals[*other as usize], Value::Flag(_) | Value::Literal(_)) =>
+        {
+            Some(v == &locals[*other as usize])
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Composition {
+    input: Option<Site>,
+    fold: Option<Site>,
+    mixed: bool,
+    closed: bool,
+    spread: BTreeMap<Site, u8>,
+    policy: Option<(Site, IntersectionIssuePolicy)>,
+    composite: Option<Site>,
+    exporting: bool,
+    export: Option<(Site, ExporterPolicy)>,
+    stripped: bool,
+    closed_sides: u8,
+    merged: BTreeSet<Site>,
+    blocker: Option<(Site, &'static str)>,
+    dialect: Option<&'static str>,
+}
+
+impl Composition {
+    fn merge(&mut self, site: Site, dest: Site) {
+        self.merged.insert(dest);
+        if !self.exporting {
+            self.policy = Some((site, IntersectionIssuePolicy::MergedAllowedKeys));
+        }
+    }
+
+    fn store(&mut self, site: Site, object: Site, key: &str, v: &Value) {
+        if !self.exporting {
+            if key == "allOf" && self.fold.is_some() {
+                self.policy = Some((site, IntersectionIssuePolicy::IndependentConjunction));
+            }
+            if key == "additionalProperties" {
+                self.mixed |= matches!(v, Value::Schema(SchemaWord::Additional));
+                self.closed |= *v == Value::Flag(false);
+            } else {
+                self.closed |= matches!(v, Value::Flag(true)) && self.fold.is_none();
+            }
+            return;
+        }
+        match key {
+            "allOf" => {
+                self.export =
+                    Some((site, if self.stripped { ExporterPolicy::StripMemberClosedInAllOf } else { ExporterPolicy::PreserveAllOf }))
+            }
+            "properties" if matches!(v, Value::Object(s) if self.merged.contains(s)) => {
+                self.merged.insert(object);
+                self.export = Some((site, ExporterPolicy::FlattenOpenObject));
+            }
+            "additionalProperties" if self.merged.contains(&object) && (*v == Value::Flag(false) || self.closed_sides == 3) => {
+                self.export = Some((site, ExporterPolicy::FlattenClosedMergedProperties))
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Trace<'_> {
+    fn schema_op(&mut self, site: Site, op: &Op, locals: &[Value]) -> Option<Value> {
+        use SchemaWord::*;
+        let get = |i: Local| &locals[i as usize];
+        let f = &self.program.files[site.body.file(self.program)];
+        let atom = |a: u32| f.atoms[a as usize].as_str();
+        let state = &mut self.out.composition;
+        match *op {
+            Op::Const { value: Const::String(a), .. } => {
+                for (marker, name) in [
+                    ("2020-12", "JSON Schema 2020-12"),
+                    ("2019-09", "JSON Schema 2019-09"),
+                    ("draft-07", "JSON Schema Draft-07"),
+                    ("draft-04", "JSON Schema Draft-04"),
+                    ("openapi-3.1", "OpenAPI 3.1"),
+                    ("openapi-3.0", "OpenAPI 3.0"),
+                ] {
+                    if atom(a).contains(marker) {
+                        state.dialect = Some(name);
+                    }
+                }
+            }
+            Op::Binary { op: BinOp::Eq | BinOp::StrictEq | BinOp::NotEq | BinOp::StrictNotEq, a, b, .. }
+                if matches!(
+                    (get(a), get(b)),
+                    (Value::Schema(Additional), Value::Flag(_)) | (Value::Flag(_), Value::Schema(Additional))
+                ) =>
+            {
+                state.mixed = true;
+            }
+            Op::Binary { op: BinOp::Eq | BinOp::StrictEq, a, b, .. }
+                if matches!(get(a), Value::Flag(_) | Value::Literal(_) | Value::Undefined)
+                    && matches!(get(b), Value::Flag(_) | Value::Literal(_) | Value::Undefined) =>
+            {
+                return Some(Value::Flag(get(a) == get(b)));
+            }
+            Op::Load { base, ref key, .. } => {
+                let key = match key {
+                    Key::Static(a) => atom(*a),
+                    _ => "",
+                };
+                match (get(base), key) {
+                    (Value::Schema(Document), "allOf") => {
+                        state.input.get_or_insert(site);
+                        return Some(Value::Schema(Parts));
+                    }
+                    (Value::Schema(Document), "additionalProperties") => return Some(Value::Schema(Additional)),
+                    (Value::Schema(Parts), "length") => return Some(Value::Number),
+                    (Value::Schema(Parts), _) => {
+                        return Some(Value::Schema(Side(if matches!(op, Op::Load { key: Key::Index(0), .. }) { 1 } else { 2 })));
+                    }
+                    (Value::Schema(Side(i)), key) => {
+                        if key == "additionalProperties" && state.exporting {
+                            state.closed_sides |= *i;
+                        }
+                        return Some(Value::Schema(Projected(*i)));
+                    }
+                    (Value::Schema(Issues(i)), _) => return Some(Value::Schema(Issues(*i))),
+                    (Value::Undefined, _) => return Some(Value::Undefined),
+                    (Value::Object(s), _) if !self.fields.contains_key(&(*s, key.into())) => return Some(Value::Undefined),
+                    _ => {}
+                }
+            }
+            Op::Store { base, key: Key::Static(k), from } if let Value::Object(s) = get(base) => state.store(site, *s, atom(k), get(from)),
+            Op::Delete { base, key: Key::Static(k), .. }
+                if atom(k) == "additionalProperties" && matches!(get(base), Value::Schema(Side(_))) =>
+            {
+                state.stripped = true
+            }
+            Op::Iterate { of, .. } => match get(of) {
+                Value::Schema(Parts) => return Some(Value::Schema(Side(2))),
+                Value::Schema(Issues(_)) => return Some(get(of).clone()),
+                _ => {}
+            },
+            Op::Spread { to, from, shallow } => {
+                let dest = match get(to) {
+                    Value::Object(s) | Value::Buffer(Buffer::Array(s)) => *s,
+                    _ => return None,
+                };
+                match (shallow, get(from)) {
+                    (true, Value::Schema(Projected(i) | Side(i))) => {
+                        let mask = state.spread.entry(dest).or_default();
+                        *mask |= *i;
+                        if *mask == 3 {
+                            state.merge(site, dest);
+                        }
+                    }
+                    (false, Value::Schema(Issues(i))) => {
+                        let mask = state.spread.entry(dest).or_default();
+                        *mask |= *i;
+                        if *mask == 3 {
+                            state.policy = Some((site, IntersectionIssuePolicy::IndependentConjunction));
+                        }
+                    }
+                    _ => {}
+                }
+                return Some(get(to).clone());
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn validator(&mut self, result: &Value) {
+        let Value::Object(s) = result else { return };
+        if self.out.composition.exporting || self.out.composition.composite.is_some() {
+            return;
+        }
+        self.out.composition.composite = Some(*s);
+        let methods: Vec<_> = self
+            .fields
+            .iter()
+            .filter_map(|((object, _), v)| match v {
+                Value::Function(id) if object == s => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for id in methods {
+            self.visit(Body::Function(id), &[]);
+        }
+    }
+
+    fn schema_call(&mut self, c: &Invocation) -> Value {
+        use SchemaWord::*;
+        let site = c.site;
+        let arg = c.arg(0);
+        if matches!(c.global, Some("Function" | "eval")) {
+            self.out.composition.blocker = Some((site, "Dynamic Function or eval cannot be proved statically"));
+        }
+        if matches!(c.method, Some("superRefine" | "refine" | "transform" | "custom")) {
+            self.out.composition.blocker = Some((site, "Opaque user refinement on the composed schema"));
+        }
+        match (c.recv, c.method, arg) {
+            (Value::Schema(Parts), Some("map"), _) => return c.recv.clone(),
+            (Value::Schema(Parts), Some("reduce" | "reduceRight"), callback) => {
+                self.out.composition.fold = Some(site);
+                if let Value::Function(id) = callback {
+                    return self.visit(Body::Function(*id), &[Value::Schema(Side(1)), Value::Schema(Side(2))]);
+                }
+            }
+            (Value::Schema(Side(i)), Some(_), _) if !self.out.composition.exporting => return Value::Schema(Issues(*i)),
+            (_, _, Value::Schema(Issues(i))) if c.global == Some("Set") => return Value::Schema(Set(*i)),
+            (Value::Schema(Set(i)), Some("has"), Value::Schema(Issues(j))) if i != j => {
+                self.out.composition.policy = Some((site, IntersectionIssuePolicy::IntersectUnrecognizedKeys));
+            }
+            (Value::Schema(Issues(_)), Some("filter" | "map" | "flatMap" | "forEach"), Value::Function(id)) => {
+                self.visit(Body::Function(*id), std::slice::from_ref(c.recv));
+                return c.recv.clone();
+            }
+            (_, Some("assign"), Value::Object(dest)) if c.namespace() == Some("Object") => {
+                let mask = c.inputs.iter().fold(0, |mask, v| match v {
+                    Value::Schema(Projected(i) | Side(i)) => mask | i,
+                    _ => mask,
+                });
+                if mask == 3 {
+                    self.out.composition.merge(site, *dest);
+                }
+                return arg.clone();
+            }
+            _ if composing(c.inputs) => {
+                self.out.composition.fold.get_or_insert(site);
+            }
+            _ => {}
+        }
+        Value::Unknown
+    }
+}
+
+fn exporter(p: &Program, id: FunctionId) -> bool {
+    let f = &p.files[p.calls.functions[id].0];
+    Body::Function(id).flow(p).is_some_and(|body| {
+        body.ops.iter().any(|op| match *op {
+            Op::Store { key: Key::Static(k), .. } => matches!(f.atoms[k as usize].as_str(), "allOf" | "properties"),
+            Op::Delete { key: Key::Static(k), .. } => f.atoms[k as usize] == "additionalProperties",
+            _ => false,
+        })
+    })
+}
+
+pub(super) fn schema(p: &Program) -> Vec<SchemaCompositionIr> {
+    let functions = || contract_files(p, Demand::Schema).flat_map(|file| p.functions_of(file));
+    let importers: Vec<_> = functions().filter(|&id| member(p, Body::Function(id), &["allOf"])).collect();
+    if importers.is_empty() {
+        return vec![];
+    }
+    let exporters = callers_of(p, functions().filter(|&id| exporter(p, id)).collect());
+    let exporters: Vec<_> = exporters
+        .into_iter()
+        .filter(|&id| {
+            let f = p.function(id);
+            f.parent.is_none() && !member(p, Body::Function(id), &["allOf"])
+        })
+        .collect();
+    let mut trace = Trace::new(p, Demand::Schema);
+    let mut pipelines = vec![];
+    for id in importers {
+        let owner = Body::Function(id);
+        let file = owner.file(p);
+        if !trace.seen.contains(&Body::Module(file)) {
+            trace.visit(Body::Module(file), &[]);
+        }
+        trace.out.composition = Composition::default();
+        trace.visit(owner, &[Value::Schema(SchemaWord::Document)]);
+        let state = &trace.out.composition;
+        let Some(input) = state.input else { continue };
+        let Some(fold) = state.fold.or(state.blocker.map(|(site, _)| site)) else { continue };
+        let (validation, policy) = state.policy.unwrap_or((fold, IntersectionIssuePolicy::IndependentConjunction));
+        let validator = state.composite.map_or(validation.body, |s| s.body);
+        let runtime = validator.file(p);
+        let mut files = trace.dependencies.clone();
+        let mut export = None;
+        if let Some(composite) = state.composite {
+            trace.out.composition.exporting = true;
+            for &candidate in &exporters {
+                let declaration = Body::Function(candidate);
+                let other = declaration.file(p);
+                if !(files.contains(&other) || p.imports.of(other).any(|(_, target, _)| files.contains(&target))) {
+                    continue;
+                }
+                trace.out.composition.export = None;
+                trace.out.composition.stripped = false;
+                trace.out.composition.closed_sides = 0;
+                trace.visit(declaration, &[Value::Object(composite)]);
+                if let Some(found) = trace.out.composition.export {
+                    export = Some(found);
+                    files.extend(&trace.dependencies);
+                    break;
+                }
+            }
+        }
+        let state = &trace.out.composition;
+        let blocker = state
+            .blocker
+            .or_else(|| state.policy.is_none().then_some((fold, "The allOf combinator could not be resolved to a validator")))
+            .or_else(|| (!files.is_disjoint(&trace.out.hazards)).then_some((fold, "Modified schema operations")));
+        let (importer_path, importer_digest) = digest(p, file);
+        let (validator_path, validator_digest) = digest(p, runtime);
+        let importer_name = label(p, owner).to_owned();
+        let validator_name = label(p, validator).to_owned();
+        let exporter_policy = export.map_or(ExporterPolicy::None, |(_, policy)| policy);
+        let object_policy = if state.mixed {
+            ObjectPolicySupport::ClosedAndOpen
+        } else if state.closed {
+            ObjectPolicySupport::ClosedOnly
+        } else {
+            ObjectPolicySupport::OpenOnly
+        };
+        pipelines.push(SchemaCompositionIr {
+            id_key: format!("{importer_path}::{importer_name}->{validator_path}::{validator_name}"),
+            importer_path,
+            importer_name,
+            importer_digest,
+            validator_path,
+            validator_name,
+            validator_digest,
+            exporter_path: export.map(|(s, _)| p.files[s.body.file(p)].path.to_string()),
+            exporter_name: export.map(|(s, _)| label(p, s.body).into()),
+            exporter_digest: export.map(|(s, _)| digest(p, s.body.file(p)).1),
+            dialect: state.dialect.unwrap_or("JSON Schema").into(),
+            object_policy,
+            importer_sets_independent: policy == IntersectionIssuePolicy::IndependentConjunction,
+            importer_flag_detail: None,
+            validator_policy: policy,
+            validator_rejects_wrong_kind: true,
+            validator_detail: match policy {
+                IntersectionIssuePolicy::IndependentConjunction => "Preserves both members' rejections",
+                IntersectionIssuePolicy::MergedAllowedKeys => "Combines both members' properties before validation",
+                _ => "Keeps only keys rejected by both members",
+            }
+            .into(),
+            exporter_policy,
+            exporter_detail: export.map(|(_, policy)| {
+                match policy {
+                    ExporterPolicy::StripMemberClosedInAllOf => "Removes the members’ property restrictions",
+                    ExporterPolicy::FlattenOpenObject => "Combines both property sets in an open object",
+                    ExporterPolicy::FlattenClosedMergedProperties => "Closes the union of both property sets",
+                    _ => "Preserves each member of allOf",
+                }
+                .into()
+            }),
+            importer_site: evidence(p, input, "Read the allOf members"),
+            allof_fold_site: evidence(p, fold, "Combine the allOf members"),
+            validator_site: evidence(p, validation, "Validate the combined object"),
+            issue_merge_site: state.policy.map(|(s, _)| evidence(p, s, "Combine member results")),
+            exporter_site: export.map(|(s, _)| evidence(p, s, "Export the combined schema")),
+            opaque_blocker: blocker.map(|(site, detail)| SchemaOpaqueBlocker { site: evidence(p, site, detail), detail: detail.into() }),
+        })
+    }
+    pipelines
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Line {
+    This,
+    Counter(Site),
+    Member(Value, String),
+    Index(Value, Value),
+    Binary(BinOp, Value, Value),
+    Logical(bool, Value, Value),
+    Slice(Value, Vec<Value>),
+    Invoke(FunctionId, Vec<Value>),
+    Item,
+    TypeOf(Value),
+}
+
+fn line(expr: Line) -> Value {
+    Value::Line(std::rc::Rc::new(expr))
+}
+
+impl Value {
+    fn expr(&self) -> Option<&Line> {
+        if let Value::Line(v) = self { Some(v) } else { None }
+    }
+
+    fn operands(&self, op: BinOp) -> Option<(&Value, &Value)> {
+        let Line::Binary(actual, a, b) = self.expr()? else { return None };
+        (*actual == op).then_some((a, b))
+    }
+
+    fn field_of(&self, base: &Value) -> Option<&str> {
+        let Line::Member(object, key) = self.expr()? else { return None };
+        (object == base).then_some(key)
+    }
+}
+
+fn line_binary(op: BinOp, a: &Value, b: &Value) -> Value {
+    line(Line::Binary(if op == BinOp::StrictEq { BinOp::Eq } else { op }, a.clone(), b.clone()))
+}
+
+fn plus(a: &Value, b: &Value) -> Value {
+    line_binary(BinOp::Add, a, b)
+}
+fn minus(a: &Value, b: &Value) -> Value {
+    line_binary(BinOp::Sub, a, b)
+}
+fn length(a: &Value) -> Value {
+    line(Line::Member(a.clone(), "length".into()))
+}
+fn indexed(a: &Value, b: &Value) -> Value {
+    line(Line::Index(a.clone(), b.clone()))
+}
+
+#[derive(Default)]
+struct Edit {
+    stores: Vec<(Site, Value, Value, Value)>,
+    splices: Vec<(Site, Value, Vec<Value>)>,
+    pushes: Vec<(Site, Value, Value)>,
+    steps: Vec<(Site, Value)>,
+    branches: BTreeMap<Body, BTreeMap<BlockId, Value>>,
+    calls: Vec<(Site, FunctionId, Vec<Value>)>,
+    paths: BTreeMap<Site, Vec<Site>>,
+}
+
+impl Trace<'_> {
+    fn line_op(&mut self, site: Site, op: &Op, locals: &[Value]) -> Option<Value> {
+        let p = self.program;
+        let f = &p.files[site.body.file(p)];
+        let get = |i: Local| &locals[i as usize];
+        let value = |k: &Key| match *k {
+            Key::Index(i) => Value::Integer(i.into()),
+            Key::Static(a) => Value::Literal(f.atoms[a as usize].clone()),
+            Key::Dynamic(i) => get(i).clone(),
+        };
+        let edit = &mut self.out.edit;
+        Some(match *op {
+            Op::Load { base, ref key, .. } => {
+                let s = span(p, site);
+                if let Some(answer) = f.oracle_types.get(&(s.start, s.end))
+                    && let [crate::model::Literal::Number(n)] = answer.literals.as_slice()
+                    && n.fract() == 0.
+                {
+                    return Some(Value::Integer(*n as i64));
+                }
+                let obj = get(base);
+                if matches!(obj, Value::Object(_) | Value::Global(_) | Value::Namespace(..)) {
+                    return None;
+                }
+                match value(key) {
+                    Value::Literal(name) => line(Line::Member(obj.clone(), name)),
+                    i => indexed(obj, &i),
+                }
+            }
+            Op::Store { base, ref key, from } => {
+                edit.stores.push((site, get(base).clone(), value(key), get(from).clone()));
+                if matches!(get(from), Value::Undefined) {
+                    edit.paths.insert(site, self.calls.clone());
+                }
+                return None;
+            }
+            Op::Copy { to, from }
+                if *get(from) == Value::Integer(0)
+                    && site
+                        .body
+                        .flow(p)?
+                        .blocks
+                        .iter()
+                        .any(|b| matches!(b.term, Term::Branch{on,test:Test::Compare(Cmp::Lt,_),..} if on==to)) =>
+            {
+                line(Line::Counter(site))
+            }
+            Op::Copy { to, from } if get(from).operands(BinOp::Add) == Some((get(to), &Value::Integer(1))) => {
+                edit.steps.push((site, get(to).clone()));
+                get(to).clone()
+            }
+            Op::Copy { to, from }
+                if to < site.body.flow(p)?.this() && *get(from) == Value::Integer(0) && matches!(get(to), Value::Input(..)) =>
+            {
+                get(to).clone()
+            }
+            Op::Binary { op, a, b, .. } => line_binary(op, get(a), get(b)),
+            Op::Unary { op: UnOp::TypeOf, a, .. } => line(Line::TypeOf(get(a).clone())),
+            Op::Iterate { .. } => line(Line::Item),
+            _ => return None,
+        })
+    }
+
+    fn line_call(&mut self, c: &Invocation) -> Value {
+        match (c.method, c.inputs) {
+            (Some("charCodeAt" | "charAt"), [i]) => indexed(c.recv, i),
+            (Some("slice" | "substring"), args) => line(Line::Slice(c.recv.clone(), args.to_vec())),
+            (Some("max"), [a, Value::Integer(0)]) if c.namespace() == Some("Math") => a.clone(),
+            (Some("push"), [arg]) => {
+                self.out.edit.pushes.push((c.site, c.recv.clone(), arg.clone()));
+                Value::Unknown
+            }
+            (Some("splice"), [_, _, _]) if matches!(&c.site.body.flow(self.program).unwrap().ops[c.site.op as usize],Op::Call{args,..} if args[2].spread) =>
+            {
+                self.out.edit.splices.push((c.site, c.recv.clone(), c.inputs.to_vec()));
+                self.out.edit.paths.insert(c.site, self.calls.clone());
+                Value::Unknown
+            }
+            _ => Value::Unknown,
+        }
+    }
+
+    fn line_invoke(&mut self, site: Site, id: FunctionId, args: &[Value]) -> Value {
+        let p = self.program;
+        self.out.edit.calls.push((site, id, args.to_vec()));
+        let body = Body::Function(id);
+        if self.out.scanners.contains_key(&id)
+            || p.function(id).class.is_some()
+            || body.flow(p).is_some_and(|b| b.blocks.iter().filter(|b| matches!(b.term, Term::Return(Some(_)))).count() > 1)
+        {
+            self.dependencies.insert(body.file(p));
+            return line(Line::Invoke(id, args.to_vec()));
+        }
+        self.visit(body, args)
+    }
+
+    fn inspect(&mut self, id: FunctionId) -> (Value, Edit) {
+        self.out.edit = Edit::default();
+        let result = self.visit(Body::Function(id), &[]);
+        (result, std::mem::take(&mut self.out.edit))
+    }
+}
+
+fn line_merge(body: &FlowBody, block: BlockId, branches: &BTreeMap<BlockId, Value>, old: &Value, next: Value) -> Value {
+    if !matches!(old, Value::Line(_)) {
+        return next;
+    }
+    for (&id, condition) in branches.iter().rev() {
+        let Term::Branch { then, otherwise, .. } = body.blocks[id as usize].term else { continue };
+        if condition == old && (then == block || otherwise == block) {
+            return line(Line::Logical(then == block, old.clone(), next));
+        }
+    }
+    next
+}
+
+// Evaluate the paths to a use within one iteration. Unrelated predicates leave both edges possible.
+fn reaches(p: &Program, site: Site, branches: &BTreeMap<BlockId, Value>, test: &impl Fn(&Value) -> Option<bool>) -> bool {
+    let b = site.body.flow(p).unwrap();
+    let mut live = BTreeSet::from([0]);
+    for &(id, _) in &b.order {
+        if !live.contains(&id) {
+            continue;
+        }
+        let block = &b.blocks[id as usize];
+        if block.ops.contains(&site.op) {
+            return true;
+        }
+        if let Term::Branch { then, otherwise, .. } = block.term
+            && let Some(holds) = branches.get(&id).and_then(test)
+        {
+            live.insert(if holds { then } else { otherwise });
+        } else {
+            live.extend(b.successors(id));
+        }
+    }
+    false
+}
+
+fn evaluate(v: &Value, test: &impl Fn(&Value) -> Option<bool>) -> Option<bool> {
+    if let Some(Line::Logical(and, a, b)) = v.expr() {
+        let left = evaluate(a, test)?;
+        if left == *and { evaluate(b, test) } else { Some(left) }
+    } else {
+        test(v)
+    }
+}
+
+fn scanner(p: &Program, id: FunctionId, returned: &Value, edit: &Edit) -> Option<Site> {
+    let owner = Body::Function(id);
+    let b = owner.flow(p)?;
+    let [(site, out, value)] = edit.pushes.as_slice() else { return None };
+    if out != returned || b.params != 3 || !b.order.iter().any(|&(_, head)| head) {
+        return None;
+    }
+    let text = Value::Input(id, 0);
+    let base = Value::Input(id, 2);
+    let zero = Value::Integer(0);
+    let one = Value::Integer(1);
+    let branches = edit.branches.get(&owner)?;
+    let (offset, Value::Integer(1)) = value.operands(BinOp::Add)? else { return None };
+    let (origin, index) = offset.operands(BinOp::Add)?;
+    let (seed, _, _, _) = edit.stores.iter().find(|(_, _, k, v)| *k == zero && *v == base)?;
+    let seeded = |initial| reaches(p, *seed, branches, &|v| (*v == Value::Input(id, 1)).then_some(initial));
+    if *origin != base
+        || !matches!(index.expr(), Some(Line::Counter(_)))
+        || !seeded(true)
+        || seeded(false)
+        || !branches.values().any(|v| *v == line_binary(BinOp::Lt, index, &length(&text)))
+    {
+        return None;
+    }
+    let current = indexed(&text, index);
+    let next = indexed(&text, &plus(index, &one));
+    for first in [10, 13, 120] {
+        for second in [10, 13, 120] {
+            let check = |v: &Value| {
+                evaluate(v, &|v| {
+                    let (a, b) = v.operands(BinOp::Eq)?;
+                    let code = if *a == current {
+                        first
+                    } else if *a == next {
+                        second
+                    } else {
+                        return None;
+                    };
+                    Some(*b == Value::Integer(code))
+                })
+            };
+            let pushes = reaches(p, *site, branches, &check);
+            let steps = edit.steps.iter().filter(|(at, i)| at.body == owner && i == index && reaches(p, *at, branches, &check)).count();
+            if pushes != matches!(first, 10 | 13) || steps != 1 + usize::from(first == 13 && second == 10) {
+                return None;
+            }
+        }
+    }
+    Some(*site)
+}
+
+struct Replacement<'a> {
+    site: Site,
+    text: &'a Value,
+    insert: &'a Value,
+    start: &'a Value,
+    end: &'a Value,
+}
+
+impl Edit {
+    fn replacement(&self) -> Option<Replacement<'_>> {
+        self.stores.iter().find_map(|(site, object, key, value)| {
+            let (prefix, right) = value.operands(BinOp::Add)?;
+            let (left, insert) = prefix.operands(BinOp::Add)?;
+            let Line::Slice(text, head) = left.expr()? else { return None };
+            let Line::Slice(other, tail) = right.expr()? else { return None };
+            let [Value::Integer(0), start] = head.as_slice() else { return None };
+            let [end, rest @ ..] = tail.as_slice() else { return None };
+            if object.expr() != Some(&Line::This)
+                || text != other
+                || text.field_of(object)? != key.literal()?
+                || !(rest.is_empty() || rest == [length(text)])
+            {
+                return None;
+            }
+            Some(Replacement { site: *site, text, insert, start, end })
+        })
+    }
+
+    fn reachable(&self, p: &Program, site: Site, test: &impl Fn(&Value) -> Option<bool>) -> bool {
+        self.paths
+            .get(&site)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain([site])
+            .all(|s| self.branches.get(&s.body).is_some_and(|branches| reaches(p, s, branches, test)))
+    }
+
+    fn invalidation(&self, p: &Program, r: &Replacement, cache: &Value, splice: Site) -> Option<Invalidation> {
+        let mut clears = Vec::new();
+        for (site, base, key, value) in &self.stores {
+            if *value == Value::Undefined && base.expr() == Some(&Line::This) {
+                if key.literal() != cache.field_of(base) {
+                    return None;
+                }
+                clears.push(*site);
+            }
+        }
+        if clears.is_empty() {
+            return Some(Invalidation::None);
+        }
+        let right = plus(r.start, &length(r.insert));
+        let mut policies =
+            vec![Invalidation::LeftOnly, Invalidation::RightOnly, Invalidation::LeftOrRightJoin, Invalidation::LeftAndRightJoin];
+        // Test the four character comparisons independently, including partial joins.
+        for bits in 0..16 {
+            let check = |v: &Value| {
+                evaluate(v, &|v| {
+                    let (char, code) = v.operands(BinOp::Eq)?;
+                    let Line::Index(text, index) = char.expr()? else { return None };
+                    if text != r.text {
+                        return None;
+                    }
+                    for (offset, at) in [(0, r.start), (2, &right)] {
+                        if *index == minus(at, &Value::Integer(1)) && (*code == Value::Integer(13) || code.literal() == Some("\r")) {
+                            return Some(bits & (1 << offset) != 0);
+                        }
+                        if index == at && (*code == Value::Integer(10) || code.literal() == Some("\n")) {
+                            return Some(bits & (2 << offset) != 0);
+                        }
+                    }
+                    None
+                })
+            };
+            let clear = clears.iter().any(|&s| self.reachable(p, s, &check));
+            if clear == self.reachable(p, splice, &check) {
+                return None;
+            }
+            let left = bits & 0b0011 == 0b0011;
+            let right = bits & 0b1100 == 0b1100;
+            policies.retain(|policy| policy.rebuilds(left, right) == clear);
+        }
+        policies.pop()
+    }
+
+    fn translates(&self, cache: &Value, r: &Replacement, first: &Value, added: &Value) -> bool {
+        let delta = minus(&length(r.insert), &minus(r.end, r.start));
+        let index = plus(first, &length(added));
+        self.stores.iter().any(|(site, base, k, value)| {
+            base == cache
+                && *k == index
+                && *value == plus(&indexed(cache, k), &delta)
+                && self.steps.iter().any(|(at, i)| at.body == site.body && i == k)
+                && self.branches[&site.body].values().any(|v| *v == line_binary(BinOp::Lt, k, &length(cache)))
+        })
+    }
+}
+
+fn public_method(p: &Program, id: FunctionId) -> bool {
+    let f = p.function(id);
+    !p.files[p.calls.functions[id].0]
+        .types
+        .iter()
+        .any(|t| Some(&t.name) == f.class.as_ref() && t.private_members.iter().any(|m| Some(&m.name) == f.name.as_ref()))
+}
+
+struct Reader {
+    scan: FunctionId,
+    cache: Value,
+    text: Value,
+    method: FunctionId,
+    observer: Site,
+}
+
+impl Trace<'_> {
+    fn reader(&mut self, methods: &[FunctionId], init: FunctionId) -> Option<Reader> {
+        let p = self.program;
+        let (receiver, initial) = self.inspect(init);
+        let object = if p.function(init).class.is_some() { line(Line::This) } else { receiver };
+        for &method in methods {
+            if !p.function(method).params.is_empty() {
+                continue;
+            }
+            let (cache, read) = self.inspect(method);
+            let this = line(Line::This);
+            let Some(name) = cache.field_of(&this) else { continue };
+            let Some((site, _, _, value)) = read.stores.iter().find(|(_, base, key, _)| *base == this && key.literal() == Some(name))
+            else {
+                continue;
+            };
+            let Some(Line::Invoke(scan, args)) = value.expr() else { continue };
+            let [text, Value::Flag(true)] = args.as_slice() else { continue };
+            let missing = line_binary(BinOp::Eq, &cache, &Value::Undefined);
+            let rebuild = |empty| read.reachable(p, *site, &|v| (*v == missing).then_some(empty));
+            if !self.out.scanners.contains_key(scan) || !rebuild(true) || rebuild(false) {
+                continue;
+            }
+            let text_name = text.field_of(&this)?;
+            let initial_value = |field: &str| {
+                initial.stores.iter().find(|(_, base, key, _)| *base == object && key.literal() == Some(field)).map(|(_, _, _, v)| v)
+            };
+            if !matches!(initial_value(text_name), Some(Value::Input(..))) || initial_value(name) != Some(&Value::Undefined) {
+                continue;
+            }
+            let observer = if public_method(p, method) {
+                *site
+            } else {
+                methods.iter().find_map(|&candidate| {
+                    if !public_method(p, candidate) || !p.calls.targets[candidate].contains(&Some(method)) {
+                        return None;
+                    }
+                    let (result, walk) = self.inspect(candidate);
+                    let invoke = line(Line::Invoke(method, vec![]));
+                    if result != invoke && result != length(&invoke) {
+                        return None;
+                    }
+                    walk.calls.iter().find(|(_, id, _)| *id == method).map(|(site, _, _)| *site)
+                })?
+            };
+            return Some(Reader { scan: *scan, cache, text: text.clone(), method, observer });
+        }
+        None
+    }
+
+    fn endpoints(&mut self, edit: &Edit, r: &Replacement, reader: &Reader, lo: &Value, hi: &Value) -> Option<()> {
+        let p = self.program;
+        if r.start == r.end || lo == hi || r.insert == r.start || r.insert == r.end {
+            return None;
+        }
+        if matches!((r.start, r.end, r.insert), (Value::Input(..), Value::Input(..), Value::Input(..))) {
+            return (lo != &Value::Unknown && hi != &Value::Unknown).then_some(());
+        }
+        let (Line::Invoke(offset, a), Line::Invoke(other, b)) = (r.start.expr()?, r.end.expr()?) else { return None };
+        let ([from], [to]) = (a.as_slice(), b.as_slice()) else { return None };
+        let row = lo.field_of(from)?;
+        if offset != other || hi.field_of(to)? != row || !p.calls.targets[*offset].contains(&Some(reader.method)) {
+            return None;
+        }
+        let (position, at) = self.inspect(*offset);
+        let Line::Invoke(trim, values) = position.expr()? else { return None };
+        if values.len() != 2 || !at.calls.iter().any(|(_, id, _)| *id == reader.method) {
+            return None;
+        }
+        let (_, trimmed) = self.inspect(*trim);
+        if !trimmed.branches.values().flatten().any(|(_, v)| matches!(v.expr(), Some(Line::Logical(false, _, _)))) {
+            return None;
+        }
+        if let Some(insert_key) = r.insert.field_of(&line(Line::Item)) {
+            let (Line::Member(range, _), Line::Member(other, _)) = (from.expr()?, to.expr()?) else { return None };
+            if range != other {
+                return None;
+            }
+            let input = match range.expr()? {
+                Line::Invoke(normalize, args) if p.function(*normalize).params.len() == 1 => {
+                    let (_, sort) = self.inspect(*normalize);
+                    if sort.stores.len() != 2
+                        || sort.branches[&Body::Function(*normalize)].values().filter(|v| v.operands(BinOp::Gt).is_some()).count() != 2
+                    {
+                        return None;
+                    }
+                    args.first()?
+                }
+                _ => range,
+            };
+            let range_key = input.field_of(&line(Line::Item))?;
+            if insert_key == range_key {
+                return None;
+            }
+            for (_, test, args) in &edit.calls {
+                if args.as_slice() != [line(Line::Item)] {
+                    continue;
+                }
+                let (_, predicate) = self.inspect(*test);
+                let event = Value::Input(*test, 0);
+                let test_field = |field: &str| line(Line::Member(event.clone(), field.into()));
+                let range_exists = line_binary(BinOp::StrictNotEq, &test_field(range_key), &Value::Undefined);
+                let string_insert = line_binary(BinOp::Eq, &line(Line::TypeOf(test_field(insert_key))), &Value::Literal("string".into()));
+                let requires = |expr: &Value| {
+                    predicate
+                        .branches
+                        .values()
+                        .flatten()
+                        .any(|(_, v)| matches!(v.expr(), Some(Line::Logical(true,_,condition)) if condition==expr))
+                };
+                if !requires(&range_exists) || !requires(&string_insert) {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn verify_edit(&mut self, edit: &Edit, r: &Replacement, reader: &Reader, sites: &mut Vec<StudySite>) -> Option<Invalidation> {
+        let p = self.program;
+        let [(splice, cache, args)] = edit.splices.as_slice() else { return None };
+        if reader.cache != *cache || reader.text != *r.text {
+            return None;
+        }
+        let [first, count, added] = args.as_slice() else { return None };
+        let (lo, Value::Integer(1)) = first.operands(BinOp::Add)? else { return None };
+        let (hi, start) = count.operands(BinOp::Sub)?;
+        let Line::Invoke(scan, inputs) = added.expr()? else { return None };
+        if *scan != reader.scan || inputs != &[r.insert.clone(), Value::Flag(false), r.start.clone()] || start != lo {
+            return None;
+        }
+        self.endpoints(edit, r, reader, lo, hi)?;
+        if !edit.translates(cache, r, first, added) {
+            return None;
+        }
+        let policy = edit.invalidation(p, r, cache, *splice)?;
+        sites.push(evidence(p, *splice, "Splice only the inserted text's starts"));
+        sites.push(evidence(p, self.out.scanners[scan], "Full scan consumes CRLF as one delimiter"));
+        sites.push(evidence(p, reader.observer, "Public reader observes the cached starts"));
+        Some(policy)
+    }
+}
+
+pub(super) fn line_break(p: &Program) -> Vec<Document> {
+    let mut trace = Trace::new(p, Demand::Lines);
+    let mut docs = vec![];
+    let mut edits = vec![];
+    for file in contract_files(p, Demand::Lines) {
+        for id in p.functions_of(file) {
+            let f = p.function(id);
+            if f.params.len() == 3 && f.calls.iter().any(|c| c.name == "push") && f.calls.iter().any(|c| c.name == "charCodeAt") {
+                let (result, edit) = trace.inspect(id);
+                if let Some(at) = scanner(p, id, &result, &edit) {
+                    trace.out.scanners.insert(id, at);
+                }
+            }
+            if (f.class.is_some() || f.parent.is_some())
+                && f.calls.iter().any(|c| matches!(c.name.as_str(), "slice" | "substring"))
+                && public_method(p, id)
+            {
+                edits.push(id);
+            }
+        }
+    }
+    for id in edits {
+        let f = p.function(id);
+        let file = p.calls.functions[id].0;
+        let methods: Vec<_> =
+            p.functions_of(file).filter(|&m| p.function(m).class == f.class && p.function(m).parent == f.parent).collect();
+        let init = if let Some(parent) = f.parent {
+            p.functions_of(file).start + parent
+        } else {
+            let Some(&ctor) = methods.iter().find(|&&m| p.function(m).name.as_deref() == Some("constructor")) else { continue };
+            ctor
+        };
+        if !trace.seen.contains(&Body::Module(file)) {
+            trace.visit(Body::Module(file), &[]);
+        }
+        let (_, edit) = trace.inspect(id);
+        let Some(r) = edit.replacement() else { continue };
+        let mut files = trace.dependencies.clone();
+        let mut sites = vec![evidence(p, r.site, "Incremental document edit")];
+        let policy = trace.reader(&methods, init).and_then(|reader| {
+            files.insert(p.calls.functions[reader.scan].0);
+            trace.verify_edit(&edit, &r, &reader, &mut sites)
+        });
+        let owner = f.class.as_deref().unwrap_or_else(|| p.function(init).label());
+        let policy = if !files.is_disjoint(&trace.out.hazards) {
+            Err("Shadowed or modified intrinsic")
+        } else {
+            policy.ok_or("Cannot establish a live CRLF cache, edit and reader")
+        };
+        docs.push(Document {
+            id: format!("{}:{owner}:{}", p.files[file].path, f.label()),
+            source_digests: sources(p, &files),
+            sites,
+            policy,
+        });
+    }
+    docs
 }
