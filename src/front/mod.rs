@@ -37,6 +37,7 @@ pub mod study_buffers;
 pub mod study_chunks;
 pub mod study_countdown;
 pub mod study_drain;
+pub mod study_elapsed;
 pub mod study_export_order;
 pub mod study_fields;
 pub mod study_half_open;

@@ -1,4 +1,4 @@
-//! Bridges the 33 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 34 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -499,4 +499,15 @@ proof_rule!(
     study::half_open::run,
     "half-open [min, max) float range mapping rounds 53-bit uniform draws to the excluded upper endpoint max",
     "when result >= max (with min < max and finite max), step down one IEEE-754 ULP (using -Number.MIN_VALUE for max === 0) or redraw in a rejection loop until result < max"
+);
+
+proof_rule!(
+    DST_ELAPSED_TIME_DRIFT,
+    "dst-elapsed-time-drift",
+    P1,
+    Correctness,
+    Local,
+    study::elapsed::run,
+    "elapsed-time units (ms, seconds, minutes, hours) are added on a projected wall-clock Date or scaled wrongly, causing DST transition overshoot or drift",
+    "apply elapsed-time units directly to the UTC epoch first, return immediately when no calendar parts exist, and only then project onto wall clock for calendar days/months/years"
 );

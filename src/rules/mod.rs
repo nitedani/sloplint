@@ -404,6 +404,7 @@ pub static RULES: &[&Rule] = &[
     &flow_protocol::DROPPED_CALLBACK_PROMISE,
     &flow_protocol::DROPPED_DISPOSER,
     &front::local::dropped_error_cause::RULE,
+    &proofs::DST_ELAPSED_TIME_DRIFT,
     &dto_strip::RULE,
     &front::local::unprecedented_bugs::DUAL_PACKAGE_INSTANCEOF,
     &front::local::duplicate_case::RULE,

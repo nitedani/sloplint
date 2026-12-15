@@ -9,6 +9,7 @@ pub mod clocks;
 pub mod consumer;
 pub mod countdown;
 pub mod drain;
+pub mod elapsed;
 pub mod export_order;
 pub mod fields;
 pub mod half_open;
