@@ -17,12 +17,14 @@ mod text_use;
 
 use super::context::{self, Html, Part, Url};
 use super::interp::Cx;
+use super::observation::{Origin, origin};
 use super::regex::{Growth, Regex};
 use crate::finding::{Span, TraceStep};
 use crate::model::{
-    AllocKind, BinOp, Callee, CalleeRef, Claim, Const, FileKind, FlowFinding, FlowKind, FunctionId, Key, Local, Op, Piece, Program, Slot,
-    TaintSet, Term, Test, Trace, UnOp,
+    AllocKind, BinOp, Callee, CalleeRef, Claim, Const, FileKind, FlowBody, FlowFinding, FlowKind, FunctionId, Key, Local, Op, Piece,
+    Program, Slot, TaintSet, Term, Test, Trace, TyTag, UnOp,
 };
+use crate::program::places::{Body, Place, Root, Selector};
 use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -55,6 +57,14 @@ mod clean {
     pub const GLOB: u16 = 1 << 8;
     /// Tested against a fixed set or an anchored pattern.
     pub const CHECKED: u16 = 1 << 9;
+    /// Tested `!== '__proto__'`.
+    pub const NO_PROTO: u16 = 1 << 10;
+    /// Tested `!== 'constructor'`.
+    pub const NO_CTOR: u16 = 1 << 11;
+    /// Tested `!== 'prototype'`.
+    pub const NO_PROTOTYPE: u16 = 1 << 12;
+    /// All three prototype-chain keys (`__proto__`, `constructor`, `prototype`) are excluded.
+    pub const PROTO_SAFE: u16 = NO_PROTO | NO_CTOR | NO_PROTOTYPE;
     pub const ALL: u16 = u16::MAX;
 }
 
@@ -93,26 +103,30 @@ mod may {
     pub const DEEP: u32 = 1 << 16;
     /// The result of a program function: markup a helper built.
     pub const MADE: u32 = 1 << 17;
+    /// A keyed collection whose `forEach` passes `(value, key)` strings (`URLSearchParams`, `FormData`, `Headers`).
+    pub const KEYED: u32 = 1 << 18;
     /// What a field read, a method or a call result keeps.
     pub const PASS: u32 = JSON | BUILT | AUTH_HOLE | RANDOM | SQL | PLACEHOLDER | MADE;
 }
 
 /// What a value is on every path.
 mod must {
-    pub const CONST: u8 = 1;
-    pub const NUMBER: u8 = 1 << 1;
+    pub const CONST: u16 = 1;
+    pub const NUMBER: u16 = 1 << 1;
     /// Starts with `/`.
-    pub const ROOTED: u8 = 1 << 2;
+    pub const ROOTED: u16 = 1 << 2;
     /// Ends with a path separator.
-    pub const SEP_END: u8 = 1 << 3;
+    pub const SEP_END: u16 = 1 << 3;
     /// A path the platform's path functions made: `path.resolve`, `process.cwd()`, `__dirname`.
-    pub const PATHY: u8 = 1 << 4;
+    pub const PATHY: u16 = 1 << 4;
     /// A URL the platform already parsed: `request.url`, `location.href`; `new URL` takes it.
-    pub const WELLFORMED: u8 = 1 << 5;
+    pub const WELLFORMED: u16 = 1 << 5;
     /// A string, not a function.
-    pub const STR: u8 = 1 << 6;
+    pub const STR: u16 = 1 << 6;
     /// An object this function allocated: writing keys into it changes no caller's object.
-    pub const FRESH: u8 = 1 << 7;
+    pub const FRESH: u16 = 1 << 7;
+    /// `Object.create(null)` or `Map` / `WeakMap`: no `Object.prototype` chain.
+    pub const NULL_PROTO: u16 = 1 << 8;
 }
 
 /// A platform object or function a value holds.
@@ -213,6 +227,16 @@ enum Api {
     Keys {
         entries: bool,
     },
+    /// `Object.create(proto)`.
+    ObjectCreate,
+    /// `Object.assign(target, ...sources)`.
+    ObjectAssign,
+    /// `new Map()` / `new WeakMap()`.
+    MapNew,
+    /// `new URLSearchParams(init)`.
+    SearchParams,
+    /// `new FormData(form)`.
+    FormDataNew,
 }
 
 fn import_api(module: Module, name: &str) -> Option<Api> {
@@ -266,6 +290,9 @@ fn constructor_api(name: &str) -> Option<Api> {
         "RegExp" => Api::RegExp,
         "Function" => Api::NewFunction,
         "WebSocket" | "EventSource" => Api::Socket,
+        "Map" | "WeakMap" => Api::MapNew,
+        "URLSearchParams" => Api::SearchParams,
+        "FormData" => Api::FormDataNew,
         _ => return None,
     })
 }
@@ -284,6 +311,8 @@ fn namespace_api(ident: Ident, name: &str) -> Option<Api> {
         (Ident::Document, "write" | "writeln") => Some(Api::Write),
         (Ident::ObjectClass, "keys" | "getOwnPropertyNames") => Some(Api::Keys { entries: false }),
         (Ident::ObjectClass, "entries") => Some(Api::Keys { entries: true }),
+        (Ident::ObjectClass, "create") => Some(Api::ObjectCreate),
+        (Ident::ObjectClass, "assign") => Some(Api::ObjectAssign),
         _ => None,
     }
 }
@@ -298,9 +327,13 @@ pub struct Val {
     /// Source kinds and parameters that may decide a URL's host when the value is used as a URL.
     auth: u8,
     auth_params: u8,
+    /// Source kinds (`EXTERNAL`) of an unguarded dynamic key traversed to reach this object.
+    deep_kinds: u8,
+    /// Parameter bits of an unguarded dynamic key traversed to reach this object.
+    deep_params: u8,
     clean: u16,
     may: u32,
-    must: u8,
+    must: u16,
     ident: Ident,
     /// Where its taint or flag was made: an op index plus one, `PARAM + i` for parameter `i`, 0 for none.
     src: u32,
@@ -310,8 +343,19 @@ const PARAM: u32 = u32::MAX - 64;
 
 impl Val {
     /// What nothing is known of: no finding reads it (I2).
-    const SILENT: Val =
-        Val { kinds: 0, params: 0, auth: 0, auth_params: 0, clean: clean::ALL, may: 0, must: 0, ident: Ident::None, src: 0 };
+    const SILENT: Val = Val {
+        kinds: 0,
+        params: 0,
+        auth: 0,
+        auth_params: 0,
+        deep_kinds: 0,
+        deep_params: 0,
+        clean: clean::ALL,
+        may: 0,
+        must: 0,
+        ident: Ident::None,
+        src: 0,
+    };
 
     fn join(self, b: Val) -> Val {
         Val {
@@ -319,6 +363,8 @@ impl Val {
             params: self.params | b.params,
             auth: self.auth | b.auth,
             auth_params: self.auth_params | b.auth_params,
+            deep_kinds: self.deep_kinds | b.deep_kinds,
+            deep_params: self.deep_params | b.deep_params,
             clean: self.clean & b.clean,
             may: self.may | b.may,
             must: self.must & b.must,
@@ -332,7 +378,14 @@ impl Val {
 
     /// The value carried into a derived one: a field, a method's result, a decoded string.
     fn carried(self) -> Val {
-        Val { may: self.may & may::PASS, must: self.must & (must::CONST | must::STR), ident: Ident::None, ..self }
+        Val {
+            deep_kinds: 0,
+            deep_params: 0,
+            may: self.may & may::PASS,
+            must: self.must & (must::CONST | must::STR),
+            ident: Ident::None,
+            ..self
+        }
     }
 
     fn source(kinds: u8, at: u32) -> Val {
@@ -375,6 +428,10 @@ enum Sink {
     /// A dynamic key written into the object of parameter `base`.
     Key {
         base: u8,
+    },
+    /// A dynamic path segment traversed on an object (`base` when a parameter) and then written into.
+    PathKey {
+        base: Option<u8>,
     },
     /// A platform function that throws on malformed text, outside any `try`.
     Throws {
@@ -499,9 +556,25 @@ fn callers(program: &Program) -> Vec<Vec<FunctionId>> {
         let (file, index) = program.calls.functions[id];
         let first = program.calls.functions.partition_point(|(f, _)| *f < file);
         if let Some(Some(body)) = program.files[file].flows.get(index) {
+            let facts = &program.files[file];
+            let func = &facts.functions[index];
             for op in &body.ops {
-                if let Op::Closure { function, .. } = op {
-                    callers[first + function].push(id);
+                match op {
+                    Op::Closure { function, .. } => callers[first + function].push(id),
+                    Op::Call { callee, args, .. } => {
+                        let name = match callee {
+                            CalleeRef::Member { key } => Some(facts.atoms[*key as usize].as_str()),
+                            CalleeRef::Site(site) => Some(func.calls[*site as usize].name.as_str()),
+                            _ => None,
+                        };
+                        if matches!(name, Some("reduce" | "reduceRight" | "forEach"))
+                            && let Some(arg) = args.first().filter(|a| !a.spread)
+                            && let Some(Origin::Closure(cb)) = origin(program, Body::Function(id), arg.value)
+                        {
+                            callers[cb].push(id);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -653,7 +726,8 @@ fn walk(program: &Program, table: &[Summary], roots: &Roots, backtracking: &Back
             l if l < params && l < 8 => {
                 let bit = 1u8 << l;
                 let kinds = if roots.request[id] & bit != 0 { REQUEST } else { 0 };
-                Val { kinds, params: bit, auth: kinds, auth_params: bit, clean: 0, src: PARAM + l, ..Val::SILENT }
+                let must = if cx.body.locals[l as usize].tag == TyTag::Map { must::NULL_PROTO } else { 0 };
+                Val { kinds, params: bit, auth: kinds, auth_params: bit, clean: 0, must, src: PARAM + l, ..Val::SILENT }
             }
             _ => Val::SILENT,
         })
@@ -999,19 +1073,55 @@ impl<'p> Walk<'p, '_> {
             _ => {}
         }
         let mut v = b.carried();
+        if matches!(name, Some("searchParams" | "headers")) {
+            v.may |= may::KEYED;
+        }
         if b.kinds & REQUEST != 0 && matches!(name, Some("url" | "href" | "originalUrl")) {
             v.must |= must::WELLFORMED;
         }
         if b.may & may::ENTRY != 0 && matches!(key, Key::Index(0)) {
             v.may |= may::KEY;
         }
-        // A key of the object it indexes reads that object's own values; a key of another object may be `__proto__`.
-        let through_key = matches!(key, Key::Dynamic(k) if {
-            let k = state[*k as usize];
-            k.may & may::KEY != 0 && k.params & b.params == 0 && k.kinds & b.kinds & EXTERNAL == 0
-        });
-        if (through_key || b.may & may::DEEP != 0) && (b.params != 0 || b.tainted()) {
-            v.may |= may::DEEP;
+        if b.must & must::NULL_PROTO == 0 {
+            v.deep_kinds = b.deep_kinds;
+            v.deep_params = b.deep_params;
+            if b.may & may::DEEP != 0 && (b.params != 0 || b.tainted()) {
+                v.may |= may::DEEP;
+            }
+            // A key of the object it indexes reads that object's own values; a foreign or tainted key may traverse `Object.prototype`.
+            if let Key::Dynamic(k_local) = key {
+                let k = state[*k_local as usize];
+                let safe_key = k.constant()
+                    || k.must & must::NUMBER != 0
+                    || matches!(self.cx.body.locals[*k_local as usize].tag, TyTag::Number | TyTag::Bool | TyTag::Symbol)
+                    || proto_guarded(k);
+                if !safe_key {
+                    let through_key = k.may & may::KEY != 0 && k.params & b.params == 0 && k.kinds & b.kinds & EXTERNAL == 0;
+                    if through_key && (b.params != 0 || b.tainted()) {
+                        v.may |= may::DEEP;
+                        if v.src == 0 || v.src >= PARAM {
+                            v.src = k.src;
+                        }
+                    }
+                    let same_object_key = k.may & may::KEY != 0 && (k.params & b.params != 0 || k.kinds & b.kinds & EXTERNAL != 0);
+                    if !same_object_key {
+                        let key_taint = k.kinds & EXTERNAL;
+                        if key_taint != 0 {
+                            v.deep_kinds |= key_taint;
+                            if v.src == 0 || v.src >= PARAM {
+                                v.src = k.src;
+                            }
+                        }
+                        let key_params = k.params & !b.params;
+                        if key_params != 0 {
+                            v.deep_params |= key_params;
+                            if v.src == 0 {
+                                v.src = k.src;
+                            }
+                        }
+                    }
+                }
+            }
         }
         v
     }
@@ -1058,6 +1168,8 @@ impl<'p> Walk<'p, '_> {
         if b.may & may::DEEP != 0 {
             let message = "a write into an object reached through an unchecked key of another object: with the key `__proto__` that object is `Object.prototype`".to_string();
             self.report(FlowKind::PrototypePollutionKey, at, b, message, Some("__proto__"), "written here");
+        } else if let Key::Dynamic(_) = key {
+            self.write_deep(at, b);
         }
         if let Key::Dynamic(_) = key
             && self.reporting
@@ -1270,8 +1382,31 @@ impl<'p> Walk<'p, '_> {
 
     /// A call of a program function: its summary, instantiated with the arguments.
     fn instantiate(&mut self, at: u32, id: FunctionId, args: &[crate::model::Arg], state: &[Val], caught: bool) -> Val {
+        let passed: Vec<Option<Val>> = args.iter().map(|a| (!a.spread).then(|| state[a.value as usize])).collect();
+        self.instantiate_vals(at, id, &passed, caught)
+    }
+
+    fn write_deep(&mut self, at: u32, b: Val) {
+        if b.deep_kinds & EXTERNAL != 0 {
+            let message = format!(
+                "a write into an object reached through an unchecked property path from {}: with `__proto__` or `constructor`/`prototype` segments that object is `Object.prototype`",
+                kind_name(b.deep_kinds)
+            );
+            let v = Val { kinds: b.deep_kinds, src: b.src, ..b };
+            self.report(FlowKind::PrototypePollutionKey, at, v, message, Some("__proto__"), "written here");
+        }
+        if self.reporting && b.deep_params != 0 {
+            let base = (b.params != 0 && b.must & must::FRESH == 0).then(|| b.params.trailing_zeros() as u8);
+            let steps = vec![(self.cx.id, self.span(at), "the traversed path is written here")];
+            for param in (0..8u8).filter(|p| b.deep_params & (1 << p) != 0) {
+                self.add_hit(Hit { param, sink: Sink::PathKey { base }, auth: false, clean: 0, steps: steps.clone() });
+            }
+        }
+    }
+
+    fn instantiate_vals(&mut self, at: u32, id: FunctionId, args: &[Option<Val>], caught: bool) -> Val {
         let summary = &self.table[id];
-        let passed = |i: u8| args.get(i as usize).filter(|a| !a.spread).map(|a| state[a.value as usize]);
+        let passed = |i: u8| args.get(i as usize).copied().flatten();
         for hit in summary.hits.clone() {
             let Some(v) = passed(hit.param) else { continue };
             let mut v = Val { clean: v.clean | hit.clean, ..v };
@@ -1285,12 +1420,59 @@ impl<'p> Walk<'p, '_> {
                     if v.may & may::DEEP != 0 {
                         let message = "an object reached through an unchecked key of another object is passed to a call that writes keys into it: with the key `__proto__` that object is `Object.prototype`".to_string();
                         self.report_through(FlowKind::PrototypePollutionKey, at, v, message, Some("__proto__"), &hit);
+                    } else if v.deep_kinds & EXTERNAL != 0 {
+                        let message = format!(
+                            "an object reached through an unchecked property path from {} is passed to a call that writes keys into it: with `__proto__` or `constructor`/`prototype` segments that object is `Object.prototype`",
+                            kind_name(v.deep_kinds)
+                        );
+                        let reported = Val { kinds: v.deep_kinds, src: v.src, ..v };
+                        self.report_through(FlowKind::PrototypePollutionKey, at, reported, message, Some("__proto__"), &hit);
+                    }
+                    if self.reporting && v.deep_params != 0 && hit.steps.len() < MAX_DEPTH {
+                        let base = (v.params != 0 && v.must & must::FRESH == 0).then(|| v.params.trailing_zeros() as u8);
+                        let mut steps = vec![(self.cx.id, self.span(at), "passed to the call here")];
+                        steps.extend(hit.steps.iter().copied());
+                        for param in (0..8u8).filter(|p| v.deep_params & (1 << p) != 0) {
+                            self.add_hit(Hit { param, sink: Sink::PathKey { base }, auth: false, clean: 0, steps: steps.clone() });
+                        }
                     }
                     if self.reporting && v.params != 0 && v.may & may::DEEP == 0 && hit.steps.len() < MAX_DEPTH {
                         let mut steps = vec![(self.cx.id, self.span(at), "passed to the call here")];
                         steps.extend(hit.steps.iter().copied());
                         let base = v.params.trailing_zeros() as u8;
                         self.add_hit(Hit { param: base, sink: Sink::Key { base }, auth: false, clean: 0, steps });
+                    }
+                    continue;
+                }
+                Sink::PathKey { base } => {
+                    let base_val = base.and_then(passed);
+                    if base_val.is_some_and(|b| b.must & must::NULL_PROTO != 0) {
+                        continue;
+                    }
+                    if v.constant() || v.must & must::NUMBER != 0 || proto_guarded(v) {
+                        continue;
+                    }
+                    if v.tainted() {
+                        let message = format!(
+                            "a property path from {} reaches a multi-segment writer without guarding `__proto__`, `constructor` and `prototype` (or `Object.hasOwn`): a crafted path writes to `Object.prototype`",
+                            kind_name(v.kinds)
+                        );
+                        self.report_through(FlowKind::PrototypePollutionKey, at, v, message, Some("__proto__"), &hit);
+                    }
+                    if self.reporting && v.params != 0 && hit.steps.len() < MAX_DEPTH {
+                        let mut steps = vec![(self.cx.id, self.span(at), "passed to the call here")];
+                        steps.extend(hit.steps.iter().copied());
+                        let next_base =
+                            base_val.and_then(|b| (b.params != 0 && b.must & must::FRESH == 0).then(|| b.params.trailing_zeros() as u8));
+                        for param in (0..8u8).filter(|p| v.params & (1 << p) != 0) {
+                            self.add_hit(Hit {
+                                param,
+                                sink: Sink::PathKey { base: next_base },
+                                auth: false,
+                                clean: v.clean & clean::PROTO_SAFE,
+                                steps: steps.clone(),
+                            });
+                        }
                     }
                     continue;
                 }
@@ -1314,7 +1496,7 @@ impl<'p> Walk<'p, '_> {
             }
         }
         let Some(ret) = summary.ret else { return Val::SILENT };
-        let mut v = Val { params: 0, auth_params: 0, ..ret };
+        let mut v = Val { params: 0, auth_params: 0, deep_params: 0, ..ret };
         if ret.params == 0 {
             v.params = 0;
         }
@@ -1324,17 +1506,43 @@ impl<'p> Walk<'p, '_> {
                 flowing = Some(flowing.map_or(a, |f| f.join(a)));
             }
         }
+        let base_null_proto = flowing.is_some_and(|a| a.must & must::NULL_PROTO != 0) && ret.must & must::FRESH == 0;
         if let Some(a) = flowing {
             v.kinds |= a.kinds;
             v.params = a.params;
             v.clean = ret.clean | a.clean;
             v.may |= a.may & may::PASS;
             v.must &= a.must;
+            if base_null_proto {
+                v.must |= must::NULL_PROTO;
+            }
             if v.src == 0 || v.src >= PARAM {
                 v.src = a.src;
             }
         } else if v.src >= PARAM {
             v.src = 0;
+        }
+        if base_null_proto {
+            v.deep_kinds = 0;
+            v.deep_params = 0;
+            v.may &= !may::DEEP;
+        } else {
+            for param in (0..8u8).filter(|p| ret.deep_params & (1 << p) != 0) {
+                if let Some(a) = passed(param)
+                    && !a.constant()
+                    && a.must & must::NUMBER == 0
+                    && !proto_guarded(a)
+                {
+                    v.deep_kinds |= a.kinds & EXTERNAL;
+                    v.deep_params |= a.params;
+                    if a.may & may::KEY != 0 {
+                        v.may |= may::DEEP;
+                    }
+                    if a.kinds & EXTERNAL != 0 && (v.src == 0 || v.src >= PARAM) {
+                        v.src = a.src;
+                    }
+                }
+            }
         }
         for param in (0..8u8).filter(|p| ret.auth_params & (1 << p) != 0) {
             if let Some(a) = passed(param) {
@@ -1496,6 +1704,27 @@ impl<'p> Walk<'p, '_> {
                 };
                 Val { may: (first.may & may::PASS) | flags, ..first.carried() }
             }
+            Api::ObjectCreate => {
+                let null_proto = local(0).is_some_and(|l| is_null_const(self.cx, l));
+                let must = if null_proto { must::FRESH | must::NULL_PROTO } else { must::FRESH };
+                Val { must, ..Val::SILENT }
+            }
+            Api::ObjectAssign => {
+                if args.len() >= 2 {
+                    if first.may & may::DEEP != 0 {
+                        let message = "a write into an object reached through an unchecked key of another object: with the key `__proto__` that object is `Object.prototype`".to_string();
+                        self.report(FlowKind::PrototypePollutionKey, at, first, message, Some("__proto__"), "written here");
+                    } else {
+                        self.write_deep(at, first);
+                    }
+                }
+                first
+            }
+            Api::MapNew => Val { must: must::FRESH | must::NULL_PROTO, ..Val::SILENT },
+            Api::SearchParams | Api::FormDataNew => {
+                let carried = first.carried();
+                Val { may: carried.may | may::KEYED, ..carried }
+            }
             Api::Kdf => {
                 let salt = val(state, 1);
                 if salt.may & may::RANDOM != 0 {
@@ -1553,7 +1782,34 @@ impl<'p> Walk<'p, '_> {
                 state[this as usize].may &= !may::RESPONSE;
                 return Val::source(TEXT, at);
             }
-            "json" | "text" | "arrayBuffer" | "blob" | "formData" | "bytes" if r.kinds & REQUEST != 0 => return r.carried(),
+            "formData" if r.kinds & REQUEST != 0 => {
+                let carried = r.carried();
+                return Val { may: carried.may | may::KEYED, ..carried };
+            }
+            "json" | "text" | "arrayBuffer" | "blob" | "bytes" if r.kinds & REQUEST != 0 => return r.carried(),
+            "split" => {
+                return if r.kinds != 0 || r.params != 0 || r.may & may::PASS != 0 {
+                    Val { clean: r.clean & !clean::PROTO_SAFE, ..r.carried() }
+                } else {
+                    Val::SILENT
+                };
+            }
+            "reduce" | "reduceRight" => {
+                if let Some(cb_id) = local(0).and_then(|l| closure_of(self.cx, l)) {
+                    let elem = iter_elem(r);
+                    let acc = local(1).map_or(elem, |l| state[l as usize]);
+                    let idx = Val { must: must::NUMBER, ..Val::SILENT };
+                    return self.instantiate_vals(at, cb_id, &[Some(acc), Some(elem), Some(idx), Some(r)], false);
+                }
+            }
+            "forEach" => {
+                if let Some(cb_id) = local(0).and_then(|l| closure_of(self.cx, l)) {
+                    let elem = iter_elem(r);
+                    let second = if r.may & may::KEYED != 0 { r.carried() } else { Val { must: must::NUMBER, ..Val::SILENT } };
+                    self.instantiate_vals(at, cb_id, &[Some(elem), Some(second), Some(r)], false);
+                    return Val::SILENT;
+                }
+            }
             "replace" | "assign" if r.ident == Ident::Location => {
                 if let Some(l) = local(0) {
                     self.url_args.insert(l);
@@ -1689,15 +1945,16 @@ impl<'p> Walk<'p, '_> {
         let cx = self.cx;
         let call_op = match test {
             Test::Call(at) => Some(*at),
-            Test::Truthy => match cx.defs[on as usize].map(|d| (d, &cx.body.ops[d as usize])) {
-                Some((d, Op::Call { .. })) => Some(d),
-                _ => None,
-            },
+            Test::Truthy => def_call(cx, on),
             Test::Eq { other, .. } if !holds => {
-                // `key === '__proto__'` failed: the key is not that one.
+                // `key === '__proto__'` failed: track each prototype-chain key independently.
                 let (key, constant) = if const_text(cx, *other).is_some() { (on, *other) } else { (*other, on) };
-                if const_text(cx, constant).is_some_and(|t| matches!(t, "__proto__" | "constructor" | "prototype")) {
-                    state[key as usize].may &= !may::KEY;
+                let bit = const_text(cx, constant).map_or(0, proto_key_bit);
+                if bit != 0 {
+                    state[key as usize].clean |= bit;
+                    if proto_guarded(state[key as usize]) {
+                        state[key as usize].may &= !may::KEY;
+                    }
                 }
                 None
             }
@@ -1712,25 +1969,54 @@ impl<'p> Walk<'p, '_> {
         };
         let first = args.first().map(|a| a.value);
         if !holds {
+            match (name, *this, first) {
+                ("includes" | "has", Some(recv), Some(x)) => {
+                    let bits = blocked_proto_bits(cx.program, Body::Function(cx.id), recv);
+                    if bits != 0 {
+                        state[x as usize].clean |= bits;
+                        if proto_guarded(state[x as usize]) {
+                            state[x as usize].may &= !may::KEY;
+                        }
+                    }
+                }
+                ("test", Some(re), Some(x)) => {
+                    if let Some(pattern) = regex_of(cx, re) {
+                        let bits = proto_regex_bits(pattern);
+                        if bits != 0 {
+                            state[x as usize].clean |= bits;
+                            if proto_guarded(state[x as usize]) {
+                                state[x as usize].may &= !may::KEY;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let is_has_own = matches!(name, "hasOwn" | "hasOwnProperty")
+            || (name == "call" && this.is_some_and(|t| is_has_own_fn(cx.program, Body::Function(cx.id), t)));
+        if is_has_own {
+            for a in args {
+                state[a.value as usize].may &= !may::KEY;
+                state[a.value as usize].clean |= clean::PROTO_SAFE;
+            }
             return;
         }
         match (name, *this, first) {
             ("canParse", _, Some(x)) => state[x as usize].must |= must::WELLFORMED,
             ("startsWith", Some(x), _) => state[x as usize].clean |= clean::CONTAINED,
             ("test", Some(re), Some(x)) if regex_of(cx, re).is_some_and(anchored) => {
-                state[x as usize].clean |= clean::CHECKED;
+                state[x as usize].clean |= clean::CHECKED | clean::PROTO_SAFE;
                 state[x as usize].kinds = 0;
                 state[x as usize].auth = 0;
+                state[x as usize].may &= !may::KEY;
             }
             ("includes" | "has", Some(_), Some(x)) => {
                 state[x as usize].kinds = 0;
                 state[x as usize].auth = 0;
                 state[x as usize].may &= !may::KEY;
-            }
-            ("hasOwn" | "hasOwnProperty", _, _) => {
-                for a in args {
-                    state[a.value as usize].may &= !may::KEY;
-                }
+                state[x as usize].clean |= clean::PROTO_SAFE;
             }
             _ => {}
         }
@@ -2044,9 +2330,206 @@ fn sink_note(sink: Sink) -> &'static str {
         Sink::Pattern | Sink::Glob => "compiled as a pattern here",
         Sink::Backtracks { .. } => "matched against the regex here",
         Sink::Key { .. } => "the key is written here",
+        Sink::PathKey { .. } => "the traversed path is written here",
         Sink::Throws { .. } => "parsed here",
         Sink::Markup(_) => "placed in the markup here",
     }
+}
+
+fn proto_key_bit(text: &str) -> u16 {
+    match text {
+        "__proto__" => clean::NO_PROTO,
+        "constructor" => clean::NO_CTOR,
+        "prototype" => clean::NO_PROTOTYPE,
+        _ => 0,
+    }
+}
+
+fn proto_guarded(v: Val) -> bool {
+    v.clean & clean::PROTO_SAFE == clean::PROTO_SAFE
+}
+
+fn proto_regex_bits(pattern: &str) -> u16 {
+    let mut bits = 0u16;
+    if pattern.contains("__proto__") {
+        bits |= clean::NO_PROTO;
+    }
+    if pattern.contains("constructor") {
+        bits |= clean::NO_CTOR;
+    }
+    if pattern.contains("prototype") {
+        bits |= clean::NO_PROTOTYPE;
+    }
+    bits
+}
+
+fn iter_elem(r: Val) -> Val {
+    if r.may & may::KEYS != 0 {
+        let entry = if r.may & may::ENTRY != 0 { may::ENTRY } else { may::KEY };
+        Val { may: (r.may & may::PASS) | entry, ..r.carried() }
+    } else {
+        r.carried()
+    }
+}
+
+fn is_null_const(cx: &Cx, mut local: Local) -> bool {
+    for _ in 0..8 {
+        match cx.defs[local as usize].map(|d| &cx.body.ops[d as usize]) {
+            Some(Op::Const { value: Const::Null, .. }) => return true,
+            Some(Op::Copy { from, .. } | Op::Assert { from, .. }) => local = *from,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn def_call(cx: &Cx, mut local: Local) -> Option<u32> {
+    for _ in 0..8 {
+        match cx.defs[local as usize].map(|d| (d, &cx.body.ops[d as usize])) {
+            Some((d, Op::Call { .. })) => return Some(d),
+            Some((_, Op::Copy { from, .. } | Op::Assert { from, .. })) => local = *from,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn closure_of(cx: &Cx, mut local: Local) -> Option<FunctionId> {
+    for _ in 0..8 {
+        match cx.defs[local as usize].map(|d| &cx.body.ops[d as usize]) {
+            Some(Op::Closure { function, .. }) => return Some(cx.program.functions_of(cx.file).start + function),
+            Some(Op::Copy { from, .. } | Op::Assert { from, .. }) => local = *from,
+            Some(Op::LoadOuter { .. }) => {
+                return match origin(cx.program, Body::Function(cx.id), local) {
+                    Some(Origin::Closure(id)) => Some(id),
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn unique_def(body: &FlowBody, local: Local) -> Option<&Op> {
+    let mut defs = body.ops.iter().filter(|op| op.defines() == Some(local));
+    let def = defs.next()?;
+    defs.next().is_none().then_some(def)
+}
+
+fn copies_in(body: &FlowBody, mut local: Local, of: Local) -> bool {
+    for _ in 0..8 {
+        match unique_def(body, local) {
+            Some(Op::Copy { from, .. } | Op::Assert { from, .. }) if *from == of => return true,
+            Some(Op::Copy { from, .. } | Op::Assert { from, .. }) => local = *from,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn const_text_in<'a>(body: &FlowBody, atoms: &'a [String], mut local: Local) -> Option<&'a str> {
+    for _ in 0..8 {
+        match unique_def(body, local) {
+            Some(Op::Const { value: Const::String(atom), .. }) => return atoms.get(*atom as usize).map(String::as_str),
+            Some(Op::Copy { from, .. } | Op::Assert { from, .. }) => local = *from,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn resolve_outer_binding(program: &Program, file: usize, slot: &Slot) -> Option<(Body, Local)> {
+    match Place::binding(program, file, slot, None)? {
+        Place(Root::Closure(id, _), Selector::Captured(cell)) => Some((Body::Function(id), cell)),
+        Place(Root::Module(target), Selector::Field(name)) => {
+            let owner = Body::Module(target);
+            let module = &program.files[target];
+            let init = owner.flow(program)?;
+            let mut writes = init.ops.iter().filter_map(|op| match op {
+                Op::StoreOuter { slot: Slot::Module(atom), from } if module.atoms[*atom as usize] == *name => Some(*from),
+                _ => None,
+            });
+            let first = writes.next()?;
+            writes.next().is_none().then_some((owner, first))
+        }
+        _ => None,
+    }
+}
+
+fn is_has_own_fn(program: &Program, mut owner: Body, mut local: Local) -> bool {
+    let mut seen = BTreeSet::new();
+    while seen.insert((owner, local)) {
+        let Some(body) = owner.flow(program) else { return false };
+        let file = owner.file(program);
+        let facts = &program.files[file];
+        let Some(op) = unique_def(body, local) else { return false };
+        match op {
+            Op::Copy { from, .. } | Op::Assert { from, .. } => local = *from,
+            Op::Load { key: Key::Static(atom), .. } => {
+                return matches!(facts.atoms[*atom as usize].as_str(), "hasOwn" | "hasOwnProperty");
+            }
+            Op::LoadOuter { slot, .. } => {
+                let Some((next_owner, next_local)) = resolve_outer_binding(program, file, slot) else { return false };
+                owner = next_owner;
+                local = next_local;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Which of `__proto__`, `constructor`, `prototype` a constant Set or Array holds.
+fn blocked_proto_bits(program: &Program, mut owner: Body, mut local: Local) -> u16 {
+    let mut seen = BTreeSet::new();
+    while seen.insert((owner, local)) {
+        let Some(body) = owner.flow(program) else { return 0 };
+        let file = owner.file(program);
+        let facts = &program.files[file];
+        let Some(op) = unique_def(body, local) else { return 0 };
+        match op {
+            Op::Copy { from, .. } | Op::Assert { from, .. } => local = *from,
+            Op::LoadOuter { slot, .. } => {
+                let Some((next_owner, next_local)) = resolve_outer_binding(program, file, slot) else { return 0 };
+                owner = next_owner;
+                local = next_local;
+            }
+            Op::Call { callee, args, .. } => {
+                let is_set_or_freeze = match callee {
+                    CalleeRef::Global(atom) => facts.atoms[*atom as usize] == "Set",
+                    CalleeRef::Member { key } => facts.atoms[*key as usize] == "freeze",
+                    CalleeRef::Site(site) => {
+                        if let Body::Function(id) = owner {
+                            matches!(program.function(id).calls[*site as usize].name.as_str(), "Set" | "freeze")
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if is_set_or_freeze && let Some(arg) = args.first().filter(|a| !a.spread) {
+                    local = arg.value;
+                } else {
+                    return 0;
+                }
+            }
+            Op::Alloc { kind: AllocKind::Array, .. } => {
+                let mut bits = 0u16;
+                for op in &body.ops {
+                    if let Op::Store { base, from, .. } = op
+                        && (*base == local || copies_in(body, *base, local))
+                        && let Some(text) = const_text_in(body, &facts.atoms, *from)
+                    {
+                        bits |= proto_key_bit(text);
+                    }
+                }
+                return bits;
+            }
+            _ => return 0,
+        }
+    }
+    0
 }
 
 #[cfg(test)]
