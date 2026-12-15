@@ -556,6 +556,7 @@ pub static RULES: &[&Rule] = &[
     &pack_modules::MUTABLE_ESM_EXPORT,
     &front::typecheck::MUTABLE_PRIVATE_FIELD,
     &mutating_query::RULE,
+    &proofs::NAMESPACE_DEFAULT_SUBSTITUTION,
     &front::local::narration_comment::RULE,
     &near_duplicate::RULE,
     &near_duplicate_type::RULE,

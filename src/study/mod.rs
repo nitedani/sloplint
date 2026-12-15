@@ -26,6 +26,7 @@ pub mod leases;
 pub mod limits;
 pub mod logical_clock;
 pub mod memo;
+pub mod namespace_default;
 pub mod negotiation;
 pub mod once;
 pub mod parity;

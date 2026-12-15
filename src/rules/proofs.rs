@@ -1,4 +1,4 @@
-//! Bridges the 47 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 48 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -653,4 +653,15 @@ proof_rule!(
     study::cursor_skip::run,
     "a job scheduler clears its main queue and resets its flush cursor to 0 before invoking post-flush callbacks while active-flush protection remains on, causing index 0 to be skipped by synchronous pre-drains and binary-search insertion",
     "reset the flush cursor to -1 before clearing the queue and invoking post-flush callbacks, and derive insertion and pre-drain start offsets from `cursor + 1` so an empty queue has no protected prefix"
+);
+
+proof_rule!(
+    NAMESPACE_DEFAULT_SUBSTITUTION,
+    "namespace-default-substitution",
+    P1,
+    Correctness,
+    Shape,
+    study::namespace_default::run,
+    "a generated System.register setter assigns `mod.default || mod` or `mod.default ?? mod` without a subsequent copy loop restoring `default`, silently replacing explicit own falsy or nullish `default` exports with the entire namespace object",
+    "test property presence (`\"default\" in mod ? mod[\"default\"] : mod`) instead of truthiness (`||`) or nullishness (`??`) when assigning the imported default slot"
 );

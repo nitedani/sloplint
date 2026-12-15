@@ -144,6 +144,7 @@ pub fn run_proof_study(dir: &Path, engine: &str, diff: Option<&str>) -> serde_js
         "cyclic-next-hop" => slopzero::study::cyclic_next_hop::run(&head_program, base_ref),
         "form-redecode" => slopzero::study::form_redecode::run(&head_program, base_ref),
         "cursor-skip" => slopzero::study::cursor_skip::run(&head_program, base_ref),
+        "namespace-default" => slopzero::study::namespace_default::run(&head_program, base_ref),
         other => panic!("unknown proof engine `{other}`"),
     };
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
