@@ -9,11 +9,11 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, AssignmentOperator, AssignmentTarget, BinaryOperator, BindingPattern,
     CallExpression, Expression, ImportDeclarationSpecifier, LogicalOperator, ObjectPropertyKind, Statement, VariableDeclarationKind,
 };
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{GetSpan, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -218,16 +218,13 @@ fn is_browser_window_open(callee: &Expression) -> bool {
 }
 
 fn span_has_cleanup_call(cx: &Cx, span: Span) -> bool {
-    cx.nodes().any(|n| {
-        span.contains_inclusive(n.kind().span())
-            && matches!(n.kind(), AstKind::CallExpression(call) if super::callee_name(&call.callee).is_some_and(is_cleanup_call_name))
-    })
+    cx.in_span(span)
+        .any(|n| matches!(n.kind(), AstKind::CallExpression(call) if super::callee_name(&call.callee).is_some_and(is_cleanup_call_name)))
 }
 
 fn span_registers_resource(cx: &Cx, span: Span) -> bool {
-    cx.nodes().any(|n| {
-        span.contains_inclusive(n.kind().span())
-            && matches!(
+    cx.in_span(span).any(|n| {
+            matches!(
                 n.kind(),
                 AstKind::CallExpression(call)
                     if matches!(call.callee.get_inner_expression(), Expression::StaticMemberExpression(m) if TRACKING_METHODS.contains(&m.property.name.as_str()))
@@ -246,10 +243,7 @@ fn enclosing_has_catch_or_finally_cleanup(cx: &Cx, node: NodeId) -> bool {
 }
 
 fn find_allocator_in_span<'a>(cx: &Cx<'_, 'a>, span: Span, owner_fn: Option<NodeId>) -> Option<&'a str> {
-    for n in cx.nodes() {
-        if !span.contains_inclusive(n.kind().span()) {
-            continue;
-        }
+    for n in cx.in_span(span) {
         if owner_fn.is_some() && cx.enclosing_function(n.id()) != owner_fn {
             continue;
         }
@@ -313,12 +307,10 @@ fn check_map_callback_leak<'a>(cx: &Cx<'_, 'a>, call_node: NodeId, cb: &'a Expre
     match cb {
         Expression::ArrowFunctionExpression(arrow) => {
             let cb_span = arrow.body.span();
-            let cb_node = cx.nodes().find(|n| n.kind().span() == arrow.span).map(|n| n.id());
+            let cb_node = cx.node_at(arrow.span);
             if matches!(arrow.body, ArrowFunctionBody::FunctionBody(_)) {
-                let has_return = cx.nodes().any(|n| {
-                    cb_span.contains_inclusive(n.kind().span())
-                        && cx.enclosing_function(n.id()) == cb_node
-                        && matches!(n.kind(), AstKind::ReturnStatement(r) if r.argument.is_some())
+                let has_return = cx.in_span(cb_span).any(|n| {
+                    cx.enclosing_function(n.id()) == cb_node && matches!(n.kind(), AstKind::ReturnStatement(r) if r.argument.is_some())
                 });
                 if !has_return {
                     return None;
@@ -329,13 +321,12 @@ fn check_map_callback_leak<'a>(cx: &Cx<'_, 'a>, call_node: NodeId, cb: &'a Expre
             {
                 return None;
             }
-            let alloc_has_catch = cx.nodes().any(|n| {
-                cb_span.contains_inclusive(n.kind().span())
-                    && matches!(
-                        n.kind(),
-                        AstKind::CallExpression(c)
-                            if matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(sm) if sm.property.name == "catch")
-                    )
+            let alloc_has_catch = cx.in_span(cb_span).any(|n| {
+                matches!(
+                    n.kind(),
+                    AstKind::CallExpression(c)
+                        if matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(sm) if sm.property.name == "catch")
+                )
             });
             if alloc_has_catch {
                 return None;
@@ -345,11 +336,9 @@ fn check_map_callback_leak<'a>(cx: &Cx<'_, 'a>, call_node: NodeId, cb: &'a Expre
         Expression::FunctionExpression(func) => {
             let body = func.body.as_ref()?;
             let cb_span = body.span;
-            let cb_node = cx.nodes().find(|n| n.kind().span() == func.span).map(|n| n.id());
-            let has_return = cx.nodes().any(|n| {
-                cb_span.contains_inclusive(n.kind().span())
-                    && cx.enclosing_function(n.id()) == cb_node
-                    && matches!(n.kind(), AstKind::ReturnStatement(r) if r.argument.is_some())
+            let cb_node = cx.node_at(func.span);
+            let has_return = cx.in_span(cb_span).any(|n| {
+                cx.enclosing_function(n.id()) == cb_node && matches!(n.kind(), AstKind::ReturnStatement(r) if r.argument.is_some())
             });
             if !has_return
                 || span_has_cleanup_call(cx, cb_span)
@@ -370,7 +359,7 @@ fn check_promise_all_partial_resource_leak(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         if super::callee_chain(&call.callee).as_slice() != ["Promise", "all"] {
             continue;
@@ -782,9 +771,9 @@ fn fn_validates_or_escapes_ident(cx: &Cx, node: NodeId, ident: &str) -> bool {
     let Some(fn_id) = cx.enclosing_function(node) else { return false };
     let fn_span = cx.semantic.nodes().kind(fn_id).span();
     let node_start = cx.semantic.nodes().kind(node).span().start;
-    cx.nodes().any(|n| {
+    cx.in_span(fn_span).any(|n| {
         let sp = n.kind().span();
-        if !fn_span.contains_inclusive(sp) || sp.end > node_start {
+        if sp.end > node_start {
             return false;
         }
         match n.kind() {
@@ -810,7 +799,7 @@ fn check_regexp_unescaped_dynamic_input(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let text = cx.text();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::CallExpression, AstType::NewExpression]) {
         let first_arg = match node.kind() {
             AstKind::NewExpression(n)
                 if matches!(super::callee_chain(&n.callee).as_slice(), ["RegExp"] | ["globalThis" | "window", "RegExp"]) =>
@@ -951,8 +940,8 @@ fn is_wrapped_in_concurrency_guard(cx: &Cx, fn_node: NodeId) -> bool {
 }
 
 fn fn_acquires_lock(cx: &Cx, fn_node: NodeId, body_span: Span) -> bool {
-    cx.nodes().any(|n| {
-        if !body_span.contains_inclusive(n.kind().span()) || cx.enclosing_function(n.id()) != Some(fn_node) {
+    cx.in_span(body_span).any(|n| {
+        if cx.enclosing_function(n.id()) != Some(fn_node) {
             return false;
         }
         let AstKind::CallExpression(call) = n.kind() else { return false };
@@ -1059,11 +1048,7 @@ fn extract_state_target(cx: &Cx, expr: &Expression, fn_node: NodeId, text: &str)
 }
 
 fn span_has_own_await(cx: &Cx, span: Span, fn_node: NodeId) -> bool {
-    cx.nodes().any(|n| {
-        span.contains_inclusive(n.kind().span())
-            && cx.enclosing_function(n.id()) == Some(fn_node)
-            && matches!(n.kind(), AstKind::AwaitExpression(_))
-    })
+    cx.in_span(span).any(|n| cx.enclosing_function(n.id()) == Some(fn_node) && matches!(n.kind(), AstKind::AwaitExpression(_)))
 }
 
 fn stmt_is_staleness_guard(stmt: &Statement, text: &str, snapshots: &[PreAwaitSnapshot]) -> bool {
@@ -1143,8 +1128,8 @@ fn check_stmt_writes(
     out: &mut Vec<Finding>,
     reported_nodes: &mut BTreeSet<NodeId>,
 ) {
-    for inner in cx.nodes() {
-        if !stmt_span.contains_inclusive(inner.kind().span()) || cx.enclosing_function(inner.id()) != Some(fn_node) {
+    for inner in cx.in_span(stmt_span) {
+        if cx.enclosing_function(inner.id()) != Some(fn_node) {
             continue;
         }
         match inner.kind() {
@@ -1351,7 +1336,7 @@ fn check_stale_async_state_overwrite(cx: &Cx, out: &mut Vec<Finding>) {
     }
     let text = cx.text();
     let mut reported_nodes = BTreeSet::new();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::Function, AstType::ArrowFunctionExpression]) {
         let (is_async, body_span, stmts) = match node.kind() {
             AstKind::Function(f) if f.r#async => match &f.body {
                 Some(b) => (true, b.span, b.statements.as_slice()),
@@ -1497,7 +1482,7 @@ fn scope_guards_proto_or_validates(cx: &Cx, call_node: NodeId, src_expr: &Expres
     let call_start = cx.semantic.nodes().kind(call_node).span().start;
     let src_sym = symbol_of(cx, src_expr);
 
-    cx.nodes().any(|n| {
+    cx.of_kinds([AstType::StringLiteral, AstType::StaticMemberExpression, AstType::CallExpression]).any(|n| {
         let sp = n.kind().span();
         if !scope_span.contains_inclusive(sp) {
             return false;
@@ -1521,7 +1506,7 @@ fn check_object_assign_proto_hijack(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let api = match super::callee_chain(&call.callee).as_slice() {
             ["Object", "assign"] => "Object.assign",
@@ -1627,7 +1612,7 @@ fn check_date_month_zero_indexed_bug(cx: &Cx, out: &mut Vec<Finding>) {
     let scoping = cx.semantic.scoping();
 
     let mut raw_month_locals: BTreeMap<SymbolId, &'static str> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::VariableDeclarator) {
         let AstKind::VariableDeclarator(d) = node.kind() else { continue };
         let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
         let (Some(sym), Some(init)) = (id.symbol_id.get(), &d.init) else { continue };
@@ -1638,7 +1623,7 @@ fn check_date_month_zero_indexed_bug(cx: &Cx, out: &mut Vec<Finding>) {
         }
     }
 
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::CallExpression, AstType::TemplateLiteral, AstType::BinaryExpression]) {
         match node.kind() {
             // `new Date(y, 12, ...)` is owned by `broken-date-or-buffer-api`; check `setMonth`/`setUTCMonth` and `getMonth` formatting/comparisons here.
             AstKind::CallExpression(call) => {
@@ -1867,7 +1852,7 @@ fn check_windows_drive_or_sep_slice(cx: &Cx, out: &mut Vec<Finding>) {
     }
 
     let mut named_path_syms: BTreeSet<SymbolId> = BTreeSet::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::ImportDeclaration) {
         let AstKind::ImportDeclaration(imp) = node.kind() else { continue };
         let Some(src) = imp.source.value.as_str() else { continue };
         let Some(specifiers) = &imp.specifiers else { continue };
@@ -1890,7 +1875,7 @@ fn check_windows_drive_or_sep_slice(cx: &Cx, out: &mut Vec<Finding>) {
     let mut meta_pathname_locals: BTreeSet<SymbolId> = BTreeSet::new();
     let mut extended_os_path_locals: BTreeSet<SymbolId> = BTreeSet::new();
 
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::VariableDeclarator) {
         let AstKind::VariableDeclarator(d) = node.kind() else { continue };
         let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
         let (Some(sym), Some(init)) = (id.symbol_id.get(), &d.init) else { continue };
@@ -1913,7 +1898,7 @@ fn check_windows_drive_or_sep_slice(cx: &Cx, out: &mut Vec<Finding>) {
         }
     }
 
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
 
         if let Some(callee_name) = super::callee_name(&call.callee)

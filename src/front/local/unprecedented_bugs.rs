@@ -7,12 +7,12 @@ use super::Cx;
 use crate::finding::Finding;
 use crate::model::FileKind;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentOperator, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression, Declaration, Expression,
     ImportDeclarationSpecifier, ImportOrExportKind, LogicalOperator, SimpleAssignmentTarget, Statement, TSLiteral, TSType, TSTypeName,
     UnaryOperator, VariableDeclarationKind,
 };
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{GetSpan, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -281,7 +281,7 @@ fn check_sticky_latch_setters(cx: &Cx, out: &mut Vec<Finding>) {
     }
 
     let mut reported: BTreeSet<NodeId> = BTreeSet::new();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::Function, AstType::ArrowFunctionExpression]) {
         let (has_param, body_span) = match node.kind() {
             AstKind::Function(f) => (!f.params.items.is_empty(), f.body.as_ref().map(|b| b.span)),
             AstKind::ArrowFunctionExpression(f) => (!f.params.items.is_empty(), Some(f.body.span())),
@@ -298,8 +298,8 @@ fn check_sticky_latch_setters(cx: &Cx, out: &mut Vec<Finding>) {
 
         let mut written_payload: Option<String> = None;
         let mut latch_writes: Vec<(NodeId, String)> = Vec::new();
-        for inner in cx.nodes() {
-            if !body_span.contains_inclusive(inner.kind().span()) || cx.enclosing_function(inner.id()) != Some(node.id()) {
+        for inner in cx.in_span(body_span) {
+            if cx.enclosing_function(inner.id()) != Some(node.id()) {
                 continue;
             }
             let AstKind::AssignmentExpression(assign) = inner.kind() else { continue };
@@ -541,10 +541,7 @@ fn collect_cleanup_signals(
     let mut restore_mocks = false;
     let mut reset_callees = Vec::new();
 
-    for n in cx.nodes() {
-        if !span.contains_inclusive(n.kind().span()) {
-            continue;
-        }
+    for n in cx.in_span(span) {
         if let Some(t) = classify_mutation_node(cx, n.kind(), imported_syms, outer_let_syms, text) {
             targets.push(t);
         }
@@ -673,11 +670,8 @@ fn collect_try_protections(
     text: &str,
 ) -> Vec<TryProtection> {
     let mut protections = Vec::new();
-    for node in cx.nodes() {
+    for node in cx.in_span(test_span) {
         let AstKind::TryStatement(t) = node.kind() else { continue };
-        if !test_span.contains_inclusive(t.span) {
-            continue;
-        }
         let Some(fin) = &t.finalizer else { continue };
         // Extend protection backwards to the enclosing block start so `env.X = '1'; try { ... } finally { env.X = prev }` is safe.
         let protected_start = cx
@@ -714,7 +708,7 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
 
     let mut test_spans: Vec<Span> = Vec::new();
     let mut describe_spans: Vec<Span> = Vec::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         if super::is_test_call(call)
             && let Some(cb_span) = callback_span_of_call(call)
@@ -754,7 +748,7 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
     }
 
     let mut outer_let_syms: BTreeMap<SymbolId, (String, Span)> = BTreeMap::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::VariableDeclaration) {
         let AstKind::VariableDeclaration(vd) = node.kind() else { continue };
         if vd.kind != VariableDeclarationKind::Let {
             continue;
@@ -780,7 +774,7 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
     }
 
     let mut hooks: Vec<(HookInfo, Span)> = Vec::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Some(kind) = hook_kind_of(call) else { continue };
         let Some(cb_span) = callback_span_of_call(call) else { continue };
@@ -819,11 +813,8 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
         let try_protections = collect_try_protections(cx, test_span, &imported_syms, &outer_let_syms, text);
         let mut reported_in_test: BTreeSet<MutationTarget> = BTreeSet::new();
 
-        for node in cx.nodes() {
+        for node in cx.in_span(test_span) {
             let sp = node.kind().span();
-            if !test_span.contains_inclusive(sp) {
-                continue;
-            }
             let Some(target) = classify_mutation_node(cx, node.kind(), &imported_syms, &outer_let_syms, text) else {
                 continue;
             };
@@ -835,10 +826,8 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
             }
 
             if let Some(tp) = try_protections.iter().find(|tp| tp.finally_span.contains_inclusive(sp)) {
-                let mutated_in_try = cx.nodes().any(|tn| {
-                    tp.protected_span.contains_inclusive(tn.kind().span())
-                        && classify_mutation_node(cx, tn.kind(), &imported_syms, &outer_let_syms, text)
-                            .is_some_and(|tt| tt.matches(&target))
+                let mutated_in_try = cx.in_span(tp.protected_span).any(|tn| {
+                    classify_mutation_node(cx, tn.kind(), &imported_syms, &outer_let_syms, text).is_some_and(|tt| tt.matches(&target))
                 });
                 if !mutated_in_try
                     && is_dirty_cleanup_mutation(node.kind())
@@ -895,11 +884,7 @@ fn check_test_order_state_leak(cx: &Cx, out: &mut Vec<Finding>) {
             continue;
         }
         let mut reported_in_hook: BTreeSet<MutationTarget> = BTreeSet::new();
-        for node in cx.nodes() {
-            let sp = node.kind().span();
-            if !cb_span.contains_inclusive(sp) {
-                continue;
-            }
+        for node in cx.in_span(*cb_span) {
             let Some(target) = classify_mutation_node(cx, node.kind(), &imported_syms, &outer_let_syms, text) else {
                 continue;
             };
@@ -1058,7 +1043,7 @@ fn type_is_safe_path_segment(cx: &Cx, ty: &TSType, depth: u8) -> bool {
         TSType::TSTypeReference(r) => {
             let TSTypeName::IdentifierReference(id) = &r.type_name else { return false };
             let name = id.name.as_str();
-            for node in cx.nodes() {
+            for node in cx.of_kinds([AstType::TSTypeAliasDeclaration, AstType::TSEnumDeclaration]) {
                 match node.kind() {
                     AstKind::TSTypeAliasDeclaration(alias) if alias.id.name == name => {
                         return type_is_safe_path_segment(cx, &alias.type_annotation, depth + 1);
@@ -1175,7 +1160,9 @@ fn is_safe_segment_expr(cx: &Cx, expr: &Expression, depth: u8) -> bool {
             }
             if let Expression::Identifier(obj_id) = m.object.get_inner_expression()
                 && obj_id.name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                && cx.nodes().any(|n| matches!(n.kind(), AstKind::TSEnumDeclaration(e) if e.id.name == obj_id.name))
+                && cx
+                    .of_kind(AstType::TSEnumDeclaration)
+                    .any(|n| matches!(n.kind(), AstKind::TSEnumDeclaration(e) if e.id.name == obj_id.name))
             {
                 return true;
             }
@@ -1250,9 +1237,9 @@ fn fn_guards_dot_segment(cx: &Cx, site_node: NodeId, seg_expr: &Expression, extr
 
     let check_scope = |fn_node: NodeId, cutoff: Option<u32>| -> bool {
         let fn_span = cx.semantic.nodes().kind(fn_node).span();
-        cx.nodes().any(|n| {
+        cx.in_span(fn_span).any(|n| {
             let sp = n.kind().span();
-            if !fn_span.contains_inclusive(sp) || cutoff.is_some_and(|c| sp.end > c) {
+            if cutoff.is_some_and(|c| sp.end > c) {
                 return false;
             }
             match n.kind() {
@@ -1328,8 +1315,8 @@ fn resolve_url_source<'a>(cx: &Cx<'_, 'a>, expr: &'a Expression<'a>, depth: u8) 
             let fn_node = match cx.semantic.nodes().kind(decl) {
                 AstKind::Function(_) => decl,
                 AstKind::VariableDeclarator(d) => match d.init.as_ref().map(Expression::get_inner_expression) {
-                    Some(Expression::ArrowFunctionExpression(a)) => cx.nodes().find(|n| n.kind().span() == a.span)?.id(),
-                    Some(Expression::FunctionExpression(f)) => cx.nodes().find(|n| n.kind().span() == f.span)?.id(),
+                    Some(Expression::ArrowFunctionExpression(a)) => cx.node_at(a.span)?,
+                    Some(Expression::FunctionExpression(f)) => cx.node_at(f.span)?,
                     _ => return None,
                 },
                 _ => return None,
@@ -1422,7 +1409,7 @@ fn check_url_dot_segment_route_collapse(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
 
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::CallExpression, AstType::NewExpression, AstType::AssignmentExpression]) {
         let (sink_label, sink_kind, url_arg): (&str, UrlSinkKind, &Expression) = match node.kind() {
             AstKind::CallExpression(call) => {
                 let chain = super::callee_chain(&call.callee);
@@ -1730,7 +1717,7 @@ fn check_dual_package_instanceof(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
 
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::BinaryExpression) {
         let AstKind::BinaryExpression(bin) = node.kind() else { continue };
         if bin.operator != BinaryOperator::Instanceof {
             continue;

@@ -6,12 +6,12 @@ use super::{Cx, callee_chain, callee_name, function_statements, is_function};
 use crate::finding::Finding;
 use crate::front::react::Hooks;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, Expression, IdentifierReference, ImportDeclarationSpecifier,
     ImportOrExportKind, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement, JSXElementName, JSXOpeningElement,
     NewExpression, Statement, UnaryOperator,
 };
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{GetSpan, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,10 +103,7 @@ fn returned_expressions<'a>(cx: &Cx<'_, 'a>, fn_id: NodeId) -> Vec<&'a Expressio
     }
     let span = kind.span();
     let mut out = Vec::new();
-    for node in cx.nodes() {
-        if !span.contains_inclusive(node.span()) {
-            continue;
-        }
+    for node in cx.in_span(span) {
         if let AstKind::ReturnStatement(ret) = node.kind()
             && cx.enclosing_function(node.id()) == Some(fn_id)
             && let Some(arg) = &ret.argument
@@ -311,10 +308,7 @@ fn collect_root_jsx_tags<'a>(
 
 fn collect_local_component_roots<'a>(cx: &Cx<'_, 'a>) -> BTreeMap<SymbolId, LocalComponentRoot<'a>> {
     let mut map = BTreeMap::new();
-    for node in cx.nodes() {
-        if !is_function(&node.kind()) {
-            continue;
-        }
+    for node in cx.of_kinds([AstType::Function, AstType::ArrowFunctionExpression]) {
         let Some((Some(sym), Some(name), _)) = component_binding(cx, node.id()) else { continue };
         if !is_pascal_case(name) {
             continue;
@@ -374,8 +368,8 @@ fn mark_svg_children_visited(cx: &Cx, el: &JSXElement, visited: &mut BTreeSet<No
         return;
     }
     let body_span = Span::new(el.opening_element.span.end, el.span.end);
-    for node in cx.nodes() {
-        if body_span.contains_inclusive(node.span()) && matches!(node.kind(), AstKind::JSXElement(_)) {
+    for node in cx.in_span(body_span) {
+        if matches!(node.kind(), AstKind::JSXElement(_)) {
             visited.insert(node.id());
         }
     }
@@ -535,12 +529,12 @@ fn check_html_nested_interactive_hydration(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    if !cx.nodes().any(|n| matches!(n.kind(), AstKind::JSXElement(_))) {
+    if cx.of_kind(AstType::JSXElement).next().is_none() {
         return;
     }
     let local_components = collect_local_component_roots(cx);
     let mut visited = BTreeSet::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::JSXElement) {
         let AstKind::JSXElement(el) = node.kind() else { continue };
         if visited.contains(&node.id()) {
             continue;
@@ -601,8 +595,8 @@ fn collect_mounted_guards(cx: &Cx, hooks: &Hooks, fn_id: NodeId) -> ComponentInf
     let fn_span = cx.semantic.nodes().kind(fn_id).span();
     let mut state_flags: Vec<(SymbolId, SymbolId)> = Vec::new();
 
-    for node in cx.nodes() {
-        if !fn_span.contains_inclusive(node.span()) || cx.enclosing_function(node.id()) != Some(fn_id) {
+    for node in cx.in_span(fn_span) {
+        if cx.enclosing_function(node.id()) != Some(fn_id) {
             continue;
         }
         let AstKind::VariableDeclarator(d) = node.kind() else { continue };
@@ -964,16 +958,13 @@ fn check_ssr_nondeterministic_render(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    if !cx.nodes().any(|n| matches!(n.kind(), AstKind::JSXElement(_) | AstKind::JSXFragment(_))) {
+    if cx.of_kinds([AstType::JSXElement, AstType::JSXFragment]).next().is_none() {
         return;
     }
 
     let hooks = Hooks::new(cx);
     let mut components: BTreeMap<NodeId, ComponentInfo> = BTreeMap::new();
-    for node in cx.nodes() {
-        if !is_function(&node.kind()) {
-            continue;
-        }
+    for node in cx.of_kinds([AstType::Function, AstType::ArrowFunctionExpression]) {
         if component_binding(cx, node.id()).is_some() && function_returns_jsx(cx, node.id()) {
             components.insert(node.id(), collect_mounted_guards(cx, &hooks, node.id()));
         }
@@ -985,7 +976,7 @@ fn check_ssr_nondeterministic_render(cx: &Cx, out: &mut Vec<Finding>) {
     let imported_random_uuid = collect_imported_random_uuid(cx);
     let mut reported: BTreeSet<NodeId> = BTreeSet::new();
 
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::CallExpression, AstType::NewExpression]) {
         let nearest_comp = cx.ancestors(node.id()).find_map(|(id, _)| components.contains_key(&id).then_some(id));
         let Some(comp_id) = nearest_comp else { continue };
 

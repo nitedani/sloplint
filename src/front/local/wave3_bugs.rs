@@ -6,11 +6,11 @@
 use super::{Cx, callee_chain, callee_name, is_parameter, key_name};
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression, ChainElement, Expression, IdentifierReference,
     LogicalOperator, Statement, TSLiteral, TSType, TSTypeName, TemplateLiteral, UnaryOperator,
 };
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{NodeId, SymbolId};
 use oxc_span::{GetSpan, Span};
 use std::collections::BTreeSet;
@@ -141,7 +141,7 @@ fn check_unquoted_json_template_interpolation(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() || is_fixture_or_codegen_path(cx.path().as_str()) {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::TemplateLiteral) {
         let AstKind::TemplateLiteral(tpl) = node.kind() else { continue };
         if tpl.expressions.is_empty() || matches!(cx.parent(node.id()).1, AstKind::TaggedTemplateExpression(_)) {
             continue;
@@ -405,7 +405,7 @@ fn ts_type_is_json_safe(cx: &Cx, ty: &TSType, depth: u8) -> bool {
         TSType::TSTypeReference(r) => {
             let TSTypeName::IdentifierReference(id) = &r.type_name else { return false };
             let name = id.name.as_str();
-            for node in cx.nodes() {
+            for node in cx.of_kinds([AstType::TSTypeAliasDeclaration, AstType::TSEnumDeclaration]) {
                 match node.kind() {
                     AstKind::TSTypeAliasDeclaration(alias) if alias.id.name == name => {
                         return ts_type_is_json_safe(cx, &alias.type_annotation, depth + 1);
@@ -480,7 +480,7 @@ fn check_url_extension_check_with_query(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let mut seen = BTreeSet::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Some((target, ext_label)) = extract_extension_check_target(call) else { continue };
         let Some(origin) = resolve_unstripped_url(cx, target, 0) else { continue };
@@ -739,9 +739,9 @@ fn is_url_stripped_or_guarded(cx: &Cx, call_node: NodeId, target: &Expression, o
 
     let Some(fn_id) = cx.enclosing_function(call_node) else { return false };
     let fn_span = cx.semantic.nodes().kind(fn_id).span();
-    for node in cx.nodes() {
+    for node in cx.in_span(fn_span) {
         let sp = node.kind().span();
-        if !fn_span.contains_inclusive(sp) || sp.end > call_span.start {
+        if sp.end > call_span.start {
             continue;
         }
         match node.kind() {
@@ -780,7 +780,7 @@ fn check_socket_once_listener_leak(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(callee) = call.callee.get_inner_expression() else { continue };
         if callee.property.name != "once" || call.arguments.len() < 2 {
@@ -888,11 +888,7 @@ fn resolve_socket_target(cx: &Cx, recv: &Expression, enclosing_fn: NodeId) -> Op
 /// Adds any local binding in `enclosing_fn` initialized from `member_key` (e.g. `const s = req.socket`).
 fn collect_socket_aliases(cx: &Cx, enclosing_fn: NodeId, member_key: &str, keys: &mut BTreeSet<String>) {
     let fn_span = cx.semantic.nodes().kind(enclosing_fn).span();
-    for node in cx.nodes() {
-        let sp = node.kind().span();
-        if !fn_span.contains_inclusive(sp) {
-            continue;
-        }
+    for node in cx.in_span(fn_span) {
         let AstKind::VariableDeclarator(d) = node.kind() else { continue };
         let Some(init) = &d.init else { continue };
         if let Some(id) = d.id.get_binding_identifier()
@@ -954,7 +950,7 @@ fn cleanup_receiver_keys(cx: &Cx, expr: &Expression) -> Vec<String> {
 
 fn has_socket_cleanup(cx: &Cx, enclosing_fn: NodeId, target_keys: &BTreeSet<String>, event_name: &str) -> bool {
     let spans = cleanup_search_spans(cx, enclosing_fn);
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let sp = node.kind().span();
         if !spans.iter().any(|s| s.contains_inclusive(sp)) {
             continue;

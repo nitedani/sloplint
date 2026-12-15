@@ -15,11 +15,11 @@
 use super::Cx;
 use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
-use oxc_ast::AstKind;
 use oxc_ast::ast::{
     ArrayExpressionElement, AssignmentTarget, BinaryOperator, BindingPattern, ChainElement, Expression, ForStatementLeft, IfStatement,
     ObjectPropertyKind, PropertyKey, Statement,
 };
+use oxc_ast::{AstKind, AstType};
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -302,7 +302,7 @@ fn check_url_credential_leak(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let text = cx.text();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::CallExpression, AstType::NewExpression]) {
         let (is_sink, args) = match node.kind() {
             AstKind::NewExpression(n) => {
                 let name = super::callee_name(&n.callee).unwrap_or("");
@@ -348,7 +348,7 @@ fn check_date_utc_two_digit_year(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let text = cx.text();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(callee) = &call.callee else { continue };
         if callee.property.name != "UTC" {
@@ -392,7 +392,7 @@ fn check_spread_concat_then_iterate(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(callee) = &call.callee else { continue };
         let method = callee.property.name.as_str();
@@ -444,7 +444,7 @@ fn asserted_binding(stmt: &Statement) -> Option<String> {
 
 fn check_defensive_optional_chain(cx: &Cx, out: &mut Vec<Finding>) {
     let text = cx.text();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::BlockStatement, AstType::FunctionBody]) {
         let stmts: &[Statement] = match node.kind() {
             AstKind::BlockStatement(block) => &block.body,
             AstKind::FunctionBody(body) => &body.statements,
@@ -466,11 +466,8 @@ fn check_defensive_optional_chain(cx: &Cx, out: &mut Vec<Finding>) {
             if asserted.is_empty() {
                 continue;
             }
-            for inner in cx.nodes() {
+            for inner in cx.in_span(stmt_span) {
                 let AstKind::ChainExpression(chain) = inner.kind() else { continue };
-                if !stmt_span.contains_inclusive(chain.span) {
-                    continue;
-                }
                 let root_opt = match &chain.expression {
                     ChainElement::StaticMemberExpression(m) if m.optional => match m.object.get_inner_expression() {
                         Expression::Identifier(id) => Some(id.name.as_str()),
@@ -541,11 +538,8 @@ fn is_impure_callee(name: &str) -> bool {
 
 fn call_uses_branch_local(cx: &Cx, call_span: oxc_span::Span, if_start: u32) -> bool {
     let scoping = cx.semantic.scoping();
-    for node in cx.nodes() {
+    for node in cx.in_span(call_span) {
         let AstKind::IdentifierReference(id) = node.kind() else { continue };
-        if !call_span.contains_inclusive(id.span) {
-            continue;
-        }
         if let Some(sym) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) {
             let decl_span = cx.semantic.nodes().kind(scoping.symbol_declaration(sym)).span();
             if decl_span.start >= if_start {
@@ -558,11 +552,8 @@ fn call_uses_branch_local(cx: &Cx, call_span: oxc_span::Span, if_start: u32) -> 
 
 fn collect_branch_calls<'a>(cx: &Cx, span: oxc_span::Span, if_start: u32, text: &'a str) -> BTreeSet<&'a str> {
     let mut calls = BTreeSet::new();
-    for node in cx.nodes() {
+    for node in cx.in_span(span) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
-        if !span.contains_inclusive(call.span) {
-            continue;
-        }
         // Only hoist pure value expressions, never standalone void side-effect statements.
         if matches!(cx.parent(node.id()).1, AstKind::ExpressionStatement(_)) {
             continue;
@@ -591,7 +582,7 @@ fn check_repeated_branch_subexpression(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let text = cx.text();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::IfStatement) {
         let AstKind::IfStatement(if_stmt) = node.kind() else { continue };
         // Skip nested `else if` — evaluate at the top of the chain only.
         if matches!(cx.parent(node.id()).1, AstKind::IfStatement(p) if p.alternate.as_ref().is_some_and(|a| a.span() == if_stmt.span)) {
@@ -691,11 +682,8 @@ fn is_snapshot_local_name(name: &str) -> bool {
 }
 
 fn stmt_awaits_call_with_root(cx: &Cx, stmt_span: oxc_span::Span, root: &str) -> bool {
-    for node in cx.nodes() {
+    for node in cx.in_span(stmt_span) {
         let AstKind::AwaitExpression(aw) = node.kind() else { continue };
-        if !stmt_span.contains_inclusive(aw.span) {
-            continue;
-        }
         let Expression::CallExpression(call) = aw.argument.get_inner_expression() else { continue };
         let receiver_matches = match call.callee.get_inner_expression() {
             Expression::StaticMemberExpression(m) => root_identifier(&m.object) == Some(root),
@@ -714,7 +702,7 @@ fn check_async_read_before_await(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let text = cx.text();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::BlockStatement, AstType::FunctionBody]) {
         let stmts: &[Statement] = match node.kind() {
             AstKind::BlockStatement(block) => &block.body,
             AstKind::FunctionBody(body) => &body.statements,
@@ -775,11 +763,11 @@ fn check_async_read_before_await(cx: &Cx, out: &mut Vec<Finding>) {
                 });
                 if read_after
                     && !re_read_same_prop
-                    && let Some(target_node) = cx.nodes().find(|n| n.kind().span() == decl_span)
+                    && let Some(target_node) = cx.node_at(decl_span)
                 {
                     out.push(cx.finding(
                         &ASYNC_READ_BEFORE_AWAIT,
-                        target_node.id(),
+                        target_node,
                         format!(
                             "`{local}` is read from `{root}` before `await` passes `{root}` to an async call, and only used afterwards"
                         ),
@@ -855,9 +843,9 @@ fn collect_outer_binary_buffers(cx: &Cx, enclosing_fn: oxc_syntax::node::NodeId,
         }
     }
     // Local buffer variables declared before the loop inside the same function
-    for node in cx.nodes() {
+    for node in cx.in_span(fn_span) {
         let AstKind::VariableDeclarator(decl) = node.kind() else { continue };
-        if !fn_span.contains_inclusive(decl.span) || decl.span.start >= loop_start {
+        if decl.span.start >= loop_start {
             continue;
         }
         let BindingPattern::BindingIdentifier(id) = &decl.id else { continue };
@@ -877,7 +865,7 @@ fn check_fanout_shared_mutable_payload(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::CallExpression, AstType::ForOfStatement]) {
         let (loop_span, loop_var, body_span) = match node.kind() {
             AstKind::ForOfStatement(f) => {
                 let var = match &f.left {
@@ -924,11 +912,8 @@ fn check_fanout_shared_mutable_payload(cx: &Cx, out: &mut Vec<Finding>) {
         }
         // Scan calls inside the loop body that invoke the loop variable directly (`listener(buf)`)
         // or call a delivery method on it (`sub.send(buf)`), passing a bare outer buffer identifier.
-        for inner in cx.nodes() {
+        for inner in cx.in_span(body_span) {
             let AstKind::CallExpression(call) = inner.kind() else { continue };
-            if !body_span.contains_inclusive(call.span) {
-                continue;
-            }
             let invokes_recipient = match call.callee.get_inner_expression() {
                 Expression::Identifier(id) => id.name.as_str() == loop_var,
                 Expression::StaticMemberExpression(m) => {
@@ -991,11 +976,8 @@ fn body_has_size_cap(cx: &Cx, body_span: oxc_span::Span, body_text: &str) -> boo
     // AST check: any `if (<numeric comparison>) { return | throw | break | destroy | abort | end | close }`
     // inside the loop/handler bounds the buffered size even when named `size`, `total`, `n`, etc.
     let text = cx.text();
-    for inner in cx.nodes() {
+    for inner in cx.in_span(body_span) {
         let AstKind::IfStatement(stmt) = inner.kind() else { continue };
-        if !body_span.contains_inclusive(stmt.span) {
-            continue;
-        }
         let test_span = stmt.test.span();
         let test_text = &text[test_span.start as usize..test_span.end as usize];
         let has_rel = test_text.contains('>') || test_text.contains('<');
@@ -1034,10 +1016,7 @@ fn is_bounded_event_or_stdin(cx: &Cx, right: &Expression, body_span: oxc_span::S
 }
 
 fn body_accumulates_chunk(cx: &Cx, body_span: oxc_span::Span, chunk_name: &str) -> bool {
-    for inner in cx.nodes() {
-        if !body_span.contains_inclusive(inner.kind().span()) {
-            continue;
-        }
+    for inner in cx.in_span(body_span) {
         match inner.kind() {
             AstKind::CallExpression(call) => {
                 if let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
@@ -1068,7 +1047,7 @@ fn check_unbounded_stream_buffer(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let text = cx.text();
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::CallExpression, AstType::ForOfStatement]) {
         match node.kind() {
             AstKind::ForOfStatement(f) if f.r#await => {
                 let chunk_name = match &f.left {
@@ -1182,7 +1161,7 @@ fn check_shallow_clone_nested_mutable(cx: &Cx, out: &mut Vec<Finding>) {
     if cx.is_test() {
         return;
     }
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::BlockStatement, AstType::FunctionBody]) {
         let stmts: &[Statement] = match node.kind() {
             AstKind::BlockStatement(b) => &b.body,
             AstKind::FunctionBody(b) => &b.statements,
@@ -1217,10 +1196,7 @@ fn check_shallow_clone_nested_mutable(cx: &Cx, out: &mut Vec<Finding>) {
                 continue;
             }
             // Check nested property mutations (`copy.a.b = ...`) or nested mutating calls (`copy.a.push(...)`).
-            for inner in cx.nodes() {
-                if !sp.contains_inclusive(inner.kind().span()) {
-                    continue;
-                }
+            for inner in cx.in_span(sp) {
                 match inner.kind() {
                     AstKind::AssignmentExpression(assign) => {
                         let (nested_obj, prop_name) = match &assign.left {
@@ -1306,7 +1282,7 @@ fn check_hardcoded_posix_path_split(cx: &Cx, out: &mut Vec<Finding>) {
     let text = cx.text();
     // Collect locals initialized directly from raw OS path expressions (never normalized).
     let mut raw_path_locals: BTreeSet<String> = BTreeSet::new();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::VariableDeclarator) {
         let AstKind::VariableDeclarator(d) = node.kind() else { continue };
         let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
         if let Some(init) = &d.init
@@ -1320,7 +1296,7 @@ fn check_hardcoded_posix_path_split(cx: &Cx, out: &mut Vec<Finding>) {
         // Keep direct expression calls like `path.resolve(...).split('/')` even if other code normalizes.
         raw_path_locals.clear();
     }
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else { continue };
         let method = m.property.name.as_str();
@@ -1448,7 +1424,9 @@ fn check_http_header_case_or_media_type(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
     let text = cx.text();
-    for node in cx.nodes() {
+    for node in
+        cx.of_kinds([AstType::ObjectExpression, AstType::ComputedMemberExpression, AstType::BinaryExpression, AstType::CallExpression])
+    {
         match node.kind() {
             // (a) Plain object literal mixing a hardcoded HTTP header key with `...callerHeaders`
             // without case-insensitive normalization (causes duplicate headers / HTTP 415).
@@ -1622,7 +1600,7 @@ fn check_mismatched_timer_cleanup(cx: &Cx, out: &mut Vec<Finding>) {
     let mut sym_kinds: BTreeMap<oxc_semantic::SymbolId, BTreeSet<TimerKind>> = BTreeMap::new();
     let mut prop_kinds: BTreeMap<(oxc_span::Span, String), BTreeSet<TimerKind>> = BTreeMap::new();
 
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::VariableDeclarator, AstType::AssignmentExpression]) {
         match node.kind() {
             AstKind::VariableDeclarator(d) => {
                 let Some(init) = d.init.as_ref() else { continue };
@@ -1656,7 +1634,7 @@ fn check_mismatched_timer_cleanup(cx: &Cx, out: &mut Vec<Finding>) {
         return;
     }
 
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let Some(clear_kind) = timer_clear_kind(call) else { continue };
         let Some(arg) = call.arguments.first().and_then(|a| a.as_expression()) else { continue };
@@ -1712,7 +1690,7 @@ fn check_set_cookie_header_overwrite(cx: &Cx, out: &mut Vec<Finding>) {
     let mut set_cookie_calls: Vec<(oxc_semantic::NodeId, Option<oxc_semantic::SymbolId>, bool)> = Vec::new();
     let mut count_by_sym: BTreeMap<oxc_semantic::SymbolId, usize> = BTreeMap::new();
 
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         if call.arguments.len() < 2 {
             continue;
@@ -1794,7 +1772,7 @@ fn expr_always_truthy(expr: &Expression<'_>) -> bool {
 }
 
 fn local_type_decl_always_truthy(cx: &Cx, name: &str) -> bool {
-    for node in cx.nodes() {
+    for node in cx.of_kinds([AstType::TSInterfaceDeclaration, AstType::Class, AstType::TSTypeAliasDeclaration]) {
         match node.kind() {
             AstKind::TSInterfaceDeclaration(d) if d.id.name.as_str() == name => return true,
             AstKind::Class(c) if c.id.as_ref().is_some_and(|id| id.name.as_str() == name) => return true,
@@ -1816,7 +1794,7 @@ fn local_type_decl_always_truthy(cx: &Cx, name: &str) -> bool {
 
 fn symbol_invoked_as_function(cx: &Cx, sym: oxc_semantic::SymbolId) -> bool {
     let scoping = cx.semantic.scoping();
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::CallExpression) {
         let AstKind::CallExpression(call) = node.kind() else { continue };
         if let Expression::Identifier(id) = call.callee.get_inner_expression()
             && id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) == Some(sym)
@@ -1908,7 +1886,7 @@ fn check_falsy_cache_lookup(cx: &Cx, out: &mut Vec<Finding>) {
 
     // Match `let v = cache.get(k); if (!v) { v = compute(...); cache.set(k, v); }`
     // where `cache` is a Map/WeakMap whose value type is not provably always-truthy.
-    for node in cx.nodes() {
+    for node in cx.of_kind(AstType::IfStatement) {
         let AstKind::IfStatement(ifs) = node.kind() else { continue };
         let Expression::UnaryExpression(u) = ifs.test.get_inner_expression() else { continue };
         if u.operator != oxc_ast::ast::UnaryOperator::LogicalNot {
@@ -1945,11 +1923,7 @@ fn check_falsy_cache_lookup(cx: &Cx, out: &mut Vec<Finding>) {
         // Check that the `if (!v)` consequent writes `v = <non-always-truthy>` and calls `map.set(key, v)`.
         let mut found_set_same_key = false;
         let mut set_always_truthy = false;
-        for inner in cx.nodes() {
-            let sp = inner.kind().span();
-            if !cons_span.contains_inclusive(sp) {
-                continue;
-            }
+        for inner in cx.in_span(cons_span) {
             match inner.kind() {
                 AstKind::AssignmentExpression(a) => {
                     if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left

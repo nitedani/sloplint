@@ -154,8 +154,8 @@ use super::index::{Index, Tables};
 use crate::finding::{Finding, RuleId, Span};
 use crate::model::{FileKind, JsxRuntime, RepoPath};
 use crate::rules::Rule;
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, ArrowFunctionBody, CallExpression, Comment, Expression, PropertyKey, Statement, TSAccessibility};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{AstNode, NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
 use std::cell::OnceCell;
@@ -188,6 +188,61 @@ impl Pack {
     }
 }
 
+/// Dispatch once in semantic order. Rules consume their candidates in registry order, including forward references.
+struct Dispatch {
+    kinds: Vec<Vec<NodeId>>,
+    starts: Vec<StartBounds>,
+    effects: Vec<oxc_span::Span>,
+}
+
+// Syntax traversal can visit a later offset first, for example in a destructuring assignment.
+struct StartBounds {
+    prefix_max: u32,
+    suffix_min: u32,
+}
+
+impl Dispatch {
+    fn new(cx: &Cx) -> Self {
+        let mut kinds = vec![Vec::new(); usize::from(oxc_ast::ast_kind::AST_TYPE_MAX) + 1];
+        let mut starts = Vec::with_capacity(cx.semantic.nodes().len());
+        let mut effects = Vec::new();
+        let mut prefix_max = 0;
+        for node in cx.nodes() {
+            let kind = node.kind().ty();
+            kinds[kind as usize].push(node.id());
+            let span = node.span();
+            prefix_max = prefix_max.max(span.start);
+            starts.push(StartBounds { prefix_max, suffix_min: span.start });
+            if matches!(
+                kind,
+                AstType::CallExpression
+                    | AstType::NewExpression
+                    | AstType::AwaitExpression
+                    | AstType::AssignmentExpression
+                    | AstType::UpdateExpression
+                    | AstType::YieldExpression
+                    | AstType::TaggedTemplateExpression
+                    | AstType::ImportExpression
+            ) {
+                effects.push(span);
+            }
+        }
+        let mut suffix_min = u32::MAX;
+        for bounds in starts.iter_mut().rev() {
+            suffix_min = suffix_min.min(bounds.suffix_min);
+            bounds.suffix_min = suffix_min;
+        }
+        // A containing call can end outside the query even when a nested effect ends inside it.
+        effects.sort_unstable_by_key(|s| s.start);
+        let mut end = u32::MAX;
+        for effect in effects.iter_mut().rev() {
+            end = end.min(effect.end);
+            effect.end = end;
+        }
+        Self { kinds, starts, effects }
+    }
+}
+
 pub struct Cx<'s, 'a> {
     pub semantic: &'s Semantic<'a>,
     path: &'s RepoPath,
@@ -196,6 +251,7 @@ pub struct Cx<'s, 'a> {
     pub jsx: JsxRuntime,
     policy: &'s FilePolicy<'s>,
     tables: OnceCell<Tables>,
+    dispatch: OnceCell<Dispatch>,
 }
 
 impl<'s, 'a> Cx<'s, 'a> {
@@ -206,12 +262,45 @@ impl<'s, 'a> Cx<'s, 'a> {
         kind: FileKind,
         policy: &'s FilePolicy<'s>,
     ) -> Self {
-        Cx { semantic, path, lines, kind, jsx: policy.jsx, policy, tables: OnceCell::new() }
+        Cx { semantic, path, lines, kind, jsx: policy.jsx, policy, tables: OnceCell::new(), dispatch: OnceCell::new() }
     }
 
     /// The file's shared lookups, built on first use and once per file.
     pub fn index(&self) -> Index<'_> {
         Index::new(self.semantic, self.tables.get_or_init(|| Tables::new(self)))
+    }
+
+    fn dispatch(&self) -> &Dispatch {
+        self.dispatch.get_or_init(|| Dispatch::new(self))
+    }
+
+    fn of_kind(&self, kind: AstType) -> impl Iterator<Item = &'s AstNode<'a>> + '_ {
+        let nodes = self.semantic.nodes();
+        self.dispatch().kinds[kind as usize].iter().map(move |&id| nodes.get_node(id))
+    }
+
+    // Merge the requested kinds by node ID so mixed-kind checks retain their original finding order.
+    fn of_kinds<const N: usize>(&self, kinds: [AstType; N]) -> impl Iterator<Item = &'s AstNode<'a>> + '_ {
+        let nodes = self.semantic.nodes();
+        let dispatch = self.dispatch();
+        let mut lists = kinds.map(|kind| dispatch.kinds[kind as usize].as_slice());
+        std::iter::from_fn(move || {
+            let (i, id) = lists.iter().enumerate().filter_map(|(i, list)| Some((i, *list.first()?))).min_by_key(|&(_, id)| id)?;
+            lists[i] = &lists[i][1..];
+            Some(nodes.get_node(id))
+        })
+    }
+
+    fn node_at(&self, span: oxc_span::Span) -> Option<NodeId> {
+        self.in_span(span).find(|node| node.span() == span).map(AstNode::id)
+    }
+
+    fn in_span(&self, span: oxc_span::Span) -> impl Iterator<Item = &'s AstNode<'a>> {
+        let starts = &self.dispatch().starts;
+        let first = starts.partition_point(|s| s.prefix_max < span.start);
+        let end = starts.partition_point(|s| s.suffix_min <= span.end);
+        let nodes = self.semantic.nodes();
+        (first..end).map(move |i| nodes.get_node(NodeId::from_usize(i))).filter(move |n| span.contains_inclusive(n.span()))
     }
 
     pub fn path(&self) -> &'s RepoPath {
@@ -395,24 +484,12 @@ fn labeled_break(statement: &Statement) -> bool {
     }
 }
 
-/// Whether an expression has no call, assignment, update, `await`, `yield` or `new`: evaluating it
-/// twice gives the same value.
+/// Effects count anywhere inside the expression's span, including nested function bodies.
 pub fn is_pure(cx: &Cx, e: &Expression) -> bool {
     let span = e.span();
-    !cx.nodes().any(|n| {
-        span.contains_inclusive(n.kind().span())
-            && matches!(
-                n.kind(),
-                AstKind::CallExpression(_)
-                    | AstKind::NewExpression(_)
-                    | AstKind::AwaitExpression(_)
-                    | AstKind::AssignmentExpression(_)
-                    | AstKind::UpdateExpression(_)
-                    | AstKind::YieldExpression(_)
-                    | AstKind::TaggedTemplateExpression(_)
-                    | AstKind::ImportExpression(_)
-            )
-    })
+    let effects = &cx.dispatch().effects;
+    let first = effects.partition_point(|effect| effect.start < span.start);
+    effects.get(first).is_none_or(|effect| effect.end > span.end)
 }
 
 /// Whether a symbol is a function's parameter, a destructured one included.
@@ -780,5 +857,67 @@ impl<'t> LineIndex<'t> {
         let line_start = self.starts[line - 1] as usize;
         let column = self.text.get(line_start..start as usize).map_or(0, |s| s.chars().count()) + 1;
         Span { start, end, line: line as u32, column: column as u32 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Filters, Policy};
+    use crate::front::parse;
+    use crate::snapshot::Snapshot;
+    use oxc_allocator::Allocator;
+    use oxc_semantic::SemanticBuilder;
+
+    fn with_source(source: &str, check: impl FnOnce(&Cx)) {
+        let allocator = Allocator::default();
+        let path = RepoPath::new("source.ts");
+        let parsed = parse(&allocator, &path, source);
+        assert!(parsed.diagnostics.is_empty());
+        let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+        let lines = LineIndex::new(source);
+        let policy = Policy::load(&Snapshot::from_texts(&[]), &Filters { strict: false, only: &[], ignore: &[], allow: None }).unwrap();
+        let file = FilePolicy { kind: FileKind::Source, jsx: JsxRuntime::Unknown, released: false, bin: false, policy: &policy };
+        let cx = Cx::new(&semantic, &path, &lines, file.kind, &file);
+        check(&cx);
+    }
+
+    #[test]
+    fn purity_counts_only_effects_wholly_inside_the_expression() {
+        let cases = [
+            ("before()", false),
+            ("pure.value", true),
+            ("after()", false),
+            ("() => { throw error }", true),
+            ("() => { throw makeError() }", false),
+            ("function () { return () => (x = 1) }", false),
+            ("async () => await value", false),
+            ("function* () { yield 1 }", false),
+            ("x++", false),
+            ("new Thing()", false),
+            ("tag`text`", false),
+            ("import('./dep')", false),
+        ];
+        let args = cases.map(|(expr, _)| expr).join(", ");
+        with_source(&format!("outer({args})"), |cx| {
+            let AstKind::CallExpression(call) = cx.of_kind(AstType::CallExpression).next().unwrap().kind() else { unreachable!() };
+            assert_eq!(call.arguments.len(), cases.len());
+            for (arg, (expr, pure)) in call.arguments.iter().zip(cases) {
+                assert_eq!(is_pure(cx, arg.as_expression().unwrap()), pure, "{expr}");
+            }
+        });
+    }
+
+    #[test]
+    fn mixed_kinds_and_span_lookups_keep_preorder_at_shared_boundaries() {
+        with_source("const item = new Box(get()).read(); done()", |cx| {
+            let calls = cx.of_kinds([AstType::NewExpression, AstType::CallExpression]);
+            let sites: Vec<_> = calls.map(|n| n.span().source_text(cx.text())).collect();
+            assert_eq!(sites, ["new Box(get()).read()", "new Box(get())", "get()", "done()"]);
+            let node = cx.of_kind(AstType::NewExpression).next().unwrap();
+            assert_eq!(cx.node_at(node.span()), Some(node.id()));
+            let inner = cx.in_span(node.span()).filter(|n| matches!(n.kind(), AstKind::CallExpression(_)));
+            assert_eq!(inner.map(|n| n.span().source_text(cx.text())).collect::<Vec<_>>(), ["get()"]);
+        });
     }
 }
