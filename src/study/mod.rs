@@ -28,6 +28,7 @@ pub mod route_match;
 pub mod schema;
 pub mod scopes;
 pub mod sourcemaps;
+pub mod subscribe_gap;
 pub mod upsert;
 pub mod wake;
 
@@ -73,6 +74,9 @@ pub enum StudyKind {
     #[value(name = "export-order")]
     ExportOrder,
     Once,
+    #[serde(rename = "subscribe-gap")]
+    #[value(name = "subscribe-gap")]
+    SubscribeGap,
     All,
 }
 
@@ -108,6 +112,7 @@ impl StudyKind {
             Self::Invalidation => "invalidation",
             Self::ExportOrder => "export-order",
             Self::Once => "once",
+            Self::SubscribeGap => "subscribe-gap",
             Self::All => "all",
         }
     }
@@ -226,6 +231,7 @@ pub fn run(
         StudyKind::Invalidation => invalidation::run(head, base),
         StudyKind::ExportOrder => export_order::run(head, base),
         StudyKind::Once => once::run(head, base),
+        StudyKind::SubscribeGap => subscribe_gap::run(head, base),
         StudyKind::All => {
             let mut all = consumer::run(head, base);
             all.extend(chunks::run(head, base));
@@ -256,6 +262,7 @@ pub fn run(
             all.extend(invalidation::run(head, base));
             all.extend(export_order::run(head, base));
             all.extend(once::run(head, base));
+            all.extend(subscribe_gap::run(head, base));
             all
         }
     };
