@@ -1,0 +1,6 @@
+{
+  "name": "zero-padding-corpus",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

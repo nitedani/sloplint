@@ -13,6 +13,7 @@ mod fingerprint;
 mod flow;
 mod functions;
 mod index;
+mod index_policy;
 pub mod library;
 mod listener_dispatch;
 mod literal_catalog;
@@ -164,6 +165,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             literal_catalog: Default::default(),
             constructor_projection: Default::default(),
             regexp_language: Default::default(),
+            index_policy: Default::default(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
     }
@@ -270,6 +272,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         literal_catalog: literal_catalog::extract(cx),
         constructor_projection: constructor_projection::extract(cx, &module.imports, &module.bindings),
         regexp_language: regexp_language::extract(cx, &module.bindings),
+        index_policy: index_policy::extract(cx, &module.bindings),
         decls,
         functions,
         statements,

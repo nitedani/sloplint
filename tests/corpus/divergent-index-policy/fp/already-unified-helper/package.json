@@ -1,0 +1,6 @@
+{
+  "name": "already-unified-helper",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

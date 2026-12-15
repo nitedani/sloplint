@@ -649,6 +649,12 @@ fn select_fixes(program: &Program, plan: &plan::Plan, reported: &[Reported], fil
         trial.extend(added);
         let move_ids: Vec<usize> = trial.iter().map(|&n| plan.dag.nodes[n].move_index).collect();
         if let Ok(patch) = compose_patches(&program.snapshot, &plan.patches, &move_ids) {
+            let needs_index_proof = move_ids
+                .iter()
+                .any(|&id| matches!(plan.moves[id].mv.proof, plan::Proof::Semantic { strategy: "consolidate-index-policy", .. }));
+            if needs_index_proof && !crate::front::rewrite::index_policy::verify_composed_patch(program, &patch) {
+                continue;
+            }
             chosen = trial;
             composed = patch;
         }

@@ -1,0 +1,6 @@
+{
+  "name": "stateful-and-two-files",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

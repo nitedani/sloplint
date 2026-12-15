@@ -407,7 +407,10 @@ fn check_rewritten_file(
     ) || matches!(
         candidate.proof,
         super::Proof::Semantic {
-            strategy: "consolidate-retry-protocol" | "consolidate-constructor-projection" | "consolidate-regexp-language",
+            strategy: "consolidate-retry-protocol"
+                | "consolidate-constructor-projection"
+                | "consolidate-regexp-language"
+                | "consolidate-index-policy",
             ..
         }
     ) {

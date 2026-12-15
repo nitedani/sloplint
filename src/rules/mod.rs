@@ -40,6 +40,7 @@ mod god_module;
 mod hotspot_function;
 mod hub_module;
 mod impossible_states;
+pub(crate) mod index_policy;
 mod inlined_slice_complexity;
 mod interface_churn;
 mod internal_mock;
@@ -386,6 +387,7 @@ pub static RULES: &[&Rule] = &[
     &deps_suppression_density::RULE,
     &front::local::derived_state_effect::RULE,
     &flow_react::DIRECT_STATE_OR_PROP_MUTATION,
+    &index_policy::RULE,
     &front::local::double_cast::RULE,
     &flow_protocol::DROPPED_CALLBACK_PROMISE,
     &flow_protocol::DROPPED_DISPOSER,

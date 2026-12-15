@@ -1,0 +1,6 @@
+{
+  "name": "effect-shape-corpus",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

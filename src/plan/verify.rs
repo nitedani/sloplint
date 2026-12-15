@@ -787,6 +787,17 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         let mut reg_paths = BTreeSet::new();
         let mut partial_obs = None;
         let batch_moves: Vec<&Scored> = ids.iter().map(|&i| &proposals[i]).collect();
+        if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-index-policy", .. }))
+            && !crate::front::rewrite::index_policy::verify_composed_patch(cx.program, patch)
+        {
+            return Some((
+                started.elapsed(),
+                Err(Blocker::Regression("index policy 46-state symbolic DFA equivalence proof failed on candidate patch".into())),
+                reg_paths,
+                None,
+                false,
+            ));
+        }
         let mut used_full_rebuild = false;
         let res = if let Some(fast_res) = judge_ref.try_judge_fast(patch, &batch_moves, cx.reported) {
             fast_res.and_then(|checked| {
@@ -1516,6 +1527,11 @@ fn check_selection(
     {
         return Err(Blocker::Regression("regexp language DFA equivalence proof failed on composed patch".into()));
     }
+    if ids.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-index-policy", .. }))
+        && !crate::front::rewrite::index_policy::verify_composed_patch(cx.program, &patch)
+    {
+        return Err(Blocker::Regression("index policy 46-state symbolic DFA equivalence proof failed on composed patch".into()));
+    }
     if !need_program {
         let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
         if !trials.seen.contains_key(&rev) {
@@ -1607,6 +1623,12 @@ fn compose_mixed_endstate(
         {
             selected
                 .retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-regexp-language", .. }));
+            continue;
+        }
+        if ordered.iter().any(|&id| matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-index-policy", .. }))
+            && !crate::front::rewrite::index_policy::verify_composed_patch(cx.program, &patch)
+        {
+            selected.retain(|&id| !matches!(plan.moves[id].mv.proof, super::Proof::Semantic { strategy: "consolidate-index-policy", .. }));
             continue;
         }
         let selected_moves: Vec<&Scored> = ordered.iter().map(|&id| &plan.moves[id]).collect();

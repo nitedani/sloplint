@@ -11,6 +11,7 @@ pub mod batch_remove;
 pub mod constructor_projection;
 pub mod delivery;
 pub mod expr_prune;
+pub mod index_policy;
 pub mod listener_dispatch;
 pub mod literal_catalog;
 pub mod regexp_language;

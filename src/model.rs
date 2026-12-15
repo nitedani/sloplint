@@ -44,6 +44,10 @@ pub use constructor_projection::*;
 mod regexp_language;
 pub use regexp_language::*;
 
+#[path = "model/index_policy.rs"]
+mod index_policy;
+pub use index_policy::*;
+
 /// A `/`-separated path relative to the git toplevel, or to the scan root outside git.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RepoPath(String);
@@ -350,6 +354,8 @@ pub struct SourceFacts {
     pub constructor_projection: ConstructorProjectionFacts,
     /// Constant extension-matcher regular expressions used solely for boolean `.test(...)`.
     pub regexp_language: RegExpLanguageFacts,
+    /// Locally implemented decimal-key and canonical ECMAScript array-index recognizers.
+    pub index_policy: IndexPolicyFacts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
