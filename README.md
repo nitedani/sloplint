@@ -77,6 +77,8 @@ Run `slopzero --study <name>` (or `--study all --format html`) to run determinis
 | `countdown` | Proves multi-chunk clamped `setTimeout` countdown termination and elapsed-time reset cycles across the 24-point canonical grid |
 | `invalidation` | Proves reactive Proxy read-trap to array-length write-trap invalidation fidelity across 89,440 `(L, d, i)` triples × string/numeric writes |
 | `export-order` | Proves ordered `package.json#exports` condition reachability (shadowed `types` branches after `default`) and build-hook generator drift |
+| `once` | Proves reentrant one-shot callback invocation bounds across 484 explicit-stack histories (catching synchronous reentry before `finally` cleanup) |
+| `subscribe-gap` | Proves external-store subscription-gap stale snapshots between observer construction and listener attachment across 6,652 write histories |
 
 ## How slopzero compares
 
