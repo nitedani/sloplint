@@ -1,7 +1,6 @@
 //! Pure Rust Monotone IEEE-754 Binary64 Half-Open Range Rounding Prover.
 //!
-//! Operates 100% on the parser-free `HalfOpenProgramIr` extracted by
-//! `src/front/study_half_open.rs`. For each half-open float range mapping
+//! For each half-open float range mapping
 //! `v(k) = round(round((k / 2^53) * round(hi - lo)) + lo)` over the 53-bit
 //! fraction lattice `0 <= k < 2^53`:
 //! - Exploits exact IEEE-754 monotonicity in `k` to locate the first draw `k_first`
@@ -12,7 +11,7 @@
 //!   intervals (`[10, 20)`, `[1e16, 1e16 + 2)`, `[-1e16 - 2, -1e16)`, `[-Number.MIN_VALUE, 0)`).
 //! - Verifies bit-level predecessor repairs against `f64::next_down(hi) < hi`.
 
-use crate::front::study_half_open::{self, BitStep, EndpointPolicy, HalfOpenCandidateIr, HalfOpenSite, TransformKind, ZeroCase};
+use super::value_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +22,177 @@ pub const GRID_MIN: i32 = -16;
 pub const GRID_MAX: i32 = 16;
 pub const GRID_PAIRS: u64 = 528;
 pub const GRID_DECISIONS_PER_API: u128 = (GRID_PAIRS as u128) * (LATTICE_SIZE as u128);
-const MAX_CASES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FractionSource {
+    /// Built-in `Math.random()` (IEEE-754 binary64 uniform 53-bit draw in `[0, 1)`).
+    MathRandom,
+    /// Verified 53-bit uniform integer assembly divided by `2^53`.
+    Bits53 { detail: String },
+    /// Custom RNG dividing by a non-53-bit scale or assembling a non-53-bit numerator.
+    Non53Bit { detail: String },
+    /// Unresolved or opaque fraction draw whose lattice precision cannot be proved.
+    Unverified { reason: String },
+}
+
+impl FractionSource {
+    pub fn is_53_bit(&self) -> bool {
+        matches!(self, Self::MathRandom | Self::Bits53 { .. })
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::MathRandom => "Math.random() (53-bit uniform [0, 1))".to_string(),
+            Self::Bits53 { detail } => format!("53-bit uniform draw ({detail})"),
+            Self::Non53Bit { detail } => format!("non-53-bit RNG ({detail})"),
+            Self::Unverified { reason } => format!("unverified fraction source ({reason})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExclusionContract {
+    /// Leading doc comment explicitly specifies `[lo, hi)` or upper-bound exclusion.
+    DocHalfOpen { detail: String },
+    /// Runtime order guard enforces non-empty strict ordering (`lo >= hi` / `hi > lo`).
+    RuntimeOrderGuard { detail: String },
+    /// Strict upper-bound check on the mapped result (`v < hi` / `v >= hi` / `v === hi` / `v !== hi`).
+    EndpointGuard { detail: String },
+    /// Leading doc comment specifies a closed interval `[lo, hi]` or inclusive upper bound.
+    ExplicitClosed { detail: String },
+    /// No exclusion evidence found (ambiguous closed vs half-open contract).
+    Ambiguous,
+}
+
+impl ExclusionContract {
+    pub fn proves_exclusive(&self) -> bool {
+        matches!(self, Self::DocHalfOpen { .. } | Self::RuntimeOrderGuard { .. } | Self::EndpointGuard { .. })
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::DocHalfOpen { detail } => format!("doc half-open contract ({detail})"),
+            Self::RuntimeOrderGuard { detail } => format!("runtime order guard ({detail})"),
+            Self::EndpointGuard { detail } => format!("upper-endpoint guard ({detail})"),
+            Self::ExplicitClosed { detail } => format!("explicit closed interval ({detail})"),
+            Self::Ambiguous => "no upper-bound exclusion evidence".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformKind {
+    /// Canonical `draw * (hi - lo) + lo` (or commutative equivalents).
+    CanonicalAffine,
+    /// Equivalent in real arithmetic but different IEEE-754 rounding order (e.g. `(1 - draw) * lo + draw * hi`).
+    ChangedRoundingOrder { detail: String },
+    /// Non-affine float transform applied to the draw (e.g. `Math.pow(draw, ...)`).
+    NonAffine { detail: String },
+}
+
+impl TransformKind {
+    pub fn label(&self) -> String {
+        match self {
+            Self::CanonicalAffine => "draw * (hi - lo) + lo".to_string(),
+            Self::ChangedRoundingOrder { detail } => format!("changed rounding order ({detail})"),
+            Self::NonAffine { detail } => format!("non-affine transform ({detail})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitStep {
+    Sub1,
+    Add1,
+    Unchanged,
+}
+
+impl BitStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sub1 => "bits - 1n",
+            Self::Add1 => "bits + 1n",
+            Self::Unchanged => "bits",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZeroCase {
+    /// Returns `-Number.MIN_VALUE` (exact `0.0_f64.next_down()`).
+    NegMinValue,
+    /// Returns `+Number.MIN_VALUE` (exceeds `0`).
+    PosMinValue,
+    /// Returns `0` / `-0` (still equals `0`).
+    Zero,
+    /// No zero special case: falls through to bit adjustment on `+0.0`.
+    Fallthrough,
+}
+
+impl ZeroCase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NegMinValue => "-Number.MIN_VALUE",
+            Self::PosMinValue => "+Number.MIN_VALUE",
+            Self::Zero => "0",
+            Self::Fallthrough => "fallthrough (no max === 0 guard)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EndpointPolicy {
+    /// Unprotected `draw * (hi - lo) + lo`.
+    Raw,
+    /// Clamps back to `hi` (`Math.min(v, hi)` / `if (v >= hi) return hi`) — still emits `hi`.
+    ClampedToMax,
+    /// Clamps back to `lo` (`if (v >= hi) return lo`).
+    ClampedToLo,
+    /// IEEE-754 bit-level predecessor via `DataView` or `Float64Array`/`BigUint64Array`.
+    PrevFloat { zero_case: ZeroCase, positive_step: BitStep, negative_step: BitStep, helper_name: Option<String> },
+    /// Subtracts a constant delta from `hi` (`hi - Number.EPSILON`, etc.).
+    SubtractConstant { delta: f64, expr: String },
+    /// Rejection loop or recursive redraw while `v >= hi` with a fresh draw on each attempt.
+    RejectionRetry { mechanism: String },
+    /// Unrecognized upper-endpoint branch that cannot be soundly modeled.
+    Opaque { reason: String },
+}
+
+impl EndpointPolicy {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Raw => "unprotected affine map".to_string(),
+            Self::ClampedToMax => "broken clamp returning max".to_string(),
+            Self::ClampedToLo => "fallback returning min".to_string(),
+            Self::PrevFloat { zero_case, positive_step, negative_step, helper_name } => {
+                let via = helper_name.as_deref().map_or_else(String::new, |h| format!(" via `{h}`"));
+                format!(
+                    "bit-level predecessor{via} (zero: {}, hi>0: {}, hi<0: {})",
+                    zero_case.label(),
+                    positive_step.label(),
+                    negative_step.label(),
+                )
+            }
+            Self::SubtractConstant { expr, .. } => format!("constant subtraction fallback ({expr})"),
+            Self::RejectionRetry { mechanism } => format!("rejection retry ({mechanism})"),
+            Self::Opaque { reason } => format!("opaque endpoint protection ({reason})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HalfOpenCandidateIr {
+    pub path: String,
+    pub fn_name: String,
+    pub lo_param: String,
+    pub hi_param: String,
+    pub fraction_source: FractionSource,
+    pub transform: TransformKind,
+    pub contract: ExclusionContract,
+    pub policy: EndpointPolicy,
+    pub sites: Vec<StudySite>,
+    pub source_digests: Vec<(String, String)>,
+}
 
 /// Four canonical boundary intervals kept separate from the 528-pair integer grid.
 pub const BOUNDARY_INTERVALS: [(&str, f64, f64); 4] = [
@@ -258,7 +427,7 @@ pub fn prove_policy(policy: &EndpointPolicy) -> HalfOpenProof {
     }
 }
 
-pub fn prove_candidate(cand: &HalfOpenCandidateIr) -> Result<HalfOpenProof, String> {
+fn validate(cand: &HalfOpenCandidateIr) -> Result<(), String> {
     if !cand.fraction_source.is_53_bit() {
         return Err(cand.fraction_source.label());
     }
@@ -271,6 +440,11 @@ pub fn prove_candidate(cand: &HalfOpenCandidateIr) -> Result<HalfOpenProof, Stri
     if let EndpointPolicy::Opaque { ref reason } = cand.policy {
         return Err(format!("opaque endpoint protection: {reason}"));
     }
+    Ok(())
+}
+
+pub fn prove_candidate(cand: &HalfOpenCandidateIr) -> Result<HalfOpenProof, String> {
+    validate(cand)?;
     Ok(prove_policy(&cand.policy))
 }
 
@@ -281,16 +455,26 @@ pub fn prove_candidate(cand: &HalfOpenCandidateIr) -> Result<HalfOpenProof, Stri
 type BaseEntry<'a> = (&'a HalfOpenCandidateIr, Result<HalfOpenProof, String>);
 
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_half_open::extract_program(head);
-    if head_ir.candidates.is_empty() {
+    let mut cache = Vec::<(EndpointPolicy, HalfOpenProof)>::new();
+    let mut prove = |cand: &HalfOpenCandidateIr| {
+        validate(cand)?;
+        if let Some((_, proof)) = cache.iter().find(|(policy, _)| *policy == cand.policy) {
+            return Ok(proof.clone());
+        }
+        let proof = prove_policy(&cand.policy);
+        cache.push((cand.policy.clone(), proof.clone()));
+        Ok(proof)
+    };
+    let head_ir = value_flow::ranges(head);
+    if head_ir.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_half_open::extract_program);
+    let base_ir = base.map(value_flow::ranges);
     let mut base_by_key: BTreeMap<(String, String), BaseEntry<'_>> = BTreeMap::new();
     if let Some(bir) = &base_ir {
-        for bc in &bir.candidates {
-            let res = prove_candidate(bc);
+        for bc in bir {
+            let res = prove(bc);
             base_by_key.insert((bc.path.clone(), bc.fn_name.clone()), (bc, res));
         }
     }
@@ -298,7 +482,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
     let mut cases = Vec::new();
     let mut used_ids: BTreeSet<String> = BTreeSet::new();
 
-    for cand in head_ir.candidates.iter().take(MAX_CASES) {
+    for cand in &head_ir {
         let base_id = format!("half-open:{}:{}", cand.path, cand.fn_name);
         let mut id = base_id.clone();
         let mut suffix = 2usize;
@@ -311,7 +495,7 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
         let title = format!("Half-open range rounding in {} ({})", cand.fn_name, cand.path);
         let base_match = base_by_key.get(&(cand.path.clone(), cand.fn_name.clone()));
 
-        match prove_candidate(cand) {
+        match prove(cand) {
             Ok(proof) => cases.push(build_proved_case(id, title, cand, &proof, sites, base.is_some(), base_match)),
             Err(reason) => cases.push(build_unknown_case(id, title, cand, reason, sites)),
         }
@@ -528,19 +712,13 @@ fn format_f64_exact(v: f64) -> String {
     }
 }
 
-fn collect_sites(raw: &[HalfOpenSite]) -> Vec<StudySite> {
+fn collect_sites(raw: &[StudySite]) -> Vec<StudySite> {
     let mut out = Vec::with_capacity(raw.len());
     let mut seen = BTreeSet::new();
     for s in raw {
         let key = (s.path.clone(), s.line, s.column, s.label.clone());
         if seen.insert(key) {
-            out.push(StudySite {
-                path: s.path.clone(),
-                line: s.line,
-                column: s.column,
-                label: s.label.clone(),
-                excerpt: s.excerpt.clone(),
-            });
+            out.push(s.clone());
         }
     }
     out

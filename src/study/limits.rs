@@ -6,15 +6,141 @@
 //! plus pagination controls, empty-input controls, inner-subquery propagation, and harmless
 //! `OFFSET 0` omission checks.
 
-use crate::front::study_limits::{
-    self, ClauseIr, ClauseKind, ClauseValue, CmpOp, GuardExpr, LimitQueryIr, LimitSite, LogicalOp, MAX_FRAGMENTS, MAX_GUARD_PARTITIONS,
-    MAX_NESTED_BLOCKS, QueryBlockIr, QueryBlockKind,
-};
+use super::value_flow;
 use crate::model::Program;
 use crate::study::{StudyCase, StudySite, StudyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_CASES: usize = 64;
+pub const MAX_NESTED_BLOCKS: usize = 8;
+pub const MAX_FRAGMENTS: usize = 32;
+pub const MAX_GUARD_PARTITIONS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogicalOp {
+    And,
+    Or,
+    NullishCoalesce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CmpOp {
+    StrictEq,
+    StrictNeq,
+    LooseEq,
+    LooseNeq,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+/// Parser-free guard expression IR over a clause's numeric/optional argument.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GuardExpr {
+    Param,
+    ParamPresent,
+    OtherIdent(String),
+    Number(i64),
+    Str(String),
+    Bool(bool),
+    Null,
+    Undefined,
+    TypeOf(Box<GuardExpr>),
+    Not(Box<GuardExpr>),
+    Logical { op: LogicalOp, left: Box<GuardExpr>, right: Box<GuardExpr> },
+    Binary { op: CmpOp, left: Box<GuardExpr>, right: Box<GuardExpr> },
+    Conditional { test: Box<GuardExpr>, consequent: Box<GuardExpr>, alternate: Box<GuardExpr> },
+    ObjectPredicate,
+    IsFiniteNumber(Box<GuardExpr>),
+    IsNaN { global: bool, arg: Box<GuardExpr> },
+    Opaque(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ClauseKind {
+    Limit,
+    Offset,
+}
+
+impl ClauseKind {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Limit => "LIMIT",
+            Self::Offset => "OFFSET",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ClauseValue {
+    Literal(i64),
+    Param {
+        name: String,
+        root: Option<String>,
+        optional: bool,
+        default_value: Option<i64>,
+        coercion: Option<String>,
+        explicit_zero_sentinel: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClauseIr {
+    pub kind: ClauseKind,
+    pub guard: GuardExpr,
+    pub value: ClauseValue,
+    pub site: StudySite,
+    pub guard_excerpt: String,
+    pub fragment_var: Option<String>,
+    pub tag_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QueryBlockKind {
+    SimpleSelect,
+    CompoundUnionAll,
+    UnsupportedSetOp(String),
+}
+
+impl QueryBlockKind {
+    pub fn label(&self) -> String {
+        match self {
+            Self::SimpleSelect => "simple select".to_string(),
+            Self::CompoundUnionAll => "compound select (UNION ALL)".to_string(),
+            Self::UnsupportedSetOp(op) => format!("unsupported set operation ({op})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryBlockIr {
+    pub kind: QueryBlockKind,
+    pub limit: Option<ClauseIr>,
+    pub offset: Option<ClauseIr>,
+    pub inner: Option<Box<QueryBlockIr>>,
+    pub left: Option<Box<QueryBlockIr>>,
+    pub right: Option<Box<QueryBlockIr>>,
+}
+
+impl QueryBlockIr {
+    pub(super) fn depth(&self) -> usize {
+        1 + [&self.inner, &self.left, &self.right].into_iter().filter_map(|b| b.as_ref().map(|b| b.depth())).max().unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitQueryIr {
+    pub path: String,
+    pub source_digest: String,
+    pub fn_name: String,
+    pub assembly_site: StudySite,
+    pub block: QueryBlockIr,
+    pub fragment_count: usize,
+    pub nesting_depth: usize,
+    pub independent_presence_site: Option<StudySite>,
+    pub unknown_reason: Option<String>,
+}
+
 const ZERO_LIMIT_HEADLINE: &str = "A page size of zero lets one row through because the query drops its limit.";
 
 const PAGINATION_CONTROLS: [(Option<usize>, usize); 7] =
@@ -738,18 +864,42 @@ fn fmt_opt(v: Option<usize>) -> String {
 
 type BaseMatch<'a> = (&'a LimitQueryIr, Result<LimitProof, String>);
 
+type ClauseModel = (GuardExpr, ClauseValue);
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct BlockModel {
+    kind: QueryBlockKind,
+    limit: Option<ClauseModel>,
+    offset: Option<ClauseModel>,
+    children: [Option<Box<BlockModel>>; 3],
+}
+
+fn model(block: &QueryBlockIr) -> BlockModel {
+    let clause = |c: &ClauseIr| (c.guard.clone(), c.value.clone());
+    BlockModel {
+        kind: block.kind.clone(),
+        limit: block.limit.as_ref().map(clause),
+        offset: block.offset.as_ref().map(clause),
+        children: [&block.inner, &block.left, &block.right].map(|child| child.as_deref().map(model).map(Box::new)),
+    }
+}
+
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_limits::extract_program(head);
-    if head_ir.queries.is_empty() {
+    let mut cache = BTreeMap::new();
+    let mut prove = |q: &LimitQueryIr| {
+        let key = (model(&q.block), q.fragment_count, q.nesting_depth, q.unknown_reason.clone());
+        cache.entry(key).or_insert_with(|| prove_query(q)).clone()
+    };
+    let head_ir = value_flow::queries(head);
+    if head_ir.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_limits::extract_program);
+    let base_ir = base.map(value_flow::queries);
     let mut base_by_key: BTreeMap<(String, String, String), BaseMatch<'_>> = BTreeMap::new();
     let mut base_by_path_kind: BTreeMap<(String, String), BaseMatch<'_>> = BTreeMap::new();
     if let Some(ref b_ir) = base_ir {
-        for q in &b_ir.queries {
-            let res = prove_query(q);
+        for q in b_ir {
+            let res = prove(q);
             let kind_key = q.block.kind.label();
             base_by_key.insert((q.path.clone(), q.fn_name.clone(), kind_key.clone()), (q, res.clone()));
             base_by_path_kind.entry((q.path.clone(), kind_key)).or_insert((q, res));
@@ -758,8 +908,8 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for q in head_ir.queries.iter().take(MAX_CASES) {
-        let proof_res = prove_query(q);
+    for q in &head_ir {
+        let proof_res = prove(q);
         let kind_key = q.block.kind.label();
         let base_match = base_by_key
             .get(&(q.path.clone(), q.fn_name.clone(), kind_key.clone()))
@@ -789,22 +939,22 @@ fn build_case(
     if let Some(lim) = &q.block.limit
         && !lim.site.path.is_empty()
     {
-        sites.push(to_study_site(&lim.site));
+        sites.push(lim.site.clone());
     }
     if let Some(off) = &q.block.offset
         && !off.site.path.is_empty()
     {
-        sites.push(to_study_site(&off.site));
+        sites.push(off.site.clone());
     }
-    sites.push(to_study_site(&q.assembly_site));
+    sites.push(q.assembly_site.clone());
     if let Some(inner) = &q.block.inner
         && let Some(il) = &inner.limit
         && !il.site.path.is_empty()
     {
-        sites.push(to_study_site(&il.site));
+        sites.push(il.site.clone());
     }
     if let Some(pres) = &q.independent_presence_site {
-        sites.push(to_study_site(pres));
+        sites.push(pres.clone());
     }
 
     let source_digests = vec![(q.path.clone(), q.source_digest.clone())];
@@ -1028,16 +1178,12 @@ fn compute_diff_note(
     }
 }
 
-fn to_study_site(site: &LimitSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn mk_site(label: &str) -> LimitSite {
-        LimitSite { path: "src/dialect.ts".to_string(), line: 10, column: 4, label: label.to_string(), excerpt: label.to_string() }
+    fn mk_site(label: &str) -> StudySite {
+        StudySite { path: "src/dialect.ts".to_string(), line: 10, column: 4, label: label.to_string(), excerpt: label.to_string() }
     }
 
     fn mk_param_clause(kind: ClauseKind, guard: GuardExpr, name: &str) -> ClauseIr {

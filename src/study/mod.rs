@@ -55,6 +55,7 @@ pub mod subscribe_gap;
 pub mod thenable_slot;
 pub mod trie_pruning;
 pub mod upsert;
+mod value_flow;
 pub mod wake;
 mod word_flow;
 

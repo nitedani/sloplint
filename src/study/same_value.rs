@@ -1,7 +1,5 @@
 //! Pure-Rust IEEE-754 Binary64 SameValue `-0` Constant-Folding Prover (`same-value-zero-folding`).
 //!
-//! Operates 100% on the parser-free `SameValueProgramIr` extracted by
-//! `src/front/study_same_value.rs`.
 //!
 //! Compares exact IEEE-754 binary64 `SameValue` semantics (preserving `-0` vs `+0` via
 //! `f64::to_bits` and canonicalizing all NaNs) against a constant-value-set evaluator storing
@@ -17,13 +15,160 @@
 //! reciprocal observer `1 / x`, `StudyStatus::ExhaustiveWithinScope` on zero errors, or
 //! `StudyStatus::Unknown` on soundness blockers.
 
-use crate::front::study_same_value::{self, CollectionKind, ExprSlot, SameValueEvaluatorIr, SameValueSite, TagPolicy};
+use super::value_flow;
 use crate::model::Program;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
 
 pub const MAX_EXPRESSION_CAP: u64 = 20_000;
-const MAX_CASES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExprSlot {
+    Literal = 0,
+    Unary = 1,
+    Binary = 2,
+    Logical = 3,
+    Call = 4,
+}
+
+impl ExprSlot {
+    pub const ALL: [Self; 5] = [Self::Literal, Self::Unary, Self::Binary, Self::Logical, Self::Call];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Literal => "Literal",
+            Self::Unary => "UnaryExpression",
+            Self::Binary => "BinaryExpression",
+            Self::Logical => "LogicalExpression",
+            Self::Call => "CallExpression",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TagPolicy {
+    /// Raw insertion into `Set` (ECMAScript `SameValueZero` converts `-0` to `+0`).
+    Untagged,
+    /// Exact `-0` check (`Object.is(v, -0)` in either operand order, or `v === 0 && 1 / v < 0`)
+    /// substituting a distinct sentinel `Symbol`.
+    ExactNegZeroSymbol,
+    /// Broken `v === -0` / `v == -0` check that tags BOTH `+0` and `-0` as the sentinel.
+    BrokenEqZeroSymbol,
+    /// Unmodeled custom tagging or transformation.
+    Unmodeled(String),
+}
+
+impl TagPolicy {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Untagged => "untagged (raw Set.add)".to_string(),
+            Self::ExactNegZeroSymbol => "Object.is(-0) sentinel symbol".to_string(),
+            Self::BrokenEqZeroSymbol => "broken === -0 sentinel (matches +0 too)".to_string(),
+            Self::Unmodeled(reason) => format!("unmodeled tag ({reason})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotExtractionIr {
+    pub slot: ExprSlot,
+    pub present: bool,
+    pub tag: TagPolicy,
+    pub supported_ops: Vec<String>,
+    pub site: Option<StudySite>,
+}
+
+impl SlotExtractionIr {
+    pub(super) fn absent(slot: ExprSlot) -> Self {
+        Self { slot, present: false, tag: TagPolicy::Untagged, supported_ops: Vec::new(), site: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectionKind {
+    /// Fresh built-in `new Set()` (`SameValueZero` key canonicalization).
+    BuiltInSet,
+    BuiltInMap,
+    /// Parameterized / injected collection constructor or unverified collection parameter.
+    Parameterized {
+        detail: String,
+    },
+    /// Custom or non-`Set` collection.
+    Custom {
+        detail: String,
+    },
+}
+
+impl CollectionKind {
+    pub fn label(&self) -> String {
+        match self {
+            Self::BuiltInMap => "built-in Map keys (SameValueZero)".to_string(),
+            Self::BuiltInSet => "built-in Set (SameValueZero)".to_string(),
+            Self::Parameterized { detail } => format!("parameterized collection ({detail})"),
+            Self::Custom { detail } => format!("custom collection ({detail})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadbackKind {
+    /// Iterates the set to read `value`, then checks `size > 1` / `size === 1` for known constant.
+    LoopAndSizeCheck { restores_sentinel: bool, sentinel_matches_tagger: bool },
+    /// Checks `size === 1` and directly reads the singleton element (`[v] = set`, `next().value`, etc.).
+    DirectSingleton { restores_sentinel: bool, sentinel_matches_tagger: bool },
+    /// No singleton constant-result readback found.
+    None,
+}
+
+impl ReadbackKind {
+    pub fn has_constant_contract(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn restores_matching_sentinel(&self) -> bool {
+        match self {
+            Self::LoopAndSizeCheck { restores_sentinel, sentinel_matches_tagger, .. }
+            | Self::DirectSingleton { restores_sentinel, sentinel_matches_tagger } => *restores_sentinel && *sentinel_matches_tagger,
+            Self::None => false,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::LoopAndSizeCheck { restores_sentinel: true, sentinel_matches_tagger: true, .. } => {
+                "loop readback + size check (restores -0 sentinel)"
+            }
+            Self::LoopAndSizeCheck { .. } => "loop readback + size check (no -0 sentinel restore)",
+            Self::DirectSingleton { restores_sentinel: true, sentinel_matches_tagger: true } => {
+                "direct size === 1 readback (restores -0 sentinel)"
+            }
+            Self::DirectSingleton { .. } => "direct size === 1 readback (no -0 sentinel restore)",
+            Self::None => "no singleton constant readback",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SameValueEvaluatorIr {
+    pub path: String,
+    pub source_digest: String,
+    pub name: String,
+    pub site: StudySite,
+    pub collection_site: Option<StudySite>,
+    pub tagger_site: Option<StudySite>,
+    pub readback_site: Option<StudySite>,
+    pub join_site: Option<StudySite>,
+    pub collection: CollectionKind,
+    pub slots: [SlotExtractionIr; 5],
+    pub has_conditional_join: bool,
+    pub conditional_merges_sets: bool,
+    pub readback: ReadbackKind,
+    pub unknown_reasons: Vec<String>,
+}
 
 const POS_ZERO_BITS: u64 = 0.0_f64.to_bits();
 const NEG_ZERO_BITS: u64 = (-0.0_f64).to_bits();
@@ -501,17 +646,22 @@ pub fn prove_policies(
     })
 }
 
-pub fn prove_evaluator(ev: &SameValueEvaluatorIr) -> Result<SameValueProof, String> {
+fn validate(ev: &SameValueEvaluatorIr) -> Result<(), String> {
     if let Some(reason) = ev.unknown_reasons.first() {
         return Err(reason.clone());
     }
-    if !matches!(ev.collection, CollectionKind::BuiltInSet) {
+    if !matches!(ev.collection, CollectionKind::BuiltInSet | CollectionKind::BuiltInMap) {
         return Err(ev.collection.label());
     }
     if !ev.readback.has_constant_contract() {
         return Err("no constant-result singleton readback contract".to_string());
     }
 
+    Ok(())
+}
+
+pub fn prove_evaluator(ev: &SameValueEvaluatorIr) -> Result<SameValueProof, String> {
+    validate(ev)?;
     let tags: [TagPolicy; 5] =
         [ev.slots[0].tag.clone(), ev.slots[1].tag.clone(), ev.slots[2].tag.clone(), ev.slots[3].tag.clone(), ev.slots[4].tag.clone()];
     let ops_present = [ev.slots[0].present, ev.slots[1].present, ev.slots[2].present, ev.slots[3].present, ev.slots[4].present];
@@ -587,10 +737,6 @@ fn format_recip_cand(c: CandValue) -> String {
     }
 }
 
-fn to_study_site(site: &SameValueSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 fn collect_sites(ev: &SameValueEvaluatorIr) -> Vec<StudySite> {
     let mut raw = Vec::new();
     // Put the first untagged failing insertion site (if any) or primary readback site first.
@@ -622,13 +768,22 @@ fn collect_sites(ev: &SameValueEvaluatorIr) -> Vec<StudySite> {
     let mut out = Vec::new();
     for site in raw {
         if seen.insert((site.path.clone(), site.line, site.column), ()).is_none() {
-            out.push(to_study_site(&site));
+            out.push(site);
         }
     }
     out
 }
 
-fn build_case(ev: &SameValueEvaluatorIr, base_ev: Option<&SameValueEvaluatorIr>, id: String) -> StudyCase {
+type Cache = BTreeMap<([(bool, TagPolicy, Vec<String>); 5], bool, bool), Result<SameValueProof, String>>;
+
+fn cached(cache: &mut Cache, ev: &SameValueEvaluatorIr) -> Result<SameValueProof, String> {
+    validate(ev)?;
+    let slots = ev.slots.each_ref().map(|s| (s.present, s.tag.clone(), s.supported_ops.clone()));
+    let key = (slots, ev.readback.restores_matching_sentinel(), ev.has_conditional_join && ev.conditional_merges_sets);
+    cache.entry(key).or_insert_with(|| prove_evaluator(ev)).clone()
+}
+
+fn build_case(cache: &mut Cache, ev: &SameValueEvaluatorIr, base_ev: Option<&SameValueEvaluatorIr>, id: String) -> StudyCase {
     let sites = collect_sites(ev);
     let source_digests = vec![(ev.path.clone(), ev.source_digest.clone())];
     let scope = "IEEE-754 binary64 SameValue domain over leaves {0, 1, 2}, depth-1 (54) and depth-2 (14,691) expressions with unary -, Math.trunc, *, /, %, &&, ??, plus 2,916 depth-1 conditional joins (17,607 decisions, <= 20,000 cap)".to_string();
@@ -638,7 +793,7 @@ fn build_case(ev: &SameValueEvaluatorIr, base_ev: Option<&SameValueEvaluatorIr>,
         "Reference semantics preserve signed zero (-0 vs +0) via IEEE-754 binary64 bits and merge all NaNs for SameValue.".to_string(),
     ];
 
-    match prove_evaluator(ev) {
+    match cached(cache, ev) {
         Err(reason) => StudyCase {
             study: "same-value".to_string(),
             id,
@@ -689,7 +844,7 @@ fn build_case(ev: &SameValueEvaluatorIr, base_ev: Option<&SameValueEvaluatorIr>,
             }
 
             if let Some(base) = base_ev {
-                match prove_evaluator(base) {
+                match cached(cache, base) {
                     Ok(base_proof) => {
                         observations.push(format!(
                             "Base-to-head diff: {} -> {} wrong constant-folding decisions (out of {}).",
@@ -715,6 +870,7 @@ fn build_case(ev: &SameValueEvaluatorIr, base_ev: Option<&SameValueEvaluatorIr>,
                 ("wrong_constant_pairs".to_string(), proof.wrong_constant_pairs.to_string()),
             ];
 
+            let storage = if ev.collection == CollectionKind::BuiltInMap { "Map" } else { "Set" };
             if proof.has_bug() {
                 let untagged_slots: Vec<&str> = ev
                     .slots
@@ -733,14 +889,14 @@ fn build_case(ev: &SameValueEvaluatorIr, base_ev: Option<&SameValueEvaluatorIr>,
                     )
                 } else if untagged_slots.is_empty() && !ev.readback.restores_matching_sentinel() {
                     format!(
-                        "`{}` tags `-0` into its Set without restoring the sentinel on singleton readback ({} / {} wrong decisions)",
+                        "`{}` tags `-0` into its {storage} without restoring the sentinel on singleton readback ({} / {} wrong decisions)",
                         ev.name,
                         format_u64(proof.total_wrong),
                         format_u64(proof.total_decisions),
                     )
                 } else {
                     format!(
-                        "`{}` stores constant values in a `Set` (`SameValueZero`) without preserving `-0` ({} / {} wrong constant-folding decisions)",
+                        "`{}` stores constant values in a `{storage}` (`SameValueZero`) without preserving `-0` ({} / {} wrong constant-folding decisions)",
                         ev.name,
                         format_u64(proof.total_wrong),
                         format_u64(proof.total_decisions),
@@ -758,7 +914,7 @@ fn build_case(ev: &SameValueEvaluatorIr, base_ev: Option<&SameValueEvaluatorIr>,
                 let alternatives = vec![
                     StudyAlternative {
                         id: "current".to_string(),
-                        label: "Current Set storage".to_string(),
+                        label: format!("Current {storage} storage"),
                         summary: format!(
                             "{} / {} wrong decisions ({} expressions, {} false singletons, {} wrong constant pairs)",
                             format_u64(proof.total_wrong),
@@ -774,7 +930,7 @@ fn build_case(ev: &SameValueEvaluatorIr, base_ev: Option<&SameValueEvaluatorIr>,
                     },
                     StudyAlternative {
                         id: "sentinel-tag-and-restore".to_string(),
-                        label: "Tag `-0` with a private Symbol on every Set.add and restore on readback".to_string(),
+                        label: "Tag `-0` with a private Symbol on every key insertion and restore on readback".to_string(),
                         summary: format!(
                             "0 / {} wrong decisions: wrap every numeric insertion with `Object.is(v, -0) ? NEGATIVE_ZERO : v` and restore `if (v === NEGATIVE_ZERO) v = -0` before singleton readback",
                             format_u64(proof.total_decisions),
@@ -885,21 +1041,22 @@ fn build_case(ev: &SameValueEvaluatorIr, base_ev: Option<&SameValueEvaluatorIr>,
 /// Runs the exact binary64 SameValue `-0` constant-folding proof engine over `program` (with
 /// optional `before` program for `--diff` comparison).
 pub fn run(program: &Program, before: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_same_value::extract_program(program);
+    let mut cache = Cache::new();
+    let head_ir = value_flow::evaluators(program);
     let base_map: BTreeMap<(String, String), SameValueEvaluatorIr> = before
-        .map(study_same_value::extract_program)
-        .map(|ir| ir.evaluators.into_iter().map(|ev| ((ev.path.clone(), ev.name.clone()), ev)).collect())
+        .map(value_flow::evaluators)
+        .map(|ir| ir.into_iter().map(|ev| ((ev.path.clone(), ev.name.clone()), ev)).collect())
         .unwrap_or_default();
 
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut cases = Vec::new();
-    for ev in head_ir.evaluators.iter().take(MAX_CASES) {
+    for ev in &head_ir {
         let base_id = format!("same-value:{}:{}", ev.path, ev.name);
         let count = id_counts.entry(base_id.clone()).or_insert(0);
         *count += 1;
         let id = if *count == 1 { base_id } else { format!("{base_id}:L{}", ev.site.line) };
         let base_ev = base_map.get(&(ev.path.clone(), ev.name.clone()));
-        cases.push(build_case(ev, base_ev, id));
+        cases.push(build_case(&mut cache, ev, base_ev, id));
     }
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));
     cases
