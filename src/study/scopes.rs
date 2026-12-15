@@ -6,13 +6,13 @@
 //! a nested re-entry control), registers a synthetic cleanup callback after every exit,
 //! stops every scope, and compares actual vs specification disposal ownership.
 
-use crate::front::study_scopes::{self, ExitStrategy, RefCountKind, ScopeProtocolIr, ScopeSite, StorageKind};
-use crate::model::Program;
+use super::order_flow::{self, Action, Kind, Trace};
+use crate::model::{BinOp, FunctionId, Op, Program};
+use crate::program::places::Body;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_CASES: usize = 32;
 const ROOT_PARENT: usize = 4;
 const TOTAL_SCHEDULES: usize = 576;
 const TOTAL_STEPS: usize = 2_304;
@@ -23,6 +23,414 @@ const SCOPE_LABELS: [&str; 5] = ["A", "B", "C", "D", "P"];
 const PREDECESSOR_SPLICE_SNIPPET: &str = "if (activeScope === this) {\n  activeScope = this.prevScope\n} else {\n  let current = activeScope\n  while (current) {\n    if (current.prevScope === this) {\n      current.prevScope = this.prevScope\n      break\n    }\n    current = current.prevScope\n  }\n}\nthis.prevScope = undefined";
 
 const ARRAY_SPLICE_SNIPPET: &str = "const idx = scopeStack.lastIndexOf(this)\nif (idx !== -1) {\n  scopeStack.splice(idx, 1)\n}\nactiveScope = scopeStack[scopeStack.length - 1]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StorageKind {
+    PredecessorChain,
+    ArrayStack,
+}
+
+impl StorageKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PredecessorChain => "predecessor-pointer chain",
+            Self::ArrayStack => "explicit array stack",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RefCountKind {
+    None,
+    Guarded,
+    UnguardedReentry,
+}
+
+impl RefCountKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "none (single-activation)",
+            Self::Guarded => "ref-counted (0->1 enter, 1->0 exit)",
+            Self::UnguardedReentry => "ref-counted with unguarded re-entry overwrite",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ExitStrategy {
+    UnconditionalRestore,
+    SplicePredecessorChain,
+    StackTopOnlyGuarded,
+    ArrayStackSplice,
+    ArrayStackPop,
+    ArrayStackTopOnlyGuarded,
+    Opaque { reason: String },
+}
+
+impl ExitStrategy {
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::UnconditionalRestore => "unconditional_restore",
+            Self::SplicePredecessorChain => "splice_predecessor_chain",
+            Self::StackTopOnlyGuarded => "stack_top_only_guarded",
+            Self::ArrayStackSplice => "array_stack_splice",
+            Self::ArrayStackPop => "array_stack_pop",
+            Self::ArrayStackTopOnlyGuarded => "array_stack_top_only_guarded",
+            Self::Opaque { .. } => "opaque",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::UnconditionalRestore => "unconditional restore (active = this.prev)",
+            Self::SplicePredecessorChain => "predecessor-chain splice on non-current exit",
+            Self::StackTopOnlyGuarded => "stack-top-only guard (skips non-current unlink)",
+            Self::ArrayStackSplice => "array-stack splice by identity",
+            Self::ArrayStackPop => "unconditional array stack.pop()",
+            Self::ArrayStackTopOnlyGuarded => "array-stack top-only pop guard",
+            Self::Opaque { .. } => "opaque external/dynamic restoration",
+        }
+    }
+}
+
+struct ScopeProtocolIr {
+    path: String,
+    owner_name: String,
+    active_var: String,
+    enter_name: String,
+    exit_name: String,
+    storage: StorageKind,
+    ref_counted: RefCountKind,
+    clears_prev_on_exit: bool,
+    exit_strategy: ExitStrategy,
+    exit_site: StudySite,
+    consumer_name: Option<String>,
+    sites: Vec<StudySite>,
+    overlap_evidence: Vec<StudySite>,
+    source_digests: Vec<(String, String)>,
+}
+
+// The same ambient slot may be reached through a getter, an import or a helper parameter.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Ambient {
+    source: Body,
+    name: String,
+}
+
+fn ambient(t: &Trace, v: usize) -> Option<Ambient> {
+    let v = t.resolve(v);
+    if let Some((file, name)) = t.module_binding(v) {
+        return Some(Ambient { source: Body::Module(file), name: name.into() });
+    }
+    match t.values[v] {
+        Kind::Binding(id, local) if Body::Function(id).flow(t.p)?.locals[local as usize].captured => {
+            Some(Ambient { source: Body::Function(id), name: t.label(v).into() })
+        }
+        Kind::Field(base, key) => {
+            let mut slot = ambient(t, base)?;
+            slot.name.push('.');
+            slot.name.push_str(key);
+            Some(slot)
+        }
+        Kind::Indexed(base, _) => ambient(t, base),
+        _ => None,
+    }
+}
+
+impl Ambient {
+    fn site(&self, p: &Program) -> Option<StudySite> {
+        let file = self.source.file(p);
+        let facts = &p.files[file];
+        let key = self.name.split('.').next()?;
+        let span = match self.source {
+            Body::Module(_) => facts.decls.iter().find(|d| d.names.iter().any(|n| n == key))?.span,
+            Body::Function(_) => self.source.flow(p)?.locals.iter().find(|l| l.name.is_some_and(|a| facts.atoms[a as usize] == key))?.span,
+        };
+        Some(order_flow::site(p, file, span, "ambient active-scope binding"))
+    }
+}
+
+struct Entry {
+    id: FunctionId,
+    active: Ambient,
+    stack: Option<Ambient>,
+    previous: Option<String>,
+    counter: RefCountKind,
+    site: StudySite,
+}
+
+fn counter(t: &Trace, owner: usize, op: BinOp) -> Option<usize> {
+    t.writes(0..t.events.len()).find_map(|(_, cell, value)| {
+        let Kind::Field(base, _) = t.values[cell] else { return None };
+        let Kind::Binary(operator, old, delta) = t.values[t.resolve(value)] else { return None };
+        (base == owner && operator == op && t.cell(old) == cell && t.number(delta) == Some(1.)).then_some(cell)
+    })
+}
+
+fn entry(t: &Trace, id: FunctionId, owner: usize) -> Option<Entry> {
+    let publish =
+        t.writes(0..t.events.len()).filter(|&(_, _, v)| t.resolve(v) == owner).find_map(|(i, cell, _)| Some((i, ambient(t, cell)?)));
+    let stack = t.calls(0..t.events.len()).find_map(|(i, call)| {
+        if call.name != "push" || t.resolve(*call.args.first()?) != owner {
+            return None;
+        }
+        Some((i, ambient(t, call.receiver?)?))
+    });
+    let (at, active) = publish.or_else(|| stack.clone())?;
+    let previous = t.writes(0..at).find_map(|(_, cell, value)| {
+        let Kind::Field(base, key) = t.values[cell] else { return None };
+        (base == owner && ambient(t, value).as_ref() == Some(&active)).then(|| key.to_string())
+    });
+    if previous.is_none() && stack.is_none() {
+        return None;
+    }
+    let counter = match counter(t, owner, BinOp::Add) {
+        None => RefCountKind::None,
+        Some(cell) if t.events[at].guards.iter().any(|&(v, _)| t.depends_on(v, cell, at)) => RefCountKind::Guarded,
+        Some(_) => RefCountKind::UnguardedReentry,
+    };
+    Some(Entry { id, active, stack: stack.map(|(_, slot)| slot), previous, counter, site: t.events[at].root_site(t.p, "scope activation") })
+}
+
+struct Exit {
+    id: FunctionId,
+    strategy: ExitStrategy,
+    clears: bool,
+    decrements: bool,
+    site: StudySite,
+}
+
+fn exit(t: &Trace, id: FunctionId, owner: usize, e: &Entry) -> Option<Exit> {
+    let events = 0..t.events.len();
+    let guarded = |i: usize| {
+        t.events[i].guards.iter().any(|&(v, _)| {
+            let Kind::Binary(BinOp::Eq | BinOp::StrictEq | BinOp::NotEq | BinOp::StrictNotEq, a, b) = t.values[v] else { return false };
+            [(a, b), (b, a)]
+                .into_iter()
+                .any(|(a, b)| t.resolve(a) == owner && ambient(t, b).is_some_and(|s| s == e.active || Some(&s) == e.stack.as_ref()))
+        })
+    };
+    let own_link = |v| matches!(t.values[t.cell(v)], Kind::Field(base,key) if base == owner && Some(key) == e.previous.as_deref());
+    let (at, strategy) = if let Some(stack) = &e.stack {
+        let stack_call = |c: &order_flow::Call| c.receiver.and_then(|v| ambient(t, v)).as_ref() == Some(stack);
+        t.calls(events.clone()).find_map(|(i, c)| {
+            if !stack_call(c) {
+                return None;
+            }
+            let strategy = match c.name {
+                "pop" if guarded(i) => ExitStrategy::ArrayStackTopOnlyGuarded,
+                "pop" => ExitStrategy::ArrayStackPop,
+                "splice"
+                    if t.calls(0..i).any(|(_, find)| {
+                        stack_call(find)
+                            && matches!(find.name, "lastIndexOf" | "indexOf")
+                            && find.args.first().is_some_and(|a| t.resolve(*a) == owner)
+                            && c.args.first().is_some_and(|a| t.same(*a, find.result))
+                    }) =>
+                {
+                    ExitStrategy::ArrayStackSplice
+                }
+                _ => return None,
+            };
+            Some((i, strategy))
+        })?
+    } else {
+        let (i, _, value) = t.writes(events.clone()).find(|&(_, cell, _)| ambient(t, cell).as_ref() == Some(&e.active))?;
+        let strategy = if !own_link(value) {
+            if !matches!(t.values[t.resolve(value)], Kind::Call(_) | Kind::Indexed(..)) {
+                return None;
+            }
+            ExitStrategy::Opaque { reason: "external or dynamic predecessor restoration".into() }
+        } else if guarded(i)
+            && t.writes(events.clone()).any(|(j, cell, v)| {
+                matches!(t.values[cell], Kind::Field(base,key) if base != owner && Some(key) == e.previous.as_deref())
+                    && own_link(v)
+                    && t.events[..j].iter().any(|event| {
+                        let Action::Branch { value, .. } = event.action else { return false };
+                        matches!(t.values[value],Kind::Binary(BinOp::Eq | BinOp::StrictEq,a,b)
+                        if (t.cell(a)==cell && t.resolve(b)==owner) || (t.cell(b)==cell && t.resolve(a)==owner))
+                    })
+            })
+        {
+            ExitStrategy::SplicePredecessorChain
+        } else if guarded(i) {
+            ExitStrategy::StackTopOnlyGuarded
+        } else {
+            ExitStrategy::UnconditionalRestore
+        };
+        (i, strategy)
+    };
+    Some(Exit {
+        id,
+        strategy,
+        clears: t.writes(events).any(|(_, cell, v)| own_link(cell) && t.nullish(v)),
+        decrements: counter(t, owner, BinOp::Sub).is_some(),
+        site: t.events[at].root_site(t.p, "scope deactivation"),
+    })
+}
+
+fn owner(t: &Trace, id: FunctionId) -> Option<usize> {
+    let body = Body::Function(id).flow(t.p)?;
+    let local = if t.p.function(id).class.is_some() {
+        body.this()
+    } else if body.params > 0 {
+        0
+    } else {
+        return None;
+    };
+    t.parameter(id, local)
+}
+
+fn overlap(p: &Program, enter: FunctionId) -> Vec<StudySite> {
+    let mut out = vec![];
+    for (id, body) in order_flow::functions(p) {
+        if id == enter
+            || !p.function(id).calls.iter().any(|c| c.name == order_flow::name(p, enter)) && !p.calls.targets[id].contains(&Some(enter))
+        {
+            continue;
+        }
+        if !body.ops.iter().any(|op| matches!(op, Op::Await { .. } | Op::Closure { .. })) {
+            continue;
+        }
+        let mut t = Trace::lifecycle(p);
+        let run = t.run(id, None, &[]);
+        if let Some((i, _)) = t.calls(run.events).find(|(_, c)| c.target == Some(enter)) {
+            out.push(t.events[i].root_site(p, format!("{} defers restoration", order_flow::name(p, id))));
+        }
+    }
+    out
+}
+
+fn disposal(p: &Program, class: order_flow::Class, collection: Option<&str>) -> Option<StudySite> {
+    for id in order_flow::methods(p, class) {
+        let mut t = Trace::lifecycle(p);
+        let run = t.run(id, None, &[]);
+        let Some(this) = owner(&t, id) else { continue };
+        for (i, c) in t.calls(run.events) {
+            let item = c.callee.and_then(|v| match t.values[t.resolve(v)] {
+                Kind::Element(base) | Kind::Indexed(base, _) => Some(base),
+                _ => None,
+            });
+            let Some(base) = item.or_else(|| c.receiver.filter(|_| c.name == "forEach")) else { continue };
+            if matches!(t.values[base],Kind::Field(parent,key) if parent==this && collection.is_none_or(|k| k==key)) {
+                return Some(t.events[i].root_site(p, "scope disposal"));
+            }
+        }
+    }
+    None
+}
+
+fn extract(p: &Program) -> Vec<ScopeProtocolIr> {
+    let mut seeds: Vec<_> = order_flow::method_users(p, &["push", "add", "pop", "splice"]).collect();
+    let mut getters = BTreeMap::new();
+    for (id, b) in order_flow::functions(p) {
+        if b.ops.iter().any(|op| matches!(op, Op::StoreOuter { .. })) {
+            seeds.push(id);
+        } else if b.params == 0
+            && b.ops.iter().any(|op| matches!(op, Op::LoadOuter { .. }))
+            && !b.ops.iter().any(|op| matches!(op, Op::Call { .. } | Op::Store { .. }))
+        {
+            let mut t = Trace::lifecycle(p);
+            if let Some(v) = t.run(id, None, &[]).result
+                && let Some(slot) = ambient(&t, v)
+            {
+                getters.insert(slot, id);
+            }
+        }
+    }
+    let mut entries = vec![];
+    let mut consumers = BTreeMap::new();
+    let mut exits = BTreeMap::<_, Vec<_>>::new();
+    for id in order_flow::callers_of(p, seeds).into_keys() {
+        let f = p.function(id);
+        if f.class.is_none() && f.params.is_empty() {
+            continue;
+        }
+        let mut t = Trace::lifecycle(p);
+        let run = t.run(id, None, &[]);
+        let Some(target) = owner(&t, id) else { continue };
+        for (i, c) in t.calls(run.events.clone()) {
+            if matches!(c.name, "push" | "add")
+                && let Some(base) = c.receiver
+                && let Kind::Field(active, collection) = t.values[base]
+                && let Some(slot) = ambient(&t, active)
+                && c.args
+                    .iter()
+                    .any(|a| matches!(t.values[t.resolve(*a)], Kind::Binding(fid,l) if fid == id && (l as usize) < f.params.len()))
+            {
+                consumers.insert(slot, (id, collection, t.events[i].root_site(p, "cleanup registration")));
+            }
+        }
+        if let Some(e) = entry(&t, id, target) {
+            entries.push(e);
+            continue;
+        }
+        let writes = t.writes(run.events.clone()).filter_map(|(_, cell, _)| ambient(&t, cell));
+        let stacks = t.calls(run.events).filter_map(|(_, c)| matches!(c.name, "splice" | "pop").then(|| ambient(&t, c.receiver?))?);
+        for slot in writes.chain(stacks).collect::<BTreeSet<_>>() {
+            exits.entry(slot).or_default().push(id);
+        }
+    }
+    let mut protocols = vec![];
+    let mut seen = BTreeSet::new();
+    entries.sort_by_key(|e| p.function(e.id).class.is_none());
+    for e in entries {
+        let registration = consumers.get(&e.active).or_else(|| consumers.get(e.stack.as_ref()?));
+        let getter = getters.get(&e.active);
+        if registration.is_none() && getter.is_none() {
+            continue;
+        }
+        let class = order_flow::declaring_class(p, e.id);
+        let Some(candidates) = exits.get(e.stack.as_ref().unwrap_or(&e.active)) else { continue };
+        let Some(x) = candidates.iter().find_map(|&id| {
+            if order_flow::declaring_class(p, id) != class {
+                return None;
+            }
+            let mut t = Trace::lifecycle(p);
+            t.run(id, None, &[]);
+            exit(&t, id, owner(&t, id)?, &e)
+        }) else {
+            continue;
+        };
+        let stop = class.and_then(|class| disposal(p, class, registration.map(|r| r.1)));
+        if registration.is_none() && stop.is_none() {
+            continue;
+        }
+        if !seen.insert((e.active.clone(), class)) {
+            continue;
+        }
+        let enter_name = order_flow::name(p, e.id).to_string();
+        let exit_name = order_flow::name(p, x.id).to_string();
+        let owner_name = p.function(e.id).class.clone().unwrap_or_else(|| format!("{enter_name} / {exit_name}"));
+        let overlap_evidence = overlap(p, e.id);
+        let mut sites: Vec<_> = e.active.site(p).into_iter().collect();
+        sites.extend([e.site, x.site.clone()]);
+        if let Some((_, _, site)) = registration {
+            sites.push(site.clone())
+        } else if let Some(&getter) = getter {
+            sites.push(order_flow::site(p, p.calls.functions[getter].0, p.function(getter).span, "active scope getter"));
+        }
+        sites.extend(stop);
+        sites.extend(overlap_evidence.iter().cloned());
+        protocols.push(ScopeProtocolIr {
+            path: p.function_path(e.id).to_string(),
+            owner_name,
+            active_var: e.active.name,
+            enter_name,
+            exit_name,
+            storage: if e.stack.is_some() { StorageKind::ArrayStack } else { StorageKind::PredecessorChain },
+            ref_counted: if e.counter == RefCountKind::Guarded && !x.decrements { RefCountKind::None } else { e.counter },
+            clears_prev_on_exit: x.clears,
+            exit_strategy: x.strategy,
+            exit_site: x.site,
+            consumer_name: registration.map(|r| order_flow::name(p, r.0).into()),
+            source_digests: order_flow::digests(p, &sites),
+            sites,
+            overlap_evidence,
+        });
+    }
+    protocols
+}
 
 fn scope_name(id: Option<usize>) -> &'static str {
     match id {
@@ -35,7 +443,7 @@ fn scope_name(id: Option<usize>) -> &'static str {
 // Dual-Machine Simulator (Reference Spec vs Extracted Implementation)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ScopeModel {
     storage: StorageKind,
     strategy: ExitStrategy,
@@ -334,7 +742,19 @@ fn permutations_4() -> Vec<[usize; 4]> {
     out
 }
 
-fn prove_model(model: &ScopeModel, enter_name: &str, exit_name: &str, consumer_name: &str) -> ScopeProof {
+#[derive(Clone, Copy)]
+struct Schedules {
+    wrong_disposal_schedules: usize,
+    wrong_intermediate_owners: usize,
+    wrong_final_owners: usize,
+    quiescence_hidden_schedules: usize,
+    lifo_wrong: usize,
+    first_quiescence_pair: Option<([usize; 4], [usize; 4])>,
+}
+
+type ProofCache = BTreeMap<ScopeModel, Schedules>;
+
+fn schedules(model: &ScopeModel) -> Schedules {
     let orders = permutations_4();
     let mut wrong_disposal_schedules = 0usize;
     let mut wrong_intermediate_owners = 0usize;
@@ -390,6 +810,30 @@ fn prove_model(model: &ScopeModel, enter_name: &str, exit_name: &str, consumer_n
         }
     }
 
+    Schedules {
+        wrong_disposal_schedules,
+        wrong_intermediate_owners,
+        wrong_final_owners,
+        quiescence_hidden_schedules,
+        lifo_wrong,
+        first_quiescence_pair,
+    }
+}
+
+#[cfg(test)]
+fn prove_model(model: &ScopeModel, enter_name: &str, exit_name: &str, consumer_name: &str) -> ScopeProof {
+    cached(&mut ProofCache::new(), model, enter_name, exit_name, consumer_name)
+}
+
+fn cached(cache: &mut ProofCache, model: &ScopeModel, enter_name: &str, exit_name: &str, consumer_name: &str) -> ScopeProof {
+    let Schedules {
+        wrong_disposal_schedules,
+        wrong_intermediate_owners,
+        wrong_final_owners,
+        quiescence_hidden_schedules,
+        lifo_wrong,
+        first_quiescence_pair,
+    } = *cache.entry(model.clone()).or_insert_with(|| schedules(model));
     let reentry = check_reentry_control(model);
     let out_of_order_trace = build_two_scope_trace(
         model,
@@ -579,17 +1023,18 @@ fn build_schedule_trace(
 
 /// Runs the `--study scopes` prover against `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_scopes::extract_program(head);
-    if head_ir.protocols.is_empty() {
+    let mut cache = ProofCache::new();
+    let head_ir = extract(head);
+    if head_ir.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_scopes::extract_program);
+    let base_ir = base.map(extract);
     let mut base_by_key: BTreeMap<(String, String, String), (&ScopeProtocolIr, Option<ScopeProof>)> = BTreeMap::new();
     let mut base_by_var: BTreeMap<(String, String), (&ScopeProtocolIr, Option<ScopeProof>)> = BTreeMap::new();
     if let Some(bir) = &base_ir {
-        for bp in &bir.protocols {
-            let bp_proof = prove_if_known(bp);
+        for bp in bir {
+            let bp_proof = prove_if_known(&mut cache, bp);
             base_by_key.insert((bp.path.clone(), bp.owner_name.clone(), bp.active_var.clone()), (bp, bp_proof.clone()));
             base_by_var.insert((bp.path.clone(), bp.active_var.clone()), (bp, bp_proof));
         }
@@ -597,26 +1042,27 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for proto in head_ir.protocols.iter().take(MAX_CASES) {
-        let proof = prove_if_known(proto);
+    for proto in &head_ir {
+        let proof = prove_if_known(&mut cache, proto);
         let base_match = base_by_key
             .get(&(proto.path.clone(), proto.owner_name.clone(), proto.active_var.clone()))
             .or_else(|| base_by_var.get(&(proto.path.clone(), proto.active_var.clone())));
-        cases.push(build_case(proto, proof.as_ref(), base.is_some(), base_match, &mut used_ids));
+        cases.push(build_case(&mut cache, proto, proof.as_ref(), base.is_some(), base_match, &mut used_ids));
     }
     cases
 }
 
-fn prove_if_known(proto: &ScopeProtocolIr) -> Option<ScopeProof> {
+fn prove_if_known(cache: &mut ProofCache, proto: &ScopeProtocolIr) -> Option<ScopeProof> {
     if matches!(proto.exit_strategy, ExitStrategy::Opaque { .. }) {
         return None;
     }
     let model = ScopeModel::from_ir(proto);
     let consumer = proto.consumer_name.as_deref().unwrap_or("registerCleanup");
-    Some(prove_model(&model, &proto.enter_name, &proto.exit_name, consumer))
+    Some(cached(cache, &model, &proto.enter_name, &proto.exit_name, consumer))
 }
 
 fn build_case(
+    cache: &mut ProofCache,
     proto: &ScopeProtocolIr,
     proof: Option<&ScopeProof>,
     has_base: bool,
@@ -631,23 +1077,8 @@ fn build_case(
         suffix += 1;
     }
 
-    let mut sites = vec![to_study_site(&proto.binding_site), to_study_site(&proto.enter_site), to_study_site(&proto.exit_site)];
-    if let Some(cs) = &proto.consumer_site {
-        sites.push(to_study_site(cs));
-    }
-    if let Some(ss) = &proto.stop_site {
-        sites.push(to_study_site(ss));
-    }
-    for ov in &proto.overlap_evidence {
-        sites.push(to_study_site(&ov.site));
-    }
-
-    let mut digest_map = BTreeMap::new();
-    digest_map.insert(proto.path.clone(), proto.source_digest.clone());
-    for ov in &proto.overlap_evidence {
-        digest_map.insert(ov.path.clone(), ov.digest.clone());
-    }
-    let source_digests: Vec<(String, String)> = digest_map.into_iter().collect();
+    let sites = proto.sites.clone();
+    let source_digests = proto.source_digests.clone();
 
     if let ExitStrategy::Opaque { reason } = &proto.exit_strategy {
         return build_unknown_case(id, proto, reason, sites, source_digests);
@@ -756,7 +1187,7 @@ fn build_case(
         );
     } else {
         for ov in &proto.overlap_evidence {
-            observations.push(format!("Async overlap evidence: {} at {}:{} ({}).", ov.caller_name, ov.path, ov.site.line, ov.mechanism));
+            observations.push(format!("Async overlap evidence: {} at {}:{}.", ov.label, ov.path, ov.line));
         }
     }
     if let Some(note) = &diff_note {
@@ -774,7 +1205,7 @@ fn build_case(
         );
     }
 
-    let alternatives = build_alternatives(proto, proof);
+    let alternatives = build_alternatives(cache, proto, proof);
     let interactive = build_interactive(proto, proof);
 
     StudyCase {
@@ -835,7 +1266,7 @@ fn build_unknown_case(
     }
 }
 
-fn build_alternatives(proto: &ScopeProtocolIr, proof: &ScopeProof) -> Vec<StudyAlternative> {
+fn build_alternatives(cache: &mut ProofCache, proto: &ScopeProtocolIr, proof: &ScopeProof) -> Vec<StudyAlternative> {
     let consumer = proto.consumer_name.as_deref().unwrap_or("registerCleanup");
     let mut alts = vec![StudyAlternative {
         id: "current".to_string(),
@@ -895,7 +1326,7 @@ fn build_alternatives(proto: &ScopeProtocolIr, proof: &ScopeProof) -> Vec<StudyA
                 ARRAY_SPLICE_SNIPPET,
             ),
         };
-        let repaired = prove_model(&repaired_model, &proto.enter_name, &proto.exit_name, consumer);
+        let repaired = cached(cache, &repaired_model, &proto.enter_name, &proto.exit_name, consumer);
         alts.push(StudyAlternative {
             id: alt_id.to_string(),
             label: alt_label.to_string(),
@@ -1009,10 +1440,6 @@ fn compute_diff_note(
     } else {
         Some(format!("unchanged: {h}/576 wrong disposal schedules in both base and head"))
     }
-}
-
-fn to_study_site(site: &ScopeSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
 }
 
 #[cfg(test)]

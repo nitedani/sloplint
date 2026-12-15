@@ -1,6 +1,7 @@
 //! Call paths, storage versions and the guards that reach each handoff.
 
 use super::StudySite;
+use crate::finding::Span;
 use crate::flow::{
     interp::Cx,
     observe::{self, ResolvedTarget},
@@ -85,16 +86,50 @@ pub(super) fn name(p: &Program, id: FunctionId) -> &str {
     f.name.as_deref().unwrap_or(&f.anchor)
 }
 
+pub(super) fn site(p: &Program, file: FileId, span: Span, label: impl Into<String>) -> StudySite {
+    let path = &p.files[file].path;
+    let text = p.snapshot.text(path).expect("lowered source");
+    let excerpt = text
+        .get(span.start as usize..span.end as usize)
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+    StudySite { path: path.to_string(), line: span.line, column: span.column, excerpt, label: label.into() }
+}
+
+pub(super) fn method_users<'p>(p: &'p Program, names: &'p [&str]) -> impl Iterator<Item = FunctionId> + 'p {
+    functions(p).filter_map(move |(id, body)| {
+        let facts = &p.files[p.calls.functions[id].0];
+        body.ops
+            .iter()
+            .any(|op| match op {
+                Op::Call { callee: CalleeRef::Member { key }, .. } => names.contains(&facts.atoms[*key as usize].as_str()),
+                Op::Call { callee: CalleeRef::Site(i), this: Some(_), .. } => {
+                    names.contains(&p.function(id).calls[*i as usize].name.as_str())
+                }
+                _ => false,
+            })
+            .then_some(id)
+    })
+}
+
+pub(super) fn digest(p: &Program, path: &crate::model::RepoPath) -> String {
+    let text = p.snapshot.text(path).expect("lowered source");
+    format!("xxh3:{:016x}", xxhash_rust::xxh3::xxh3_64(text.as_bytes()))
+}
+
 pub(super) fn digests(p: &Program, sites: &[StudySite]) -> Vec<(String, String)> {
     sites
         .iter()
         .map(|s| &s.path)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|path| {
-            let text = p.snapshot.text(&crate::model::RepoPath::new(path.clone())).expect("lowered source");
-            (path.clone(), format!("xxh3:{:016x}", xxhash_rust::xxh3::xxh3_64(text.as_bytes())))
-        })
+        .map(|path| (path.clone(), digest(p, &crate::model::RepoPath::new(path.clone()))))
         .collect()
 }
 
@@ -178,6 +213,7 @@ pub(super) enum Action<'p> {
     Call(Call<'p>),
     Write { cell: Value, value: Value },
     Suspend,
+    Consume(Value),
     Exit(Option<Value>),
     Await(Value),
     Delete(Value),
@@ -226,20 +262,37 @@ impl<'p> Event<'p> {
     }
 
     pub fn in_loop(&self, p: &Program) -> bool {
-        self.path.iter().any(|point| {
-            let body = Body::Function(point.id).flow(p).unwrap();
-            let mut work: Vec<_> = body.successors(point.block).collect();
-            let mut seen = BTreeSet::new();
-            while let Some(block) = work.pop() {
-                if block == point.block {
-                    return true;
-                }
-                if seen.insert(block) {
-                    work.extend(body.successors(block));
-                }
+        self.repeats_with(p, self)
+    }
+
+    // Calls in different helpers can still be on the same back edge in their caller.
+    pub fn repeats_with(&self, p: &Program, other: &Self) -> bool {
+        for (a, b) in self.path.iter().zip(&other.path) {
+            if a.id != b.id {
+                return false;
             }
-            false
-        })
+            let body = Body::Function(a.id).flow(p).unwrap();
+            let reaches = |from, to| {
+                let mut work: Vec<_> = body.successors(from).collect();
+                let mut seen = BTreeSet::new();
+                while let Some(block) = work.pop() {
+                    if block == to {
+                        return true;
+                    }
+                    if seen.insert(block) {
+                        work.extend(body.successors(block));
+                    }
+                }
+                false
+            };
+            if reaches(a.block, b.block) && (a.block == b.block || reaches(b.block, a.block)) {
+                return true;
+            }
+            if a != b {
+                break;
+            }
+        }
+        false
     }
 
     pub fn on_edge(&self, branch: &Self, block: BlockId) -> bool {
@@ -268,22 +321,10 @@ impl<'p> Event<'p> {
     }
 
     fn point_site(point: &Point, p: &Program, label: impl Into<String>) -> StudySite {
-        let path = p.function_path(point.id);
         let body = Body::Function(point.id).flow(p).unwrap();
         let block = &body.blocks[point.block as usize];
         let span = if point.at == block.ops.end { block.span } else { body.spans[point.at as usize] };
-        let text = p.snapshot.text(path).expect("lowered source");
-        let excerpt = text
-            .get(span.start as usize..span.end as usize)
-            .unwrap_or_default()
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .chars()
-            .take(120)
-            .collect();
-        StudySite { path: path.to_string(), line: span.line, column: span.column, excerpt, label: label.into() }
+        site(p, p.calls.functions[point.id].0, span, label)
     }
 
     pub fn call(&self) -> Option<&Call<'p>> {
@@ -323,6 +364,7 @@ pub(super) struct Trace<'p> {
     active: BTreeSet<FunctionId>,
     expand_async: bool,
     lifecycle: bool,
+    iteration: bool,
     elements: BTreeMap<Value, Vec<Value>>,
     path: Vec<Point>,
     guards: Vec<(Value, bool)>,
@@ -344,6 +386,7 @@ impl<'p> Trace<'p> {
             active: BTreeSet::new(),
             expand_async: false,
             lifecycle: false,
+            iteration: false,
             elements: BTreeMap::new(),
             path: vec![],
             guards: vec![],
@@ -358,6 +401,11 @@ impl<'p> Trace<'p> {
     // Keep exception paths and exit values when a protocol distinguishes normal and abrupt exits.
     pub fn lifecycle(p: &'p Program) -> Self {
         Self { lifecycle: true, ..Self::expanded(p) }
+    }
+
+    // A generator body only runs when the consumer explicitly drives it.
+    pub fn iterating(p: &'p Program) -> Self {
+        Self { iteration: true, ..Self::lifecycle(p) }
     }
 
     pub fn parameter(&self, id: FunctionId, index: Local) -> Option<Value> {
@@ -573,7 +621,7 @@ impl<'p> Trace<'p> {
 
     fn invoke(&mut self, id: FunctionId, receiver: Option<Value>, args: &[Value]) -> Option<Value> {
         let cx = Cx::new(self.p, &self.p.summaries, id)?;
-        if cx.body.opaque || cx.function.is_generator || !self.active.insert(id) {
+        if cx.body.opaque || (cx.function.is_generator && !(self.iteration && self.path.is_empty())) || !self.active.insert(id) {
             self.incomplete = true;
             return None;
         }
@@ -789,8 +837,16 @@ impl<'p> Trace<'p> {
                 let key = self.fresh(Kind::Number(f64::from(i)));
                 Kind::Indexed(self.resolve(get(base)), key)
             }
-            Op::Spread { from, shallow: false, .. } if self.expand_async => Kind::Spread(get(from)),
-            Op::Iterate { of, .. } => {
+            Op::Spread { from, shallow: false, .. } if self.expand_async => {
+                if self.iteration {
+                    self.emit(Action::Consume(get(from)));
+                }
+                Kind::Spread(get(from))
+            }
+            Op::Iterate { of, keys, .. } => {
+                if self.iteration && !keys {
+                    self.emit(Action::Consume(get(of)));
+                }
                 let collection = self.resolve(get(of));
                 if !self.expand_async || self.members.contains_key(&collection) {
                     return self.members.get(&collection).copied();
@@ -1001,6 +1057,7 @@ impl Trace<'_> {
             Kind::Zero => Some(0.),
             Kind::One => Some(1.),
             Kind::Number(n) => Some(n),
+            Kind::Unknown if self.module_binding(self.cell(v)).is_some() => self.constant(v).map(|(n, _)| n),
             Kind::Binary(op, a, b) => arithmetic(op, self.number(a)?, self.number(b)?),
             Kind::Call(i) => {
                 let call = self.events[i].call()?;

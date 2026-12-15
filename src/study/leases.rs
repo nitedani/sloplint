@@ -1,20 +1,360 @@
-//! Protocol Lease & Deadline Gap Prover (`--study leases`).
-//!
-//! Pairs extracted client-side lease renewers with server-side lease expiry holders from
-//! `src/front/study_leases.rs`, solves exact closed-form & Difference-Bound Matrix (DBM)
-//! timing inequalities (`src/study/clocks.rs`), detects early-expiry race gaps, deadline ties,
-//! and unanswered-reply permanent stalls, and builds deterministic `StudyCase` reports.
+//! Lease renewal and expiry schedules over linked transport, timer and clock operations.
 
-use crate::front::study_leases::{self, DurationValue, LeaseHolderIr, LeaseProgramIr, LeaseRenewerIr, RouteLinkIr};
-use crate::model::Program;
+use super::order_flow::{self, Action, Call, Kind, Trace};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{BinOp, Const, FileId, FunctionId, Op, Program};
 use crate::study::clocks::{
     LeaseCycleSpec, MAX_DBM_PATHS, RaceVerdict, closed_form_completion_ms, solve_lease_cycle_interval, solve_lease_cycle_point,
 };
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
-const MAX_PAIRS: usize = 32;
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum DurationValue {
+    Known(u64),
+    Symbolic(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RenewerTopology {
+    PostReplyTimeout,
+    AsyncSleepLoop,
+    FixedInterval,
+    FixedIntervalGuarded,
+}
+
+impl RenewerTopology {
+    pub fn is_blocking_reply_wait(self) -> bool {
+        matches!(self, Self::PostReplyTimeout | Self::AsyncSleepLoop | Self::FixedIntervalGuarded)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PostReplyTimeout => "post-reply setTimeout chain",
+            Self::AsyncSleepLoop => "async await/sleep loop",
+            Self::FixedInterval => "non-blocking setInterval",
+            Self::FixedIntervalGuarded => "in-flight-guarded setInterval",
+        }
+    }
+}
+
+struct LeaseHolderIr {
+    key: String,
+    path: String,
+    source_digest: String,
+    owner_name: String,
+    expire_ms: DurationValue,
+    cancels_on_refresh: bool,
+    guarded_state: String,
+    release_action: String,
+    timer_site: StudySite,
+    refresh_site: Option<StudySite>,
+    protocol_tokens: BTreeSet<String>,
+    imported_const_modules: BTreeSet<String>,
+}
+
+struct LeaseRenewerIr {
+    key: String,
+    path: String,
+    source_digest: String,
+    owner_name: String,
+    topology: RenewerTopology,
+    renew_ms: DurationValue,
+    unbounded_reply_wait: bool,
+    reply_timeout_ms: Option<u64>,
+    retries_on_failure: bool,
+    stops_on_terminal_status: bool,
+    unchanged_state_guard: Option<String>,
+    timer_site: StudySite,
+    send_site: StudySite,
+    protocol_tokens: BTreeSet<String>,
+    imported_const_modules: BTreeSet<String>,
+}
+
+struct RouteLinkIr {
+    path: String,
+    tokens: BTreeSet<String>,
+    target_paths: Vec<String>,
+}
+
+#[derive(Default)]
+struct LeaseProgramIr {
+    holders: Vec<LeaseHolderIr>,
+    renewers: Vec<LeaseRenewerIr>,
+    route_links: Vec<RouteLinkIr>,
+}
+
+fn platform(t: &Trace, c: &Call, key: &str) -> bool {
+    matches!(c.binding, ResolvedTarget::Global { name, constructor: false } if name == key)
+        || (c.name == key && c.receiver.is_some_and(|v| matches!(t.values[v], Kind::Global("globalThis" | "window"))))
+}
+
+fn duration(t: &Trace, v: usize) -> DurationValue {
+    let n = t.number(v).or_else(|| t.constant(v).map(|(n, _)| n));
+    if let Some(n) = n
+        && n.is_finite()
+        && n >= 0.
+        && n <= i32::MAX as f64
+    {
+        return DurationValue::Known(n as u64);
+    }
+    let label = t.module_binding(t.cell(v)).map_or_else(|| t.label(v), |(_, name)| name);
+    DurationValue::Symbolic(label.into())
+}
+
+fn timeout(t: &Trace, send: &Call) -> Option<u64> {
+    let opts = *send.args.get(1)?;
+    let signal = t.property(opts, "signal")?;
+    let Kind::Call(i) = t.values[t.resolve(signal)] else { return None };
+    let call = t.events[i].call()?;
+    if call.name != "timeout" || !matches!(t.values[call.receiver?], Kind::Global("AbortSignal")) {
+        return None;
+    }
+    let DurationValue::Known(ms) = duration(t, *call.args.first()?) else { return None };
+    Some(ms)
+}
+
+fn tokens(t: &Trace) -> BTreeSet<String> {
+    t.values
+        .iter()
+        .filter_map(|v| match v {
+            Kind::Text(s) if s.starts_with('/') || s.starts_with("x-") => Some(s.to_string()),
+            Kind::Field(_, k) if !matches!(*k, "size" | "length" | "status" | "body" | "headers" | "signal" | "method") => {
+                Some(k.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn imports(p: &Program, file: FileId) -> BTreeSet<String> {
+    p.imports.of(file).map(|(_, target, _)| p.files[target].path.to_string()).collect()
+}
+
+fn owner(p: &Program, id: FunctionId) -> String {
+    p.function(id).class.as_deref().unwrap_or_else(|| order_flow::name(p, id)).into()
+}
+
+fn release(t: &Trace, events: Range<usize>) -> Option<(String, String)> {
+    let mutation = t.calls(events.clone()).find_map(|(_, c)| {
+        if !matches!(c.name, "clear" | "delete" | "splice" | "pop" | "shift") {
+            return None;
+        }
+        let base = c.receiver?;
+        let key = t.module_binding(base).map_or_else(|| t.label(base), |(_, name)| name);
+        Some((key.into(), format!("{key}.{}()", c.name)))
+    });
+    mutation.or_else(|| {
+        t.writes(events).find_map(|(_, cell, v)| {
+            if !(t.nullish(v) || t.bool_value(v) == Some(false) || t.number(v) == Some(0.)) {
+                return None;
+            }
+            let key = t.module_binding(cell).map_or_else(|| t.label(cell), |(_, name)| name);
+            Some((key.into(), format!("reset {key}")))
+        })
+    })
+}
+
+fn holder(t: &Trace, id: FunctionId, i: usize, delay: usize, refresh: Option<usize>, state: (String, String)) -> LeaseHolderIr {
+    let timer_site = t.events[i].root_site(t.p, "server expiry");
+    let file = t.p.calls.functions[id].0;
+    LeaseHolderIr {
+        key: format!("holder:{}:{}:{}", timer_site.path, timer_site.line, timer_site.column),
+        path: timer_site.path.clone(),
+        source_digest: order_flow::digest(t.p, t.p.function_path(id)),
+        owner_name: owner(t.p, id),
+        expire_ms: duration(t, delay),
+        cancels_on_refresh: refresh.is_some(),
+        guarded_state: state.0,
+        release_action: state.1,
+        timer_site,
+        refresh_site: refresh.map(|j| t.events[j].root_site(t.p, "server refresh cancellation")),
+        protocol_tokens: tokens(t),
+        imported_const_modules: imports(t.p, file),
+    }
+}
+
+fn renewer(t: &Trace, id: FunctionId, timer: usize, events: Range<usize>, topology: RenewerTopology) -> Option<LeaseRenewerIr> {
+    let arm = t.events[timer].call()?;
+    let (i, send) = t.calls(events.clone()).find(|(_, c)| platform(t, c, "fetch"))?;
+    let awaited = t.awaits(events.clone()).any(|(_, v)| t.same(t.fulfilled(v), send.result));
+    let rearm = t.calls(i + 1..events.end).find(|(_, c)| {
+        platform(t, c, "setTimeout") && c.args.first().and_then(|v| t.closure(*v)) == arm.args.first().and_then(|v| t.closure(*v))
+    });
+    if topology == RenewerTopology::PostReplyTimeout && rearm.is_none() {
+        return None;
+    }
+    let guarded = t.writes(events.start..i).any(|(_, cell, v)| {
+        t.bool_value(v) == Some(true)
+            && t.writes(i + 1..events.end).any(|(_, other, v)| other == cell && t.bool_value(v) == Some(false))
+            && t.events[i].guards.iter().any(|&(v, _)| t.depends_on(v, cell, i))
+    });
+    let topology = if guarded && topology == RenewerTopology::FixedInterval { RenewerTopology::FixedIntervalGuarded } else { topology };
+    let reply_timeout_ms = timeout(t, send);
+    let timer_site = t.events[timer].root_site(t.p, "client renewal");
+    let retries_on_failure = matches!(topology, RenewerTopology::FixedInterval | RenewerTopology::FixedIntervalGuarded)
+        || t.events[i].flow(t.p).blocks[t.events[i].block() as usize].unwind.is_some()
+        || rearm.is_some_and(|(j, _)| t.events[i].unwinds_through(t.p, &t.events[j]));
+    let stops_on_terminal_status = t.events[events].iter().any(|e| {
+        let Action::Branch { value, .. } = e.action else { return false };
+        let Kind::Binary(BinOp::Eq | BinOp::StrictEq, a, b) = t.values[value] else { return false };
+        matches!(t.values[t.cell(a)],Kind::Field(base,"status") if base == send.result) && matches!(t.number(b), Some(404. | 410.))
+    });
+    Some(LeaseRenewerIr {
+        key: format!("renewer:{}:{}:{}", timer_site.path, timer_site.line, timer_site.column),
+        path: timer_site.path.clone(),
+        source_digest: order_flow::digest(t.p, t.p.function_path(id)),
+        owner_name: owner(t.p, id),
+        topology,
+        renew_ms: duration(t, *arm.args.get(1)?),
+        unbounded_reply_wait: topology.is_blocking_reply_wait() && awaited && reply_timeout_ms.is_none(),
+        reply_timeout_ms,
+        retries_on_failure,
+        stops_on_terminal_status,
+        unchanged_state_guard: t.events[timer].guards.last().map(|&(v, _)| t.label(v).into()),
+        timer_site,
+        send_site: t.events[i].site(t.p, "renewal transport"),
+        protocol_tokens: tokens(t),
+        imported_const_modules: imports(t.p, t.p.calls.functions[id].0),
+    })
+}
+
+fn inspect_timer(t: &Trace, id: FunctionId, i: usize, c: &Call, ir: &mut LeaseProgramIr) {
+    let Some(&delay) = c.args.get(1) else { return };
+    let interval = platform(t, c, "setInterval");
+    if !interval && !platform(t, c, "setTimeout") {
+        return;
+    }
+    let Some(callback) = t.closure(c.args[0]) else {
+        if t.events[i].in_loop(t.p)
+            && t.calls(0..i).any(|(j, send)| platform(t, send, "fetch") && t.events[j].repeats_with(t.p, &t.events[i]))
+            && t.awaits(i + 1..t.events.len())
+                .any(|(_, v)| matches!(t.values[t.resolve(v)],Kind::Call(k) if k<i && t.events[k].call().is_some_and(|p| p.end>i)))
+            && let Some(r) = renewer(t, id, i, 0..t.events.len(), RenewerTopology::AsyncSleepLoop)
+        {
+            ir.renewers.push(r);
+        }
+        return;
+    };
+    let mut tick = t.clone();
+    let run = tick.run(callback, None, &[]);
+    let topology = if interval { RenewerTopology::FixedInterval } else { RenewerTopology::PostReplyTimeout };
+    if let Some(r) = renewer(&tick, id, i, run.events.clone(), topology) {
+        ir.renewers.push(r);
+        return;
+    }
+    if interval || tick.calls(run.events.clone()).any(|(_, c)| platform(&tick, c, "fetch")) {
+        return;
+    }
+    let handle = t.writes(i + 1..t.events.len()).find_map(|(_, cell, v)| t.same(v, c.result).then_some(cell));
+    let refresh = t.calls(0..i).find_map(|(j, clear)| {
+        (platform(t, clear, "clearTimeout") && clear.args.first().is_some_and(|v| Some(t.cell(*v)) == handle)).then_some(j)
+    });
+    if handle.is_some()
+        && let Some(state) = release(&tick, run.events)
+    {
+        ir.holders.push(holder(&tick, id, i, delay, refresh, state));
+    }
+}
+
+fn clock(t: &Trace, v: usize) -> bool {
+    let Kind::Call(i) = t.values[t.resolve(v)] else { return false };
+    t.events[i]
+        .call()
+        .is_some_and(|c| c.name == "now" && c.receiver.is_some_and(|v| matches!(t.values[v], Kind::Global("Date" | "performance"))))
+}
+
+fn extract(p: &Program) -> LeaseProgramIr {
+    let mut ir = LeaseProgramIr::default();
+    let timers = order_flow::global_users(p, "setTimeout")
+        .chain(order_flow::global_users(p, "setInterval"))
+        .chain(order_flow::method_users(p, &["setTimeout", "setInterval"]))
+        .collect::<Vec<_>>();
+    if timers.is_empty() {
+        return ir;
+    }
+    let mut pending = timers;
+    // A promise executor schedules its resolver inside the sleep helper.
+    pending.extend(pending.iter().filter_map(|&id| order_flow::parent(p, id)).collect::<Vec<_>>());
+    pending.extend(order_flow::method_users(p, &["now"]));
+    let callers = order_flow::callers_of(p, pending.clone());
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let mut t = Trace::lifecycle(p);
+        let run = t.run(id, None, &[]);
+        let before = (ir.renewers.len(), ir.holders.len());
+        for (i, c) in t.calls(run.events.clone()) {
+            inspect_timer(&t, id, i, c, &mut ir);
+        }
+        for i in run.events.clone() {
+            match t.events[i].action {
+                Action::Write { cell, value } if t.shared(id, cell) => {
+                    let Kind::Binary(BinOp::Add, a, b) = t.values[t.resolve(value)] else { continue };
+                    let delay = if clock(&t, a) {
+                        b
+                    } else if clock(&t, b) {
+                        a
+                    } else {
+                        continue;
+                    };
+                    ir.holders.push(holder(&t, id, i, delay, Some(i), (t.label(cell).into(), "expires deadline".into())));
+                }
+                Action::Branch { value, .. } => {
+                    let Kind::Binary(BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le, a, b) = t.values[value] else { continue };
+                    for (elapsed, delay) in [(a, b), (b, a)] {
+                        if let Kind::Binary(BinOp::Sub, now, start) = t.values[t.resolve(elapsed)]
+                            && clock(&t, now)
+                            && t.shared(id, t.cell(start))
+                            && let Some(state) = release(&t, i + 1..run.events.end)
+                        {
+                            ir.holders.push(holder(&t, id, i, delay, None, state));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if before == (ir.renewers.len(), ir.holders.len()) {
+            pending.extend(&callers[&id]);
+        }
+    }
+    if ir.holders.is_empty() || ir.renewers.is_empty() {
+        return ir;
+    }
+    let holder_paths: BTreeSet<_> = ir.holders.iter().map(|h| &h.path).collect();
+    for (file, facts) in p.files.iter().enumerate() {
+        let target_paths: Vec<_> = imports(p, file).into_iter().filter(|path| holder_paths.contains(path)).collect();
+        if target_paths.is_empty() {
+            continue;
+        }
+        let tokens = facts
+            .flows
+            .iter()
+            .flatten()
+            .flat_map(|b| &b.ops)
+            .filter_map(|op| match op {
+                Op::Const { value: Const::String(a), .. } if facts.atoms[*a as usize].starts_with('/') => {
+                    Some(facts.atoms[*a as usize].clone())
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        if !tokens.is_empty() {
+            ir.route_links.push(RouteLinkIr { path: facts.path.to_string(), tokens, target_paths });
+        }
+    }
+    ir.renewers.sort_by(|a, b| a.key.cmp(&b.key));
+    ir.renewers.dedup_by(|a, b| a.key == b.key);
+    ir.holders.sort_by(|a, b| a.key.cmp(&b.key));
+    ir.holders.dedup_by(|a, b| a.key == b.key);
+    ir
+}
+
 const DEFAULT_REPLY_MS: u64 = 5_000;
 const DEFAULT_JITTER_MS: u64 = 2_000;
 const DEFAULT_FAILED_MS: u64 = 6_000;
@@ -62,7 +402,6 @@ impl PairingBasis {
     }
 }
 
-#[derive(Debug, Clone)]
 struct LeasePair<'a> {
     renewer: &'a LeaseRenewerIr,
     holder: &'a LeaseHolderIr,
@@ -115,7 +454,6 @@ struct KnownLeaseProof {
     grid_tie: usize,
     grid_late: usize,
     status: StudyStatus,
-    scenarios: Vec<LeaseScenario>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,17 +464,18 @@ enum LeaseProof {
 
 /// Runs the `--study leases` prover against `head` (and optional `base` for `--diff`).
 pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
-    let head_ir = study_leases::extract_program(head);
+    let mut cache = ProofCache::new();
+    let head_ir = extract(head);
     let head_pairs = pair_automata(&head_ir);
     if head_pairs.is_empty() {
         return Vec::new();
     }
 
-    let base_ir = base.map(study_leases::extract_program);
+    let base_ir = base.map(extract);
     let mut base_by_pair: BTreeMap<(String, String), (LeaseProof, String, String)> = BTreeMap::new();
     if let Some(bir) = &base_ir {
         for bp in pair_automata(bir) {
-            let proof = prove_pair(bp.renewer, bp.holder);
+            let proof = cached(&mut cache, &bp);
             base_by_pair.insert(
                 (bp.renewer.path.clone(), bp.holder.path.clone()),
                 (proof, bp.renewer.source_digest.clone(), bp.holder.source_digest.clone()),
@@ -146,8 +485,8 @@ pub fn run(head: &Program, base: Option<&Program>) -> Vec<StudyCase> {
 
     let mut used_ids = BTreeSet::new();
     let mut cases = Vec::new();
-    for pair in head_pairs.into_iter().take(MAX_PAIRS) {
-        let proof = prove_pair(pair.renewer, pair.holder);
+    for pair in head_pairs {
+        let proof = cached(&mut cache, &pair);
         let base_match = base_by_pair.get(&(pair.renewer.path.clone(), pair.holder.path.clone()));
         cases.push(build_case(&pair, &proof, base.is_some(), base_match, &mut used_ids));
     }
@@ -216,16 +555,14 @@ fn score_pair(renewer: &LeaseRenewerIr, holder: &LeaseHolderIr, route_links: &[R
         return (0, PairingBasis::SameLiveOwnerAssumption);
     }
 
-    let r_tokens: BTreeSet<&str> = renewer.protocol_tokens.iter().map(String::as_str).collect();
-    let h_tokens: BTreeSet<&str> = holder.protocol_tokens.iter().map(String::as_str).collect();
+    let r_tokens = &renewer.protocol_tokens;
+    let h_tokens = &holder.protocol_tokens;
 
     // Direct shared protocol tokens & shared imported constants modules.
-    let shared_tokens: Vec<String> = r_tokens.intersection(&h_tokens).map(|s| (*s).to_string()).collect();
-    let r_mods: BTreeSet<&str> = renewer.imported_const_modules.iter().map(String::as_str).collect();
-    let h_mods: BTreeSet<&str> = holder.imported_const_modules.iter().map(String::as_str).collect();
-    let shared_modules: Vec<String> = r_mods.intersection(&h_mods).map(|s| (*s).to_string()).collect();
+    let shared_tokens: Vec<String> = r_tokens.intersection(h_tokens).cloned().collect();
+    let shared_modules: Vec<_> = renewer.imported_const_modules.intersection(&holder.imported_const_modules).cloned().collect();
 
-    let mut base_score = 0usize;
+    let mut base_score = usize::from(renewer.path == holder.path) * 50;
     for tok in &shared_tokens {
         base_score += if tok.starts_with('/') || tok.starts_with("x-") { 35 } else { 12 };
     }
@@ -272,6 +609,21 @@ fn common_dir_depth(a: &str, b: &str) -> usize {
 // ---------------------------------------------------------------------------
 // Closed-form + DBM Prover
 // ---------------------------------------------------------------------------
+
+type ProofCache = BTreeMap<(DurationValue, DurationValue, bool, bool, bool, Option<u64>), LeaseProof>;
+
+fn cached(cache: &mut ProofCache, pair: &LeasePair) -> LeaseProof {
+    let r = pair.renewer;
+    let key = (
+        r.renew_ms.clone(),
+        pair.holder.expire_ms.clone(),
+        r.topology.is_blocking_reply_wait(),
+        r.unbounded_reply_wait,
+        r.retries_on_failure,
+        r.reply_timeout_ms,
+    );
+    cache.entry(key).or_insert_with(|| prove_pair(r, pair.holder)).clone()
+}
 
 fn prove_pair(renewer: &LeaseRenewerIr, holder: &LeaseHolderIr) -> LeaseProof {
     let renew_ms = match &renewer.renew_ms {
@@ -394,23 +746,6 @@ fn prove_pair(renewer: &LeaseRenewerIr, holder: &LeaseHolderIr) -> LeaseProof {
         (None, None)
     };
 
-    // Build the 4 canonical interactive scenarios (Safe margin / Tie at deadline / 1-failure gap / Unanswered reply).
-    let state_label = holder.guarded_state.as_deref().unwrap_or("lease state");
-    let scenarios = build_scenarios(
-        renewer,
-        holder,
-        renew_ms,
-        expire_ms,
-        blocking,
-        reply_bound,
-        jitter_bound,
-        fail_bound,
-        outbound_bound,
-        tie_failure_ms,
-        max_safe_failure_ms,
-        state_label,
-    );
-
     let has_finite_violation = grid_late > 0 || grid_tie > 0;
     let status =
         if renewer.unbounded_reply_wait || has_finite_violation { StudyStatus::Witness } else { StudyStatus::ExhaustiveWithinScope };
@@ -431,7 +766,6 @@ fn prove_pair(renewer: &LeaseRenewerIr, holder: &LeaseHolderIr) -> LeaseProof {
         grid_tie,
         grid_late,
         status,
-        scenarios,
     })
 }
 
@@ -822,7 +1156,8 @@ fn build_case(
         label: format!("client renewer ({})", pair.renewer.topology.label()),
         excerpt: pair.renewer.timer_site.excerpt.clone(),
     }];
-    if let Some(send) = &pair.renewer.send_site {
+    {
+        let send = &pair.renewer.send_site;
         sites.push(StudySite {
             path: send.path.clone(),
             line: send.line,
@@ -912,7 +1247,21 @@ fn build_known_case(
 ) -> StudyCase {
     let diff_note = compute_diff_note(has_base, base_match, kp);
     let is_regression = diff_note.as_deref().is_some_and(|n| n.starts_with("regression:"));
-    let state_label = pair.holder.guarded_state.as_deref().unwrap_or("lease state");
+    let state_label = &pair.holder.guarded_state;
+    let scenarios = build_scenarios(
+        pair.renewer,
+        pair.holder,
+        kp.renew_ms,
+        kp.expire_ms,
+        kp.blocking_reply_wait,
+        kp.reply_timeout_ms.unwrap_or(DEFAULT_REPLY_MS),
+        DEFAULT_JITTER_MS,
+        kp.reply_timeout_ms.unwrap_or(DEFAULT_FAILED_MS),
+        kp.reply_timeout_ms.unwrap_or(DEFAULT_OUTBOUND_MS),
+        kp.tie_failure_ms,
+        kp.max_safe_failure_ms,
+        state_label,
+    );
 
     let raw_headline = match kp.status {
         StudyStatus::Witness => {
@@ -1011,8 +1360,7 @@ fn build_known_case(
         observations.push(format!("Unchanged-state guard `{guard}` gates re-arming when no lease is active."));
     }
 
-    let alternatives: Vec<StudyAlternative> = kp
-        .scenarios
+    let alternatives: Vec<StudyAlternative> = scenarios
         .iter()
         .map(|sc| {
             let outcome = sc
@@ -1040,7 +1388,7 @@ fn build_known_case(
         .collect();
 
     let default_scenario =
-        kp.scenarios.iter().find(|s| s.verdict == "gap").or_else(|| kp.scenarios.iter().find(|s| s.breaks)).map_or("safe", |s| s.id);
+        scenarios.iter().find(|s| s.verdict == "gap").or_else(|| scenarios.iter().find(|s| s.breaks)).map_or("safe", |s| s.id);
 
     let interactive = json!({
         "kind": "leases",
@@ -1058,7 +1406,7 @@ fn build_known_case(
         "max_safe_failure_ms": kp.max_safe_failure_ms,
         "tie_failure_ms": kp.tie_failure_ms,
         "default_scenario": default_scenario,
-        "scenarios": kp.scenarios.iter().map(scenario_to_json).collect::<Vec<Value>>(),
+        "scenarios": scenarios.iter().map(scenario_to_json).collect::<Vec<Value>>(),
     });
 
     StudyCase {

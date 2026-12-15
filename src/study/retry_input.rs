@@ -1,8 +1,5 @@
 //! Pure Rust Exhaustive Retried-Transaction One-Shot Iterable Prover (`exhausted-retry-input`).
 //!
-//! Operates 100% on the parser-free `RetryInputProgramIr` produced by
-//! `src/front/study_retry_input.rs`.
-//!
 //! Compares a one-shot generator/iterator against a repeatable sequence across `0..=2` retries,
 //! batch lengths `0..=3`, and bounded initial collection states:
 //! - Construct map: `1` initial state × `85` words over `4` pairs × `3` retries × `2` kinds = `510` (`168` lazy failures)
@@ -13,8 +10,10 @@
 //!
 //! Total full-suite domain: `6,270` comparisons (`1,712` parent failures -> `0` on eager snapshot).
 
-use crate::front::study_retry_input::{self, RetryInputSite, RetryInputUnitIr, RetryOpKind, RetryOperationIr};
-use crate::model::Program;
+use super::order_flow::{self, Action, Kind, Trace, Value};
+use crate::flow::observe::ResolvedTarget;
+use crate::model::{FunctionId, Program};
+use crate::program::places::Body;
 use crate::study::{StudyAlternative, StudyCase, StudySite, StudyStatus};
 use std::collections::BTreeMap;
 
@@ -27,7 +26,302 @@ pub const PUT_ENTRIES_COMPARISONS: u64 = 4_590;
 pub const OFFER_SORTED_COMPARISONS: u64 = 270;
 pub const FULL_SUITE_COMPARISONS: u64 = 6_270;
 
-const MAX_CASES: usize = 64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RetryOpKind {
+    ConstructMap,
+    ConstructSet,
+    RemoveKeys,
+    PutEntries,
+    OfferSorted,
+}
+
+impl RetryOpKind {
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::ConstructMap => "construct-map",
+            Self::ConstructSet => "construct-set",
+            Self::RemoveKeys => "remove-keys",
+            Self::PutEntries => "put-entries",
+            Self::OfferSorted => "offer-sorted",
+        }
+    }
+
+    pub const fn order(self) -> u8 {
+        match self {
+            Self::ConstructMap => 0,
+            Self::ConstructSet => 1,
+            Self::RemoveKeys => 2,
+            Self::PutEntries => 3,
+            Self::OfferSorted => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryOperationIr {
+    pub kind: RetryOpKind,
+    pub fn_name: String,
+    pub param_name: String,
+    pub eager: bool,
+    pub site: StudySite,
+    pub consume_site: StudySite,
+    pub boundary_site: Option<StudySite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryInputUnitIr {
+    pub package_dir: String,
+    pub source_digests: Vec<(String, String)>,
+    pub retry_loop_site: Option<StudySite>,
+    pub cell_update_site: Option<StudySite>,
+    pub operations: Vec<RetryOperationIr>,
+    pub unknown_reasons: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    Batch { pairs: bool },
+    Factory,
+    Cursor,
+}
+
+fn input(ty: &str) -> Option<Input> {
+    let (factory, result) = ty.rsplit_once("=>").map_or((false, ty), |(_, r)| (true, r));
+    let (name, args) = result.trim_start_matches('(').split_once('<')?;
+    match name.rsplit('.').next()? {
+        "Iterable" if factory => Some(Input::Factory),
+        "Iterable" => Some(Input::Batch { pairs: args.trim_start_matches("readonly").starts_with('[') && args.contains(',') }),
+        "Generator" | "AsyncGenerator" | "Iterator" | "AsyncIterator" => Some(Input::Cursor),
+        _ => None,
+    }
+}
+
+fn consumed(t: &Trace, i: usize, input: Value) -> bool {
+    match &t.events[i].action {
+        Action::Consume(v) => t.same(*v, input),
+        Action::Call(c) if c.args.first().is_some_and(|v| t.same(*v, input)) => {
+            (c.name == "from" && c.receiver.is_some_and(|v| matches!(t.values[v], Kind::Global("Array"))))
+                || matches!(c.binding, ResolvedTarget::Global { name: "Set" | "Map", constructor: true })
+        }
+        _ => false,
+    }
+}
+
+fn rollback(t: &Trace) -> Option<usize> {
+    t.calls(0..t.events.len())
+        .find_map(|(i, c)| (c.name == "clear" && c.args.is_empty() && c.receiver.is_some() && t.events[i].in_loop(t.p)).then_some(i))
+}
+
+// A suspended computation exposes a method that the retry loop calls again after rollback.
+fn runtimes(p: &Program) -> BTreeMap<(&str, &str), StudySite> {
+    let mut out = BTreeMap::new();
+    let seeds = order_flow::method_users(p, &["clear"]).collect();
+    for id in order_flow::callers_of(p, seeds).into_keys() {
+        let Some(body) = Body::Function(id).flow(p) else { continue };
+        if !body.order.iter().any(|&(_, head)| head) {
+            continue;
+        }
+        let mut t = Trace::lifecycle(p);
+        let run = t.run(id, None, &[]);
+        let Some(reset) = rollback(&t) else { continue };
+        for (i, c) in t.calls(run.events) {
+            if let Some(base) = c.receiver
+                && matches!(t.values[base], Kind::Binding(fid,l) if fid == id && l < body.this())
+                && i < reset
+                && t.events[i].repeats_with(p, &t.events[reset])
+            {
+                out.insert((package(p, id), c.name), t.events[reset].site(p, "transaction rollback"));
+            }
+        }
+    }
+    out
+}
+
+fn package(p: &Program, id: FunctionId) -> &str {
+    p.workspace.package_of(p.function_path(id)).map_or("", |pkg| pkg.dir.as_str())
+}
+
+struct Boundary {
+    attempt: std::ops::Range<usize>,
+    direct: bool,
+    site: StudySite,
+    runtime: Option<StudySite>,
+    constructor: bool,
+}
+
+fn boundary(t: &mut Trace, id: FunctionId, run: order_flow::Run, loops: &BTreeMap<(&str, &str), StudySite>) -> Option<Boundary> {
+    if let Some(reset) = rollback(t)
+        && let Some((i, call)) = t.calls(run.events.clone()).find(|(i, c)| {
+            c.callee.and_then(|v| t.closure(v)).is_some()
+                && c.end <= reset
+                && t.events[*i].repeats_with(t.p, &t.events[reset])
+                && t.events[c.end..reset].iter().any(|e| matches!(e.action, Action::Branch { .. }))
+        })
+    {
+        return Some(Boundary {
+            attempt: i..call.end,
+            direct: true,
+            site: t.events[i].site(t.p, "retried callback"),
+            runtime: Some(t.events[reset].site(t.p, "transaction rollback")),
+            constructor: true,
+        });
+    }
+
+    let result = t.resolve(run.result?);
+    let (at, method, thunk) = t.writes(run.events).find_map(|(i, cell, v)| {
+        let Kind::Field(base, key) = t.values[cell] else { return None };
+        if base != result {
+            return None;
+        }
+        Some((i, key, t.closure(v)?))
+    })?;
+    let runtime = loops.get(&(package(t.p, id), method)).cloned();
+    let attempt = t.run(thunk, Some(result), &[]);
+    let generator = t.calls(attempt.events.clone()).find_map(|(_, c)| {
+        let target = c.target?;
+        t.p.function(target).is_generator.then(|| (target, c.args.clone()))
+    });
+    let constructor = generator.is_some();
+    if let Some((body, args)) = generator {
+        t.run(body, None, &args);
+    }
+    if runtime.is_none() {
+        let writes_cell = t.writes(attempt.events.clone()).any(|(i, cell, v)| {
+            let Kind::Field(base, _) = t.values[cell] else { return false };
+            t.bool_value(v) == Some(true)
+                && t.writes(attempt.events.start..i).any(|(j, other, _)| {
+                    matches!(t.values[other],Kind::Field(parent,_) if parent == base && cell != other)
+                        && t.calls(attempt.events.start..j).any(|(_, c)| c.args.iter().any(|a| t.cell(*a) == other))
+                })
+        });
+        if !writes_cell {
+            return None;
+        }
+    }
+    Some(Boundary {
+        attempt: attempt.events.start..t.events.len(),
+        direct: false,
+        site: t.events[at].site(t.p, "suspended transaction"),
+        runtime,
+        constructor,
+    })
+}
+
+fn operation(t: &Trace, id: FunctionId, b: &Boundary, slot: u32, kind: Input) -> Result<Option<RetryOperationIr>, String> {
+    let Some(param) = t.parameter(id, slot) else { return Ok(None) };
+    let file = t.p.calls.functions[id].0;
+    let name = order_flow::name(t.p, id);
+    let reason = |why: &str| format!("{}:{name}: {why}", t.p.function_path(id));
+    if t.p.files[file].retry_snapshot.has_hazard {
+        return Err(reason("shadowed intrinsic or dynamic evaluation hazard"));
+    }
+    let pairs = match kind {
+        Input::Batch { pairs } => pairs,
+        Input::Factory => return Err(reason("fresh iterator factory allocates per attempt")),
+        Input::Cursor => return Err(reason("incremental iterator cursor")),
+    };
+    if t.calls(b.attempt.clone()).any(|(_, c)| c.name == "next" && c.receiver == Some(param)) {
+        return Err(reason("incremental iterator consumption"));
+    }
+    let lazy = b.attempt.clone().find(|&i| consumed(t, i, param));
+    let Some(i) = lazy.or_else(|| (0..b.attempt.start).find(|&i| consumed(t, i, param))) else { return Ok(None) };
+    let sorted =
+        t.calls(i..b.attempt.end).any(|(_, c)| c.name == "sort" && c.receiver.is_some_and(|v| t.depends_on(v, param, t.events.len())));
+    let kind = match (b.constructor, pairs, sorted) {
+        (true, true, _) => RetryOpKind::ConstructMap,
+        (true, false, _) => RetryOpKind::ConstructSet,
+        (false, _, true) => RetryOpKind::OfferSorted,
+        (false, true, _) => RetryOpKind::PutEntries,
+        (false, false, _) => RetryOpKind::RemoveKeys,
+    };
+    Ok(Some(RetryOperationIr {
+        kind,
+        fn_name: name.into(),
+        param_name: t.label(param).into(),
+        eager: lazy.is_none(),
+        site: order_flow::site(t.p, file, t.p.function(id).span, format!("{} in {name}", kind.slug())),
+        consume_site: t.events[i].site(t.p, "iterable traversal"),
+        boundary_site: Some(b.site.clone()),
+    }))
+}
+
+fn extract(p: &Program) -> Vec<RetryInputUnitIr> {
+    let candidates: Vec<_> = order_flow::functions(p)
+        .filter_map(|(id, _)| {
+            let params: Vec<_> = p
+                .function(id)
+                .params
+                .iter()
+                .enumerate()
+                .filter_map(|(i, param)| Some((i as u32, input(param.type_text.as_deref()?)?)))
+                .collect();
+            (!params.is_empty()).then_some((id, params))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return vec![];
+    }
+    let loops = runtimes(p);
+    let mut units = BTreeMap::new();
+    for (id, params) in candidates {
+        let mut t = Trace::iterating(p);
+        let run = t.run(id, None, &[]);
+        let Some(b) = boundary(&mut t, id, run, &loops) else { continue };
+        let pkg = package(p, id);
+        for (slot, kind) in params {
+            let op = operation(&t, id, &b, slot, kind);
+            if matches!(op, Ok(None)) {
+                continue;
+            }
+            // Group the operations of a suspended runtime, but keep independent invocations distinct.
+            let key = (pkg, b.direct.then_some(id), b.runtime.as_ref().map(|s| (s.path.clone(), s.line, s.column)));
+            let unit = units.entry(key).or_insert_with(|| RetryInputUnitIr {
+                package_dir: pkg.into(),
+                source_digests: vec![],
+                retry_loop_site: b.runtime.clone(),
+                cell_update_site: None,
+                operations: vec![],
+                unknown_reasons: vec![],
+            });
+            match op {
+                Err(why) => unit.unknown_reasons.push(why),
+                Ok(Some(op)) => {
+                    if !b.constructor {
+                        unit.cell_update_site = Some(b.site.clone());
+                    }
+                    unit.operations.push(op);
+                }
+                Ok(None) => {}
+            }
+        }
+    }
+    let mut out = vec![];
+    for mut unit in units.into_values() {
+        unit.operations.sort_by_key(|op| (op.kind, op.site.path.clone(), op.site.line, op.site.column));
+        // Preserve the combined comparison matrix for a suite with one implementation per operation.
+        if unit.operations.windows(2).any(|ops| ops[0].kind == ops[1].kind) {
+            for op in std::mem::take(&mut unit.operations) {
+                let mut site = unit.clone();
+                site.cell_update_site = op.boundary_site.clone();
+                site.operations.push(op);
+                out.push(site);
+            }
+        } else {
+            out.push(unit);
+        }
+    }
+    for unit in &mut out {
+        let sites = unit
+            .operations
+            .iter()
+            .flat_map(|op| [op.site.clone(), op.consume_site.clone()])
+            .chain(unit.retry_loop_site.clone())
+            .chain(unit.cell_update_site.clone())
+            .collect::<Vec<_>>();
+        unit.source_digests = order_flow::digests(p, &sites);
+    }
+    out
+}
 
 // ---------------------------------------------------------------------------
 // Exact Finite Oracle
@@ -208,6 +502,10 @@ pub fn prove_operation(op: &RetryOperationIr) -> OperationProof {
 }
 
 pub fn prove_unit(unit: &RetryInputUnitIr) -> UnitProof {
+    cached(&mut BTreeMap::new(), unit)
+}
+
+fn cached(cache: &mut BTreeMap<(RetryOpKind, bool), OperationProof>, unit: &RetryInputUnitIr) -> UnitProof {
     let mut total_comparisons = 0u64;
     let mut total_failures = 0u64;
     let mut by_kind: BTreeMap<RetryOpKind, (u64, u64)> = BTreeMap::new();
@@ -215,7 +513,11 @@ pub fn prove_unit(unit: &RetryInputUnitIr) -> UnitProof {
     let mut shortest_witness: Option<(usize, RetryWitness)> = None;
 
     for (idx, op) in unit.operations.iter().enumerate() {
-        let proof = prove_operation(op);
+        let mut proof = cache.entry((op.kind, op.eager)).or_insert_with(|| prove_operation(op)).clone();
+        proof.fn_name.clone_from(&op.fn_name);
+        if let Some(w) = &mut proof.shortest_witness {
+            w.fn_name.clone_from(&op.fn_name);
+        }
         total_comparisons += proof.total_comparisons;
         total_failures += proof.failing_comparisons;
         let entry = by_kind.entry(op.kind).or_insert((0, 0));
@@ -241,15 +543,11 @@ pub fn prove_unit(unit: &RetryInputUnitIr) -> UnitProof {
 // Study Runner (`crate::study::retry_input::run`)
 // ---------------------------------------------------------------------------
 
-fn to_study_site(site: &RetryInputSite) -> StudySite {
-    StudySite { path: site.path.clone(), line: site.line, column: site.column, label: site.label.clone(), excerpt: site.excerpt.clone() }
-}
-
 pub fn run(program: &Program, _base: Option<&Program>) -> Vec<StudyCase> {
-    let ir = study_retry_input::extract_program(program);
+    let mut cache = BTreeMap::new();
     let mut cases = Vec::new();
 
-    for unit in ir.units.into_iter().take(MAX_CASES) {
+    for unit in extract(program) {
         let unit_id = if unit.package_dir.is_empty() { "root".to_string() } else { unit.package_dir.replace('/', "_") };
 
         if unit.operations.is_empty() {
@@ -283,7 +581,7 @@ pub fn run(program: &Program, _base: Option<&Program>) -> Vec<StudyCase> {
             continue;
         }
 
-        let proof = prove_unit(&unit);
+        let proof = cached(&mut cache, &unit);
         let mut by_op_json = serde_json::Map::new();
         let mut summary_metrics = vec![
             ("total_failures".to_string(), proof.total_failures.to_string()),
@@ -305,18 +603,18 @@ pub fn run(program: &Program, _base: Option<&Program>) -> Vec<StudyCase> {
 
         if let Some((primary_idx, ref witness)) = proof.shortest_witness {
             let primary_op = &unit.operations[primary_idx];
-            let mut sites = vec![to_study_site(&primary_op.site)];
-            sites.push(to_study_site(&primary_op.consume_site));
+            let mut sites = vec![primary_op.site.clone()];
+            sites.push(primary_op.consume_site.clone());
             for (idx, op) in unit.operations.iter().enumerate() {
                 if idx != primary_idx && !op.eager {
-                    sites.push(to_study_site(&op.site));
+                    sites.push(op.site.clone());
                 }
             }
             if let Some(ref loop_site) = unit.retry_loop_site {
-                sites.push(to_study_site(loop_site));
+                sites.push(loop_site.clone());
             }
             if let Some(ref cell_site) = unit.cell_update_site {
-                sites.push(to_study_site(cell_site));
+                sites.push(cell_site.clone());
             }
 
             let mut observations = vec![format!(
@@ -402,7 +700,7 @@ pub fn run(program: &Program, _base: Option<&Program>) -> Vec<StudyCase> {
                 unknown_reason: None,
             });
         } else {
-            let sites: Vec<StudySite> = unit.operations.iter().map(|op| to_study_site(&op.site)).collect();
+            let sites: Vec<StudySite> = unit.operations.iter().map(|op| op.site.clone()).collect();
             let interactive = serde_json::json!({
                 "total_failures": 0,
                 "total_comparisons": proof.total_comparisons,
@@ -449,7 +747,7 @@ mod tests {
 
     fn mk_op(kind: RetryOpKind, eager: bool) -> RetryOperationIr {
         let dummy =
-            RetryInputSite { path: "src/mod.ts".to_string(), line: 1, column: 1, label: kind.slug().to_string(), excerpt: String::new() };
+            StudySite { path: "src/mod.ts".to_string(), line: 1, column: 1, label: kind.slug().to_string(), excerpt: String::new() };
         RetryOperationIr {
             kind,
             fn_name: kind.slug().to_string(),
