@@ -129,6 +129,7 @@ pub fn run_proof_study(dir: &Path, engine: &str, diff: Option<&str>) -> serde_js
         "subscribe-gap" => slopzero::study::subscribe_gap::run(&head_program, base_ref),
         "latest" => slopzero::study::latest::run(&head_program, base_ref),
         "histogram" => slopzero::study::histogram::run(&head_program, base_ref),
+        "half-open" => slopzero::study::half_open::run(&head_program, base_ref),
         other => panic!("unknown proof engine `{other}`"),
     };
     cases.sort_by(|a, b| a.study.cmp(&b.study).then_with(|| a.id.cmp(&b.id)));

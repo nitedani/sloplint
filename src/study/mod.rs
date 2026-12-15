@@ -11,6 +11,7 @@ pub mod countdown;
 pub mod drain;
 pub mod export_order;
 pub mod fields;
+pub mod half_open;
 pub mod histogram;
 pub mod hydration;
 pub mod invalidation;

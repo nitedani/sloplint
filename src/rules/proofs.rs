@@ -1,4 +1,4 @@
-//! Bridges the 32 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
+//! Bridges the 33 offline whole-program proof engines (`crate::study`) into default-ON built-in rules.
 //!
 //! Only mathematically proved bugs (`StudyStatus::Witness`) emit a `Finding`; `ExhaustiveWithinScope`
 //! and `Unknown` remain silent.
@@ -488,4 +488,15 @@ proof_rule!(
     study::histogram::run,
     "a histogram exporter drops a finite boundary or tail mass, overstates the overflow count, or emits duplicate +Inf/Infinity terminal labels",
     "skip non-finite/+Infinity bounds in the bucket loop, emit every finite boundary with count - prev, append total - prev for numeric exporters, and emit a single le=\"+Inf\" bucket for text exporters"
+);
+
+proof_rule!(
+    HALF_OPEN_RANGE_ROUNDING,
+    "half-open-range-rounding",
+    P1,
+    Correctness,
+    Local,
+    study::half_open::run,
+    "half-open [min, max) float range mapping rounds 53-bit uniform draws to the excluded upper endpoint max",
+    "when result >= max (with min < max and finite max), step down one IEEE-754 ULP (using -Number.MIN_VALUE for max === 0) or redraw in a rejection loop until result < max"
 );

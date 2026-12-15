@@ -457,6 +457,7 @@ pub static RULES: &[&Rule] = &[
     &generic_imports_specific::RULE,
     &flow_taint::GLOB_PATTERN_INJECTION,
     &god_module::RULE,
+    &proofs::HALF_OPEN_RANGE_ROUNDING,
     &front::local::mined_rules::HARDCODED_POSIX_PATH_SPLIT,
     &front::local::pack_text::HARDCODED_SECRET,
     &proofs::HISTOGRAM_BUCKET_CONSERVATION,

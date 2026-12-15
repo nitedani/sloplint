@@ -39,6 +39,7 @@ pub mod study_countdown;
 pub mod study_drain;
 pub mod study_export_order;
 pub mod study_fields;
+pub mod study_half_open;
 pub mod study_histogram;
 pub mod study_hydration;
 pub mod study_invalidation;
