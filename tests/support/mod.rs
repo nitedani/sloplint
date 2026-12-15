@@ -146,6 +146,7 @@ pub fn run_proof_study(dir: &Path, engine: &str, diff: Option<&str>) -> serde_js
         "cyclic-next-hop" => slopzero::study::cyclic_next_hop::run(&head_program, base_ref),
         "form-redecode" => slopzero::study::form_redecode::run(&head_program, base_ref),
         "cursor-skip" => slopzero::study::cursor_skip::run(&head_program, base_ref),
+        "missed-abort" => slopzero::study::missed_abort::run(&head_program, base_ref),
         "namespace-default" => slopzero::study::namespace_default::run(&head_program, base_ref),
         "spent-throttle" => slopzero::study::spent_throttle::run(&head_program, base_ref),
         "trie-pruning" => slopzero::study::trie_pruning::run(&head_program, base_ref),

@@ -390,6 +390,7 @@ pub struct SourceFacts {
     pub retry_snapshot: RetrySnapshotFacts,
     /// Schema Unicode scalar vs UTF-16 length validators, compiled templates, and JSON Schema contracts.
     pub length_unit: LengthUnitFacts,
+    pub(crate) abort_compositions: Vec<crate::front::study_missed_abort::Composition>,
     pub issue_paths: Vec<IssueWalk>,
 }
 

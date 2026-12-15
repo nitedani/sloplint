@@ -61,6 +61,7 @@ pub(crate) mod study_line_break;
 pub mod study_logical_clock;
 pub mod study_memo;
 pub(crate) mod study_metric_quoting;
+pub(crate) mod study_missed_abort;
 pub mod study_namespace_default;
 pub mod study_negotiation;
 pub mod study_once;
@@ -205,6 +206,7 @@ pub fn analyze_file(path: &RepoPath, text: &str, policy: &FilePolicy) -> FileAna
             generated_encoder: Default::default(),
             retry_snapshot: Default::default(),
             length_unit: Default::default(),
+            abort_compositions: Vec::new(),
             issue_paths: Vec::new(),
         });
         return FileAnalysis { facts, findings: vec![finding] };
@@ -317,6 +319,7 @@ fn extract(cx: &local::Cx, lower: bool) -> FileFacts {
         response_encoding: response_encoding::extract(cx, &module.bindings),
         generated_encoder: generated_encoder::extract(cx, &module.bindings),
         retry_snapshot: retry_snapshot::extract(cx),
+        abort_compositions: study_missed_abort::extract(cx),
         issue_paths: issue_path::extract(cx),
         length_unit: length_unit::extract(cx, &module.bindings),
         decls,

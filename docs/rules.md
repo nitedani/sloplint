@@ -1,6 +1,6 @@
 # Rules
 
-Run `slopzero --list-rules` to list all 508 rules or `slopzero --explain floating-promise` for one example and its fix.
+Run `slopzero --list-rules` to list all 509 rules or `slopzero --explain floating-promise` for one example and its fix.
 
 P1 is the highest priority and P4 the lowest. A `local` fix stays inside a function. A `shape` fix changes a shared boundary, such as a function signature or a module’s exports.
 
@@ -10,7 +10,7 @@ P1 is the highest priority and P4 the lowest. A `local` fix stays inside a funct
 |---|---|---|
 | correctness | 178 | `identical-branches`, `ignored-pure-return`, `unsafe-html-sink` |
 | errors | 24 | `swallowed-error`, `dropped-error-cause`, `silent-guard` |
-| async | 40 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
+| async | 41 | `floating-promise`, `await-in-loop`, `stale-check-after-await` |
 | lifecycle | 34 | `leaked-listener`, `rules-of-hooks`, `missing-jsx-key` |
 | types | 39 | `any-type`, `double-cast`, `unnecessary-condition` |
 | tests | 25 | `focused-test`, `tautological-assertion`, `deleted-assertion` |
@@ -604,6 +604,7 @@ Deterministic offline proof engines that run automatically on every scan (`absen
 | `lease-deadline-gap` | P1 | shape | async | Client lease renewal timing that leaves an expiry gap past the server deadline or stalls on an unanswered reply |
 | `logical-clock-id-reuse` | P1 | local | correctness | A bit-packed logical-clock ID generator that skips sequence-exhaustion carry on a backward or borrowed clock branch (or carries one call late), emitting the same packed ID twice |
 | `memo-cache-key-omission` | P1 | local | correctness | A memoized function omitting an output-affecting input from its cache key or collapsing distinct keys on `NaN` |
+| `missed-initial-abort` | P1 | local | async | A signal composer that misses an already-aborted input or aborts immediately for a live input |
 | `missing-generated-value-encoder` | P1 | shape | correctness | A SQL update-set dialect builder that wraps explicit assignments with their column driver encoder while interpolating generated update hook values without attaching the column encoder |
 | `multivalue-field-loss` | P1 | local | correctness | A `FormData` or `URLSearchParams` codec that drops repeated values under the same key |
 | `namespace-default-substitution` | P1 | shape | correctness | A generated `System.register` setter assigning `mod.default \|\| mod` or `mod.default ?? mod` without a subsequent copy loop restoring `default`, replacing explicit own falsy or nullish `default` exports with the namespace object |

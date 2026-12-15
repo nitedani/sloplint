@@ -720,3 +720,14 @@ proof_rule!(
     "an incremental edit leaves a cached line start inside a newly formed CRLF pair",
     "invalidate the line offsets when either edit boundary splits a CRLF pair in the updated text, including after deletion"
 );
+
+proof_rule!(
+    MISSED_INITIAL_ABORT,
+    "missed-initial-abort",
+    P1,
+    Async,
+    Local,
+    study::missed_abort::run,
+    "a composed signal misses a prior abort or aborts on a live input",
+    "check signal.aborted before registering each listener, forward the first abort immediately and stop registering listeners"
+);

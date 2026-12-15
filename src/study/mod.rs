@@ -28,6 +28,7 @@ pub mod line_break;
 pub mod logical_clock;
 pub mod memo;
 pub mod metric_quoting;
+pub mod missed_abort;
 pub mod namespace_default;
 pub mod negotiation;
 pub mod once;
