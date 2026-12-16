@@ -237,27 +237,34 @@ document.addEventListener('focusin',event => {
     if (!menu.contains(event.target)) menu.open = false;
   }
 });
+const keyOps = {
+  escape(event, menu) {
+    if (menu) {
+      event.preventDefault();
+      closeMenu(menu);
+      return;
+    }
+    if (compactFilters && !aside.hidden && !filters.hidden) {
+      event.preventDefault();
+      toggleSearch(false);
+      searchToggle.focus({preventScroll:true});
+    }
+  },
+};
+
 document.addEventListener('keydown', event => {
   if (event.defaultPrevented || !(event.target instanceof Element) || event.target.closest('dialog')) return;
   const menu = document.querySelector('.menu[open]');
-  if (event.key === 'Escape' && menu) {
-    event.preventDefault();
-    closeMenu(menu);
-    return;
-  }
-  if (event.key === 'Escape' && compactFilters && !aside.hidden && !filters.hidden) {
-    event.preventDefault();
-    toggleSearch(false);
-    searchToggle.focus({preventScroll:true});
+  if (event.key === 'Escape') {
+    keyOps.escape(event, menu);
     return;
   }
   if (event.key !== '/' || event.target.closest('input,textarea,select,dialog') || menu) return;
-  if (compactFilters || !filters.hidden) {
-    if (reader.reading >= 0) showIndex();
-    event.preventDefault();
-    if (compactFilters) toggleSearch(true);
-    else q.focus();
-  }
+  if (!compactFilters && filters.hidden) return;
+  if (reader.reading >= 0) showIndex();
+  event.preventDefault();
+  if (compactFilters) toggleSearch(true);
+  else q.focus();
 });
 const identity = byId('identity');
 identity.classList.toggle('long', identity.textContent.length > 10);
@@ -287,20 +294,25 @@ function pathLabel(path) {
 
 // A generated regular expression over every path can exceed the browser's pattern limit.
 const lengths = Array.from(new Set(Object.keys(paths).map(p => p.length))).sort((a,b) => b - a);
+function matchPathAt(word, i) {
+  for (const n of lengths) {
+    if (i + n > word.length) continue;
+    const path = word.slice(i, i + n);
+    if (Object.hasOwn(paths, path)) return path;
+  }
+  return null;
+}
+
 function appendPaths(host, word) {
   let start = 0;
   if (word.includes('/')) {
     for (const match of word.matchAll(/(?:^|[\s(\`'",])(?=\S)/g)) {
       const i = match.index + match[0].length;
       if (i < start) continue;
-      for (const n of lengths) {
-        if (i + n > word.length) continue;
-        const path = word.slice(i,i+n);
-        if (!Object.hasOwn(paths,path)) continue;
-        host.append(word.slice(start,i),pathLabel(path));
-        start = i+n;
-        break;
-      }
+      const path = matchPathAt(word, i);
+      if (!path) continue;
+      host.append(word.slice(start, i), pathLabel(path));
+      start = i + path.length;
     }
   }
   host.append(word.slice(start));
@@ -538,6 +550,16 @@ function badge(priority) {
   return el('span', 'badge ' + priority, priority);
 }
 
+function appendTraceEvidence(box, f) {
+  for (const step of [...(f.trace ?? []),...(f.evidence?.safe?.trace ?? [])]) {
+    const values = Object.entries(step.changes ?? {});
+    if (!values.length && clipped(step.note) === step.note) continue;
+    const row = el('p','witness',pathLabel(step.path),':'+step.span.line+' ',prose(step.note));
+    for (const [key,value] of values) row.append(el('code','value',key + ' = ' + JSON.stringify(value)));
+    box.append(row);
+  }
+}
+
 function evidence(f) {
   const box = el('div','evidence');
   for (const other of f.also ?? []) {
@@ -551,14 +573,7 @@ function evidence(f) {
     if (input?.length > 110) box.append(el('code','input',input));
   }
   for (const w of f.witness) box.append(el('p','witness',pathLabel(w.path), ':' + w.span.line + '  ', prose(w.note)));
-  for (const step of [...(f.trace ?? []),...(f.evidence?.safe?.trace ?? [])]) {
-    const values = Object.entries(step.changes ?? {});
-    if (values.length || clipped(step.note) !== step.note) {
-      const row = el('p','witness',pathLabel(step.path),':'+step.span.line+' ',prose(step.note));
-      for (const [key,value] of values) row.append(el('code','value',key + ' = ' + JSON.stringify(value)));
-      box.append(row);
-    }
-  }
+  appendTraceEvidence(box, f);
   for (const {relation,root} of f.links) {
     box.append(el('p','witness',relation.replaceAll('-',' '), ' ', pathLabel(root.path), ' ',el('code','',root.name ?? '')));
   }
@@ -579,6 +594,24 @@ function coversLine(file,f) {
   });
 }
 
+function updateReviewToggle({ review, id, label, line, mount }) {
+  if (review.open) {
+    for (const previous of document.querySelectorAll('.action[open][data-move="'+id+'"]')) {
+      if (previous !== review) previous.open = false;
+    }
+    line?.remove();
+    mount();
+  } else {
+    for (const slot of review.querySelectorAll('.file')) {
+      lazy.unobserve(slot);
+      pending.delete(slot);
+    }
+    review.querySelector('.move')?.remove();
+    if (line) review.before(line);
+  }
+  review.firstElementChild.firstChild.textContent = review.open ? 'Close change' : label;
+}
+
 function reviewAction(f,id,inline) {
   const group = groups.find(g => g.some(e => e.move === id));
   const entry = group.find(e => e.move === id);
@@ -590,23 +623,7 @@ function reviewAction(f,id,inline) {
   if (solo) review.id = 'm-'+id;
   const mount = review.ontoggle;
   const line = inline ? excerpt(f) : null;
-  review.ontoggle = () => {
-    if (review.open) {
-      for (const previous of document.querySelectorAll('.action[open][data-move="'+id+'"]')) {
-        if (previous !== review) previous.open = false;
-      }
-      line?.remove();
-      mount();
-    } else {
-      for (const slot of review.querySelectorAll('.file')) {
-        lazy.unobserve(slot);
-        pending.delete(slot);
-      }
-      review.querySelector('.move')?.remove();
-      if (line) review.before(line);
-    }
-    review.firstElementChild.firstChild.textContent = review.open ? 'Close change' : label;
-  };
+  review.ontoggle = () => updateReviewToggle({ review, id, label, line, mount });
   return inline ? el('div','source editable',line,review) : review;
 }
 
@@ -1230,6 +1247,17 @@ function dedent(lines) {
   return lines.map(line => line.startsWith('\\') ? line : line.slice(0,1)+line.slice(indent+1));
 }
 
+function appendContextLine({ view, unified, a, b, line, highlight }) {
+  const content = renderCodeLine(line.slice(1), null, highlight);
+  const copy = !unified && content instanceof Node ? content.cloneNode(true) : content;
+  view.append(diffLine(a, 'same', content));
+  if (!unified) {
+    const duplicate = diffLine(b, 'same', copy);
+    duplicate.setAttribute('aria-hidden','true');
+    view.append(duplicate);
+  }
+}
+
 function hunk(text, unified, highlight = false) {
   const [header, ...raw] = (text.endsWith('\n') ? text.slice(0,-1) : text).split('\n');
   const address = header.match(hunkAddress);
@@ -1241,15 +1269,7 @@ function hunk(text, unified, highlight = false) {
   for (let i = 0; i < lines.length;) {
     const line = lines[i];
     if (line.startsWith(' ')) {
-      const content = renderCodeLine(line.slice(1), null, highlight);
-      const copy = !unified && content instanceof Node ? content.cloneNode(true) : content;
-      view.append(diffLine(a++, 'same', content));
-      if (!unified) {
-        const duplicate = diffLine(b, 'same', copy);
-        duplicate.setAttribute('aria-hidden','true');
-        view.append(duplicate);
-      }
-      b++;
+      appendContextLine({ view, unified, a: a++, b: b++, line, highlight });
       i++;
       continue;
     }
@@ -1425,18 +1445,20 @@ function patchView(files, {parent = [], original = files, inline = false, collap
 }
 
 const directCall = /^call (`[^`]+`) directly/;
+function formatMovedTitle(moved) {
+  const first = moved[0];
+  const names = moved.flatMap(e => e.decls.map(d => d.name));
+  const subject = names.length === 1 ? '`' + clipped(names[0],56) + '`' : count(names.length,'declaration');
+  const destinations = new Set(moved.map(e => JSON.stringify(e.to)));
+  const into = destinations.size > 1 ? count(destinations.size,'module') :
+    typeof first.to === 'string' ? shortPath(first.to) : 'a new module';
+  return 'Move ' + subject + ' into ' + into;
+}
+
 function moveTitle(m) {
   const edits = m.edits;
   const moved = edits.filter(e => e.kind === 'move');
-  const first = moved[0];
-  if (first) {
-    const names = moved.flatMap(e => e.decls.map(d => d.name));
-    const subject = names.length === 1 ? '`' + clipped(names[0],56) + '`' : count(names.length,'declaration');
-    const destinations = new Set(moved.map(e => JSON.stringify(e.to)));
-    const into = destinations.size > 1 ? count(destinations.size,'module') :
-      typeof first.to === 'string' ? shortPath(first.to) : 'a new module';
-    return 'Move ' + subject + ' into ' + into;
-  }
+  if (moved.length) return formatMovedTitle(moved);
   const remove = edits.find(e => e.kind === 'delete');
   if (m.kind === 'delete' && remove?.decls.length === 1) return 'Remove `'+clipped(remove.decls[0].name,72)+'`';
   const step = m.steps[0]?.text ?? m.steps[0] ?? '';
@@ -1523,21 +1545,24 @@ function moveBody(entry, group, finding, inline = false) {
   }
   const simple = m.kind === 'replace-chunk' && m.clears.length === 1 && included.has(id);
   if (inline && solo && !parent && simple) return view;
-  view.append(expand(parent ? 'Different steps' : 'Details', () => {
-    const steps = entry.steps ?? m.steps.map(s => s.text);
-    const more = stepsFor(files ? {} : m,files && m.kind === 'replace-chunk' ? [] : steps);
-    if (parent) more.prepend(el('p','',entry.delta));
-    if (!parent) {
-      more.prepend(el('p','',prose(m.outcome)));
-      if (m.explanation) more.append(el('p','',prose(m.explanation)));
-      if (m.postcondition) more.append(el('p','',prose(m.postcondition)));
-    }
-    if (finding) more.prepend(meta);
-    const excluded = plan.endstate.excluded.find(e => e.node === nodes.get(id));
-    if (excluded) more.append(el('p','',prose(excluded.reason)));
-    return more;
-  },false));
+  view.append(expand(parent ? 'Different steps' : 'Details', () => moveDetails({ entry, m, files, parent, finding, meta, id }), false));
   return view;
+}
+
+function moveDetails({ entry, m, files, parent, finding, meta, id }) {
+  const steps = entry.steps ?? m.steps.map(s => s.text);
+  const more = stepsFor(files ? {} : m, files && m.kind === 'replace-chunk' ? [] : steps);
+  if (parent) {
+    more.prepend(el('p','',entry.delta));
+  } else {
+    more.prepend(el('p','',prose(m.outcome)));
+    if (m.explanation) more.append(el('p','',prose(m.explanation)));
+    if (m.postcondition) more.append(el('p','',prose(m.postcondition)));
+  }
+  if (finding) more.prepend(meta);
+  const excluded = plan.endstate.excluded.find(e => e.node === nodes.get(id));
+  if (excluded) more.append(el('p','',prose(excluded.reason)));
+  return more;
 }
 
 function advice(items) {
@@ -1918,11 +1943,15 @@ function stepFinding(index) {
   window.scrollTo(0,0);
 }
 
+function canNavigateReader(event) {
+  if (!embedded || reader.host.hidden || event.defaultPrevented) return false;
+  if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return false;
+  if (!(event.target instanceof Element) || event.target.closest('input,textarea,select,dialog,.trace,.menu,.switch')) return false;
+  return !document.querySelector('.menu[open],dialog[open]');
+}
+
 document.addEventListener('keydown', event => {
-  if (!embedded || reader.host.hidden || event.defaultPrevented) return;
-  if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
-  if (!(event.target instanceof Element) || event.target.closest('input,textarea,select,dialog,.trace,.menu,.switch')) return;
-  if (document.querySelector('.menu[open],dialog[open]')) return;
+  if (!canNavigateReader(event)) return;
   if (event.key === 'Escape' && reader.reading>=0) {
     event.preventDefault();
     showIndex();
@@ -2107,30 +2136,34 @@ const hunkOps = {
     list.push(...items);
     map.set(key, list);
   },
+  parseLine(state, raw) {
+    if (raw.startsWith('\\')) {
+      if (state.lastEntry) state.lastEntry.noNl = raw;
+      return;
+    }
+    const entry = {text: raw.slice(1), noNl: ''};
+    state.lastEntry = entry;
+    if (raw[0] === '+') {
+      hunkOps.append(state.lastDeleted == null ? state.insertBefore : state.replaceAfter, state.lastDeleted ?? state.oldLine, [entry]);
+      return;
+    }
+    state.orig.set(state.oldLine, entry);
+    state.lastDeleted = raw[0] === '-' ? state.oldLine : null;
+    if (raw[0] === '-') state.deleted.add(state.oldLine);
+    state.oldLine++;
+  },
   parse(text) {
     const lines = (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n');
     const match = lines[0]?.match(fullHunkHeader);
     if (!match) return null;
     const oldStart = Number(match[1]);
-    const orig = new Map(), deleted = new Set(), insertBefore = new Map(), replaceAfter = new Map();
-    let oldLine = oldStart, lastDeleted = null, lastEntry = null;
-    for (const raw of lines.slice(1)) {
-      if (raw.startsWith('\\')) { if (lastEntry) lastEntry.noNl = raw; continue; }
-      const entry = {text: raw.slice(1), noNl: ''};
-      lastEntry = entry;
-      if (raw[0] === '+') {
-        hunkOps.append(lastDeleted == null ? insertBefore : replaceAfter, lastDeleted ?? oldLine, [entry]);
-        continue;
-      }
-      orig.set(oldLine, entry);
-      lastDeleted = raw[0] === '-' ? oldLine : null;
-      if (raw[0] === '-') deleted.add(oldLine);
-      oldLine++;
-    }
+    const state = {orig: new Map(), deleted: new Set(), insertBefore: new Map(), replaceAfter: new Map(), oldLine: oldStart, lastDeleted: null, lastEntry: null};
+    for (const raw of lines.slice(1)) hunkOps.parseLine(state, raw);
     return {
       text, oldStart, oldCount: match[2] == null ? 1 : Number(match[2]),
       newStart: Number(match[3]), newCount: match[4] == null ? 1 : Number(match[4]),
-      suffix: match[5] ?? '', body: lines.slice(1).join('\n'), orig, deleted, insertBefore, replaceAfter,
+      suffix: match[5] ?? '', body: lines.slice(1).join('\n'),
+      orig: state.orig, deleted: state.deleted, insertBefore: state.insertBefore, replaceAfter: state.replaceAfter,
     };
   },
   mergeInto(target, seenMap, entries) {
@@ -2298,19 +2331,19 @@ function combinedReview(rows) {
   modes.setAttribute('role', 'group');
   modes.setAttribute(ariaLabel, 'Diff layout');
 
+  const setSlotCollapsed = (slot, collapsed) => {
+    if (!collapsed) mount(slot);
+    const body = slot.querySelector('.changes');
+    const fold = slot.querySelector('.file-fold');
+    if (!body || !fold) return;
+    body.hidden = collapsed;
+    fold.textContent = collapsed ? 'Expand' : 'Collapse';
+    fold.setAttribute(expanded, String(!collapsed));
+  };
   const toggleAll = button('Collapse all', () => {
     allCollapsed = !allCollapsed;
     toggleAll.textContent = allCollapsed ? 'Expand all' : 'Collapse all';
-    for (const slot of patch.querySelectorAll('.file')) {
-      if (!allCollapsed) mount(slot);
-      const body = slot.querySelector('.changes');
-      const fold = slot.querySelector('.file-fold');
-      if (body && fold) {
-        body.hidden = allCollapsed;
-        fold.textContent = allCollapsed ? 'Expand' : 'Collapse';
-        fold.setAttribute(expanded, String(!allCollapsed));
-      }
-    }
+    for (const slot of patch.querySelectorAll('.file')) setSlotCollapsed(slot, allCollapsed);
   });
   toggleAll.className = 'quiet';
 
@@ -3196,6 +3229,20 @@ const archMapOps = {
     for (const id of selectedSet) delta += moves[id]?.payoff?.cyclic_files ?? 0;
     return Math.max(0, cyclesBefore + delta);
   },
+  addMoveClears(m, clearedIndices, fallbackKeys, clearedKeys) {
+    if (Array.isArray(m.clearsIndices)) {
+      for (const idx of m.clearsIndices) {
+        clearedIndices.add(idx);
+        const f = byIndex.get(idx);
+        if (f) clearedKeys.add(f.key);
+      }
+      return;
+    }
+    for (const k of m.clears ?? []) {
+      fallbackKeys.add(k);
+      clearedKeys.add(k);
+    }
+  },
   collectCleared(selectedSet) {
     const clearedIndices = new Set();
     const fallbackKeys = new Set();
@@ -3205,18 +3252,7 @@ const archMapOps = {
       const m = moves[id];
       if (!m) continue;
       if ((m.payoff?.cyclic_files ?? 0) < 0) affectsCycle = true;
-      if (Array.isArray(m.clearsIndices)) {
-        for (const idx of m.clearsIndices) {
-          clearedIndices.add(idx);
-          const f = byIndex.get(idx);
-          if (f) clearedKeys.add(f.key);
-        }
-      } else {
-        for (const k of m.clears ?? []) {
-          fallbackKeys.add(k);
-          clearedKeys.add(k);
-        }
-      }
+      archMapOps.addMoveClears(m, clearedIndices, fallbackKeys, clearedKeys);
     }
     return {clearedIndices, fallbackKeys, clearedKeys, affectsCycle};
   },
@@ -3283,6 +3319,23 @@ const archMapOps = {
       return selectedPaths.has(f.path) || archMapOps.cyclePathsFromMessage(f).some(p => selectedPaths.has(p));
     });
   },
+  renderSummaryParts(filesText, statNode, sim) {
+    const parts = [
+      el('span', 'patch-files-count', filesText),
+      el('span', 'patch-sep', '·'),
+      statNode,
+    ];
+    if (includedMoves.length > 0) {
+      parts.push(el('span', 'patch-sep', '·'), el('span', 'patch-resolved', count(sim.clearedCount, 'finding') + ' resolved'));
+    }
+    if (sim.cyclesBefore > 0 && sim.cyclesAfter < sim.cyclesBefore) {
+      parts.push(el('span', 'sim-pill sim-cycles sim-good', 'cycles: ' + sim.cyclesBefore + ' → ' + sim.cyclesAfter));
+    }
+    if (sim.origHealth != null && sim.projectedHealth > sim.origHealth) {
+      parts.push(el('span', 'sim-pill sim-health sim-good', 'Health ' + sim.origHealth + ' → ' + sim.projectedHealth));
+    }
+    return parts;
+  },
   syncPatchHeader(ctx) {
     const {summaryLine, previewBar, cycleSlot, download, downloadLabel, copy, shown, currentExport, editCountNode} = ctx;
     const sim = archMapOps.simulate(reader.selectedMoves);
@@ -3298,22 +3351,7 @@ const archMapOps = {
     summaryLine.dataset.simCyclesAfter = String(sim.cyclesAfter);
     summaryLine.dataset.verified = String(verified);
     if (sim.projectedHealth != null) summaryLine.dataset.simHealth = String(sim.projectedHealth);
-
-    const parts = [
-      el('span', 'patch-files-count', filesText),
-      el('span', 'patch-sep', '·'),
-      statNode,
-    ];
-    if (includedMoves.length > 0) {
-      parts.push(el('span', 'patch-sep', '·'), el('span', 'patch-resolved', count(sim.clearedCount, 'finding') + ' resolved'));
-    }
-    if (sim.cyclesBefore > 0 && sim.cyclesAfter < sim.cyclesBefore) {
-      parts.push(el('span', 'sim-pill sim-cycles sim-good', 'cycles: ' + sim.cyclesBefore + ' → ' + sim.cyclesAfter));
-    }
-    if (sim.origHealth != null && sim.projectedHealth > sim.origHealth) {
-      parts.push(el('span', 'sim-pill sim-health sim-good', 'Health ' + sim.origHealth + ' → ' + sim.projectedHealth));
-    }
-    summaryLine.replaceChildren(...parts);
+    summaryLine.replaceChildren(...archMapOps.renderSummaryParts(filesText, statNode, sim));
 
     previewBar.hidden = verified || !includedMoves.length;
     if (editCountNode) editCountNode.textContent = reader.selectedMoves.size + ' of ' + includedMoves.length + ' refactors';
