@@ -3,6 +3,8 @@
     python3 tests/html_report.py target/debug/slopzero
 """
 
+import base64
+import gzip
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +12,18 @@ import sys
 import tempfile
 
 from playwright.sync_api import sync_playwright
+
+
+def decode_gz_json(text):
+    return json.loads(gzip.decompress(base64.b64decode(text.strip())).decode("utf-8"))
+
+
+def encode_gz_json(obj):
+    return base64.b64encode(gzip.compress(json.dumps(obj).encode("utf-8"))).decode("ascii")
+
+
+def page_data(page):
+    return decode_gz_json(page.locator("#slopzero-data-gz").text_content())
 
 
 def report(binary, root):
@@ -31,7 +45,7 @@ def check(page, url):
     page.on("request", lambda req: None if req.url.startswith("file:") else errors.append(req.url))
     page.goto(url)
     assert not page.locator("#plan details[open], .changes").count()
-    data = page.evaluate("JSON.parse(document.getElementById('slopzero-data').textContent)")
+    data = page_data(page)
     plan = data["plan"]
     move = plan["groups"][0][0]["move"]
     root = f"#m-{move}"
@@ -117,7 +131,7 @@ def shared_evidence(page, binary, root):
          "--fail-on", "none", "."], cwd=root
     ))
     page.goto(path.as_uri())
-    findings = page.evaluate("JSON.parse(document.getElementById('slopzero-data').textContent).findings")
+    findings = page_data(page)["findings"]
     assert len(findings) == 4
     cards = page.locator("#problems article")
     # Same line, distinct calls. Each call has a single reading with both rule IDs.
@@ -333,8 +347,8 @@ def diff_studio(page, binary, root):
     url = report_path.as_uri()
     page.goto(url)
 
-    raw_before = page.locator("#slopzero-data").text_content()
-    data = page.evaluate("JSON.parse(document.getElementById('slopzero-data').textContent)")
+    raw_before = page.locator("#slopzero-data-gz").text_content()
+    data = page_data(page)
     included_count = len(data["plan"]["endstate"]["included"])
     assert included_count >= 3, f"expected >= 3 included refactors, got {included_count}"
 
@@ -465,8 +479,8 @@ def diff_studio(page, binary, root):
     assert preview_bar.is_hidden()
     assert not copy_btn.is_disabled()
 
-    # #slopzero-data stays 1:1 untouched.
-    assert page.locator("#slopzero-data").text_content() == raw_before
+    # #slopzero-data-gz stays 1:1 untouched.
+    assert page.locator("#slopzero-data-gz").text_content() == raw_before
 
     # Clean empty state when a repo has 0 refactors.
     empty_dir = root / "zero_refactors"
@@ -542,7 +556,7 @@ def flagship_ux_and_compact(page, browser, binary, root):
 
     # 1. Hero-free "Less Is More" first screen: Health lives in Run details, first excerpt meets viewport budget.
     assert page.locator("#hero").count() == 0
-    data = page.evaluate("JSON.parse(document.getElementById('slopzero-data').textContent)")
+    data = page_data(page)
     expected_health = str(data["summary"]["health"])
     page.locator("#summary > details > summary").click()
     assert f"{expected_health} / 100" in page.locator("#summary .panel").inner_text()
@@ -612,54 +626,28 @@ def flagship_ux_and_compact(page, browser, binary, root):
     page.locator('nav a[href="#problems"]').click()
     page.locator("#problems article.finding").first.wait_for()
 
-    # 3. Compact HTML Export (inside More menu) & DecompressionStream('gzip') Round-Trip.
-    orig_findings_count = page.locator("#problems article.finding").count()
-    orig_raw_data = page.locator("#slopzero-data").text_content()
-    page.locator("#summary > details > summary").click()
-    with page.expect_download() as dl_info:
-        page.locator('button[data-action="download-compact-html"]').click()
-    dl = dl_info.value
-    assert dl.suggested_filename == "slopzero-report-compact.html"
-    compact_path = root / "flagship-compact.html"
-    dl.save_as(str(compact_path))
-
-    compact_text = compact_path.read_text(encoding="utf-8")
-    assert 'type="application/gzip+base64" id="slopzero-data-gz"' in compact_text
-    assert 'type="application/gzip+base64" id="slopzero-view-gz"' in compact_text
-    assert 'id="slopzero-data"' not in compact_text
-    assert 'id="slopzero-view"' not in compact_text
-    assert len(compact_path.read_bytes()) < len(report_path.read_bytes()), (
-        len(compact_path.read_bytes()),
-        len(report_path.read_bytes()),
-    )
-    # Default report's #slopzero-data stays 1:1 untouched.
-    assert page.locator("#slopzero-data").text_content() == orig_raw_data
-
-    # Open compact HTML directly in Playwright Chrome and verify identical rendering with 0 errors.
-    page.goto(compact_path.as_uri())
-    page.locator("#problems article.finding").first.wait_for()
-    assert page.locator("#problems article.finding").count() == orig_findings_count
-    assert page.locator("#problems .trace-strip .trace-crumb").count() == crumb_count
-    # Pristine snapshot ensures no duplicate icons on reboot.
+    # 3. Default HTML output is already gzip+base64 compact with no separate compact download button.
+    html_text = report_path.read_text(encoding="utf-8")
+    assert 'type="application/gzip+base64" id="slopzero-data-gz"' in html_text
+    assert 'type="application/gzip+base64" id="slopzero-view-gz"' in html_text
+    assert 'id="slopzero-data"' not in html_text
+    assert 'id="slopzero-view"' not in html_text
+    assert page.locator('button[data-action="download-compact-html"]').count() == 0
     assert page.locator("#search .icon").count() == 1
     assert page.locator("#summary > details > summary .icon").count() == 1
-    page.locator('nav a[href="#diffs"]').click()
-    page.locator("#diffs .unified").first.wait_for()
-    assert page.locator("#diffs .file").count() == diffs_files_orig
-    assert page.locator("#diffs .unified .tok-kw").count() > 0
     assert not errors, errors
 
-    # 4. Corrupt compact HTML shows clean fallback error banner.
+    # 4. Corrupt compressed HTML shows clean fallback error banner.
     bad_path = root / "corrupt-compact.html"
-    start = compact_text.index('id="slopzero-data-gz">') + len('id="slopzero-data-gz">')
-    end = compact_text.index("</script>", start)
-    bad_path.write_text(compact_text[:start] + "not-valid-base64!!!" + compact_text[end:], encoding="utf-8")
+    start = html_text.index('id="slopzero-data-gz">') + len('id="slopzero-data-gz">')
+    end = html_text.index("</script>", start)
+    bad_path.write_text(html_text[:start] + "not-valid-base64!!!" + html_text[end:], encoding="utf-8")
     bad_page = browser.new_page(offline=True)
     try:
         bad_page.goto(bad_path.as_uri())
         banner = bad_page.locator(".boot-error[role='alert']")
         banner.wait_for()
-        assert "Could not decode compact report" in banner.inner_text()
+        assert "Could not decode report" in banner.inner_text()
     finally:
         bad_page.close()
 
@@ -692,7 +680,7 @@ def regression_test_generator(page, binary, root):
     page.emulate_media(color_scheme="light")
     page.goto(report_path.as_uri())
 
-    raw_before = page.locator("#slopzero-data").text_content()
+    raw_before = page.locator("#slopzero-data-gz").text_content()
     cards = page.locator("#problems article.finding")
     assert cards.count() >= 2, cards.count()
 
@@ -765,11 +753,11 @@ def regression_test_generator(page, binary, root):
             }""")
             assert ok["ok"], (scheme, vp, ok)
 
-    # Collapsing Preview test hides the snippet cleanly; #slopzero-data stays 1:1 untouched.
+    # Collapsing Preview test hides the snippet cleanly; #slopzero-data-gz stays 1:1 untouched.
     hide_btn.click()
     assert preview_btn.get_attribute("aria-expanded") == "false"
     assert p1_card.locator(".repro-preview").is_hidden()
-    assert page.locator("#slopzero-data").text_content() == raw_before
+    assert page.locator("#slopzero-data-gz").text_content() == raw_before
     assert not errors, errors
 
 
@@ -838,8 +826,8 @@ def arch_map_and_simulator(page, binary, root):
     page.emulate_media(color_scheme="light")
     page.goto(url)
 
-    raw_before = page.locator("#slopzero-data").text_content()
-    data = page.evaluate("JSON.parse(document.getElementById('slopzero-data').textContent)")
+    raw_before = page.locator("#slopzero-data-gz").text_content()
+    data = page_data(page)
     break_cycle_idx = next(i for i, m in enumerate(data["moves"]) if m["kind"] == "break-cycle")
     orig_health = data["summary"]["health"]
     assert orig_health is not None and orig_health < 100, orig_health
@@ -926,8 +914,8 @@ def arch_map_and_simulator(page, binary, root):
             page.set_viewport_size(vp)
             assert_arch_svg_no_overlap(page.locator("#diffs .diffs-cycle-slot .arch-map-svg").first, ("diffs-sim", scheme, vp))
 
-    # #slopzero-data stays 1:1 untouched.
-    assert page.locator("#slopzero-data").text_content() == raw_before
+    # #slopzero-data-gz stays 1:1 untouched.
+    assert page.locator("#slopzero-data-gz").text_content() == raw_before
 
     # 5. Giant 20-module SCC caps displayed SVG nodes cleanly at 16 with a +5 more pill and 0 overlaps.
     big_dir = root / "giant_scc"
@@ -1087,20 +1075,19 @@ def proof_rules_html_report(page, binary, root):
         "}\n"
     )
 
-    for name, extra in (("plain.html", []), ("compact.html", ["--compact"])):
-        html = subprocess.check_output(
-            [binary, "--format", "html", *extra, "--fail-on", "none", "."],
-            cwd=root,
-        )
-        out_path = root / name
-        out_path.write_bytes(html)
-        page.set_viewport_size({"width": 1440, "height": 900})
-        page.emulate_media(color_scheme="light")
-        page.goto(out_path.as_uri())
-        card = page.locator("#problems article.finding").filter(has_text="utf8-chunk-boundary-corruption").first
-        card.wait_for()
-        assert "P1" in card.locator(".meta .badge").first.inner_text()
-        assert "240" in card.inner_text()
+    html = subprocess.check_output(
+        [binary, "--format", "html", "--fail-on", "none", "."],
+        cwd=root,
+    )
+    out_path = root / "report.html"
+    out_path.write_bytes(html)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.emulate_media(color_scheme="light")
+    page.goto(out_path.as_uri())
+    card = page.locator("#problems article.finding").filter(has_text="utf8-chunk-boundary-corruption").first
+    card.wait_for()
+    assert "P1" in card.locator(".meta .badge").first.inner_text()
+    assert "240" in card.inner_text()
 
     for scheme in ("light", "dark"):
         page.emulate_media(color_scheme=scheme)
@@ -1130,12 +1117,12 @@ def twin_key_counting_and_alternatives(page, binary, root):
     )
     shell_html = subprocess.check_output([binary, "--format", "html", "--fail-on", "none", "."], cwd=root).decode("utf-8")
 
-    # Mutate embedded JSON to exercise exact twin-key occurrence counting (1, 1, 2, 1),
+    # Mutate embedded gzip+base64 JSON to exercise exact twin-key occurrence counting (1, 1, 2, 1),
     # partial budget badge, Alternatives disclosure, and unrelated cycle suppression.
-    marker = '<script type="application/json" id="slopzero-data">'
+    marker = '<script type="application/gzip+base64" id="slopzero-data-gz">'
     start = shell_html.index(marker) + len(marker)
     end = shell_html.index("</script>", start)
-    data = json.loads(shell_html[start:end])
+    data = decode_gz_json(shell_html[start:end])
 
     any_rows = [f for f in data["findings"] if f["rule"] == "any-type"]
     assert len(any_rows) == 2 and any_rows[0]["key"] == any_rows[1]["key"], any_rows
@@ -1281,15 +1268,15 @@ def twin_key_counting_and_alternatives(page, binary, root):
         "fixes": {"found": 1021, "checked": 29, "rejected": 83, "not_reached": 909},
     }
 
-    # Extend #slopzero-view rows with one row for the added cycle finding so unpack() matches indices.
-    vmarker = '<script type="application/json" id="slopzero-view">'
+    # Extend #slopzero-view-gz rows with one row for the added cycle finding so unpack() matches indices.
+    vmarker = '<script type="application/gzip+base64" id="slopzero-view-gz">'
     vstart = shell_html.index(vmarker) + len(vmarker)
     vend = shell_html.index("</script>", vstart)
-    view_obj = json.loads(shell_html[vstart:vend])
+    view_obj = decode_gz_json(shell_html[vstart:vend])
     view_obj["rows"].append(["import { b } from './cycB'", [0, 6], [], []])
 
-    encoded_data = json.dumps(data).replace("<", "\\u003c")
-    encoded_view = json.dumps(view_obj).replace("<", "\\u003c")
+    encoded_data = encode_gz_json(data)
+    encoded_view = encode_gz_json(view_obj)
     mutated = shell_html[:start] + encoded_data + shell_html[end:vstart] + encoded_view + shell_html[vend:]
     twin_path = root / "twins.html"
     twin_path.write_text(mutated, encoding="utf-8")
@@ -1357,10 +1344,14 @@ def twin_key_counting_and_alternatives(page, binary, root):
     assert summary.get_attribute("data-sim-findings") == "2"
     assert page.locator("#diffs .patch-preview-bar").is_hidden()
 
-    # 4. Alternatives disclosure preserves exclusion reasons & #m-3 deep-link navigation.
+    # 4. Alternatives disclosure preserves exclusion reasons, respects search filter, & supports #m-3 deep-link.
     alts = page.locator("#diffs .patch-alternatives")
     assert not alts.evaluate("d => d.open")
     assert "Alternatives (1)" in alts.locator("> summary").inner_text()
+    page.locator("#q").fill("zzz_no_match_zzz")
+    assert page.locator("#diffs .patch-alternatives").count() == 0
+    assert "Download all 2 files" in page.locator('#diffs button[data-action="download-patch"]').inner_text()
+    page.locator("#q").fill("")
     page.goto(twin_path.as_uri() + "#m-3")
     page.locator("#m-3 .unified").first.wait_for()
     assert alts.evaluate("d => d.open")

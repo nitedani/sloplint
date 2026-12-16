@@ -6,33 +6,11 @@ function byId(id) {
   return node;
 }
 const compactOps = {
-  snapshotBody() {
-    const parts = [];
-    for (const child of document.body.children) {
-      if (child.tagName !== 'SCRIPT') parts.push(child.outerHTML);
-    }
-    return parts.join('\n');
-  },
-  modScript: document.querySelector('script[type="module"]'),
-  bytesToBase64(bytes) {
-    const chunks = [];
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
-    }
-    return btoa(chunks.join(''));
-  },
   base64ToBytes(b64) {
     const bin = atob(b64.trim());
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return bytes;
-  },
-  async gzipBase64(text) {
-    if (typeof CompressionStream !== 'function') {
-      throw new Error('CompressionStream is unavailable in this browser');
-    }
-    const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
-    return compactOps.bytesToBase64(new Uint8Array(await new Response(stream).arrayBuffer()));
   },
   async gunzipBase64(b64) {
     if (typeof DecompressionStream !== 'function') {
@@ -48,9 +26,9 @@ const compactOps = {
     banner.className = 'boot-error';
     banner.setAttribute('role', 'alert');
     const heading = document.createElement('h2');
-    heading.textContent = 'Could not decode compact report';
+    heading.textContent = 'Could not decode report';
     const detail = document.createElement('p');
-    detail.textContent = message + ' Open the full HTML report or use a modern browser with DecompressionStream support.';
+    detail.textContent = message + ' Open this report in a modern browser with DecompressionStream support.';
     banner.append(heading, detail);
     main.prepend(banner);
   },
@@ -73,32 +51,6 @@ const compactOps = {
       compactOps.showBootError(msg);
       throw error;
     }
-  },
-  async encodedBlock(id) {
-    const gz = document.getElementById(id + '-gz');
-    if (gz) return gz.textContent.trim();
-    return compactOps.gzipBase64(byId(id).textContent);
-  },
-  async buildHtml() {
-    const [dataGz, viewGz] = await Promise.all([
-      compactOps.encodedBlock('slopzero-data'),
-      compactOps.encodedBlock('slopzero-view'),
-    ]);
-    const openGz = '<' + 'script type="application/gzip+base64" id="';
-    const closeScript = '<' + '/script>';
-    const closeDoc = '<' + '/body>\n<' + '/html>';
-    const scriptTag = compactOps.modScript ? compactOps.modScript.outerHTML : '';
-    return [
-      '<!doctype html>',
-      '<html lang="en">',
-      document.head.outerHTML,
-      '<body>',
-      initialBody,
-      openGz + 'slopzero-data-gz">' + dataGz + closeScript,
-      openGz + 'slopzero-view-gz">' + viewGz + closeScript,
-      scriptTag,
-      closeDoc,
-    ].join('\n');
   },
   mountTheme(panel) {
     const modes = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']];
@@ -150,40 +102,10 @@ const compactOps = {
     const panel = byId('summary').querySelector('.panel');
     if (!panel) return;
     const actions = el('div', 'summary-actions');
-    if (typeof CompressionStream === 'function') {
-      const btn = document.createElement('button');
-      const label = el('span', 'btn-label', 'Download compact HTML');
-      btn.type = 'button';
-      btn.className = 'menu-action';
-      btn.dataset.action = 'download-compact-html';
-      btn.append(icon('download'), label);
-      btn.onclick = async () => {
-        btn.disabled = true;
-        label.textContent = 'Compressing…';
-        try {
-          const html = await compactOps.buildHtml();
-          const save = document.createElement('a');
-          save.download = 'slopzero-report-compact.html';
-          save.href = URL.createObjectURL(new Blob([html], {type: 'text/html;charset=utf-8'}));
-          save.click();
-          setTimeout(() => URL.revokeObjectURL(save.href), 1000);
-          feedback.textContent = 'Downloaded compact HTML';
-        } catch (error) {
-          console.error(error);
-          feedback.textContent = error instanceof Error ? error.message : String(error);
-        } finally {
-          label.textContent = 'Download compact HTML';
-          btn.disabled = false;
-        }
-      };
-      named(btn, 'Download compact HTML');
-      actions.append(btn);
-    }
     compactOps.mountTheme(actions);
     panel.append(actions);
   },
 };
-const initialBody = compactOps.snapshotBody();
 const feedback = byId('feedback');
 const {data, view} = await compactOps.loadPayloads();
 const findings = data.findings ?? [];
@@ -2437,7 +2359,7 @@ function combinedReview(rows) {
   const editSel = includedMoves.length > 0
     ? archMapOps.buildEditSelection(checkboxes, setAllSelected, () => refreshDiffs())
     : null;
-  const alternatives = archMapOps.buildAlternatives();
+  const alternatives = archMapOps.buildAlternatives(allowedNames);
 
   function refreshDiffs() {
     const verified = !includedMoves.length || archMapOps.isVerifiedSelection(reader.selectedMoves);
@@ -3200,12 +3122,25 @@ const archMapOps = {
     const disclosure = el('details', 'patch-disclosure patch-edit-selection', summary, body);
     return {disclosure, editCountNode};
   },
-  buildAlternatives() {
-    const alts = archMapOps.alternativeEntries();
+  buildAlternatives(allowedNames) {
+    const query = fields[0]?.value.trim().toLowerCase() ?? '';
+    const alts = archMapOps.alternativeEntries().filter(({entry}) => {
+      if (!allowedNames) return true;
+      const m = moves[entry.move];
+      if (!m) return false;
+      const files = patches.get(m.patchId) ?? [];
+      if (files.some(f => allowedNames.has(fileName(f))) || allowedNames.has(m.path)) return true;
+      if (query) {
+        const hay = (moveTitle(m) + ' ' + m.path + ' ' + (m.kind ?? '') + ' ' + (m.aims ?? []).join(' ')).toLowerCase();
+        return hay.includes(query);
+      }
+      return false;
+    });
     if (!alts.length) return null;
+    const onlyOrInstead = alts.every(({entry}) => entry.relation === 'orinstead');
     const summary = el('summary', '',
-      el('span', 'patch-disclosure-title', 'Alternatives (' + alts.length + ')'),
-      el('span', 'patch-disclosure-meta', 'Verified candidates outside the selected patch'),
+      el('span', 'patch-disclosure-title', (onlyOrInstead ? 'Alternatives' : 'Other verified fixes') + ' (' + alts.length + ')'),
+      el('span', 'patch-disclosure-meta', onlyOrInstead ? 'Alternate ways to fix the same issues' : 'Not included in the combined patch above'),
     );
     const list = el('div', 'alt-list');
     for (const {entry, group} of alts) {
@@ -3215,7 +3150,7 @@ const archMapOps = {
       const reason = excluded?.reason ?? entry.delta ?? '';
       const title = el('span', 'outcome',
         prose(clipped(moveTitle(m))),
-        el('small', 'alternative', entry.relation === 'orinstead' ? 'Alternative' : 'Outside patch'),
+        el('small', 'alternative', entry.relation === 'orinstead' ? 'Alternative' : 'Not in combined patch'),
       );
       const meta = el('span', 'meta', el('bdi', 'where', shortPath(m.path)));
       if (files?.length > 1) meta.append(count(files.length, 'file'));
@@ -3331,8 +3266,8 @@ const archMapOps = {
     };
   },
   downloadLabelText(verified, narrowed, fileCount) {
-    if (verified) return narrowed ? 'Download ' + count(fileCount, 'file') : 'Download patch';
-    return narrowed ? 'Download preview (' + count(fileCount, 'file') + ')' : 'Download preview patch';
+    if (verified) return narrowed ? 'Download all ' + count(fileCount, 'file') : 'Download patch';
+    return narrowed ? 'Download preview (all ' + count(fileCount, 'file') + ')' : 'Download preview patch';
   },
   affectedCycleFindings(selectedSet, sim) {
     if (!sim.touchesCycle) return [];

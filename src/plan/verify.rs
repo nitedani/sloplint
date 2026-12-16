@@ -1499,7 +1499,7 @@ fn choose(
             exclusions.extend(
                 ids.iter()
                     .filter(|id| !fallback.included.contains(id))
-                    .map(|&id| (id, "budget exhausted before full-judge endstate".to_string())),
+                    .map(|&id| (id, "not included in combined patch (time limit reached)".to_string())),
             );
             plan.endstate = fallback;
             break None;
@@ -1656,7 +1656,7 @@ fn check_selection(
                 return Ok((None, patch, evidence));
             }
             if cx.budget.is_limited() && !trials.escrow.admits_refinement(plan.moves.len(), true) {
-                return Err(Blocker::Regression("budget exhausted before full-judge endstate".into()));
+                return Err(Blocker::Regression("not included in combined patch (time limit reached)".into()));
             }
         }
     }

@@ -214,18 +214,7 @@ pub fn assert_default_cli_proof_rule_roundtrip(dir: &Path, rule_id: &str, diff: 
     );
 
     let html = run_fmt(&["--format", "html"]);
-    let embedded = html
-        .split_once(r#"<script type="application/json" id="slopzero-data">"#)
-        .expect("missing #slopzero-data")
-        .1
-        .split_once("</script>")
-        .unwrap()
-        .0;
-    let html_val: serde_json::Value = serde_json::from_str(embedded).unwrap();
-    assert_eq!(html_val["findings"], json_val["findings"]);
-
-    let compact = run_fmt(&["--format", "html", "--compact"]);
-    let gz = compact
+    let gz = html
         .split_once(r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#)
         .expect("missing #slopzero-data-gz")
         .1

@@ -1149,13 +1149,20 @@ fn html_is_one_self_contained_page_with_every_text_escaped() {
         "<details class=\"target\"><summary><span class=\"badge p3\">P3</span> <code>src/&lt;img src=x onerror=alert(1)&gt;.ts</code>",
         "<summary>1 local finding inside</summary>",
         "<input type=\"search\" id=\"q\"",
-        "<script type=\"application/json\" id=\"slopzero-data\">",
-        "<script type=\"application/json\" id=\"slopzero-view\">",
-        "\"rule\":\"finally-overrides-error\"",
+        "<script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">",
+        "<script type=\"application/gzip+base64\" id=\"slopzero-view-gz\">",
         "<dt>Git history</dt><dd>Unavailable</dd>",
     ] {
         assert!(html.contains(part), "{part} in {html}");
     }
+    let data_gz =
+        html.split_once("<script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">").unwrap().1.split_once("</script>").unwrap().0;
+    let data_raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_gz).unwrap();
+    let decoded: serde_json::Value = serde_json::from_reader(flate2::read::GzDecoder::new(data_raw.as_slice())).unwrap();
+    assert!(
+        decoded["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "finally-overrides-error"),
+        "expected finally-overrides-error in decoded #slopzero-data-gz"
+    );
     assert!(!html.contains("<section id=\"local\">"), "dead local section removed");
     let panel = html.split_once(r#"<section id="summary">"#).unwrap().1.split_once("</section>").unwrap().0;
     assert!(!panel.contains("<pre>") && !panel.contains("slopzero:") && !panel.contains("P1 blockers"), "{panel}");
@@ -1182,7 +1189,7 @@ fn help_is_universal_and_documents_polyglot_html_json() {
     assert_eq!(code(&out), 0);
     let help = String::from_utf8(out.stdout).unwrap();
     assert!(!help.contains("T3 Code"), "help must not contain vendor bias: {help}");
-    for removed in ["--lane", "--summary", "--top", "--sort"] {
+    for removed in ["--lane", "--summary", "--top", "--sort", "--compact"] {
         assert!(!help.contains(removed), "removed flag {removed} still in help: {help}");
     }
     for required in [
@@ -1194,7 +1201,7 @@ fn help_is_universal_and_documents_polyglot_html_json() {
         "slopzero --format html > report.html",
         "slopzero --format json --budget 60s > report.json",
         "Reading the report from a program",
-        "<script type=\"application/json\" id=\"slopzero-data\">",
+        "<script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">",
         "plan.budget",
         "Exit codes",
     ] {
@@ -1202,7 +1209,7 @@ fn help_is_universal_and_documents_polyglot_html_json() {
     }
     let top_lines: String = help.lines().take(12).collect::<Vec<_>>().join("\n");
     assert!(
-        top_lines.contains("--format html") && top_lines.contains("slopzero-data"),
+        top_lines.contains("--format html") && top_lines.contains("slopzero-data-gz"),
         "hard AI agent HTML instruction must appear at the top of --help so head truncation cannot hide it:\n{top_lines}"
     );
 }

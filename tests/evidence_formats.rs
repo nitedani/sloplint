@@ -1,15 +1,21 @@
 //! Published schema and byte offsets at the CLI boundary.
 mod support;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use flate2::read::GzDecoder;
 use serde_json::Value;
 
+fn decode_gz_script(html: &str, marker: &str) -> Value {
+    let encoded = html.split_once(marker).unwrap().1.split_once("</script>").unwrap().0;
+    let raw = STANDARD.decode(encoded).expect("valid base64");
+    serde_json::from_reader(GzDecoder::new(raw.as_slice())).expect("valid gzipped JSON")
+}
+
 fn embedded(html: &str) -> Value {
-    let data = html.split_once("<script type=\"application/json\" id=\"slopzero-data\">").unwrap().1.split_once("</script>").unwrap().0;
-    serde_json::from_str(data).unwrap()
+    decode_gz_script(html, "<script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">")
 }
 
 fn embedded_view(html: &str) -> Value {
-    let view = html.split_once("<script type=\"application/json\" id=\"slopzero-view\">").unwrap().1.split_once("</script>").unwrap().0;
-    serde_json::from_str(view).unwrap()
+    decode_gz_script(html, "<script type=\"application/gzip+base64\" id=\"slopzero-view-gz\">")
 }
 
 fn strip_timings(mut value: Value) -> Value {
@@ -27,7 +33,6 @@ fn source_cannot_close_the_data_element() {
     support::write(dir.path(), "src/script.ts", source);
     let html = String::from_utf8(support::slopzero(dir.path(), &["--only", "loose-equality", "--format", "html"]).stdout).unwrap();
     assert!(!html.contains("</script><img"));
-    assert!(html.contains("\\u003c/script>"));
     assert_eq!(embedded_view(&html)["rows"][0][0], source.trim_end());
 }
 

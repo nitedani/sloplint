@@ -1,5 +1,5 @@
-//! End-to-end checks for `--format html --compact`: gzip+base64 payload shrinking,
-//! exact JSON round-trip against `--format json`, and fail-fast exit 2 on non-HTML formats.
+//! End-to-end checks for compact-by-default `--format html`: gzip+base64 payload shrinking,
+//! exact JSON round-trip against `--format json`, and rejection of the removed `--compact` flag.
 
 mod support;
 
@@ -28,7 +28,7 @@ fn strip_timings(mut value: Value) -> Value {
 }
 
 #[test]
-fn compact_html_shrinks_payload_and_roundtrips_json_identically() {
+fn html_is_compact_gzip_base64_by_default_and_roundtrips_json_identically() {
     let td = TempDir::new().unwrap();
     write(td.path(), "package.json", r#"{"name":"compact-fixture","private":true,"main":"src/index.ts","type":"module"}"#);
 
@@ -55,68 +55,33 @@ fn compact_html_shrinks_payload_and_roundtrips_json_identically() {
 
     let html_out = slopzero(td.path(), &["--format", "html", "--fail-on", "none"]);
     assert_eq!(code(&html_out), 0, "stderr: {}", String::from_utf8_lossy(&html_out.stderr));
-    let plain_html = String::from_utf8(html_out.stdout).unwrap();
+    let html = String::from_utf8(html_out.stdout).unwrap();
 
-    let compact_out = slopzero(td.path(), &["--format", "html", "--compact", "--fail-on", "none"]);
-    assert_eq!(code(&compact_out), 0, "stderr: {}", String::from_utf8_lossy(&compact_out.stderr));
-    let compact_html = String::from_utf8(compact_out.stdout).unwrap();
+    assert!(!html.contains("<script type=\"application/json\" id=\"slopzero-data\">"));
+    assert!(!html.contains("<script type=\"application/json\" id=\"slopzero-view\">"));
 
-    assert!(plain_html.contains("<script type=\"application/json\" id=\"slopzero-data\">"));
-    assert!(plain_html.contains("<script type=\"application/json\" id=\"slopzero-view\">"));
-    assert!(!compact_html.contains("<script type=\"application/json\" id=\"slopzero-data\">"));
-    assert!(!compact_html.contains("<script type=\"application/json\" id=\"slopzero-view\">"));
+    let data_gz = extract_script(&html, "<script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">");
+    let view_gz = extract_script(&html, "<script type=\"application/gzip+base64\" id=\"slopzero-view-gz\">");
 
-    let plain_data_raw = extract_script(&plain_html, "<script type=\"application/json\" id=\"slopzero-data\">");
-    let plain_view_raw = extract_script(&plain_html, "<script type=\"application/json\" id=\"slopzero-view\">");
-    let compact_data_gz = extract_script(&compact_html, "<script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">");
-    let compact_view_gz = extract_script(&compact_html, "<script type=\"application/gzip+base64\" id=\"slopzero-view-gz\">");
+    let decoded_data = decode_gzip_base64_json(data_gz);
+    let decoded_view = decode_gzip_base64_json(view_gz);
+    assert_eq!(strip_timings(decoded_data.clone()), strip_timings(expected_json));
+    assert!(decoded_view["paths"].is_object() && decoded_view["rows"].is_array());
 
-    let plain_payload_bytes = plain_data_raw.len() + plain_view_raw.len();
-    let compact_payload_bytes = compact_data_gz.len() + compact_view_gz.len();
-    let payload_pct = 100.0 * (plain_payload_bytes - compact_payload_bytes) as f64 / plain_payload_bytes as f64;
-    let html_pct = 100.0 * (plain_html.len() - compact_html.len()) as f64 / plain_html.len() as f64;
-    println!(
-        "compact_html metrics: findings={finding_count}, payload {plain_payload_bytes}B -> {compact_payload_bytes}B (-{payload_pct:.1}%), html {}B -> {}B (-{html_pct:.1}%)",
-        plain_html.len(),
-        compact_html.len()
-    );
+    let raw_payload_bytes = serde_json::to_string(&decoded_data).unwrap().len() + serde_json::to_string(&decoded_view).unwrap().len();
+    let compact_payload_bytes = data_gz.len() + view_gz.len();
     assert!(
-        compact_html.len() < plain_html.len(),
-        "compact HTML ({}) must be smaller than plain HTML ({})",
-        compact_html.len(),
-        plain_html.len()
+        compact_payload_bytes * 5 < raw_payload_bytes,
+        "expected >80% payload shrink: raw={raw_payload_bytes}B, compact={compact_payload_bytes}B"
     );
-    assert!(
-        compact_payload_bytes * 5 < plain_payload_bytes,
-        "expected >80% payload shrink: plain={plain_payload_bytes}B, compact={compact_payload_bytes}B, plain_html={}B, compact_html={}B",
-        plain_html.len(),
-        compact_html.len()
-    );
-
-    let decoded_data = decode_gzip_base64_json(compact_data_gz);
-    assert_eq!(strip_timings(decoded_data), strip_timings(expected_json));
-
-    let plain_view: Value = serde_json::from_str(plain_view_raw).unwrap();
-    let decoded_view = decode_gzip_base64_json(compact_view_gz);
-    assert_eq!(decoded_view, plain_view);
-
-    // Static <noscript> preview and inline script/styles remain intact.
-    let plain_noscript = plain_html.split_once("<section id=\"problems\"><noscript>").unwrap().1.split_once("</noscript>").unwrap().0;
-    let compact_noscript = compact_html.split_once("<section id=\"problems\"><noscript>").unwrap().1.split_once("</noscript>").unwrap().0;
-    assert_eq!(compact_noscript, plain_noscript);
+    assert!(html.contains("<section id=\"problems\"><noscript>"));
 }
 
 #[test]
-fn compact_rejects_non_html_formats_with_exit_2() {
+fn removed_compact_flag_is_rejected_with_exit_2() {
     let td = TempDir::new().unwrap();
     write(td.path(), "src/ok.ts", "export function add(a: number, b: number) { return a + b }\n");
 
-    for args in
-        [&["--compact"][..], &["--format", "text", "--compact"], &["--format", "json", "--compact"], &["--format", "sarif", "--compact"]]
-    {
-        let out = slopzero(td.path(), args);
-        assert_eq!(code(&out), 2, "expected exit 2 for {args:?}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("--compact is only supported with --format html"), "unexpected stderr for {args:?}: {stderr}");
-    }
+    let out = slopzero(td.path(), &["--format", "html", "--compact"]);
+    assert_eq!(code(&out), 2, "expected exit 2 for removed --compact flag");
 }

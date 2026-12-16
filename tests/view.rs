@@ -235,9 +235,12 @@ fn every_format_is_deterministic_across_runs() {
     }
     let html_parts = || -> (Value, Value) {
         let html = String::from_utf8(slopzero(td.path(), &["--format", "html", "--budget", "none"]).stdout).unwrap();
-        let data = html.split_once("id=\"slopzero-data\">").unwrap().1.split_once("</script>").unwrap().0;
-        let view = html.split_once("id=\"slopzero-view\">").unwrap().1.split_once("</script>").unwrap().0;
-        (strip_timings(serde_json::from_str(data).unwrap()), serde_json::from_str(view).unwrap())
+        let decode = |id: &str| -> Value {
+            let enc = html.split_once(&format!("id=\"{id}\">")).unwrap().1.split_once("</script>").unwrap().0;
+            let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, enc).unwrap();
+            serde_json::from_reader(flate2::read::GzDecoder::new(raw.as_slice())).unwrap()
+        };
+        (strip_timings(decode("slopzero-data-gz")), decode("slopzero-view-gz"))
     };
     let first_html = html_parts();
     for _ in 0..3 {

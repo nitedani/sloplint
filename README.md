@@ -12,7 +12,7 @@ pnpm dlx slopzero
 pnpm dlx slopzero --diff main
 pnpm dlx slopzero --fix
 pnpm dlx slopzero --patch fixes.patch
-pnpm dlx slopzero --format html --compact > report.html
+pnpm dlx slopzero --format html > report.html
 ```
 
 <picture>
@@ -129,13 +129,13 @@ All 57 deterministic whole-program proof engines run **automatically on every `s
 |---|---|
 | Telefunc (warm analysis) | 1.4 s |
 | Vike (warm analysis) | 3.5 s |
-| Shareable HTML via `--format html --compact` | ~80% smaller |
+| Shareable HTML via `--format html` (gzip+base64) | ~80% smaller |
 | Required config files | 0 (single Rust binary) |
 
 ## Pull requests and coding agents
 
 Add [the review workflow](.github/workflows/slopzero.yml) to your default branch (or run `slopzero --init-github`). [GitHub Actions](docs/cli.md#github-actions) scans ready pull requests against the base revision, checks whether disappeared findings were fixed or merely moved, and updates one comment with no GitHub App or secrets required.
 
-For local reviews and coding agents, `slopzero --format html > report.html` generates the interactive report and embeds the exact `--format json` payload inside `<script type="application/json" id="slopzero-data">`. Agents run one scan, hand the HTML report to the user, and read the embedded JSON directly ([CLI reference](docs/cli.md#output)).
+For local reviews and coding agents, `slopzero --format html > report.html` generates the compact interactive report and embeds the exact `--format json` payload gzip+base64-encoded inside `<script type="application/gzip+base64" id="slopzero-data-gz">`. Agents run one scan, hand the HTML report to the user, and decode the embedded JSON directly ([CLI reference](docs/cli.md#output)).
 
 [Install and configure](docs/cli.md) · [509 rules](docs/rules.md) · [How it works](docs/architecture.md) · [MIT](LICENSE)

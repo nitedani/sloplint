@@ -141,10 +141,6 @@ pub fn render(format: Format, report: &Report) -> String {
     }
 }
 
-pub fn render_html_compact(report: &Report) -> String {
-    html::render_compact(report)
-}
-
 fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).expect("JSON values serialize") + "\n"
 }

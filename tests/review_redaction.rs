@@ -620,17 +620,9 @@ export function logWithLiteralSecret() {{
     assert_eq!(code(&html_out), 0);
     let html = String::from_utf8(html_out.stdout).unwrap();
     assert!(!html.contains(FIXTURE_SENTINEL), "sentinel leaked into HTML report");
-    let embedded = extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#);
-    let parsed_html: Value = serde_json::from_str(embedded).unwrap();
-    assert!(parsed_html["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "symbol-log-redaction-bypass"));
-
-    let compact_out = slopzero(td.path(), &["--fail-on", "none", "--format", "html", "--compact"]);
-    assert_eq!(code(&compact_out), 0);
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    assert!(!compact.contains(FIXTURE_SENTINEL), "sentinel leaked into compact HTML");
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
+    let gz = extract_script(&html, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
     let decoded = decode_gzip_base64_json(gz);
-    assert!(!decoded.to_string().contains(FIXTURE_SENTINEL), "sentinel leaked into decoded compact payload");
+    assert!(!decoded.to_string().contains(FIXTURE_SENTINEL), "sentinel leaked into decoded HTML payload");
     assert!(decoded["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "symbol-log-redaction-bypass"));
 }
 

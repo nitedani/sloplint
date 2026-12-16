@@ -47,8 +47,8 @@ const AFTER_HELP: &str = concat!(
     "  ALWAYS use HTML when presenting results to a user, and run slopzero ONCE:\n",
     "      slopzero --format html > report.html\n",
     "  1. Present report.html to the user (interactive diffs, traces, filters, refactor plans).\n",
-    "  2. Parse the exact --format json document embedded inside report.html:\n",
-    "      <script type=\"application/json\" id=\"slopzero-data\"> ... </script>\n",
+    "  2. Parse the exact --format json document embedded inside report.html (gzip+base64):\n",
+    "      <script type=\"application/gzip+base64\" id=\"slopzero-data-gz\"> ... </script>\n",
     "  NEVER run slopzero twice for json + text, and NEVER replace the HTML report with a text dump.\n\n",
     "Which command to run\n",
     "  Scan a repository                     slopzero\n",
@@ -57,12 +57,10 @@ const AFTER_HELP: &str = concat!(
     "  Export fixes as a git patch           slopzero --patch fixes.patch\n",
     "  Check a branch or pull request        slopzero --diff origin/main\n",
     "  HTML report (human + agent JSON)      slopzero --format html > report.html\n",
-    "  Compact offline HTML (~80% smaller)   slopzero --format html --compact > report.html\n",
     "  CI and scripts                        slopzero --format json --budget 60s > report.json\n",
     "  Code scanning                         slopzero --format sarif > report.sarif\n\n",
     "Reading the report from a program\n",
-    "  --format html embeds the exact --format json document inside <script type=\"application/json\" id=\"slopzero-data\">.\n",
-    "  --format html --compact gzip+base64-encodes the same payload inside <script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">.\n",
+    "  --format html embeds the exact --format json document gzip+base64-encoded inside <script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">.\n",
     "  findings lists every finding. moves lists every checked fix with its patch.\n",
     "  plan.budget says how many possible fixes were checked and how many were not reached.\n\n",
     "Exit codes\n",
@@ -82,7 +80,7 @@ fn parse_budget_arg(raw: &str) -> Result<BudgetArg, String> {
 #[command(
     name = "slopzero",
     version = env!("SLOPZERO_VERSION"),
-    about = "Find bugs and plan verified fixes across TypeScript and JavaScript files.\n\nAI AGENTS: ALWAYS run `slopzero --format html > report.html` ONCE when presenting results to a user. Present the HTML report and parse its embedded JSON (<script type=\"application/json\" id=\"slopzero-data\">) directly. NEVER run slopzero twice for json + text.",
+    about = "Find bugs and plan verified fixes across TypeScript and JavaScript files.\n\nAI AGENTS: ALWAYS run `slopzero --format html > report.html` ONCE when presenting results to a user. Present the HTML report and parse its embedded gzip+base64 JSON (<script type=\"application/gzip+base64\" id=\"slopzero-data-gz\">) directly. NEVER run slopzero twice for json + text.",
     max_term_width = 100,
     styles = Styles::styled()
         .header(AnsiColor::Cyan.on_default().bold())
@@ -100,13 +98,9 @@ struct Cli {
     #[arg(help_heading = "Report", value_name = "REV", long, alias = "base")]
     diff: Option<String>,
 
-    /// html (REQUIRED for AI agents presenting to users; embeds exact JSON in #slopzero-data), text (terminal), json (headless CI/scripts), sarif (code scanning)
+    /// html (REQUIRED for AI agents presenting to users; embeds gzip+base64 JSON in #slopzero-data-gz), text (terminal), json (headless CI/scripts), sarif (code scanning)
     #[arg(help_heading = "Report", value_name = "FORMAT", long, value_enum, default_value_t = Format::Text)]
     format: Format,
-
-    /// Compress embedded HTML JSON payloads with gzip+base64 (~80% smaller offline HTML; requires --format html)
-    #[arg(help_heading = "Report", long)]
-    compact: bool,
 
     /// Stop looking for more fixes after this long: none, 20s, 60s, or 1m. Every rule always runs and every finding is always reported [default: none]
     #[arg(help_heading = "Report", value_name = "DURATION", long, value_parser = parse_budget_arg)]
@@ -241,9 +235,6 @@ pub fn run() -> ExitCode {
 }
 
 fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
-    if cli.compact && !matches!(cli.format, Format::Html) {
-        return Err("--compact is only supported with --format html".to_string());
-    }
     if !cli.fix_rules.is_empty() && !cli.fix && cli.patch.is_none() {
         return Err("--fix-rules requires --fix or --patch".to_string());
     }
@@ -380,7 +371,7 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
         inherited,
         head: &head_snapshot,
         commit: (!matches!(cli.format, Format::Sarif)).then(|| head_commit(&location, &head_snapshot)).flatten(),
-        repo: location.root.file_name().map_or_else(|| ".".to_string(), |name| name.to_string_lossy().into_owned()),
+        repo: repo_name(&location),
         branch: matches!(cli.format, Format::Text | Format::Html).then(|| head_branch(&location, &head_snapshot)).flatten(),
         base: base_snapshot.as_ref(),
         policy: &policy,
@@ -400,7 +391,6 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     };
     let output = match cli.format {
         Format::Text if let Some(terminal) = Terminal::stdout() => terminal.report(&report),
-        Format::Html if cli.compact => output::render_html_compact(&report),
         format => output::render(format, &report),
     };
     profile.mark("render");
@@ -809,6 +799,26 @@ fn apply_patch(root: &std::path::Path, patch: &plan::patch::Patch) -> Result<usi
         }
     }
     Ok(patch.files.len())
+}
+
+/// The repository's display name: resolves linked git worktrees back to the main repository name.
+fn repo_name(location: &snapshot::Location) -> String {
+    if location.in_git
+        && let Ok(common) = snapshot::git(&location.root, &["rev-parse", "--git-common-dir"])
+    {
+        let raw = common.trim();
+        if !raw.is_empty() {
+            let path = std::path::Path::new(raw);
+            let resolved = if path.is_absolute() { path.to_path_buf() } else { location.root.join(path) };
+            let canonical = resolved.canonicalize().unwrap_or(resolved);
+            if canonical.file_name().and_then(|n| n.to_str()) == Some(".git")
+                && let Some(name) = canonical.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+            {
+                return name;
+            }
+        }
+    }
+    location.root.file_name().map_or_else(|| ".".to_string(), |name| name.to_string_lossy().into_owned())
 }
 
 /// The commit `HEAD` names when the head is a git repository's worktree.

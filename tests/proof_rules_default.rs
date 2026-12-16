@@ -504,18 +504,12 @@ fn default_scan_runs_proof_engines_across_all_formats_and_is_silent_on_fixed_cod
         "missing rule in SARIF: {sarif}"
     );
 
-    // HTML & compact HTML round-trip exact JSON with the proof finding.
+    // HTML round-trips exact JSON with the proof finding via default gzip+base64 payload.
     let (_, json_report) = json(td_chunks.path(), &["--fail-on", "none"]);
     let html_out = slopzero(td_chunks.path(), &["--format", "html", "--fail-on", "none"]);
     assert_eq!(code(&html_out), 0, "stderr: {}", String::from_utf8_lossy(&html_out.stderr));
     let html = String::from_utf8(html_out.stdout).unwrap();
-    let html_data: Value = serde_json::from_str(extract_script(&html, r#"<script type="application/json" id="slopzero-data">"#)).unwrap();
-    assert_eq!(strip_timings(html_data), strip_timings(json_report.clone()));
-
-    let compact_out = slopzero(td_chunks.path(), &["--format", "html", "--compact", "--fail-on", "none"]);
-    assert_eq!(code(&compact_out), 0, "stderr: {}", String::from_utf8_lossy(&compact_out.stderr));
-    let compact = String::from_utf8(compact_out.stdout).unwrap();
-    let gz = extract_script(&compact, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
+    let gz = extract_script(&html, r#"<script type="application/gzip+base64" id="slopzero-data-gz">"#);
     assert_eq!(strip_timings(decode_gzip_base64_json(gz)), strip_timings(json_report));
 
     // Fixed code emits 0 findings for utf8-chunk-boundary-corruption.

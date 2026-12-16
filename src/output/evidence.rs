@@ -208,7 +208,9 @@ mod tests {
         assert_eq!(flows[1]["locations"][72]["state"]["ready"]["text"], "true");
         let html = output::render(Format::Html, &report);
         assert!(!html.contains("🌲</script>"));
-        let data = html.split_once("id=\"slopzero-data\">").unwrap().1.split_once("</script>").unwrap().0;
-        assert_eq!(serde_json::from_str::<Value>(data).unwrap()["findings"][0], *item);
+        let data_gz = html.split_once("id=\"slopzero-data-gz\">").unwrap().1.split_once("</script>").unwrap().0;
+        let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_gz).unwrap();
+        let decoded: Value = serde_json::from_reader(flate2::read::GzDecoder::new(raw.as_slice())).unwrap();
+        assert_eq!(decoded["findings"][0], *item);
     }
 }
