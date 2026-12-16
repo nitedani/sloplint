@@ -396,32 +396,37 @@ fn collect_effect(t: &Trace, root: FunctionId, index: usize, memo: &BTreeMap<Id,
 }
 
 fn extract_program(p: &Program) -> Vec<ReplayEffectIr> {
-    let mut effects = Vec::new();
+    use rayon::prelude::*;
     let seeds = order_flow::api_users(p, hook).collect();
-    for (root, parents) in order_flow::callers_of(p, seeds) {
-        if !parents.is_empty() && p.function(root).exported_as.is_empty() {
-            continue;
-        }
-        let mut t = Trace::lifecycle(p);
-        let render = t.run(root, None, &[]);
-        let mut memo = BTreeMap::new();
-        for index in render.events.clone() {
-            let Some(call) = t.events[index].call() else { continue };
-            if react(&t, call)
-                && call.api() == Some("useMemo")
-                && let Some(cb) = call.args.first().and_then(|v| t.closure(*v))
-            {
-                let result = call.result;
-                if let Some(value) = t.run(cb, None, &[]).result {
-                    memo.insert(result, value);
+    let roots: Vec<FunctionId> = order_flow::callers_of(p, seeds)
+        .into_iter()
+        .filter_map(|(root, parents)| (parents.is_empty() || !p.function(root).exported_as.is_empty()).then_some(root))
+        .collect();
+    roots
+        .into_par_iter()
+        .flat_map(|root| {
+            let mut local = Vec::new();
+            let mut t = Trace::lifecycle(p);
+            let render = t.run(root, None, &[]);
+            let mut memo = BTreeMap::new();
+            for index in render.events.clone() {
+                let Some(call) = t.events[index].call() else { continue };
+                if react(&t, call)
+                    && call.api() == Some("useMemo")
+                    && let Some(cb) = call.args.first().and_then(|v| t.closure(*v))
+                {
+                    let result = call.result;
+                    if let Some(value) = t.run(cb, None, &[]).result {
+                        memo.insert(result, value);
+                    }
                 }
             }
-        }
-        for index in render.events {
-            collect_effect(&t, root, index, &memo, &mut effects);
-        }
-    }
-    effects
+            for index in render.events {
+                collect_effect(&t, root, index, &memo, &mut local);
+            }
+            local
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

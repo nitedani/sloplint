@@ -60,16 +60,16 @@ pub(super) fn callers_of(p: &Program, mut pending: Vec<FunctionId>) -> BTreeMap<
     if pending.is_empty() {
         return BTreeMap::new();
     }
-    let mut incoming = BTreeMap::<_, Vec<_>>::new();
+    let mut incoming: Vec<Vec<FunctionId>> = vec![Vec::new(); p.calls.functions.len()];
     for (id, _) in functions(p) {
         for &target in p.calls.targets[id].iter().flatten() {
-            incoming.entry(target).or_default().push(id);
+            incoming[target].push(id);
         }
     }
     let mut selected = BTreeMap::new();
     while let Some(id) = pending.pop() {
         if let std::collections::btree_map::Entry::Vacant(entry) = selected.entry(id) {
-            let parents = incoming.remove(&id).unwrap_or_default();
+            let parents = std::mem::take(&mut incoming[id]);
             pending.extend(&parents);
             entry.insert(parents);
         }
@@ -423,6 +423,8 @@ pub(super) struct Trace<'p> {
     path: Vec<Point>,
     guards: Vec<(Value, bool)>,
     visits: usize,
+    annotated_cache: BTreeMap<(FileId, &'p str), Option<Class>>,
+    declaring_cache: BTreeMap<FunctionId, Option<Class>>,
 }
 
 impl<'p> Trace<'p> {
@@ -447,6 +449,8 @@ impl<'p> Trace<'p> {
             path: vec![],
             guards: vec![],
             visits: 0,
+            annotated_cache: BTreeMap::new(),
+            declaring_cache: BTreeMap::new(),
         }
     }
 
@@ -726,8 +730,8 @@ impl<'p> Trace<'p> {
             };
             let v = arg.unwrap_or(cell);
             if arg.is_none()
-                && let Some(ty) = cx.function.params.get(i as usize).and_then(|param| param.type_text.as_ref())
-                && let Some(class) = annotated_class(self.p, cx.file, ty)
+                && let Some(ty) = cx.function.params.get(i as usize).and_then(|param| param.type_text.as_deref())
+                && let Some(class) = *self.annotated_cache.entry((cx.file, ty)).or_insert_with(|| annotated_class(self.p, cx.file, ty))
             {
                 self.classes.insert(v, class);
             }
@@ -738,7 +742,7 @@ impl<'p> Trace<'p> {
         }
         if receiver.is_none()
             && self.expand_async
-            && let Some(class) = declaring_class(self.p, id)
+            && let Some(class) = *self.declaring_cache.entry(id).or_insert_with(|| declaring_class(self.p, id))
         {
             self.classes.insert(locals[body.this() as usize], class);
         }

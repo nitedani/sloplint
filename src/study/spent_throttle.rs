@@ -753,38 +753,43 @@ fn wrapper(t: &Trace, id: FunctionId, update: usize, elapsed: Elapsed) -> Option
 }
 
 fn extract(p: &Program) -> Vec<SpentThrottleIr> {
-    let mut out = vec![];
-    for (id, b) in order_flow::functions(p) {
-        if !b.ops.iter().any(|op| matches!(op, Op::StoreOuter { .. } | Op::Store { .. })) {
-            continue;
-        }
-        let compares = b.blocks.iter().any(|block| matches!(block.term, Term::Branch { test: Test::Compare(..), .. }))
-            || p.calls.targets[id].iter().flatten().any(|&target| {
-                Body::Function(target).flow(p).is_some_and(|body| {
-                    body.ops.iter().any(|op| matches!(op, Op::Binary { op: BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le, .. }))
-                })
-            });
-        if !compares {
-            continue;
-        }
-        let mut t = Trace::lifecycle(p);
-        let run = t.run(id, None, &[]);
-        for (i, cell, value) in t.writes(run.events) {
-            if !t.shared(id, cell)
-                || !(matches!(t.values[t.resolve(value)], Kind::Call(_)) || t.calls(0..i).any(|(_, c)| c.returned == Some(value)))
-            {
-                continue;
+    use rayon::prelude::*;
+    let ids: Vec<FunctionId> = order_flow::functions(p)
+        .filter_map(|(id, b)| {
+            if !b.ops.iter().any(|op| matches!(op, Op::StoreOuter { .. } | Op::Store { .. })) {
+                return None;
             }
-            if let Some(elapsed) = t.events[i].guards.iter().find_map(|&(v, holds)| {
-                let elapsed = Elapsed::from_guard(&t, v, holds)?;
-                (cell == elapsed.last && t.same(elapsed.now, value)).then_some(elapsed)
-            }) && let Some(candidate) = wrapper(&t, id, i, elapsed)
-            {
-                out.push(candidate);
+            let compares = b.blocks.iter().any(|block| matches!(block.term, Term::Branch { test: Test::Compare(..), .. }))
+                || p.calls.targets[id].iter().flatten().any(|&target| {
+                    Body::Function(target).flow(p).is_some_and(|body| {
+                        body.ops.iter().any(|op| matches!(op, Op::Binary { op: BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le, .. }))
+                    })
+                });
+            compares.then_some(id)
+        })
+        .collect();
+    ids.into_par_iter()
+        .flat_map(|id| {
+            let mut local = vec![];
+            let mut t = Trace::lifecycle(p);
+            let run = t.run(id, None, &[]);
+            for (i, cell, value) in t.writes(run.events) {
+                if !t.shared(id, cell)
+                    || !(matches!(t.values[t.resolve(value)], Kind::Call(_)) || t.calls(0..i).any(|(_, c)| c.returned == Some(value)))
+                {
+                    continue;
+                }
+                if let Some(elapsed) = t.events[i].guards.iter().find_map(|&(v, holds)| {
+                    let elapsed = Elapsed::from_guard(&t, v, holds)?;
+                    (cell == elapsed.last && t.same(elapsed.now, value)).then_some(elapsed)
+                }) && let Some(candidate) = wrapper(&t, id, i, elapsed)
+                {
+                    local.push(candidate);
+                }
             }
-        }
-    }
-    out
+            local
+        })
+        .collect()
 }
 
 type ProofCache = BTreeMap<ThrottleModel, Result<SpentThrottleProof, String>>;

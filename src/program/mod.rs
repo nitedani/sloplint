@@ -55,6 +55,11 @@ pub fn build(snapshot: &Snapshot, policy: &Policy) -> Result<(Program, Vec<Findi
     build_from(snapshot, policy, None)
 }
 
+pub enum RebuildOutcome<E> {
+    Full(Program, Vec<Finding>),
+    EarlyStop(Program, E),
+}
+
 /// Reuse local extractions from this exact base, including their raw diagnostics.
 /// Import resolution, type information and whole-program checks see the new snapshot.
 pub fn rebuild(
@@ -63,7 +68,22 @@ pub fn rebuild(
     policy: &Policy,
     changed: &BTreeSet<RepoPath>,
 ) -> Result<(Program, Vec<Finding>), String> {
-    build_from(snapshot, policy, Some((base, changed)))
+    match build_from_checked(snapshot, policy, Some((base, changed)), |_| Ok::<(), std::convert::Infallible>(()))? {
+        RebuildOutcome::Full(program, findings) => Ok((program, findings)),
+        RebuildOutcome::EarlyStop(_, never) => match never {},
+    }
+}
+
+/// Like [`rebuild`], but runs `early_check` immediately after extraction, linking, and type
+/// checking so failing trials abort before expensive whole-program semantics, flow, and rules.
+pub fn rebuild_checked<E>(
+    base: &Program,
+    snapshot: &Snapshot,
+    policy: &Policy,
+    changed: &BTreeSet<RepoPath>,
+    early_check: impl FnOnce(&Program) -> Result<(), E>,
+) -> Result<RebuildOutcome<E>, String> {
+    build_from_checked(snapshot, policy, Some((base, changed)), early_check)
 }
 
 fn build_from(
@@ -71,6 +91,18 @@ fn build_from(
     policy: &Policy,
     previous: Option<(&Program, &BTreeSet<RepoPath>)>,
 ) -> Result<(Program, Vec<Finding>), String> {
+    match build_from_checked(snapshot, policy, previous, |_| Ok::<(), std::convert::Infallible>(()))? {
+        RebuildOutcome::Full(program, findings) => Ok((program, findings)),
+        RebuildOutcome::EarlyStop(_, never) => match never {},
+    }
+}
+
+fn build_from_checked<E>(
+    snapshot: &Snapshot,
+    policy: &Policy,
+    previous: Option<(&Program, &BTreeSet<RepoPath>)>,
+    early_check: impl FnOnce(&Program) -> Result<(), E>,
+) -> Result<RebuildOutcome<E>, String> {
     let mut profile = profile::Clock::default();
     let prev = previous.map(|(base, _)| base);
     let is_manifest = |p: &RepoPath| {
@@ -209,12 +241,48 @@ fn build_from(
     program.installed = installed;
     let checks = front::oracle::apply_enriched(&mut program, enriched?);
     profile.mark("libraries+checker");
+    if let Err(early) = early_check(&program) {
+        return Ok(RebuildOutcome::EarlyStop(program, early));
+    }
     let (solution, ((evolution, geometry), machines)) = rayon::join(
-        || semantics::solve(&program, prev),
+        || {
+            #[cfg(feature = "profiling")]
+            let t = std::time::Instant::now();
+            let res = semantics::solve(&program, prev);
+            #[cfg(feature = "profiling")]
+            eprintln!("{{\"stage\":\"sub-semantics\",\"ms\":{}}}", t.elapsed().as_millis());
+            res
+        },
         || {
             rayon::join(
-                || rayon::join(|| evolution::trace(&program, policy, prev), || geometry::measure(&program)),
-                || relations::MachineIndex::build_from(&program, prev),
+                || {
+                    rayon::join(
+                        || {
+                            #[cfg(feature = "profiling")]
+                            let t = std::time::Instant::now();
+                            let res = evolution::trace(&program, policy, prev);
+                            #[cfg(feature = "profiling")]
+                            eprintln!("{{\"stage\":\"sub-evolution\",\"ms\":{}}}", t.elapsed().as_millis());
+                            res
+                        },
+                        || {
+                            #[cfg(feature = "profiling")]
+                            let t = std::time::Instant::now();
+                            let res = geometry::measure(&program);
+                            #[cfg(feature = "profiling")]
+                            eprintln!("{{\"stage\":\"sub-geometry\",\"ms\":{}}}", t.elapsed().as_millis());
+                            res
+                        },
+                    )
+                },
+                || {
+                    #[cfg(feature = "profiling")]
+                    let t = std::time::Instant::now();
+                    let res = relations::MachineIndex::build_from(&program, prev);
+                    #[cfg(feature = "profiling")]
+                    eprintln!("{{\"stage\":\"sub-machines\",\"ms\":{}}}", t.elapsed().as_millis());
+                    res
+                },
             )
         },
     );
@@ -241,8 +309,19 @@ fn build_from(
                 .filter(|rule| !std::ptr::eq(**rule, ci_rule))
                 .filter_map(|rule| match rule.run {
                     Run::Program(run) | Run::LocalAndProgram(_, run) => {
+                        #[cfg(feature = "profiling")]
+                        let t = std::time::Instant::now();
                         let mut out = Vec::new();
                         run(&program, &mut out);
+                        #[cfg(feature = "profiling")]
+                        if t.elapsed().as_millis() >= 50 {
+                            eprintln!(
+                                "{{\"stage\":\"slow-rule\",\"rule\":{:?},\"ms\":{},\"findings\":{}}}",
+                                rule.id,
+                                t.elapsed().as_millis(),
+                                out.len()
+                            );
+                        }
                         Some(out)
                     }
                     _ => None,
@@ -270,7 +349,7 @@ fn build_from(
     profile.mark("rules");
     #[cfg(feature = "profiling")]
     profile::program_size(&program, previous.map(|(_, changed)| changed));
-    Ok((program, findings))
+    Ok(RebuildOutcome::Full(program, findings))
 }
 
 type DocCache = BTreeMap<(RepoPath, usize), (Weak<str>, Arc<[Finding]>)>;

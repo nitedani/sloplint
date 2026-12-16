@@ -721,25 +721,30 @@ fn prove_model(model: &ProtocolModel) -> PublicationProof {
 }
 
 fn extract_program(p: &Program) -> Vec<PublicationProtocolIr> {
-    let mut protocols = vec![];
-    for (id, body) in order_flow::functions(p) {
-        if !body.ops.iter().any(|op| matches!(op, Op::Await { .. })) || p.function(id).calls.len() < 2 {
-            continue;
-        }
-        let mut t = Trace::expanded(p);
-        let run = t.run(id, None, &[]);
-        for (joined, promise) in t.awaits(run.events.clone()) {
-            let Kind::Call(gate) = t.values[t.resolve(promise)] else { continue };
-            let c = t.events[gate].call().unwrap();
-            if t.events[joined].depth() != 0 || c.target.is_none() || c.end > joined {
-                continue;
+    use rayon::prelude::*;
+    let ids: Vec<FunctionId> = order_flow::functions(p)
+        .filter_map(|(id, body)| {
+            (body.ops.iter().any(|op| matches!(op, Op::Await { .. })) && p.function(id).calls.len() >= 2).then_some(id)
+        })
+        .collect();
+    ids.into_par_iter()
+        .flat_map(|id| {
+            let mut local = vec![];
+            let mut t = Trace::expanded(p);
+            let run = t.run(id, None, &[]);
+            for (joined, promise) in t.awaits(run.events.clone()) {
+                let Kind::Call(gate) = t.values[t.resolve(promise)] else { continue };
+                let c = t.events[gate].call().unwrap();
+                if t.events[joined].depth() != 0 || c.target.is_none() || c.end > joined {
+                    continue;
+                }
+                if let Some(proto) = protocol(&t, id, gate, joined) {
+                    local.push(proto);
+                }
             }
-            if let Some(proto) = protocol(&t, id, gate, joined) {
-                protocols.push(proto);
-            }
-        }
-    }
-    protocols
+            local
+        })
+        .collect()
 }
 
 fn transfer(t: &Trace, at: usize) -> Option<Value> {

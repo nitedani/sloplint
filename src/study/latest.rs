@@ -778,26 +778,31 @@ fn candidate(t: &Trace, id: FunctionId, store: usize, owner: Owner, allocation_k
 }
 
 fn extract(p: &Program) -> Vec<LatestCandidateIr> {
-    let mut out = vec![];
-    for (id, body) in order_flow::functions(p) {
-        if !body.ops.iter().any(|op| matches!(op, Op::Store { .. } | Op::StoreOuter { .. }))
-            || !body.ops.iter().any(|op| matches!(op, Op::Await { .. } | Op::Iterate { .. } | Op::Closure { .. }))
-        {
-            continue;
-        }
-        let mut t = Trace::lifecycle(p);
-        let run = t.run(id, None, &[]);
-        for (i, slot, token) in t.writes(run.events) {
-            if t.shared(id, slot)
-                && (t.events[i].depth() == 0 || t.awaits(0..i).next().is_none())
-                && let Some(kind) = allocation(&t, token)
-                && let Some(candidate) = candidate(&t, id, i, Owner { slot, token }, kind)
-            {
-                out.push(candidate);
+    use rayon::prelude::*;
+    let ids: Vec<FunctionId> = order_flow::functions(p)
+        .filter_map(|(id, body)| {
+            (body.ops.iter().any(|op| matches!(op, Op::Store { .. } | Op::StoreOuter { .. }))
+                && body.ops.iter().any(|op| matches!(op, Op::Await { .. } | Op::Iterate { .. } | Op::Closure { .. })))
+            .then_some(id)
+        })
+        .collect();
+    ids.into_par_iter()
+        .flat_map(|id| {
+            let mut local = vec![];
+            let mut t = Trace::lifecycle(p);
+            let run = t.run(id, None, &[]);
+            for (i, slot, token) in t.writes(run.events) {
+                if t.shared(id, slot)
+                    && (t.events[i].depth() == 0 || t.awaits(0..i).next().is_none())
+                    && let Some(kind) = allocation(&t, token)
+                    && let Some(candidate) = candidate(&t, id, i, Owner { slot, token }, kind)
+                {
+                    local.push(candidate);
+                }
             }
-        }
-    }
-    out
+            local
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]

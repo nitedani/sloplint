@@ -338,36 +338,54 @@ fn extract(p: &Program) -> Vec<ScopeProtocolIr> {
             }
         }
     }
+    use rayon::prelude::*;
     let mut entries = vec![];
     let mut consumers = BTreeMap::new();
     let mut exits = BTreeMap::<_, Vec<_>>::new();
-    for id in order_flow::callers_of(p, seeds).into_keys() {
-        let f = p.function(id);
-        if f.class.is_none() && f.params.is_empty() {
-            continue;
-        }
-        let mut t = Trace::lifecycle(p);
-        let run = t.run(id, None, &[]);
-        let Some(target) = owner(&t, id) else { continue };
-        for (i, c) in t.calls(run.events.clone()) {
-            if matches!(c.name, "push" | "add")
-                && let Some(base) = c.receiver
-                && let Kind::Field(active, collection) = t.values[base]
-                && let Some(slot) = ambient(&t, active)
-                && c.args
-                    .iter()
-                    .any(|a| matches!(t.values[t.resolve(*a)], Kind::Binding(fid,l) if fid == id && (l as usize) < f.params.len()))
-            {
-                consumers.insert(slot, (id, collection, t.events[i].root_site(p, "cleanup registration")));
+    let candidate_ids: Vec<FunctionId> = order_flow::callers_of(p, seeds)
+        .into_keys()
+        .filter(|&id| {
+            let f = p.function(id);
+            f.class.is_some() || !f.params.is_empty()
+        })
+        .collect();
+    let traced: Vec<_> = candidate_ids
+        .into_par_iter()
+        .map(|id| {
+            let f = p.function(id);
+            let mut t = Trace::lifecycle(p);
+            let run = t.run(id, None, &[]);
+            let Some(target) = owner(&t, id) else { return (Vec::new(), None, Vec::new()) };
+            let mut local_consumers = Vec::new();
+            for (i, c) in t.calls(run.events.clone()) {
+                if matches!(c.name, "push" | "add")
+                    && let Some(base) = c.receiver
+                    && let Kind::Field(active, collection) = t.values[base]
+                    && let Some(slot) = ambient(&t, active)
+                    && c.args
+                        .iter()
+                        .any(|a| matches!(t.values[t.resolve(*a)], Kind::Binding(fid, l) if fid == id && (l as usize) < f.params.len()))
+                {
+                    local_consumers.push((slot, (id, collection, t.events[i].root_site(p, "cleanup registration"))));
+                }
             }
+            if let Some(e) = entry(&t, id, target) {
+                return (local_consumers, Some(e), Vec::new());
+            }
+            let writes = t.writes(run.events.clone()).filter_map(|(_, cell, _)| ambient(&t, cell));
+            let stacks = t.calls(run.events).filter_map(|(_, c)| matches!(c.name, "splice" | "pop").then(|| ambient(&t, c.receiver?))?);
+            let local_exits: Vec<_> = writes.chain(stacks).collect::<BTreeSet<_>>().into_iter().map(|slot| (slot, id)).collect();
+            (local_consumers, None, local_exits)
+        })
+        .collect();
+    for (local_consumers, maybe_entry, local_exits) in traced {
+        for (slot, consumer) in local_consumers {
+            consumers.insert(slot, consumer);
         }
-        if let Some(e) = entry(&t, id, target) {
+        if let Some(e) = maybe_entry {
             entries.push(e);
-            continue;
         }
-        let writes = t.writes(run.events.clone()).filter_map(|(_, cell, _)| ambient(&t, cell));
-        let stacks = t.calls(run.events).filter_map(|(_, c)| matches!(c.name, "splice" | "pop").then(|| ambient(&t, c.receiver?))?);
-        for slot in writes.chain(stacks).collect::<BTreeSet<_>>() {
+        for (slot, id) in local_exits {
             exits.entry(slot).or_default().push(id);
         }
     }

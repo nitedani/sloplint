@@ -233,23 +233,46 @@ struct Solver<'p> {
     case_keys: Vec<Arc<Context>>,
     work: VecDeque<Arc<Context>>,
     queued: HashSet<Arc<Context>>,
-    active: HashSet<Arc<Context>>,
     readers: Readers,
     functions: &'p BTreeMap<Place, FunctionId>,
-    /// Many contexts make precisely the same read at a site. Keep one representative
-    /// per operation and share it only on a full value and version match.
-    accesses: BTreeMap<Body, Vec<Option<Arc<Access>>>>,
     /// Number of distinct specialized contexts created per body, bounded so fan-in hubs
     /// fall back soundly to `Context::root(body)` instead of exploding combinatorially.
     per_body: HashMap<Body, usize>,
-    /// Lazily cached `interp::Cx` per function ID (`Rc` decouples borrow from `&mut self`).
-    interpreters: Vec<Option<Option<Rc<interp::Cx<'p>>>>>,
-    /// Lazily cached pure non-allocating leaf flag per function ID.
-    stateless_leaf_cache: Vec<Option<bool>>,
+    /// Precomputed pure non-allocating leaf flag per function ID.
+    stateless_leaf: Vec<bool>,
+}
+
+struct EvalResult {
+    context: Arc<Context>,
+    case: Case,
+    inlined: Vec<(Body, Arc<Context>, Case, bool)>,
+    subs: Vec<(Arc<Context>, Arc<Context>)>,
+    discovered: Vec<(Body, Arc<Context>, bool)>,
+    callbacks: Vec<Arc<Context>>,
+}
+
+struct WaveEval<'s, 'p> {
+    program: &'p Program,
+    summaries: &'p [Summary],
+    needs: &'p Needs,
+    functions: &'p BTreeMap<Place, FunctionId>,
+    stateless_leaf: &'s [bool],
+    cases: &'s HashMap<Arc<Context>, Arc<Case>>,
+    per_body: &'s HashMap<Body, usize>,
+    queued: &'s HashSet<Arc<Context>>,
+    interpreters: HashMap<FunctionId, Option<Rc<interp::Cx<'p>>>>,
+    accesses: HashMap<Body, Vec<Option<Arc<Access>>>>,
+    local_cases: HashMap<Arc<Context>, Arc<Case>>,
+    local_order: Vec<(Body, Arc<Context>, bool)>,
+    active: HashSet<Arc<Context>>,
+    subs: Vec<(Arc<Context>, Arc<Context>)>,
+    discovered: Vec<(Body, Arc<Context>, bool)>,
+    callbacks: Vec<Arc<Context>>,
 }
 
 const MAX_CONTEXTS_PER_BODY: usize = 32;
-const MAX_INLINE_DFS_DEPTH: usize = 24;
+const PARALLEL_WAVE_MIN: usize = 16;
+const MAX_INLINE_DFS_DEPTH: usize = 8;
 
 impl<'p> Solver<'p> {
     fn from_cases(
@@ -273,6 +296,26 @@ impl<'p> Solver<'p> {
         }
         let queued: HashSet<_> = items.iter().cloned().collect();
         let fn_count = program.calls.functions.len();
+        let stateless_leaf: Vec<bool> = (0..fn_count)
+            .into_par_iter()
+            .map(|id| {
+                let body = Body::Function(id);
+                needs.captured.get(&body).is_none_or(|c| c.is_empty())
+                    && summaries[id].effects.is_pure()
+                    && body.flow(program).is_some_and(|flow| {
+                        !flow.ops.iter().any(|op| {
+                            matches!(
+                                op,
+                                Op::Alloc { .. }
+                                    | Op::Closure { .. }
+                                    | Op::LoadOuter { .. }
+                                    | Op::StoreOuter { .. }
+                                    | Op::Call { new: true, .. }
+                            )
+                        })
+                    })
+            })
+            .collect();
         Self {
             program,
             summaries,
@@ -281,41 +324,11 @@ impl<'p> Solver<'p> {
             case_keys,
             work: items.into_iter().collect(),
             queued,
-            active: HashSet::with_capacity(MAX_INLINE_DFS_DEPTH),
             readers: Readers::default(),
             functions,
-            accesses: BTreeMap::new(),
             per_body,
-            interpreters: vec![None; fn_count],
-            stateless_leaf_cache: vec![None; fn_count],
+            stateless_leaf,
         }
-    }
-
-    fn interpreter(&mut self, id: FunctionId) -> Option<Rc<interp::Cx<'p>>> {
-        if let Some(cached) = &self.interpreters[id] {
-            return cached.clone();
-        }
-        let built = interp::Cx::new(self.program, self.summaries, id).map(Rc::new);
-        self.interpreters[id] = Some(built.clone());
-        built
-    }
-
-    fn is_stateless_leaf_body(&mut self, id: FunctionId, body: Body) -> bool {
-        if let Some(cached) = self.stateless_leaf_cache[id] {
-            return cached;
-        }
-        let val = self.needs.captured.get(&body).is_none_or(|c| c.is_empty())
-            && self.summaries[id].effects.is_pure()
-            && body.flow(self.program).is_some_and(|flow| {
-                !flow.ops.iter().any(|op| {
-                    matches!(
-                        op,
-                        Op::Alloc { .. } | Op::Closure { .. } | Op::LoadOuter { .. } | Op::StoreOuter { .. } | Op::Call { new: true, .. }
-                    )
-                })
-            });
-        self.stateless_leaf_cache[id] = Some(val);
-        val
     }
 
     fn into_cases(mut self) -> BTreeMap<Arc<Context>, Arc<Case>> {
@@ -326,6 +339,84 @@ impl<'p> Solver<'p> {
             }
         }
         out
+    }
+}
+
+impl<'s, 'p> WaveEval<'s, 'p> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        program: &'p Program,
+        summaries: &'p [Summary],
+        needs: &'p Needs,
+        functions: &'p BTreeMap<Place, FunctionId>,
+        stateless_leaf: &'s [bool],
+        cases: &'s HashMap<Arc<Context>, Arc<Case>>,
+        per_body: &'s HashMap<Body, usize>,
+        queued: &'s HashSet<Arc<Context>>,
+    ) -> Self {
+        Self {
+            program,
+            summaries,
+            needs,
+            functions,
+            stateless_leaf,
+            cases,
+            per_body,
+            queued,
+            interpreters: HashMap::new(),
+            accesses: HashMap::new(),
+            local_cases: HashMap::new(),
+            local_order: Vec::new(),
+            active: HashSet::with_capacity(MAX_INLINE_DFS_DEPTH + 2),
+            subs: Vec::new(),
+            discovered: Vec::new(),
+            callbacks: Vec::new(),
+        }
+    }
+
+    fn interpreter(&mut self, id: FunctionId) -> Option<Rc<interp::Cx<'p>>> {
+        if let Some(cached) = self.interpreters.get(&id) {
+            return cached.clone();
+        }
+        let built = interp::Cx::new(self.program, self.summaries, id).map(Rc::new);
+        self.interpreters.insert(id, built.clone());
+        built
+    }
+
+    fn lookup_case(&self, ctx: &Context) -> Option<&Arc<Case>> {
+        self.cases.get(ctx).or_else(|| self.local_cases.get(ctx))
+    }
+
+    fn eval_one(&mut self, context: Arc<Context>) -> EvalResult {
+        self.subs.clear();
+        self.discovered.clear();
+        self.callbacks.clear();
+        self.local_cases.clear();
+        self.local_order.clear();
+        self.active.clear();
+        self.active.insert(context.clone());
+        let cx = match context.body {
+            Body::Function(id) => self.interpreter(id),
+            Body::Module(_) => None,
+        };
+        let case = self.evaluate(&context, cx.as_deref());
+        self.active.remove(&context);
+        let local_order = std::mem::take(&mut self.local_order);
+        let mut inlined = Vec::with_capacity(local_order.len());
+        for (body, ctx, leaf) in local_order {
+            if let Some(arc) = self.local_cases.remove(&ctx) {
+                let owned = Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone());
+                inlined.push((body, ctx, owned, leaf));
+            }
+        }
+        EvalResult {
+            context,
+            case,
+            inlined,
+            subs: std::mem::take(&mut self.subs),
+            discovered: std::mem::take(&mut self.discovered),
+            callbacks: std::mem::take(&mut self.callbacks),
+        }
     }
 }
 
@@ -478,76 +569,19 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
             }
         }
     }
-    let queued: BTreeSet<_> = roots.iter().filter(|c| !model.cases.contains_key(*c)).cloned().collect();
-    // Partition files into weakly-connected components of imports, globs, and call targets.
-    // Disjoint components share no module state or calls, so their solvers run in parallel.
-    let nfiles = program.files.len();
-    let mut parent: Vec<usize> = (0..nfiles).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
+    let queued: Vec<Arc<Context>> = roots.iter().filter(|c| !model.cases.contains_key(*c)).cloned().collect();
+    if !queued.is_empty() {
+        let (mod_roots, fn_roots): (Vec<_>, Vec<_>) = queued.into_iter().partition(|c| matches!(c.body, Body::Module(_)));
+        let mut solver = Solver::from_cases(program, &summaries, &model.needs, std::mem::take(&mut model.cases), mod_roots, &functions);
+        solver.run_worklist();
+        for ctx in fn_roots {
+            if !solver.cases.contains_key(&ctx) && solver.queued.insert(ctx.clone()) {
+                *solver.per_body.entry(ctx.body).or_default() += 1;
+                solver.work.push_back(ctx);
+            }
         }
-        x
-    }
-    let mut union = |a: usize, b: usize| {
-        let ra = find(&mut parent, a);
-        let rb = find(&mut parent, b);
-        if ra != rb {
-            parent[rb] = ra;
-        }
-    };
-    for file in 0..nfiles {
-        for (_, target, _) in program.imports.of(file) {
-            union(file, target);
-        }
-        for &(target, _) in &program.imports.globs[file] {
-            union(file, target);
-        }
-        for target in program.calls.targets[program.functions_of(file)].iter().flatten().flatten() {
-            union(file, program.calls.functions[*target].0);
-        }
-    }
-    let mut comp_queued: BTreeMap<usize, Vec<Arc<Context>>> = BTreeMap::new();
-    for ctx in queued {
-        let comp = find(&mut parent, ctx.body.file(program));
-        comp_queued.entry(comp).or_default().push(ctx);
-    }
-    if comp_queued.len() <= 1 {
-        let items: Vec<Arc<Context>> = comp_queued.into_values().flatten().collect();
-        let mut solver = Solver::from_cases(program, &summaries, &model.needs, std::mem::take(&mut model.cases), items, &functions);
         solver.run_worklist();
         model.cases = solver.into_cases();
-    } else {
-        let mut comp_cases: BTreeMap<usize, BTreeMap<Arc<Context>, Arc<Case>>> = BTreeMap::new();
-        for (ctx, case) in std::mem::take(&mut model.cases) {
-            let comp = find(&mut parent, ctx.body.file(program));
-            comp_cases.entry(comp).or_default().insert(ctx, case);
-        }
-        let mut untouched = BTreeMap::new();
-        let mut active = Vec::with_capacity(comp_queued.len());
-        for (comp, items) in comp_queued {
-            let existing = comp_cases.remove(&comp).unwrap_or_default();
-            active.push((items, existing));
-        }
-        for (_, kept) in comp_cases {
-            untouched.extend(kept);
-        }
-        let needs_ref = &model.needs;
-        let summaries_ref = &summaries;
-        let functions_ref = &functions;
-        let solved: Vec<BTreeMap<Arc<Context>, Arc<Case>>> = active
-            .into_par_iter()
-            .map(|(items, existing)| {
-                let mut solver = Solver::from_cases(program, summaries_ref, needs_ref, existing, items, functions_ref);
-                solver.run_worklist();
-                solver.into_cases()
-            })
-            .collect();
-        model.cases = untouched;
-        for part in solved {
-            model.cases.extend(part);
-        }
     }
     // A refinement can remove the only call to a context. It can no longer witness a fault.
     let mut reachable = HashSet::with_capacity(model.cases.len());
@@ -844,45 +878,135 @@ fn enqueue(inputs: &mut [Option<State>], work: &mut BTreeSet<usize>, order: &[us
 
 impl Solver<'_> {
     fn run_worklist(&mut self) {
-        while let Some(context) = self.work.pop_front() {
-            if !self.queued.remove(&context) {
-                continue;
-            }
-            self.solve_context(context);
-        }
-    }
-
-    fn solve_context(&mut self, context: Arc<Context>) {
-        self.active.insert(context.clone());
-        let cx = match context.body {
-            Body::Function(id) => self.interpreter(id),
-            Body::Module(_) => None,
-        };
-        let mut next = self.evaluate(&context, cx.as_deref());
-        self.active.remove(&context);
-        let previous = self.cases.get(&context);
-        if let Some(old) = previous
-            && (old.result.is_some() || old.thrown.is_some())
-            && !next.same_output(old)
-            && self.readers.recursive(&context)
-        {
-            next.widen(old);
-        }
-        // A first visit stalled at a callee still has no exit to publish. Waking all
-        // its callers here would replay their prefixes without any new evidence.
-        if previous.map_or(next.result.is_some() || next.thrown.is_some(), |old| !next.same_output(old)) {
-            for reader in self.readers.of(&context) {
-                if !self.active.contains(reader) && self.queued.insert(reader.clone()) {
-                    self.work.push_back(reader.clone());
+        while !self.work.is_empty() {
+            let mut wave = Vec::with_capacity(self.work.len());
+            while let Some(context) = self.work.pop_front() {
+                if self.queued.remove(&context) {
+                    wave.push(context);
                 }
             }
+            if wave.is_empty() {
+                break;
+            }
+            let results: Vec<EvalResult> = if wave.len() >= PARALLEL_WAVE_MIN {
+                let program = self.program;
+                let summaries = self.summaries;
+                let needs = self.needs;
+                let functions = self.functions;
+                let stateless_leaf = self.stateless_leaf.as_slice();
+                let cases = &self.cases;
+                let per_body = &self.per_body;
+                let queued = &self.queued;
+                wave.into_par_iter()
+                    .map_init(
+                        || WaveEval::new(program, summaries, needs, functions, stateless_leaf, cases, per_body, queued),
+                        |eval, context| eval.eval_one(context),
+                    )
+                    .collect()
+            } else {
+                let mut eval = WaveEval::new(
+                    self.program,
+                    self.summaries,
+                    self.needs,
+                    self.functions,
+                    &self.stateless_leaf,
+                    &self.cases,
+                    &self.per_body,
+                    &self.queued,
+                );
+                wave.into_iter().map(|context| eval.eval_one(context)).collect()
+            };
+            let in_wave: HashSet<Arc<Context>> = results.iter().map(|r| r.context.clone()).collect();
+            for r in &results {
+                for (target, parent) in &r.subs {
+                    self.readers.subscribe(target, parent);
+                }
+            }
+            let mut to_commit = Vec::with_capacity(results.len());
+            for EvalResult { context, case, inlined, discovered, callbacks, .. } in results {
+                let mut requeue_parent = false;
+                for (body, child, child_case, stateless_leaf) in inlined {
+                    if self.cases.contains_key(&child) || in_wave.contains(&child) {
+                        continue;
+                    }
+                    let count = self.per_body.get(&body).copied().unwrap_or(0);
+                    if !stateless_leaf && count >= MAX_CONTEXTS_PER_BODY {
+                        requeue_parent = true;
+                        continue;
+                    }
+                    if stateless_leaf && child.entry.is_some() && count >= 8 {
+                        requeue_parent = true;
+                        continue;
+                    }
+                    *self.per_body.entry(body).or_default() += 1;
+                    self.queued.remove(&child);
+                    self.case_keys.push(child.clone());
+                    let has_exit = child_case.result.is_some() || child_case.thrown.is_some();
+                    self.cases.insert(child.clone(), Arc::new(child_case));
+                    if has_exit {
+                        for reader in self.readers.of(&child) {
+                            if !in_wave.contains(reader) && self.queued.insert(reader.clone()) {
+                                self.work.push_back(reader.clone());
+                            }
+                        }
+                    }
+                }
+                for (body, child, stateless_leaf) in discovered {
+                    if self.cases.contains_key(&child) || self.queued.contains(&child) || in_wave.contains(&child) {
+                        continue;
+                    }
+                    let count = self.per_body.get(&body).copied().unwrap_or(0);
+                    if !stateless_leaf && count >= MAX_CONTEXTS_PER_BODY {
+                        requeue_parent = true;
+                        continue;
+                    }
+                    if stateless_leaf && child.entry.is_some() && count >= 8 {
+                        requeue_parent = true;
+                        continue;
+                    }
+                    *self.per_body.entry(body).or_default() += 1;
+                    if self.queued.insert(child.clone()) {
+                        self.work.push_back(child);
+                    }
+                }
+                for callback in callbacks {
+                    if !self.cases.contains_key(&callback) && !in_wave.contains(&callback) && self.queued.insert(callback.clone()) {
+                        self.work.push_back(callback);
+                    }
+                }
+                to_commit.push((context, case, requeue_parent));
+            }
+            for (context, mut next, requeue_parent) in to_commit {
+                let previous = self.cases.get(&context);
+                if let Some(old) = previous
+                    && (old.result.is_some() || old.thrown.is_some())
+                    && !next.same_output(old)
+                    && self.readers.recursive(&context)
+                {
+                    next.widen(old);
+                }
+                // A first visit stalled at a callee still has no exit to publish. Waking all
+                // its callers here would replay their prefixes without any new evidence.
+                if previous.map_or(next.result.is_some() || next.thrown.is_some(), |old| !next.same_output(old)) {
+                    for reader in self.readers.of(&context) {
+                        if self.queued.insert(reader.clone()) {
+                            self.work.push_back(reader.clone());
+                        }
+                    }
+                }
+                if requeue_parent && self.queued.insert(context.clone()) {
+                    self.work.push_back(context.clone());
+                }
+                if !self.cases.contains_key(&context) {
+                    self.case_keys.push(context.clone());
+                }
+                self.cases.insert(context, Arc::new(next));
+            }
         }
-        if !self.cases.contains_key(&context) {
-            self.case_keys.push(context.clone());
-        }
-        self.cases.insert(context, Arc::new(next));
     }
+}
 
+impl WaveEval<'_, '_> {
     fn record(&mut self, case: &mut Case, site: Site, access: Access) {
         let rows = self.accesses.entry(site.body).or_insert_with(|| vec![None; site.body.flow(self.program).unwrap().ops.len()]);
         let row = &mut rows[site.op as usize];
@@ -1096,7 +1220,7 @@ impl Solver<'_> {
                         && !(self.needs.reassigned.contains(&place) && (context.entry.is_none() || context.phase == Phase::Later))
                     {
                         let module = Arc::new(Context::root(Body::Module(source)));
-                        self.readers.subscribe(&module, context);
+                        self.subs.push((module.clone(), context.clone()));
                         if let Some(answer) = self.cases.get(&module) {
                             value = answer.heap.read(&place);
                             if let Some(version) = answer.heap.get(&place) {
@@ -1364,8 +1488,8 @@ impl Solver<'_> {
                             self.escape(state, case, site, id, enclosing);
                             let callback = Arc::new(Context::new(body, Some(site), None, Phase::Later, BTreeMap::new(), Heap::default()));
                             case.calls.insert((site, callback.clone()));
-                            if !self.cases.contains_key(&callback) && self.queued.insert(callback.clone()) {
-                                self.work.push_front(callback);
+                            if !self.cases.contains_key(&callback) && !self.queued.contains(&callback) {
+                                self.callbacks.push(callback);
                             }
                         }
                         continue;
@@ -1403,7 +1527,7 @@ impl Solver<'_> {
                 step.throws = true;
                 if let Op::Await { of, .. } = op
                     && let Some(input) = state.promises.get(of).cloned()
-                    && let Some(answer) = self.cases.get(&input)
+                    && let Some(answer) = self.lookup_case(&input).cloned()
                 {
                     why = state.reasons(*of);
                     step.throws = answer.thrown.is_some();
@@ -1615,15 +1739,21 @@ impl Solver<'_> {
         if !roots.is_empty() {
             heap.extend_from(state.heap.reachable(roots));
         }
-        let stateless_leaf = !args.is_empty() && call.enclosing.is_none() && self.is_stateless_leaf_body(call.id, body);
+        let stateless_leaf = !args.is_empty() && call.enclosing.is_none() && self.stateless_leaf[call.id];
         // Once a pure non-allocating leaf helper (e.g. `hasProp`, `isObject`) is called from 8+
         // sites, normalize `entry: None` so identical `(args, heap)` inputs share one context
         // instead of hitting `MAX_CONTEXTS_PER_BODY`.
         let entry = if stateless_leaf && self.per_body.get(&body).copied().unwrap_or(0) >= 8 { None } else { Some(site) };
         let input = Context::new(body, entry, call.enclosing, phase, args, heap);
-        let existing = self.cases.get_key_value(&input).map(|(key, _)| key).or_else(|| self.queued.get(&input)).cloned();
-        let context = if let Some(ctx) = existing {
-            ctx
+        let existing = self
+            .cases
+            .get_key_value(&input)
+            .or_else(|| self.local_cases.get_key_value(&input))
+            .map(|(key, _)| key)
+            .or_else(|| self.queued.get(&input))
+            .cloned();
+        let (context, is_new) = if let Some(ctx) = existing {
+            (ctx, false)
         } else if !stateless_leaf && self.per_body.get(&body).copied().unwrap_or(0) >= MAX_CONTEXTS_PER_BODY {
             // Sound summary-based fallback when a high-fan-in utility (e.g. `objectAssign`)
             // hits the per-body context cap: invalidate every mutable argument, receiver, and
@@ -1681,22 +1811,30 @@ impl Solver<'_> {
             let throws = !asynchronous && summary.throws.may();
             return Step { normal: true, throws, exception: throws.then(|| Box::new(state.clone())) };
         } else {
-            *self.per_body.entry(body).or_default() += 1;
-            Arc::new(input)
+            (Arc::new(input), true)
         };
         case.calls.insert((site, context.clone()));
-        self.readers.subscribe(&context, parent);
+        self.subs.push((context.clone(), parent.clone()));
         if call.later {
             case.events.insert(Site { continuation: Edge::Suspend, ..site });
         }
-        if !self.cases.contains_key(&context) && !call.later && !self.active.contains(&context) && self.active.len() < MAX_INLINE_DFS_DEPTH
+        if self.lookup_case(&context).is_none()
+            && !call.later
+            && !self.active.contains(&context)
+            && self.active.len() < MAX_INLINE_DFS_DEPTH
+            && (stateless_leaf || self.per_body.get(&body).copied().unwrap_or(0) < 8)
+            && self.local_order.len() < 16
         {
-            self.queued.remove(&context);
-            self.solve_context(context.clone());
+            self.active.insert(context.clone());
+            let child_cx = self.interpreter(call.id);
+            let child_case = self.evaluate(&context, child_cx.as_deref());
+            self.active.remove(&context);
+            self.local_cases.insert(context.clone(), Arc::new(child_case));
+            self.local_order.push((body, context.clone(), stateless_leaf));
         }
-        let Some(answer) = self.cases.get(&context) else {
-            if self.queued.insert(context.clone()) {
-                self.work.push_front(context);
+        let Some(answer) = self.lookup_case(&context).cloned() else {
+            if is_new {
+                self.discovered.push((body, context, stateless_leaf));
             }
             return Step { normal: call.later, ..Step::NORMAL };
         };

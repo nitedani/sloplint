@@ -633,7 +633,7 @@ impl PoolState {
             }
         };
         if ok {
-            self.target_batch = (self.target_batch + 4).min(24);
+            self.target_batch = (self.target_batch + 8).min(64);
         } else {
             if ids.len() > 1 {
                 let mid = ids.len() / 2;
@@ -750,7 +750,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     // scaling cleanly across workers; only unguarded cross-program batches hit full `judge`.
     let cores = rayon::current_num_threads();
     let has_quick_candidates = standalone_queue.iter().any(|&i| !metas[i].needs_full_rebuild());
-    let worker_ceiling = if has_quick_candidates { cores.div_ceil(2).clamp(4, 16) } else { cores.div_ceil(3).clamp(2, 8) };
+    let worker_ceiling = if has_quick_candidates { cores.clamp(4, 32) } else { cores.div_ceil(2).clamp(2, 12) };
     let max_workers = if !cx.budget.is_limited() {
         worker_ceiling
     } else if cx.budget.left().is_some_and(|l| l < Duration::from_millis(500)) {
@@ -760,7 +760,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     }
     .min(standalone_queue.len().max(1));
     let tight_budget = cx.budget.left().is_some_and(|l| l < Duration::from_secs(6));
-    let initial_batch: usize = if tight_budget || standalone_queue.len() < 16 { 4 } else { 8 };
+    let initial_batch: usize = if tight_budget || standalone_queue.len() < 16 { 4 } else { 12 };
     let pool_state = Mutex::new(PoolState {
         remaining: standalone_queue,
         bisect_queue: VecDeque::new(),
@@ -895,12 +895,15 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             used_full_rebuild = true;
             judge_ref.judge(patch).and_then(|checked| {
                 let cycles = cyclic_files(&checked.program);
+                let has_closed = !checked.closed.is_empty();
                 let obs = Observation { closed: checked.closed, cycles: cycles - base_cycles };
                 if let Some((_, why)) = checked.regressions.first() {
                     for (p, _) in &checked.regressions {
                         reg_paths.insert(p.clone());
                     }
-                    partial_obs = Some(obs);
+                    if has_closed {
+                        partial_obs = Some(obs);
+                    }
                     return Err(Blocker::Regression(why.clone()));
                 }
                 Ok(obs)
@@ -925,30 +928,48 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         .budget
         .is_limited()
     {
-        // Unlimited mode runs deterministic parallel waves: batches are packed and committed
-        // in canonical order so output (including `judge_runs`) is bit-for-bit reproducible.
+        // Unlimited mode runs deterministic parallel waves, separating quick (fast/scoped-cone)
+        // waves from full-rebuild waves so fast batches never stall waiting on a slow rebuild,
+        // while committing in canonical order so output (including `judge_runs`) is reproducible.
         let mut st = pool_state.into_inner().unwrap_or_else(|e| e.into_inner());
         loop {
-            let mut wave: Vec<(Vec<usize>, Revision, Patch)> = Vec::with_capacity(max_workers);
+            let has_quick_work = st.bisect_queue.iter().any(|h| h.iter().all(|&id| !metas[id].needs_full_rebuild()))
+                || st.remaining.iter().any(|&id| !metas[id].needs_full_rebuild());
+            let wave_cap = if has_quick_work { max_workers } else { max_full_judges.min(max_workers) };
+            let mut wave: Vec<(Vec<usize>, Revision, Patch)> = Vec::with_capacity(wave_cap);
             let mut full_in_wave = 0usize;
-            while wave.len() < max_workers {
-                let ids = if let Some(half) = st.bisect_queue.pop_front() {
+            while wave.len() < wave_cap {
+                let ids = if has_quick_work {
+                    if let Some(pos) = st.bisect_queue.iter().position(|h| h.iter().all(|&id| !metas[id].needs_full_rebuild())) {
+                        st.bisect_queue.remove(pos).unwrap_or_default()
+                    } else if st.remaining.iter().any(|&id| !metas[id].needs_full_rebuild()) {
+                        let batch = pack_next_batch(
+                            &mut st.remaining,
+                            &proposals,
+                            &metas,
+                            dag_ref,
+                            &patches,
+                            PackPolicy { quick_only: true, prefer_structural: false, lane_cap: st.target_batch },
+                        );
+                        if batch.iter().any(|&id| metas[id].needs_full_rebuild()) {
+                            st.bisect_queue.push_front(batch);
+                            break;
+                        }
+                        batch
+                    } else {
+                        break;
+                    }
+                } else if let Some(half) = st.bisect_queue.pop_front() {
                     half
                 } else if !st.remaining.is_empty() {
-                    let want_quick = full_in_wave >= max_full_judges;
-                    let batch = pack_next_batch(
+                    pack_next_batch(
                         &mut st.remaining,
                         &proposals,
                         &metas,
                         dag_ref,
                         &patches,
-                        PackPolicy { quick_only: want_quick, prefer_structural: false, lane_cap: st.target_batch },
-                    );
-                    if want_quick && batch.iter().any(|&id| metas[id].needs_full_rebuild()) {
-                        st.bisect_queue.push_front(batch);
-                        break;
-                    }
-                    batch
+                        PackPolicy { quick_only: false, prefer_structural: false, lane_cap: st.target_batch },
+                    )
                 } else {
                     break;
                 };
@@ -1977,7 +1998,7 @@ fn prerequisites(
 }
 
 fn full_judge_limit(cx: &PlanCx) -> usize {
-    if cx.budget.is_limited() { 2 } else { rayon::current_num_threads().div_ceil(8).clamp(2, 4) }
+    if cx.budget.is_limited() { 2 } else { rayon::current_num_threads().div_ceil(4).clamp(2, 8) }
 }
 
 type Attempt = (Vec<usize>, BTreeMap<RepoPath, u128>, Vec<Edit>);

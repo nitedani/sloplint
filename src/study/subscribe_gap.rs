@@ -350,34 +350,39 @@ fn replay_witness(pipe: &SubscribeGapPipelineIr, w: &SubscribeGapWitness) -> Opt
 // ---------------------------------------------------------------------------
 
 fn extract_program(p: &Program) -> Vec<SubscribeGapPipelineIr> {
-    let mut pipelines = Vec::new();
-    for (id, body) in order_flow::functions(p) {
-        if !body.ops.iter().any(|op| matches!(op, Op::Call { args, .. } if args.len() >= 2))
-            || !body.ops.iter().any(|op| matches!(op, Op::Closure { .. }))
-        {
-            continue;
-        }
-        let mut trace = Trace::new(p);
-        let setup = trace.run(id, None, &[]);
-        for (hook, call) in trace.calls(setup.events) {
-            let [sub, get, ..] = call.args.as_slice() else { continue };
-            if call.target.is_some() && trace.calls(hook + 1..call.end).any(|(_, nested)| nested.args.starts_with(&[*sub, *get])) {
-                continue;
+    use rayon::prelude::*;
+    let ids: Vec<FunctionId> = order_flow::functions(p)
+        .filter_map(|(id, body)| {
+            (body.ops.iter().any(|op| matches!(op, Op::Call { args, .. } if args.len() >= 2))
+                && body.ops.iter().any(|op| matches!(op, Op::Closure { .. })))
+            .then_some(id)
+        })
+        .collect();
+    ids.into_par_iter()
+        .flat_map(|id| {
+            let mut local = Vec::new();
+            let mut trace = Trace::new(p);
+            let setup = trace.run(id, None, &[]);
+            for (hook, call) in trace.calls(setup.events) {
+                let [sub, get, ..] = call.args.as_slice() else { continue };
+                if call.target.is_some() && trace.calls(hook + 1..call.end).any(|(_, nested)| nested.args.starts_with(&[*sub, *get])) {
+                    continue;
+                }
+                let Some(getter) = trace.closure(*get) else { continue };
+                if !p.function(getter).params.is_empty() {
+                    continue;
+                }
+                let subscribe = trace.closure(*sub).or_else(|| {
+                    let Kind::Call(i) = trace.values[trace.resolve(*sub)] else { return None };
+                    trace.closure(*trace.events[i].call()?.args.first()?)
+                });
+                if let Some(pipe) = pipeline(trace.clone(), id, hook, subscribe, getter) {
+                    local.push(pipe);
+                }
             }
-            let Some(getter) = trace.closure(*get) else { continue };
-            if !p.function(getter).params.is_empty() {
-                continue;
-            }
-            let subscribe = trace.closure(*sub).or_else(|| {
-                let Kind::Call(i) = trace.values[trace.resolve(*sub)] else { return None };
-                trace.closure(*trace.events[i].call()?.args.first()?)
-            });
-            if let Some(pipe) = pipeline(trace.clone(), id, hook, subscribe, getter) {
-                pipelines.push(pipe);
-            }
-        }
-    }
-    pipelines
+            local
+        })
+        .collect()
 }
 
 fn pipeline(

@@ -519,28 +519,30 @@ fn extract_program(p: &Program) -> Vec<HandleRegistryIr> {
         }
         groups.entry((p.calls.functions[id].0, class, f.parent)).or_default().push(id);
     }
-    let mut registries = vec![];
-    for ((file, class, parent), ids) in groups {
-        if ids.len() < 2 {
-            continue;
-        }
-        let mut t = Trace::expanded(p);
-        let receiver = class.map(|c| t.instance(c));
-        let registry_name = if let Some((file, index)) = class {
-            &p.files[file].types[index].name
-        } else {
-            order_flow::name(p, p.functions_of(file).start + parent.unwrap())
-        };
-        let runs: Vec<_> = ids.iter().map(|&id| (id, t.run(id, receiver, &[]))).collect();
-        for (remove, run) in &runs {
-            for at in run.events.clone() {
-                if let Some(reg) = registry(&t, &runs, registry_name, *remove, run, at) {
-                    registries.push(reg);
+    use rayon::prelude::*;
+    let groups: Vec<_> = groups.into_iter().filter(|(_, ids)| ids.len() >= 2).collect();
+    groups
+        .into_par_iter()
+        .flat_map(|((file, class, parent), ids)| {
+            let mut local = vec![];
+            let mut t = Trace::expanded(p);
+            let receiver = class.map(|c| t.instance(c));
+            let registry_name = if let Some((file, index)) = class {
+                &p.files[file].types[index].name
+            } else {
+                order_flow::name(p, p.functions_of(file).start + parent.unwrap())
+            };
+            let runs: Vec<_> = ids.iter().map(|&id| (id, t.run(id, receiver, &[]))).collect();
+            for (remove, run) in &runs {
+                for at in run.events.clone() {
+                    if let Some(reg) = registry(&t, &runs, registry_name, *remove, run, at) {
+                        local.push(reg);
+                    }
                 }
             }
-        }
-    }
-    registries
+            local
+        })
+        .collect()
 }
 
 fn registration(t: &Trace, build: &Run, store: Value, field: &str) -> Option<(usize, Value)> {

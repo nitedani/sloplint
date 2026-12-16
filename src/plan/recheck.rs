@@ -452,37 +452,11 @@ impl<'a> Judge<'a> {
         let snapshot = patch.apply(&self.base.snapshot)?;
         profile.mark("overlay");
         let paths = patch.files.iter().map(|f| f.path.clone()).collect();
-        let (head, mut raw) = program::rebuild(self.base, &snapshot, self.policy, &paths).map_err(Blocker::Unsupported)?;
-        profile.mark("rebuild");
-        let mut regressions = Vec::new();
-        for change in &patch.files {
-            if change.after.is_none() && self.base.file(&change.path).is_some_and(|i| self.base.roots.contains(&i)) {
-                return Err(Blocker::Open(format!("removes entry point {}", change.path)));
-            }
-            if change.after.is_some() {
-                let Some(i) = head.file(&change.path) else {
-                    return Err(Blocker::Source(change.path.clone()));
-                };
-                if !head.files[i].parsed {
-                    return Err(Blocker::Regression(format!("cannot parse {}", change.path)));
-                }
-            }
-        }
         let changed_paths: BTreeSet<&crate::model::RepoPath> = patch.files.iter().map(|f| &f.path).collect();
-        for change in &patch.files {
-            if change.after.is_some()
-                && let Some(old_id) = self.base.file(&change.path)
-                && self.base.roots.contains(&old_id)
-                && let Some(new_id) = head.file(&change.path)
-            {
-                let public =
-                    |facts: &crate::model::FileFacts| facts.exports.iter().map(|e| (e.name.clone(), e.type_only)).collect::<BTreeSet<_>>();
-                if public(&head.files[new_id]) != public(&self.base.files[old_id]) {
-                    return Err(Blocker::Open(format!("changes entry point exports of {}", change.path)));
-                }
-            }
+        enum EarlyStop {
+            Blocker(Blocker),
+            Regressions(Vec<(crate::model::RepoPath, String)>),
         }
-        let check_files = affected_importers(self.base, &head, &changed_paths);
         let missing = |p: &Program, i: FileId| {
             let mut missing = BTreeMap::new();
             for (j, import) in p.files[i].imports.iter().enumerate() {
@@ -500,22 +474,68 @@ impl<'a> Judge<'a> {
             }
             missing
         };
-        for f in check_files {
-            let facts = &head.files[f];
-            let old = self.base.file(&facts.path);
-            let prior = old.map(|i| missing(self.base, i)).unwrap_or_default();
-            for (name, count) in missing(&head, f) {
-                if count > prior.get(&name).copied().unwrap_or_default() {
-                    regressions.push((facts.path.clone(), format!("new unresolved import {name} in {}", facts.path)));
+        let built = program::rebuild_checked(self.base, &snapshot, self.policy, &paths, |head| {
+            for change in &patch.files {
+                if change.after.is_none() && self.base.file(&change.path).is_some_and(|i| self.base.roots.contains(&i)) {
+                    return Err(EarlyStop::Blocker(Blocker::Open(format!("removes entry point {}", change.path))));
+                }
+                if change.after.is_some() {
+                    let Some(i) = head.file(&change.path) else {
+                        return Err(EarlyStop::Blocker(Blocker::Source(change.path.clone())));
+                    };
+                    if !head.files[i].parsed {
+                        return Err(EarlyStop::Blocker(Blocker::Regression(format!("cannot parse {}", change.path))));
+                    }
                 }
             }
-            let prior_type_errors = self.base.checker.type_errors_for(&facts.path);
-            for (code, count) in head.checker.type_errors_for(&facts.path) {
-                if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
-                    regressions.push((facts.path.clone(), format!("new TS{code} type error in {}", facts.path)));
+            for change in &patch.files {
+                if change.after.is_some()
+                    && let Some(old_id) = self.base.file(&change.path)
+                    && self.base.roots.contains(&old_id)
+                    && let Some(new_id) = head.file(&change.path)
+                {
+                    let public = |facts: &crate::model::FileFacts| {
+                        facts.exports.iter().map(|e| (e.name.clone(), e.type_only)).collect::<BTreeSet<_>>()
+                    };
+                    if public(&head.files[new_id]) != public(&self.base.files[old_id]) {
+                        return Err(EarlyStop::Blocker(Blocker::Open(format!("changes entry point exports of {}", change.path))));
+                    }
                 }
             }
-        }
+            let check_files = affected_importers(self.base, head, &changed_paths);
+            let mut early_regressions = Vec::new();
+            for f in check_files {
+                let facts = &head.files[f];
+                let old = self.base.file(&facts.path);
+                let prior = old.map(|i| missing(self.base, i)).unwrap_or_default();
+                for (name, count) in missing(head, f) {
+                    if count > prior.get(&name).copied().unwrap_or_default() {
+                        early_regressions.push((facts.path.clone(), format!("new unresolved import {name} in {}", facts.path)));
+                    }
+                }
+                let prior_type_errors = self.base.checker.type_errors_for(&facts.path);
+                for (code, count) in head.checker.type_errors_for(&facts.path) {
+                    if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
+                        early_regressions.push((facts.path.clone(), format!("new TS{code} type error in {}", facts.path)));
+                    }
+                }
+            }
+            if !early_regressions.is_empty() {
+                return Err(EarlyStop::Regressions(early_regressions));
+            }
+            Ok(())
+        })
+        .map_err(Blocker::Unsupported)?;
+        let (head, mut raw) = match built {
+            program::RebuildOutcome::Full(head, raw) => (head, raw),
+            program::RebuildOutcome::EarlyStop(head, EarlyStop::Regressions(regressions)) => {
+                profile.mark("rebuild-early-fail");
+                return Ok(Checked { program: head, raw: BTreeMap::new(), findings: Vec::new(), closed: BTreeMap::new(), regressions });
+            }
+            program::RebuildOutcome::EarlyStop(_, EarlyStop::Blocker(blocker)) => return Err(blocker),
+        };
+        profile.mark("rebuild");
+        let mut regressions = Vec::new();
         let current = counts(&raw);
         let places = crate::correspondence::Correspondence::between(self.base, &head);
         for rule in crate::rules::RULES {

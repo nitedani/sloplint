@@ -584,35 +584,51 @@ fn cached_proof(proofs: &mut BTreeMap<(SourceBound, DrainCfg), DrainProof>, lp: 
 }
 
 fn extract_program(p: &Program) -> Vec<DrainLoopIr> {
-    let mut loops = vec![];
-    for (id, body) in order_flow::functions(p) {
-        if !body.order.iter().any(|&(_, head)| head) || !body.ops.iter().any(|op| matches!(op, Op::Call { .. })) {
-            continue;
-        }
-        let edges: Vec<Vec<_>> = (0..body.blocks.len()).map(|b| body.successors(b as BlockId).map(|id| id as usize).collect()).collect();
-        let mut t = Trace::expanded(p);
-        t.run(id, None, &[]);
-        for component in crate::graph::scc(&edges) {
-            if component.len() == 1 && !edges[component[0]].contains(&component[0]) {
-                continue;
+    use rayon::prelude::*;
+    let write_seeds: Vec<FunctionId> = order_flow::method_users(p, &["write"]).collect();
+    let ids: Vec<FunctionId> = order_flow::callers_of(p, write_seeds)
+        .into_keys()
+        .filter(|&id| {
+            crate::program::places::Body::Function(id)
+                .flow(p)
+                .is_some_and(|body| body.order.iter().any(|&(_, head)| head) && body.ops.iter().any(|op| matches!(op, Op::Call { .. })))
+        })
+        .collect();
+    let mut loops: Vec<DrainLoopIr> = ids
+        .into_par_iter()
+        .flat_map(|id| {
+            let body = crate::program::places::Body::Function(id).flow(p).expect("filtered flow");
+            let edges: Vec<Vec<_>> =
+                (0..body.blocks.len()).map(|b| body.successors(b as BlockId).map(|id| id as usize).collect()).collect();
+            let mut t = Trace::expanded(p);
+            t.run(id, None, &[]);
+            let mut local = vec![];
+            for component in crate::graph::scc(&edges) {
+                if component.len() == 1 && !edges[component[0]].contains(&component[0]) {
+                    continue;
+                }
+                let blocks: BTreeSet<_> = component.iter().map(|&i| i as BlockId).collect();
+                let writes: Vec<_> = t
+                    .calls(0..t.events.len())
+                    .filter_map(|(i, c)| {
+                        let sink = c.receiver?;
+                        (blocks.contains(&t.events[i].root_block())
+                            && c.name == "write"
+                            && !c.args.is_empty()
+                            && c.target.is_none()
+                            && stream(&t, sink))
+                        .then_some((i, sink))
+                    })
+                    .collect();
+                if !writes.is_empty() {
+                    local.push(loop_model(&t, id, body, &blocks, &writes, 0));
+                }
             }
-            let blocks: BTreeSet<_> = component.iter().map(|&i| i as BlockId).collect();
-            let writes: Vec<_> = t
-                .calls(0..t.events.len())
-                .filter_map(|(i, c)| {
-                    let sink = c.receiver?;
-                    (blocks.contains(&t.events[i].root_block())
-                        && c.name == "write"
-                        && !c.args.is_empty()
-                        && c.target.is_none()
-                        && stream(&t, sink))
-                    .then_some((i, sink))
-                })
-                .collect();
-            if !writes.is_empty() {
-                loops.push(loop_model(&t, id, body, &blocks, &writes, loops.len()));
-            }
-        }
+            local
+        })
+        .collect();
+    for (idx, lp) in loops.iter_mut().enumerate() {
+        lp.loop_index = idx;
     }
     loops
 }

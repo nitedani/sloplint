@@ -559,8 +559,18 @@ fn a_trace_prints_in_every_format_and_only_when_present() {
     assert_eq!(steps[1]["location"]["physicalLocation"]["region"]["startLine"], 2);
 
     let html = output::render(Format::Html, &report);
-    assert!(html.contains(r#""note":"`a` enters""#) && html.contains(r#""note":"compared loosely""#), "{html}");
-    assert!(html.contains(r#"["export function main(a: unknown, b: unknown) {","  return a == b"]"#), "{html}");
+    let decode = |id: &str| {
+        let marker = format!(r#"<script type="application/gzip+base64" id="{id}">"#);
+        let b64 = html.split_once(&marker).unwrap().1.split_once("</script>").unwrap().0;
+        let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(raw.as_slice()), &mut out).unwrap();
+        out
+    };
+    let html_data = decode("slopzero-data-gz");
+    let html_view = decode("slopzero-view-gz");
+    assert!(html_data.contains(r#""note":"`a` enters""#) && html_data.contains(r#""note":"compared loosely""#), "{html_data}");
+    assert!(html_view.contains(r#"["export function main(a: unknown, b: unknown) {","  return a == b"]"#), "{html_view}");
 }
 
 /// Moves aimed at the finding of `rule`.

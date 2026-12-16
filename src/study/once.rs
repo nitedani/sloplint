@@ -546,63 +546,71 @@ fn replay_witness(cand: &OnceCandidateIr, witness: &OnceWitness) -> Option<Histo
 // ---------------------------------------------------------------------------
 
 fn extract_program(p: &Program) -> Vec<OnceCandidateIr> {
-    let mut candidates = Vec::new();
-    for (owner, body) in order_flow::functions(p) {
-        if body.params == 0 || !body.ops.iter().any(|op| matches!(op, Op::Closure { .. })) || !body.locals.iter().any(|l| l.captured) {
-            continue;
-        }
-        let mut trace = Trace::new(p);
-        let setup = trace.run(owner, None, &[]);
-        if let Some(wrapper) = setup.result.and_then(|v| trace.closure(v))
-            && let Some(candidate) = guarded_wrapper(trace.clone(), owner, wrapper, &setup)
-        {
-            candidates.push(candidate);
-        }
-        let mut seen = BTreeSet::new();
-        for (i, cell, value) in trace.writes(setup.events.clone()) {
-            let Kind::Binding(id, l) = trace.values[cell] else { continue };
-            if id != owner || l >= body.this() || !seen.insert(cell) {
-                continue;
-            }
-            let Some(wrapper) = trace.closure(value) else { continue };
-            if let Some(candidate) = watcher(trace.clone(), owner, wrapper, cell, i, &setup) {
-                candidates.push(candidate);
-            }
-        }
-        for (i, call) in trace.calls(setup.events.clone()) {
-            let remove = match call.name {
-                "addEventListener" => "removeEventListener",
-                "on" | "addListener" => "off",
-                _ => continue,
-            };
-            if call.name == "addEventListener"
-                && let Some(&options) = call.args.get(2)
-                && trace
-                    .writes(0..i)
-                    .rfind(|&(_, slot, _)| matches!(trace.values[slot], Kind::Field(base, "once") if base == trace.resolve(options)))
-                    .is_some_and(|(_, _, value)| trace.bool_value(value) == Some(true))
+    use rayon::prelude::*;
+    let owners: Vec<FunctionId> = order_flow::functions(p)
+        .filter_map(|(owner, body)| {
+            (body.params != 0 && body.ops.iter().any(|op| matches!(op, Op::Closure { .. })) && body.locals.iter().any(|l| l.captured))
+                .then_some(owner)
+        })
+        .collect();
+    owners
+        .into_par_iter()
+        .flat_map(|owner| {
+            let body = crate::program::places::Body::Function(owner).flow(p).expect("filtered flow");
+            let mut local = Vec::new();
+            let mut trace = Trace::new(p);
+            let setup = trace.run(owner, None, &[]);
+            if let Some(wrapper) = setup.result.and_then(|v| trace.closure(v))
+                && let Some(candidate) = guarded_wrapper(trace.clone(), owner, wrapper, &setup)
             {
-                continue;
+                local.push(candidate);
             }
-            let Some(wrapper) = call.args.get(1).and_then(|v| trace.closure(*v)) else { continue };
-            let mut probe = trace.clone();
-            let run = probe.run(wrapper, None, &[]);
-            let stop = probe.calls(run.events.clone()).find_map(|(j, c)| {
-                (c.receiver == call.receiver
-                    && (c.name == remove || remove == "off" && c.name == "removeListener")
-                    && c.args.get(1).and_then(|v| probe.closure(*v)) == Some(wrapper)
-                    && c.args.first().zip(call.args.first()).is_some_and(|(&a, &b)| probe.same(a, b)))
-                .then_some(j)
-            });
-            if let Some(stop) = stop
-                && let Some(cut) = callback(&probe, owner, &run)
-                && let Some(candidate) = direct(&probe, &setup, owner, wrapper, cut, stop, i)
-            {
-                candidates.push(candidate);
+            let mut seen = BTreeSet::new();
+            for (i, cell, value) in trace.writes(setup.events.clone()) {
+                let Kind::Binding(id, l) = trace.values[cell] else { continue };
+                if id != owner || l >= body.this() || !seen.insert(cell) {
+                    continue;
+                }
+                let Some(wrapper) = trace.closure(value) else { continue };
+                if let Some(candidate) = watcher(trace.clone(), owner, wrapper, cell, i, &setup) {
+                    local.push(candidate);
+                }
             }
-        }
-    }
-    candidates
+            for (i, call) in trace.calls(setup.events.clone()) {
+                let remove = match call.name {
+                    "addEventListener" => "removeEventListener",
+                    "on" | "addListener" => "off",
+                    _ => continue,
+                };
+                if call.name == "addEventListener"
+                    && let Some(&options) = call.args.get(2)
+                    && trace
+                        .writes(0..i)
+                        .rfind(|&(_, slot, _)| matches!(trace.values[slot], Kind::Field(base, "once") if base == trace.resolve(options)))
+                        .is_some_and(|(_, _, value)| trace.bool_value(value) == Some(true))
+                {
+                    continue;
+                }
+                let Some(wrapper) = call.args.get(1).and_then(|v| trace.closure(*v)) else { continue };
+                let mut probe = trace.clone();
+                let run = probe.run(wrapper, None, &[]);
+                let stop = probe.calls(run.events.clone()).find_map(|(j, c)| {
+                    (c.receiver == call.receiver
+                        && (c.name == remove || remove == "off" && c.name == "removeListener")
+                        && c.args.get(1).and_then(|v| probe.closure(*v)) == Some(wrapper)
+                        && c.args.first().zip(call.args.first()).is_some_and(|(&a, &b)| probe.same(a, b)))
+                    .then_some(j)
+                });
+                if let Some(stop) = stop
+                    && let Some(cut) = callback(&probe, owner, &run)
+                    && let Some(candidate) = direct(&probe, &setup, owner, wrapper, cut, stop, i)
+                {
+                    local.push(candidate);
+                }
+            }
+            local
+        })
+        .collect()
 }
 
 fn callback(trace: &Trace, owner: FunctionId, run: &Run) -> Option<usize> {

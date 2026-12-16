@@ -280,47 +280,65 @@ fn extract(p: &Program) -> LeaseProgramIr {
     pending.extend(pending.iter().filter_map(|&id| order_flow::parent(p, id)).collect::<Vec<_>>());
     pending.extend(order_flow::method_users(p, &["now"]));
     let callers = order_flow::callers_of(p, pending.clone());
+    use rayon::prelude::*;
     let mut seen = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        let mut t = Trace::lifecycle(p);
-        let run = t.run(id, None, &[]);
-        let before = (ir.renewers.len(), ir.holders.len());
-        for (i, c) in t.calls(run.events.clone()) {
-            inspect_timer(&t, id, i, c, &mut ir);
-        }
-        for i in run.events.clone() {
-            match t.events[i].action {
-                Action::Write { cell, value } if t.shared(id, cell) => {
-                    let Kind::Binary(BinOp::Add, a, b) = t.values[t.resolve(value)] else { continue };
-                    let delay = if clock(&t, a) {
-                        b
-                    } else if clock(&t, b) {
-                        a
-                    } else {
-                        continue;
-                    };
-                    ir.holders.push(holder(&t, id, i, delay, Some(i), (t.label(cell).into(), "expires deadline".into())));
-                }
-                Action::Branch { value, .. } => {
-                    let Kind::Binary(BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le, a, b) = t.values[value] else { continue };
-                    for (elapsed, delay) in [(a, b), (b, a)] {
-                        if let Kind::Binary(BinOp::Sub, now, start) = t.values[t.resolve(elapsed)]
-                            && clock(&t, now)
-                            && t.shared(id, t.cell(start))
-                            && let Some(state) = release(&t, i + 1..run.events.end)
-                        {
-                            ir.holders.push(holder(&t, id, i, delay, None, state));
-                        }
-                    }
-                }
-                _ => {}
+    while !pending.is_empty() {
+        let mut wave = Vec::new();
+        for id in std::mem::take(&mut pending) {
+            if seen.insert(id) {
+                wave.push(id);
             }
         }
-        if before == (ir.renewers.len(), ir.holders.len()) {
-            pending.extend(&callers[&id]);
+        if wave.is_empty() {
+            break;
+        }
+        let traced: Vec<_> = wave
+            .into_par_iter()
+            .map(|id| {
+                let mut local = LeaseProgramIr::default();
+                let mut t = Trace::lifecycle(p);
+                let run = t.run(id, None, &[]);
+                for (i, c) in t.calls(run.events.clone()) {
+                    inspect_timer(&t, id, i, c, &mut local);
+                }
+                for i in run.events.clone() {
+                    match t.events[i].action {
+                        Action::Write { cell, value } if t.shared(id, cell) => {
+                            let Kind::Binary(BinOp::Add, a, b) = t.values[t.resolve(value)] else { continue };
+                            let delay = if clock(&t, a) {
+                                b
+                            } else if clock(&t, b) {
+                                a
+                            } else {
+                                continue;
+                            };
+                            local.holders.push(holder(&t, id, i, delay, Some(i), (t.label(cell).into(), "expires deadline".into())));
+                        }
+                        Action::Branch { value, .. } => {
+                            let Kind::Binary(BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le, a, b) = t.values[value] else { continue };
+                            for (elapsed, delay) in [(a, b), (b, a)] {
+                                if let Kind::Binary(BinOp::Sub, now, start) = t.values[t.resolve(elapsed)]
+                                    && clock(&t, now)
+                                    && t.shared(id, t.cell(start))
+                                    && let Some(state) = release(&t, i + 1..run.events.end)
+                                {
+                                    local.holders.push(holder(&t, id, i, delay, None, state));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (id, local)
+            })
+            .collect();
+        for (id, local) in traced {
+            let empty = local.renewers.is_empty() && local.holders.is_empty();
+            ir.renewers.extend(local.renewers);
+            ir.holders.extend(local.holders);
+            if empty {
+                pending.extend(&callers[&id]);
+            }
         }
     }
     if ir.holders.is_empty() || ir.renewers.is_empty() {

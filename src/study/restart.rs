@@ -352,19 +352,33 @@ fn extract_program(p: &Program) -> Vec<PersistencePair> {
         .collect();
     let mut modules = BTreeMap::new();
     let mut pairs = Vec::new();
-    for (root, parents) in order_flow::callers_of(p, seeds) {
-        if !parents.is_empty() && p.function(root).exported_as.is_empty() {
-            continue;
-        }
-        let file = p.calls.functions[root].0;
-        let name = order_flow::name(p, root);
-        if [".generated.ts", ".generated.js", ".g.ts"].iter().any(|suffix| p.files[file].path.as_str().ends_with(suffix)) {
-            continue;
-        }
-        let mut trace = Trace::lifecycle(p);
-        let run = trace.run(root, None, &[]);
-        let readers = trace.calls(run.events).filter_map(|(i, c)| read(&trace, i, c, name)).collect::<Vec<_>>();
-        let writers = writes(&trace, name);
+    use rayon::prelude::*;
+    let roots: Vec<FunctionId> = order_flow::callers_of(p, seeds)
+        .into_iter()
+        .filter_map(|(root, parents)| {
+            if !parents.is_empty() && p.function(root).exported_as.is_empty() {
+                return None;
+            }
+            let file = p.calls.functions[root].0;
+            if [".generated.ts", ".generated.js", ".g.ts"].iter().any(|suffix| p.files[file].path.as_str().ends_with(suffix)) {
+                return None;
+            }
+            Some(root)
+        })
+        .collect();
+    let traced: Vec<_> = roots
+        .into_par_iter()
+        .map(|root| {
+            let file = p.calls.functions[root].0;
+            let name = order_flow::name(p, root);
+            let mut trace = Trace::lifecycle(p);
+            let run = trace.run(root, None, &[]);
+            let readers = trace.calls(run.events).filter_map(|(i, c)| read(&trace, i, c, name)).collect::<Vec<_>>();
+            let writers = writes(&trace, name);
+            (root, file, readers, writers)
+        })
+        .collect();
+    for (root, file, readers, writers) in traced {
         if !readers.is_empty() && !writers.is_empty() {
             Store { readers, writers }.pair(p, file, Some(root), &mut pairs);
         } else {

@@ -60,7 +60,7 @@ type Id = usize;
 const UNKNOWN: Id = 0;
 const ALWAYS: Id = 1;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Value<'p> {
     Unknown,
     Bool(bool),
@@ -108,6 +108,7 @@ impl Origin {
     }
 }
 
+#[derive(Clone)]
 struct Node<'p> {
     value: Value<'p>,
     at: Origin,
@@ -144,6 +145,7 @@ struct Write<'p> {
     value: Id,
 }
 
+#[derive(Clone)]
 struct Invocation {
     guard: Id,
     start: Id,
@@ -154,6 +156,7 @@ struct Invocation {
     result: Id,
 }
 
+#[derive(Clone)]
 struct Trace<'p> {
     p: &'p Program,
     demand: Demand,
@@ -295,7 +298,7 @@ fn joins(body: &FlowBody) -> Vec<Option<usize>> {
     joins
 }
 
-fn collect<T>(p: &Program, demand: Demand, mut extract: impl FnMut(&mut Trace, FunctionId, Id, usize) -> Option<T>) -> Vec<T> {
+fn collect<T: Send>(p: &Program, demand: Demand, extract: impl Fn(&mut Trace, FunctionId, Id, usize) -> Option<T> + Sync) -> Vec<T> {
     let mut roots = BTreeSet::new();
     let mut callers = BTreeMap::<FunctionId, Vec<FunctionId>>::new();
     let mut providers = Vec::new();
@@ -354,16 +357,39 @@ fn collect<T>(p: &Program, demand: Demand, mut extract: impl FnMut(&mut Trace, F
     for id in providers {
         tr.visit(Body::Function(id), &[], ALWAYS);
     }
+    let root_ids: Vec<FunctionId> = roots
+        .into_iter()
+        .filter(|&id| {
+            if demand == Demand::Slot
+                && !Body::Function(id).flow(p).is_some_and(|body| body.ops.iter().any(|op| matches!(op, Op::Binary { op: BinOp::Add, .. })))
+            {
+                return false;
+            }
+            if demand == Demand::Range && p.function(id).params.len() < 2 {
+                return false;
+            }
+            true
+        })
+        .collect();
+    if root_ids.len() >= 16 && demand != Demand::Clock {
+        use rayon::prelude::*;
+        let base = &tr;
+        return root_ids
+            .into_par_iter()
+            .map_init(
+                || base.clone(),
+                |tr, id| {
+                    tr.reset();
+                    let start = tr.nodes.len();
+                    let result = tr.visit(Body::Function(id), &[], ALWAYS);
+                    extract(tr, id, result, start)
+                },
+            )
+            .flatten()
+            .collect();
+    }
     let mut out = vec![];
-    for id in roots {
-        if demand == Demand::Slot
-            && !Body::Function(id).flow(p).is_some_and(|body| body.ops.iter().any(|op| matches!(op, Op::Binary { op: BinOp::Add, .. })))
-        {
-            continue;
-        }
-        if demand == Demand::Range && p.function(id).params.len() < 2 {
-            continue;
-        }
+    for id in root_ids {
         if demand == Demand::Clock
             && let Some(parent) = p.function(id).parent
         {

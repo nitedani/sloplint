@@ -193,13 +193,13 @@ pub fn prove_terms_bounded(providers: &[Vec<usize>], mut probe: impl FnMut(&[usi
 
 /// The DAG of `moves`, each a proven move of the plan.
 pub fn build(start: &Position, moves: &[Scored], cx: &PlanCx, links: &[Link], cluster_of: &BTreeMap<usize, Vec<usize>>) -> RefactorDag {
+    use rayon::prelude::*;
     let mut nodes: Vec<DagNode> = moves
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(id, scored)| DagNode { id, move_index: id, footprint: footprint(start, scored, cx), ..DagNode::default() })
         .collect();
     let mut dag = RefactorDag::default();
-    let mut legal: BTreeMap<usize, Option<Played>> = BTreeMap::new();
 
     let mut by_key = BTreeMap::<(u8, usize), Vec<usize>>::new();
     for n in &nodes {
@@ -226,38 +226,65 @@ pub fn build(start: &Position, moves: &[Scored], cx: &PlanCx, links: &[Link], cl
             }
         }
     }
+    let mut interacting = Vec::new();
+    let mut need_legal = BTreeSet::new();
     for (a, b) in pairs {
         match relation(&moves[a], &moves[b], (&nodes[a].footprint, &nodes[b].footprint), cluster_of) {
             Relation::Independent => continue,
             Relation::Exclusive => {
                 nodes[a].conflicts.push(b);
                 nodes[b].conflicts.push(a);
-                continue;
             }
-            Relation::Interacts => {}
+            Relation::Interacts => {
+                need_legal.insert(a);
+                need_legal.insert(b);
+                interacting.push((a, b));
+            }
         }
-        for i in [a, b] {
-            legal.entry(i).or_insert_with(|| Played::on(start, &moves[i].mv, cx, links));
-        }
-        let (head_a, head_b) = (&legal[&a], &legal[&b]);
-        let b_after_a = head_a.as_ref().and_then(|p| Played::on(&p.position, &moves[b].mv, cx, links));
-        let a_after_b = head_b.as_ref().and_then(|p| Played::on(&p.position, &moves[a].mv, cx, links));
-        match (head_a, head_b) {
-            (Some(_), Some(_)) if b_after_a.is_none() || a_after_b.is_none() => {
+    }
+    let need_vec: Vec<usize> = need_legal.into_iter().collect();
+    let legal: BTreeMap<usize, Option<Played>> =
+        need_vec.into_par_iter().map(|i| (i, Played::on(start, &moves[i].mv, cx, links))).collect();
+    enum PairEdge {
+        None,
+        Conflict,
+        Benefits(usize, usize),
+        Requires(usize, usize),
+    }
+    let edges: Vec<(usize, usize, PairEdge)> = interacting
+        .into_par_iter()
+        .map(|(a, b)| {
+            let (head_a, head_b) = (&legal[&a], &legal[&b]);
+            let b_after_a = head_a.as_ref().and_then(|p| Played::on(&p.position, &moves[b].mv, cx, links));
+            let a_after_b = head_b.as_ref().and_then(|p| Played::on(&p.position, &moves[a].mv, cx, links));
+            let edge = match (head_a, head_b) {
+                (Some(_), Some(_)) if b_after_a.is_none() || a_after_b.is_none() => PairEdge::Conflict,
+                (Some(on_a), Some(on_b)) => {
+                    let (b_more, a_more) = (pays_more(&b_after_a, on_b), pays_more(&a_after_b, on_a));
+                    if b_more && !a_more {
+                        PairEdge::Benefits(b, a)
+                    } else if a_more && !b_more {
+                        PairEdge::Benefits(a, b)
+                    } else {
+                        PairEdge::None
+                    }
+                }
+                (Some(_), None) if b_after_a.is_some() => PairEdge::Requires(b, a),
+                (None, Some(_)) if a_after_b.is_some() => PairEdge::Requires(a, b),
+                _ => PairEdge::None,
+            };
+            (a, b, edge)
+        })
+        .collect();
+    for (a, b, edge) in edges {
+        match edge {
+            PairEdge::None => {}
+            PairEdge::Conflict => {
                 nodes[a].conflicts.push(b);
                 nodes[b].conflicts.push(a);
             }
-            (Some(on_a), Some(on_b)) => {
-                let (b_more, a_more) = (pays_more(&b_after_a, on_b), pays_more(&a_after_b, on_a));
-                if b_more && !a_more {
-                    nodes[b].benefits_after.push(a);
-                } else if a_more && !b_more {
-                    nodes[a].benefits_after.push(b);
-                }
-            }
-            (Some(_), None) if b_after_a.is_some() => requires(&mut nodes, b, a),
-            (None, Some(_)) if a_after_b.is_some() => requires(&mut nodes, a, b),
-            _ => {}
+            PairEdge::Benefits(target, dep) => nodes[target].benefits_after.push(dep),
+            PairEdge::Requires(target, dep) => requires(&mut nodes, target, dep),
         }
     }
     dag.roots = nodes.iter().filter(|n| n.requires.is_empty()).map(|n| n.id).collect();

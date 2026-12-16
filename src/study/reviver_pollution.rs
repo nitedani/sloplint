@@ -2678,19 +2678,41 @@ pub fn extract_program(program: &Program) -> ReviverPollutionProgramIr {
     let mut helpers_called_by_revivers: BTreeSet<FunctionId> = BTreeSet::new();
     let mut resolvers: Vec<ResolverCandidate> = Vec::new();
 
-    for (file, facts) in program.files.iter().enumerate() {
-        if facts.kind != FileKind::Source {
-            continue;
-        }
-        for fid in program.functions_of(file) {
-            if let Some((rev, helpers)) = analyze_reviver_fn(program, &env, fid) {
-                helpers_called_by_revivers.extend(helpers);
-                raw_revivers.push(rev);
-            }
-            if let Some(res) = analyze_resolver_fn(program, &env, &calls, fid) {
-                resolvers.push(res);
-            }
-        }
+    use rayon::prelude::*;
+    let env_snapshot = (env.string_sets.clone(), env.strings.clone(), env.closures.clone(), env.null_proto.clone(), env.maps.clone());
+    let per_file: Vec<_> = (0..program.files.len())
+        .into_par_iter()
+        .filter(|&file| program.files[file].kind == FileKind::Source)
+        .map_init(
+            || ModuleEnv {
+                string_sets: env_snapshot.0.clone(),
+                strings: env_snapshot.1.clone(),
+                closures: env_snapshot.2.clone(),
+                null_proto: env_snapshot.3.clone(),
+                maps: env_snapshot.4.clone(),
+                ..ModuleEnv::default()
+            },
+            |worker_env, file| {
+                let mut local_revivers = Vec::new();
+                let mut local_helpers = BTreeSet::new();
+                let mut local_resolvers = Vec::new();
+                for fid in program.functions_of(file) {
+                    if let Some((rev, helpers)) = analyze_reviver_fn(program, worker_env, fid) {
+                        local_helpers.extend(helpers);
+                        local_revivers.push(rev);
+                    }
+                    if let Some(res) = analyze_resolver_fn(program, worker_env, &calls, fid) {
+                        local_resolvers.push(res);
+                    }
+                }
+                (local_revivers, local_helpers, local_resolvers)
+            },
+        )
+        .collect();
+    for (local_revivers, local_helpers, local_resolvers) in per_file {
+        helpers_called_by_revivers.extend(local_helpers);
+        raw_revivers.extend(local_revivers);
+        resolvers.extend(local_resolvers);
     }
 
     // Drop helper functions that were already analyzed as part of an outer reviver callback.
