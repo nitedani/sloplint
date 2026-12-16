@@ -11,7 +11,7 @@ pub(crate) mod tsconfig;
 
 const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
-const TEST_PREFIXES: &[&str] = &["test-host.", "test-support.", "testing.", "fixtures.", "fake."];
+const TEST_PREFIXES: &[&str] = &["test-", "testing.", "fixtures.", "fake.", "vitest.setup.", "jest.setup.", "setupTests."];
 const TEST_INFIXES: &[&str] = &[".test.", ".spec.", ".bench.", ".testRun."];
 /// Directories of test code; any directory whose name starts with `e2e` too.
 const TEST_DIRS: &[&str] = &["__tests__", "__mocks__", "test", "tests"];

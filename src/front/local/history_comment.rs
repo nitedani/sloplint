@@ -46,8 +46,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let mut markers = 0;
         for line in lines {
             line_count += usize::from(!line.trim_matches(|c: char| c == '*' || c.is_whitespace()).is_empty());
-            markers += NARRATIVE.iter().filter(|p| has_phrase(&line, p)).count()
-                + line.match_indices('#').filter(|(i, _)| line.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit)).count();
+            markers += NARRATIVE.iter().filter(|p| has_phrase(&line, p)).count();
         }
         if line_count >= 5 && markers >= 2 {
             out.push(cx.comment_finding(&RULE, first, "this comment recounts several past changes; describe the current behavior".into()));

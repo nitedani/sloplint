@@ -964,7 +964,7 @@ fn is_shared_root_expr(cx: &Cx, expr: &Expression, fn_node: NodeId, allow_param:
             }
             let Some(sym) = symbol_of(cx, expr) else { return true };
             if allow_param && super::is_parameter(cx, sym) {
-                return true;
+                return !matches!(id.name.as_str(), "ctx" | "context" | "req" | "res" | "request" | "response");
             }
             let decl = cx.semantic.scoping().symbol_declaration(sym);
             cx.enclosing_function(decl) != Some(fn_node)

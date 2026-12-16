@@ -1551,10 +1551,11 @@ fn choose(
                     plan.dag.forbidden.push(exact);
                     continue;
                 }
-                if cx.budget.is_limited()
-                    && (choose_attempts >= 8 || cx.budget.expired() || !trials.escrow.admits_refinement(plan.moves.len(), true))
+                let max_choose_attempts = if cx.budget.is_limited() { 8 } else { 24 };
+                if choose_attempts >= max_choose_attempts
+                    || (cx.budget.is_limited() && (cx.budget.expired() || !trials.escrow.admits_refinement(plan.moves.len(), true)))
                 {
-                    // Budget expired during multi-batch conflict recovery: compose verified
+                    // Conflict recovery cap or budget expired: compose verified
                     // structural + disjoint fast moves cleanly, else pick the best cached batch.
                     let fallback = compose_mixed_endstate(plan, cx, trials, start, verified_batches)
                         .or_else(|| best_cached_verified_batch(plan, cx, trials, start, verified_batches));
@@ -1573,11 +1574,36 @@ fn choose(
                     }
                     break None;
                 }
+                // Match the oracle that produced `failure` directly (bypassing `trials.seen`,
+                // which already cached the full-judge error for `ids`): when a Program-level rule
+                // failed under `run_need_program == true`, isolating with `need_program = false`
+                // misses the failure on every subset and causes 2^N clause explosion.
+                let isolate_full = if !run_need_program {
+                    false
+                } else if let Ok(patch) = together(cx.program, &plan.patches, ids) {
+                    let selected_moves: Vec<&Scored> = ids.iter().map(|&id| &plan.moves[id]).collect();
+                    let fast_err = trials
+                        .judge
+                        .try_judge_fast(&patch, &selected_moves, cx.reported)
+                        .or_else(|| trials.judge.try_judge_scoped_cone(&patch, &selected_moves, cx.reported))
+                        .and_then(|res| {
+                            res.and_then(|checked| {
+                                if let Some((_, why)) = checked.regressions.first() {
+                                    return Err(Blocker::Regression(why.clone()));
+                                }
+                                Ok(())
+                            })
+                            .err()
+                        });
+                    fast_err.as_ref() != Some(&failure)
+                } else {
+                    false
+                };
                 let failing = dag::isolate(ids.clone(), |trial| {
                     if cx.budget.is_limited() && cx.budget.expired() {
                         return false;
                     }
-                    check_selection(plan, cx, trials, trial, false).is_err_and(|e| e == failure)
+                    check_selection(plan, cx, trials, trial, isolate_full).is_err_and(|e| e == failure)
                 });
                 for &id in &failing {
                     exclusions.push((id, why.clone()));

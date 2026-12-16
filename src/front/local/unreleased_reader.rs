@@ -141,7 +141,9 @@ fn drained_exit(cx: &Cx, member: NodeId) -> Option<NodeId> {
         .find_map(|p| (super::key_name(&p.key) == Some("done")).then(|| p.value.get_binding_identifier()?.symbol_id.get()).flatten())?;
     let (declaration, AstKind::VariableDeclaration(_)) = cx.parent(declaration) else { return None };
     let (block, AstKind::BlockStatement(block_stmt)) = cx.parent(declaration) else { return None };
-    let AstKind::WhileStatement(_) = cx.parent(block).1 else { return None };
+    if !matches!(cx.parent(block).1, AstKind::WhileStatement(_) | AstKind::ForStatement(_)) {
+        return None;
+    }
     let index = block_stmt.body.iter().position(|s| s.node_id() == declaration)?;
     let Statement::IfStatement(test) = block_stmt.body.get(index + 1)? else { return None };
     let Expression::Identifier(id) = test.test.get_inner_expression() else { return None };
@@ -211,14 +213,15 @@ fn leaks(cx: &Cx, declarator: NodeId, symbol: SymbolId) -> bool {
         if settled {
             continue;
         }
-        // `while (true)` leaves only through a `break`, never by its test.
+        // `while (true)` and `for (;;)` leave only through a `break`, never by their test.
         let endless = block.instructions().iter().any(|i| {
             matches!(i.kind, InstructionKind::Condition)
                 && i.node_id.is_some_and(|id| {
                     matches!(cx.semantic.nodes().kind(id), AstKind::BooleanLiteral(b) if b.value)
                         && matches!(cx.parent(id).1, AstKind::WhileStatement(_))
                 })
-        });
+        }) || cfg.graph().edges_directed(block_id, Direction::Outgoing).any(|e| matches!(e.weight(), EdgeType::Backedge))
+            && block.instructions().iter().all(|i| !matches!(i.kind, InstructionKind::Condition));
         let successors = cfg
             .graph()
             .edges_directed(block_id, Direction::Outgoing)

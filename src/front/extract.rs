@@ -122,6 +122,9 @@ fn call_facts(cx: &Cx, id: NodeId, call: &CallExpression, facts: &mut ModuleFact
             }
         }
         Expression::ImportMeta(_) if method == "glob" => {
+            if is_raw_glob(call.arguments.get(1).and_then(Argument::as_expression)) {
+                return;
+            }
             let patterns: Vec<&Expression> = match first.and_then(Argument::as_expression) {
                 Some(Expression::ArrayExpression(a)) => a.elements.iter().filter_map(|e| e.as_expression()).collect(),
                 Some(e) => vec![e],
@@ -135,6 +138,20 @@ fn call_facts(cx: &Cx, id: NodeId, call: &CallExpression, facts: &mut ModuleFact
         }
         _ => {}
     }
+}
+
+/// Vite `import.meta.glob(..., { query: '?raw' })` / `{ as: 'raw' }` reads source text as strings,
+/// not module imports.
+fn is_raw_glob(options: Option<&Expression>) -> bool {
+    let Some(Expression::ObjectExpression(o)) = options.map(Expression::get_inner_expression) else {
+        return false;
+    };
+    o.properties.iter().any(|p| {
+        let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) = p else { return false };
+        let Some(key) = super::local::key_name(&prop.key) else { return false };
+        let Some(val) = string_value(&prop.value).and_then(|s| s.value.as_str()) else { return false };
+        (key == "query" && val.contains("raw")) || (key == "as" && val == "raw")
+    })
 }
 
 fn is_mock(object: &str, method: &str) -> bool {

@@ -20,9 +20,12 @@ pub static RULE: Rule = Rule {
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for (index, (comment, body)) in cx.prose().enumerate() {
         let bare = body.match_indices("TODO").any(|(i, _)| {
-            let before = body[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '/');
+            let before = body[..i].chars().next_back();
             let after = body[i + 4..].chars().next();
-            before && after.is_none_or(|c| !c.is_alphanumeric() && c != '/')
+            let quoted = before == Some('`') && after == Some('`');
+            !quoted
+                && before.is_none_or(|c| !c.is_alphanumeric() && c != '/' && c != '_')
+                && after.is_none_or(|c| !c.is_alphanumeric() && c != '/' && c != '_')
         });
         if bare && !cx.links_nearby(index) {
             out.push(cx.comment_finding(&RULE, comment, "this `TODO` links no issue".to_string()));

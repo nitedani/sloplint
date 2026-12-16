@@ -121,6 +121,9 @@ pub fn findings(program: &Program, modules: &mut Vec<Finding>) -> Vec<FlowFindin
     let mut findings = Vec::new();
     let mut seen = BTreeSet::new();
     for (at, mut observations) in failures {
+        if program.files[at.body.file(program)].kind == crate::model::FileKind::Test {
+            continue;
+        }
         let operation = span(program, at);
         let mut safe_cases = BTreeMap::new();
         // An externally callable body can also be reached by real callers. Prefer
@@ -139,13 +142,17 @@ pub fn findings(program: &Program, modules: &mut Vec<Finding>) -> Vec<FlowFindin
                     Some(Box::new(SafeCase { input: trace.input, steps: trace.steps, changes: trace.changes }))
                 })
             });
-            for mut chain in entries(&callers, context) {
-                if matches!(at.body, Body::Function(_)) && chain.is_empty() && reasons.iter().all(|r| r.body == at.body) {
-                    continue;
-                }
+            let mut chains: Vec<_> = entries(&callers, context)
+                .into_iter()
+                .filter(|chain| {
+                    !(matches!(at.body, Body::Function(_)) && chain.is_empty() && reasons.iter().all(|r| r.body == at.body))
+                        && chain.first().is_none_or(|site| program.files[site.body.file(program)].kind != crate::model::FileKind::Test)
+                })
+                .collect();
+            chains.sort_by_key(Vec::len);
+            for mut chain in chains {
                 chain.extend(reasons);
-                let origin = chain.first().map(|&site| (site.body, span(program, site)));
-                if !seen.insert((at.body, operation, origin, context.phase, receiver)) {
+                if !seen.insert((at.body, operation, context.phase, receiver)) {
                     continue;
                 }
                 witnessed.insert(proof);

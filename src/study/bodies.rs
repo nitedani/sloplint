@@ -537,6 +537,11 @@ fn pipelines(p: &Program) -> Vec<PipelineProof> {
             if !matches!(c.binding, ResolvedTarget::Global { name: "fetch", constructor: false }) {
                 continue;
             }
+            if c.args.get(1).is_some_and(|&opts| {
+                t.property(opts, "method").is_some_and(|m| matches!(t.kind(m), Kind::Text(s) if s.eq_ignore_ascii_case("head")))
+            }) {
+                continue;
+            }
             let r = Response::new(&t, i, c.result);
             if !parents.is_empty() && run.result.is_some_and(|v| r.transfers(v, t.events.len())) {
                 continue;

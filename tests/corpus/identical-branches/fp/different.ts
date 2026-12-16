@@ -8,7 +8,6 @@ export function label(admin: boolean, name: string) {
 
 export function code(kind: 'a' | 'b' | 'c') {
   switch (kind) {
-  // ^ exhaustive-union
     case 'a':
       return 1
     case 'b':

@@ -611,7 +611,7 @@ fn score_pair(renewer: &LeaseRenewerIr, holder: &LeaseHolderIr, route_links: &[R
         return (base_score, PairingBasis::ProtocolTokens { tokens: shared_tokens, shared_modules });
     }
 
-    if sole_pair || common_prefix >= 1 {
+    if sole_pair || renewer.path == holder.path {
         return (base_score.max(1), PairingBasis::SameLiveOwnerAssumption);
     }
 

@@ -392,10 +392,12 @@ fn extract_program(p: &Program) -> Vec<PersistencePair> {
     }
     let endpoints = |pair: &PersistencePair| {
         let key = |s: &StudySite| (s.path.clone(), s.line, s.column);
-        (key(&pair.reader.site), key(&pair.writer.site))
+        (key(&pair.reader.site), key(&pair.writer.site), pair.writer.strategy.clone())
     };
     let linked: BTreeSet<_> = pairs.iter().filter(|pair| pair.mutator.is_some()).map(endpoints).collect();
     pairs.retain(|pair| pair.mutator.is_some() || !linked.contains(&endpoints(pair)));
+    let mut emitted = BTreeSet::new();
+    pairs.retain(|pair| emitted.insert(endpoints(pair)));
     pairs
 }
 

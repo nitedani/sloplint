@@ -72,8 +72,12 @@ fn cascade(component: &crate::model::Component) -> Option<Cascade<'_>> {
         }
         let targets: BTreeSet<_> = effect.sets.iter().map(|s| s.cell.as_str()).collect();
         for to in targets {
+            let all_guarded = effect.sets.iter().filter(|s| s.cell == to).all(|s| s.guarded);
             writers.entry(to).or_default().push(index);
             for from in effect.deps.iter().flatten().map(String::as_str).filter(|dep| cells.contains(dep)) {
+                if from == to && all_guarded {
+                    continue;
+                }
                 edges.entry(from).or_default().push(Edge { from, to, effect: index });
             }
         }

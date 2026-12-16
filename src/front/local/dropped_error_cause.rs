@@ -3,6 +3,7 @@ use crate::finding::Finding;
 use crate::rules::{Category, Lane, Priority, Rule, Run};
 use oxc_ast::ast::{Argument, BindingPattern, Expression, ObjectPropertyKind};
 use oxc_ast::{AstKind, AstType};
+use oxc_span::GetSpan;
 
 pub static RULE: Rule = Rule {
     id: "dropped-error-cause",
@@ -36,8 +37,21 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             Some(_) => continue,
             None => None,
         };
-        let mentioned =
-            caught.is_some_and(|symbol| cx.semantic.scoping().get_resolved_references(symbol).any(|r| cx.within(r.node_id(), new.span)));
+        let mentioned = caught.is_some_and(|symbol| {
+            let scoping = cx.semantic.scoping();
+            if scoping.get_resolved_references(symbol).any(|r| cx.within(r.node_id(), new.span)) {
+                return true;
+            }
+            // Also recognize 1-hop locals initialized from `caught` inside the catch body
+            // (e.g. `const detail = errorMessage(err); throw new CustomError(detail)`).
+            cx.in_span(clause.body.span).any(|n| {
+                let AstKind::VariableDeclarator(d) = n.kind() else { return false };
+                let Some(init) = &d.init else { return false };
+                let Some(local_sym) = d.id.get_binding_identifier().and_then(|id| id.symbol_id.get()) else { return false };
+                scoping.get_resolved_references(symbol).any(|r| cx.within(r.node_id(), init.span()))
+                    && scoping.get_resolved_references(local_sym).any(|r| cx.within(r.node_id(), new.span))
+            })
+        });
         if !mentioned {
             let message = "this error replaces the caught one without `{ cause }`".to_string();
             out.push(cx.finding(&RULE, node.id(), message));

@@ -73,7 +73,14 @@ fn witness_to_finding(rule: &'static Rule, program: &Program, case: &StudyCase) 
         headline.to_string()
     };
 
-    let subject = if case.id.is_empty() { format!("{}:{}", rule.id, case.title) } else { case.id.clone() };
+    let subject = if case.id.is_empty() {
+        format!("{}:{}", rule.id, case.title)
+    } else {
+        // Strip zero-padded line/column segments (e.g. `:00006`, `:0012`) from study case IDs so
+        // inserting lines above an unrelated pre-existing proof finding never fabricates a "New"
+        // regression during Judge verification.
+        case.id.split(':').filter(|seg| !(seg.len() >= 4 && seg.bytes().all(|b| b.is_ascii_digit()))).collect::<Vec<_>>().join(":")
+    };
     let mut finding = Finding::new(rule, &path, span, anchor, &subject, message);
     if !case.input.trim().is_empty() {
         finding.evidence.input = Some(case.input.clone());

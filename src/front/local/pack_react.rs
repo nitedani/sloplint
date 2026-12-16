@@ -655,6 +655,9 @@ impl<'a> File<'a> {
 
     /// A value made anew each render, passed to a memoized component or as a context's value.
     fn unstable_values(&self, cx: &Cx, opening: &JSXOpeningElement, function: NodeId, out: &mut Vec<Finding>) {
+        if cx.kind != crate::model::FileKind::Source {
+            return;
+        }
         let target = match &opening.name {
             JSXElementName::MemberExpression(m) if m.property.name == "Provider" => Some(("the context's consumers", true)),
             JSXElementName::IdentifierReference(id) => match symbol(cx, id) {

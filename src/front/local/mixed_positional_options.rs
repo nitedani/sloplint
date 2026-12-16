@@ -24,11 +24,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.functions() {
         let Some(params) = own_params(&node.kind()) else { continue };
         let last = params.items.len().saturating_sub(1);
-        let options_then_more = params
-            .items
-            .iter()
-            .enumerate()
-            .any(|(i, p)| matches!(p.pattern, BindingPattern::ObjectPattern(_)) && (i < last || params.rest.is_some()));
+        let options_then_more = params.items.iter().enumerate().any(|(i, p)| {
+            let is_object_param = matches!(p.pattern, BindingPattern::ObjectPattern(_));
+            let is_optional_object = p.optional || p.initializer.is_some();
+            is_object_param && (i > 0 || is_optional_object) && (i < last || params.rest.is_some())
+        });
         if options_then_more && !cx.signature_is_imposed(node.id(), &overloaded) {
             let message = "an options object comes before another parameter".to_string();
             let mut finding = cx.finding(&RULE, node.id(), message);

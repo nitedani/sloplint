@@ -374,8 +374,8 @@ fn classify_member_target(
     text: &str,
 ) -> Option<MutationTarget> {
     let obj = object.get_inner_expression();
-    if super::is_env(obj) {
-        return Some(MutationTarget::Env(prop_name.map(str::to_string)));
+    if super::is_env(obj) || (matches!(obj, Expression::Identifier(id) if id.name == "process") && prop_name == Some("env")) {
+        return Some(MutationTarget::Env(if super::is_env(obj) { prop_name.map(str::to_string) } else { None }));
     }
     if is_global_root_expr(obj) {
         let key = prop_name.map(str::to_string).unwrap_or_else(|| compact_text(object.span().source_text(text)));
@@ -671,26 +671,70 @@ fn collect_try_protections(
 ) -> Vec<TryProtection> {
     let mut protections = Vec::new();
     for node in cx.in_span(test_span) {
-        let AstKind::TryStatement(t) = node.kind() else { continue };
-        let Some(fin) = &t.finalizer else { continue };
-        // Extend protection backwards to the enclosing block start so `env.X = '1'; try { ... } finally { env.X = prev }` is safe.
-        let protected_start = cx
-            .sibling_statements(node.id())
-            .and_then(|stmts| stmts.first().map(|s| s.span().start))
-            .unwrap_or(t.block.span.start)
-            .min(t.block.span.start);
-        let protected_span = Span::new(protected_start, t.block.span.end);
-        let (restored, unstub_envs, unstub_globals, restore_mocks, reset_callees) =
-            collect_cleanup_signals(cx, fin.span, imported_syms, outer_let_syms, text);
-        protections.push(TryProtection {
-            protected_span,
-            finally_span: fin.span,
-            restored,
-            reset_callees,
-            unstub_envs,
-            unstub_globals,
-            restore_mocks,
-        });
+        match node.kind() {
+            AstKind::TryStatement(t) => {
+                let Some(fin) = &t.finalizer else { continue };
+                // Extend protection backwards to the enclosing block start so `env.X = '1'; try { ... } finally { env.X = prev }` is safe.
+                let protected_start = cx
+                    .sibling_statements(node.id())
+                    .and_then(|stmts| stmts.first().map(|s| s.span().start))
+                    .unwrap_or(t.block.span.start)
+                    .min(t.block.span.start);
+                let protected_span = Span::new(protected_start, t.block.span.end);
+                let (restored, unstub_envs, unstub_globals, restore_mocks, reset_callees) =
+                    collect_cleanup_signals(cx, fin.span, imported_syms, outer_let_syms, text);
+                protections.push(TryProtection {
+                    protected_span,
+                    finally_span: fin.span,
+                    restored,
+                    reset_callees,
+                    unstub_envs,
+                    unstub_globals,
+                    restore_mocks,
+                });
+            }
+            AstKind::CallExpression(call) => {
+                let Some(cb_span) = callback_span_of_call(call) else { continue };
+                if matches!(super::callee_name(&call.callee), Some("onTestFinished" | "after")) {
+                    let (restored, unstub_envs, unstub_globals, restore_mocks, reset_callees) =
+                        collect_cleanup_signals(cx, cb_span, imported_syms, outer_let_syms, text);
+                    protections.push(TryProtection {
+                        protected_span: test_span,
+                        finally_span: cb_span,
+                        restored,
+                        reset_callees,
+                        unstub_envs,
+                        unstub_globals,
+                        restore_mocks,
+                    });
+                } else if let Some(sym) = symbol_of(cx, &call.callee) {
+                    let decl = cx.semantic.scoping().symbol_declaration(sym);
+                    let helper_span = match cx.semantic.nodes().kind(decl) {
+                        AstKind::Function(f) => Some(f.span),
+                        AstKind::VariableDeclarator(d) => d.init.as_ref().map(|e| e.span()),
+                        _ => None,
+                    };
+                    if let Some(hspan) = helper_span {
+                        for hnode in cx.in_span(hspan) {
+                            let AstKind::TryStatement(t) = hnode.kind() else { continue };
+                            let Some(fin) = &t.finalizer else { continue };
+                            let (restored, unstub_envs, unstub_globals, restore_mocks, reset_callees) =
+                                collect_cleanup_signals(cx, fin.span, imported_syms, outer_let_syms, text);
+                            protections.push(TryProtection {
+                                protected_span: cb_span,
+                                finally_span: fin.span,
+                                restored,
+                                reset_callees,
+                                unstub_envs,
+                                unstub_globals,
+                                restore_mocks,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     protections
 }

@@ -50,7 +50,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     }
     for (comment, body) in cx.prose() {
         let lower: Vec<String> = body.split(|c: char| !c.is_alphanumeric() && c != '_').map(str::to_lowercase).collect();
-        let message = if let Some(word) = compat_word(&lower) {
+        let message = if !negated_or_past_compat(&lower)
+            && let Some(word) = compat_word(&lower)
+        {
             format!("this comment keeps code for compatibility (`{word}`)")
         } else if comment.is_jsdoc() && body.contains("@deprecated") && !cx.released() {
             "`@deprecated` in a package that has not reached 0.1.0: remove the old form instead".to_string()
@@ -60,6 +62,16 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         out.push(cx.comment_finding(&RULE, comment, message));
     }
     aliases(cx, out);
+}
+
+fn negated_or_past_compat(words: &[String]) -> bool {
+    let clean: Vec<&str> = words.iter().map(String::as_str).filter(|w| !w.is_empty()).collect();
+    clean.windows(2).any(|w| {
+        matches!(
+            w,
+            ["used", "to"] | ["no", "longer"] | ["not", "a"] | ["not", "for"] | ["without", "a"] | ["without", "any"] | ["instead", "of"]
+        )
+    }) || clean.iter().any(|w| matches!(*w, "replaced" | "replaces" | "removed"))
 }
 
 fn identifier_words(name: &str) -> Vec<String> {

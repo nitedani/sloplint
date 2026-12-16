@@ -632,8 +632,16 @@ static CHECKER_FAST: std::sync::Once = std::sync::Once::new();
 const MISSING_TYPES: &[&str] =
     &["TS2304", "TS2305", "TS2307", "TS2503", "TS2580", "TS2582", "TS2591", "TS2593", "TS2688", "TS2724", "TS2792", "TS7016", "TS7026"];
 
-/// The rules that would report every parameter of a JavaScript file, where each one is `any`.
-static NEED_ANNOTATIONS: [&Rule; 2] = [&UNSAFE_ANY_LEAK, &UNSAFE_ARGUMENT];
+/// The rules that would report every parameter of a JavaScript file, where each one is `any`
+/// or untyped collections widen to `unknown`.
+static NEED_ANNOTATIONS: [&Rule; 6] = [
+    &UNSAFE_ANY_LEAK,
+    &UNSAFE_ARGUMENT,
+    &UNCHECKED_REJECTION_PARAMETER,
+    &UNSORTED_ARRAY_SORT,
+    &OBJECT_TO_STRING,
+    &NULLISH_DEFAULT_OPPORTUNITY,
+];
 
 /// The rules a missing type misleads: the checker reads it as `any`, which these take at face value.
 static NEED_EVERY_TYPE: [&Rule; 16] = [
@@ -911,6 +919,9 @@ fn options(tsrs: &str) -> Value {
         }
         // `[...text]` splits a string into code points on purpose.
         "no-misused-spread" => Value::Object(JsonMap::from_iter([("allow".into(), Value::Array(vec![Value::String("string".into())]))])),
+        "switch-exhaustiveness-check" => flags(&[("considerDefaultExhaustiveForUnions", true)]),
+        "unbound-method" => flags(&[("ignoreStatic", true)]),
+        "prefer-nullish-coalescing" => flags(&[("ignoreConditionalTests", true)]),
         _ => Value::Null,
     }
 }
@@ -1018,6 +1029,7 @@ fn needs_program(rule: &'static Rule, frame: &Frame) -> bool {
         || std::ptr::eq(rule, &UNNECESSARY_CONDITION)
         || std::ptr::eq(rule, &DEPRECATED_USE)
         || std::ptr::eq(rule, &FLOATING_PROMISE)
+        || std::ptr::eq(rule, &UNBOUND_METHOD)
         || (std::ptr::eq(rule, &MISUSED_PROMISE) && frame.message.id == "voidReturnArgument")
 }
 
@@ -1027,6 +1039,8 @@ fn local_filter_drop(rule: &'static Rule, frame: &Frame, semantic: &Semantic, no
         || (std::ptr::eq(rule, &MIXED_PLUS_OPERANDS) && node.is_some_and(|n| never_runs(semantic, n)))
         || (std::ptr::eq(rule, &REJECT_NON_ERROR) && outermost_call(semantic, range).is_some_and(|c| rejects_caught(semantic, c)))
         || (std::ptr::eq(rule, &MISUSED_SPREAD) && node.is_some_and(|n| excluded_by_includes(semantic, n)))
+        || (std::ptr::eq(rule, &UNSAFE_TYPE_ASSERTION) && node.is_some_and(|n| guarded_unknown_record_cast(semantic, n)))
+        || (std::ptr::eq(rule, &CONFUSING_VOID_EXPRESSION) && node.is_some_and(|n| return_void_in_void_fn(semantic, n)))
 }
 
 fn build_finding(
@@ -1179,6 +1193,9 @@ fn filter_file(
         if std::ptr::eq(rule, &FLOATING_PROMISE)
             && outermost_call(&semantic, range).is_some_and(|c| returns_argument(c) || handled_by_callee(program, &path, &lines, c))
         {
+            continue;
+        }
+        if std::ptr::eq(rule, &UNBOUND_METHOD) && node.is_some_and(|n| unbound_method_safe(program, &semantic, n)) {
             continue;
         }
         let callback = if std::ptr::eq(rule, &MISUSED_PROMISE) && frame.message.id == "voidReturnArgument" {
@@ -1362,8 +1379,13 @@ fn returns_observed(program: &Program, callee: usize, actuals: &[crate::model::A
         return false;
     }
     let function = program.function(callee);
-    if summary.trust != Trust::Exact || function.is_async {
+    if summary.trust != Trust::Exact {
         return false;
+    }
+    if function.is_async {
+        return !summary.throws.may()
+            && crate::flow::interp::Cx::new(program, &program.summaries, callee)
+                .is_some_and(|cx| cx.body.blocks.iter().any(|b| b.unwind.is_some()));
     }
     if summary.effects.has(Effects::HANDLES_PROMISE.with(Effects::RETURNS_ARG)) {
         return true;
@@ -1779,6 +1801,282 @@ fn ends_in_call(statement: &Statement) -> bool {
 
 fn slopzero_rule(tsrs: &str) -> Option<&'static Rule> {
     RULES.iter().copied().find(|rule| matches!(rule.run, Run::TypeAware(names) if names.contains(&tsrs)))
+}
+
+/// Built-in ES/DOM/Node prototype methods whose detached invocation requires a `this` receiver.
+const BUILTIN_THIS_METHODS: &[&str] = &[
+    "abort",
+    "addEventListener",
+    "append",
+    "arrayBuffer",
+    "blob",
+    "clear",
+    "clone",
+    "close",
+    "delete",
+    "destroy",
+    "disconnect",
+    "emit",
+    "end",
+    "entries",
+    "exec",
+    "focus",
+    "get",
+    "getTime",
+    "has",
+    "json",
+    "keys",
+    "next",
+    "observe",
+    "off",
+    "on",
+    "once",
+    "pause",
+    "pipe",
+    "pop",
+    "postMessage",
+    "push",
+    "querySelector",
+    "querySelectorAll",
+    "read",
+    "reject",
+    "releaseLock",
+    "removeEventListener",
+    "resolve",
+    "resume",
+    "set",
+    "shift",
+    "slice",
+    "splice",
+    "start",
+    "stop",
+    "terminate",
+    "test",
+    "text",
+    "then",
+    "toISOString",
+    "toString",
+    "unobserve",
+    "unshift",
+    "values",
+    "write",
+];
+
+/// Enforces `unbound-method`'s contract ("a class method that uses `this`"): drops truthiness/predicate
+/// reads, `Object.getOwnPropertyDescriptor(...)?.get/set`, locals invoked only via `.call/.apply/.bind`,
+/// and plain-object/interface methods when no class in the program declares a `this`-using method of that name.
+fn unbound_method_safe(program: &Program, semantic: &Semantic, node: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let member_node = std::iter::once(node)
+        .chain(nodes.ancestor_ids(node))
+        .find(|id| matches!(nodes.kind(*id), AstKind::StaticMemberExpression(_) | AstKind::BindingProperty(_)));
+    let Some(member_id) = member_node else { return false };
+    let (prop_name, is_descriptor) = match nodes.kind(member_id) {
+        AstKind::StaticMemberExpression(m) => {
+            let desc = matches!(m.property.name.as_str(), "get" | "set")
+                && matches!(m.object.get_inner_expression(), Expression::CallExpression(c)
+                    if matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(cm)
+                        if cm.object.is_specific_id("Object") && cm.property.name == "getOwnPropertyDescriptor"));
+            (m.property.name.as_str(), desc)
+        }
+        AstKind::BindingProperty(p) => {
+            let oxc_ast::ast::PropertyKey::StaticIdentifier(id) = &p.key else { return false };
+            (id.name.as_str(), false)
+        }
+        _ => return false,
+    };
+    if is_descriptor {
+        return true;
+    }
+    let expr_span = nodes.kind(member_id).span();
+    let mut anc = nodes.ancestor_ids(member_id).filter(|id| {
+        !matches!(
+            nodes.kind(*id),
+            AstKind::ParenthesizedExpression(_)
+                | AstKind::ChainExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSNonNullExpression(_)
+        )
+    });
+    if let Some(parent_id) = anc.next() {
+        match nodes.kind(parent_id) {
+            AstKind::IfStatement(s) if s.test.span().contains_inclusive(expr_span) => return true,
+            AstKind::ConditionalExpression(e) if e.test.span().contains_inclusive(expr_span) => return true,
+            AstKind::UnaryExpression(u)
+                if matches!(u.operator, oxc_syntax::operator::UnaryOperator::LogicalNot | oxc_syntax::operator::UnaryOperator::Typeof) =>
+            {
+                return true;
+            }
+            AstKind::BinaryExpression(b)
+                if matches!(
+                    b.operator,
+                    BinaryOperator::Equality
+                        | BinaryOperator::Inequality
+                        | BinaryOperator::StrictEquality
+                        | BinaryOperator::StrictInequality
+                ) =>
+            {
+                return true;
+            }
+            AstKind::CallExpression(c) if c.callee.is_specific_id("Boolean") => return true,
+            AstKind::ExpressionStatement(_) => {}
+            AstKind::ArrowFunctionExpression(arrow) if arrow.body.as_expression().is_some() => {
+                if let Some(call_id) = anc.next()
+                    && let AstKind::CallExpression(c) = nodes.kind(call_id)
+                    && matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(m)
+                        if matches!(m.property.name.as_str(), "filter" | "some" | "every" | "find" | "findIndex"))
+                {
+                    return true;
+                }
+            }
+            AstKind::VariableDeclarator(d) => {
+                if let Some(sym) = d.id.get_binding_identifier().and_then(|id| id.symbol_id.get()) {
+                    let scoping = semantic.scoping();
+                    let mut saw_ref = false;
+                    let all_bound_or_tested = scoping.get_resolved_references(sym).all(|r| {
+                        saw_ref = true;
+                        let r_span = nodes.kind(r.node_id()).span();
+                        let Some(p) = nodes
+                            .ancestor_ids(r.node_id())
+                            .find(|id| !matches!(nodes.kind(*id), AstKind::ParenthesizedExpression(_) | AstKind::ChainExpression(_)))
+                        else {
+                            return false;
+                        };
+                        match nodes.kind(p) {
+                            AstKind::StaticMemberExpression(m)
+                                if m.object.span().contains_inclusive(r_span)
+                                    && matches!(m.property.name.as_str(), "call" | "apply" | "bind") =>
+                            {
+                                true
+                            }
+                            AstKind::IfStatement(s) if s.test.span().contains_inclusive(r_span) => true,
+                            AstKind::UnaryExpression(u)
+                                if matches!(
+                                    u.operator,
+                                    oxc_syntax::operator::UnaryOperator::LogicalNot | oxc_syntax::operator::UnaryOperator::Typeof
+                                ) =>
+                            {
+                                true
+                            }
+                            AstKind::LogicalExpression(_) | AstKind::BinaryExpression(_) => true,
+                            _ => false,
+                        }
+                    });
+                    if saw_ref && all_bound_or_tested {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut class_method_exists = false;
+    let mut class_method_uses_this = false;
+    for (file_idx, facts) in program.files.iter().enumerate() {
+        for (fn_idx, f) in facts.functions.iter().enumerate() {
+            if f.class.is_some() && f.name.as_deref() == Some(prop_name) {
+                class_method_exists = true;
+                if let Some(flow) = facts.flows.get(fn_idx).and_then(|o| o.as_ref()) {
+                    let this_local = flow.this();
+                    let uses_this = flow.ops.iter().any(|op| op.uses().contains(&this_local))
+                        || flow.blocks.iter().any(|b| match b.term {
+                            crate::model::Term::Return(Some(l))
+                            | crate::model::Term::Throw(l)
+                            | crate::model::Term::Branch { on: l, .. } => l == this_local,
+                            _ => false,
+                        });
+                    if uses_this {
+                        class_method_uses_this = true;
+                        break;
+                    }
+                } else {
+                    let _ = file_idx;
+                    class_method_uses_this = true;
+                    break;
+                }
+            }
+        }
+        if class_method_uses_this {
+            break;
+        }
+    }
+    if class_method_exists {
+        return !class_method_uses_this;
+    }
+    if BUILTIN_THIS_METHODS.contains(&prop_name) {
+        let declared_on_project_interface = program.files.iter().any(|facts| {
+            facts
+                .types
+                .iter()
+                .any(|t| !matches!(t.kind, crate::model::TypeKind::Class { .. }) && t.fields.iter().any(|f| f.name == prop_name))
+        });
+        return declared_on_project_interface;
+    }
+    true
+}
+
+/// `x as Record<string, unknown>` after `typeof x === 'object'` / `x !== null` narrowing.
+fn guarded_unknown_record_cast(semantic: &Semantic, node: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let cast = std::iter::once(node).chain(nodes.ancestor_ids(node)).find_map(|id| match nodes.kind(id) {
+        AstKind::TSAsExpression(e) => Some((id, &e.expression, &e.type_annotation)),
+        AstKind::TSTypeAssertion(e) => Some((id, &e.expression, &e.type_annotation)),
+        _ => None,
+    });
+    let Some((cast_id, expr, ty)) = cast else { return false };
+    let is_unknown_record = match ty {
+        oxc_ast::ast::TSType::TSTypeReference(r) => {
+            let is_rec = matches!(&r.type_name, oxc_ast::ast::TSTypeName::IdentifierReference(id) if id.name == "Record");
+            let args = r.type_arguments.as_ref().map(|a| a.params.as_slice()).unwrap_or_default();
+            is_rec && matches!(args, [oxc_ast::ast::TSType::TSStringKeyword(_), oxc_ast::ast::TSType::TSUnknownKeyword(_)])
+        }
+        _ => false,
+    };
+    if !is_unknown_record {
+        return false;
+    }
+    let Expression::Identifier(target_id) = expr.get_inner_expression() else { return false };
+    let target_name = target_id.name.as_str();
+    let at = nodes.kind(cast_id).span().start;
+    let mentions_typeof_object = |test: &Expression| {
+        let s = test.span().source_text(semantic.source_text());
+        s.contains("typeof") && s.contains(target_name) && s.contains("object")
+    };
+    nodes.ancestor_ids(cast_id).any(|id| match nodes.kind(id) {
+        AstKind::IfStatement(i) => mentions_typeof_object(&i.test),
+        AstKind::ConditionalExpression(c) => mentions_typeof_object(&c.test),
+        AstKind::LogicalExpression(l) => mentions_typeof_object(&l.left),
+        AstKind::BlockStatement(b) => b
+            .body
+            .iter()
+            .take_while(|s| s.span().end <= at)
+            .any(|s| matches!(s, Statement::IfStatement(i) if mentions_typeof_object(&i.test))),
+        AstKind::FunctionBody(b) => b
+            .statements
+            .iter()
+            .take_while(|s| s.span().end <= at)
+            .any(|s| matches!(s, Statement::IfStatement(i) if mentions_typeof_object(&i.test))),
+        _ => false,
+    })
+}
+
+/// Direct `return voidFn()` / `return await voidFn()` (not nested inside an array/object/expression).
+fn return_void_in_void_fn(semantic: &Semantic, node: NodeId) -> bool {
+    let nodes = semantic.nodes();
+    let span = nodes.kind(node).span();
+    let parent = nodes.ancestor_ids(node).find(|id| {
+        !matches!(nodes.kind(*id), AstKind::ParenthesizedExpression(_) | AstKind::AwaitExpression(_) | AstKind::ChainExpression(_))
+    });
+    parent.is_some_and(|id| match nodes.kind(id) {
+        AstKind::ReturnStatement(r) => r.argument.as_ref().is_some_and(|arg| {
+            let mut inner = arg.get_inner_expression();
+            if let Expression::AwaitExpression(a) = inner {
+                inner = a.argument.get_inner_expression();
+            }
+            inner.span().contains_inclusive(span) && inner.span() == span
+        }),
+        _ => false,
+    })
 }
 
 /// The innermost node around `range`: what the finding is keyed by, as every other rule's is.

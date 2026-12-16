@@ -57,7 +57,9 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             }
             AstKind::AssignmentExpression(e) => {
                 let (object, computed_symbol, slot) = match &e.left {
-                    AssignmentTarget::StaticMemberExpression(m) => (&m.object, false, is_handler_slot(&m.property.name)),
+                    AssignmentTarget::StaticMemberExpression(m) => {
+                        (&m.object, false, matches!(m.property.name.as_str(), "current" | "rules") || is_handler_slot(&m.property.name))
+                    }
                     AssignmentTarget::ComputedMemberExpression(m) => (&m.object, is_symbol_for(&m.expression), false),
                     _ => continue,
                 };

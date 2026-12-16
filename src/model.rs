@@ -748,6 +748,8 @@ pub struct SetCall {
     pub cell: String,
     /// The value is a constant, or the cell's own initial value.
     pub value_const: bool,
+    /// Behind a branch or early return inside the effect body.
+    pub guarded: bool,
     pub span: Span,
 }
 

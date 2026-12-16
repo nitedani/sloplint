@@ -25,7 +25,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         if super::callee_name(&call.callee) != Some("useSyncExternalStore") {
             continue;
         }
-        let unstable = call.arguments.iter().filter_map(Argument::as_expression).any(|e| match e.get_inner_expression() {
+        let unstable = call.arguments.first().and_then(Argument::as_expression).is_some_and(|e| match e.get_inner_expression() {
             Expression::ConditionalExpression(_) => true,
             e => e.is_function(),
         });

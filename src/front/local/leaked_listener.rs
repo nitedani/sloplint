@@ -77,9 +77,11 @@ fn returns_disposer(cx: &Cx, function: NodeId) -> bool {
 /// hands to a callback, such as a request's `req` and `res`.
 fn is_local(cx: &Cx, target: &Expression, function: NodeId, bin: bool) -> bool {
     let id = match target.get_inner_expression() {
+        Expression::CallExpression(_) | Expression::NewExpression(_) => return true,
         Expression::StaticMemberExpression(m) => return is_local(cx, &m.object, function, bin),
         Expression::ComputedMemberExpression(m) => return is_local(cx, &m.object, function, bin),
         Expression::ChainExpression(c) => match &c.expression {
+            oxc_ast::ast::ChainElement::CallExpression(_) => return true,
             oxc_ast::ast::ChainElement::StaticMemberExpression(m) => return is_local(cx, &m.object, function, bin),
             oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => return is_local(cx, &m.object, function, bin),
             _ => return false,
@@ -92,8 +94,12 @@ fn is_local(cx: &Cx, target: &Expression, function: NodeId, bin: bool) -> bool {
         return id.name == "process" && bin;
     };
     let declaration = scoping.symbol_declaration(symbol);
+    let in_enclosing_fn = |decl_fn: Option<NodeId>| {
+        let Some(decl_fn) = decl_fn else { return false };
+        decl_fn == function || cx.ancestors(function).any(|(anc, _)| anc == decl_fn)
+    };
     match cx.semantic.nodes().kind(declaration) {
-        AstKind::VariableDeclarator(_) => cx.enclosing_function(declaration) == Some(function),
+        AstKind::VariableDeclarator(_) => in_enclosing_fn(cx.enclosing_function(declaration)),
         AstKind::FormalParameter(_) => {
             cx.enclosing_function(declaration) == Some(function)
                 && (cx.is_callback(function)

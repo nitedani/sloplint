@@ -29,7 +29,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
     for node in cx.of_kind(AstType::TSNonNullExpression) {
         let AstKind::TSNonNullExpression(assertion) = node.kind() else { continue };
         if let Expression::ComputedMemberExpression(index) = assertion.expression.get_inner_expression()
-            && (regex_match(cx, &index.object) || checked_index(cx, node.id(), index))
+            && (regex_match(cx, &index.object) || split_first(index) || checked_index(cx, node.id(), index))
         {
             continue;
         }
@@ -126,6 +126,12 @@ fn symbol(cx: &Cx, id: &IdentifierReference) -> Option<SymbolId> {
     cx.semantic.scoping().get_reference(id.reference_id.get()?).symbol_id()
 }
 
+fn split_first(index: &ComputedMemberExpression) -> bool {
+    matches!(index.expression.get_inner_expression(), Expression::NumericLiteral(n) if n.value == 0.0)
+        && matches!(index.object.get_inner_expression(), Expression::CallExpression(c)
+            if matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(m) if m.property.name == "split"))
+}
+
 fn checked_index(cx: &Cx, assertion: NodeId, index: &ComputedMemberExpression) -> bool {
     let span = cx.semantic.nodes().kind(assertion).span();
     cx.ancestors(assertion).take_while(|(_, kind)| !super::is_function(kind)).any(|(_, kind)| match kind {
@@ -135,6 +141,14 @@ fn checked_index(cx: &Cx, assertion: NodeId, index: &ComputedMemberExpression) -
             } else {
                 s.alternate.as_ref().is_some_and(|a| a.span().contains_inclusive(span) && checks_index(cx, &s.test, index, false))
             }
+        }
+        AstKind::ForStatement(f) => {
+            f.body.span().contains_inclusive(span) && f.test.as_ref().is_some_and(|t| checks_index(cx, t, index, true))
+        }
+        AstKind::WhileStatement(w) => w.body.span().contains_inclusive(span) && checks_index(cx, &w.test, index, true),
+        AstKind::ConditionalExpression(c) => {
+            (c.consequent.span().contains_inclusive(span) && checks_index(cx, &c.test, index, true))
+                || (c.alternate.span().contains_inclusive(span) && checks_index(cx, &c.test, index, false))
         }
         AstKind::BlockStatement(b) => checked_before(cx, &b.body, span, index),
         AstKind::FunctionBody(b) => checked_before(cx, &b.statements, span, index),
@@ -203,13 +217,24 @@ fn checks_index(cx: &Cx, test: &Expression, index: &ComputedMemberExpression, ye
                 return match (op, yes) {
                     (BinaryOperator::GreaterThan, true) | (BinaryOperator::LessEqualThan, false) => at.value <= bound.value,
                     (BinaryOperator::GreaterEqualThan, true) | (BinaryOperator::LessThan, false) => at.value < bound.value,
-                    (BinaryOperator::Equality | BinaryOperator::StrictEquality, true) => at.value < bound.value,
+                    (BinaryOperator::Equality | BinaryOperator::StrictEquality, true)
+                    | (BinaryOperator::Inequality | BinaryOperator::StrictInequality, false) => at.value < bound.value,
                     _ => false,
                 };
             }
             if left.content_eq(property) && matches!(right, Expression::NumericLiteral(n) if n.value == 0.0) {
                 return matches!((op, yes), (BinaryOperator::GreaterEqualThan, true) | (BinaryOperator::LessThan, false))
                     && is_find_index(cx, property, object);
+            }
+            if left.content_eq(property)
+                && matches!(right, Expression::UnaryExpression(u)
+                    if u.operator == UnaryOperator::UnaryNegation && matches!(u.argument.get_inner_expression(), Expression::NumericLiteral(n) if n.value == 1.0))
+            {
+                return matches!(
+                    (op, yes),
+                    (BinaryOperator::Inequality | BinaryOperator::StrictInequality, true)
+                        | (BinaryOperator::Equality | BinaryOperator::StrictEquality, false)
+                ) && is_find_index(cx, property, object);
             }
             false
         },

@@ -35,9 +35,11 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
         let explained_above = above.is_some_and(|(previous, body)| {
             let between = &cx.text()[previous.span.end as usize..comment.span.start as usize];
             let body = body.trim_start_matches(|c: char| c == '*' || c.is_whitespace());
-            cx.stands_alone(previous)
-                && between.trim().is_empty()
+            let trailing_same_next_line = !cx.stands_alone(comment)
                 && between.bytes().filter(|b| *b == b'\n').count() == 1
+                && between.split_once('\n').is_some_and(|(before_nl, _)| before_nl.trim().is_empty());
+            cx.stands_alone(previous)
+                && ((between.trim().is_empty() && between.bytes().filter(|b| *b == b'\n').count() == 1) || trailing_same_next_line)
                 && body.chars().any(char::is_alphabetic)
                 && !["eslint-", "oxlint-", "biome-", "prettier-", "slopzero-"].iter().any(|p| body.starts_with(p))
         });

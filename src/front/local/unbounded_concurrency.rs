@@ -75,7 +75,21 @@ fn io(program: &Program, callback: FunctionId) -> Option<String> {
         let inner = program.calls.inner[id].iter();
         inner.flat_map(|f| program.function(*f).calls.iter().zip(&program.calls.targets[*f]))
     };
-    let opens = |c: &Call| IO.contains(&c.name.as_str()) || c.root.as_deref().is_some_and(|r| CLIENTS.contains(&r));
+    let opens = |c: &Call| {
+        if c.name == "exec" {
+            let root = c.root.as_deref();
+            // `re.exec(str)` / `/.../.exec(str)` is RegExp matching, not spawning a process.
+            let regex_like = root.is_some_and(|r| {
+                let low = r.to_ascii_lowercase();
+                low.contains("regex") || low.contains("regexp") || low.contains("pattern") || low.ends_with("re") || r == "re"
+            }) || (!matches!(root, None | Some("cp" | "childProcess" | "child_process" | "execa" | "shell" | "proc"))
+                && c.callee == crate::model::Callee::Unknown);
+            if regex_like {
+                return false;
+            }
+        }
+        IO.contains(&c.name.as_str()) || c.root.as_deref().is_some_and(|r| CLIENTS.contains(&r))
+    };
     if calls(callback).any(|(c, _)| bounded(&c.name) || c.root.as_deref().is_some_and(bounded)) {
         return None;
     }

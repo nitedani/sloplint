@@ -538,10 +538,22 @@ impl<'p> Trace<'p> {
     }
 
     pub fn fulfilled(&self, mut v: Value) -> Value {
-        while let Kind::Call(i) = self.values[self.resolve(v)]
-            && let Some(result) = self.events[i].call().and_then(|call| call.returned)
+        let mut depth = 0;
+        while depth < 16
+            && let Kind::Call(i) = self.values[self.resolve(v)]
+            && let Some(call) = self.events[i].call()
         {
-            v = result;
+            depth += 1;
+            if let Some(result) = call.returned {
+                v = result;
+            } else if call.target.is_none()
+                && matches!(call.name, "catch" | "finally")
+                && let Some(receiver) = call.receiver
+            {
+                v = receiver;
+            } else {
+                break;
+            }
         }
         v
     }

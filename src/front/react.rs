@@ -337,7 +337,13 @@ fn effect(cx: &Cx, call: &CallExpression, cells: &[Cell], refs: &BTreeSet<Symbol
                         && argument(call, 0).map_or(call.arguments.is_empty(), |value| {
                             constant(cx.semantic, value) || cell.initial.is_some_and(|initial| same_value(cx, value, initial))
                         });
-                    effect.sets.push(SetCall { cell: cell.fact.name.clone(), value_const, span: cx.span(call.span.start, call.span.end) });
+                    let guarded = is_guarded_set(cx, body, call);
+                    effect.sets.push(SetCall {
+                        cell: cell.fact.name.clone(),
+                        value_const,
+                        guarded,
+                        span: cx.span(call.span.start, call.span.end),
+                    });
                     effect.awaits_before_set |= run.after_async_step(call);
                     effect.cancels |= run.flag_guards(call);
                     if value_const {
@@ -375,6 +381,30 @@ fn cell_set_by<'c>(cx: &Cx, call: &CallExpression, cells: &'c [Cell]) -> Option<
     let id = call.callee.get_identifier_reference()?;
     let setter = symbol(cx, id)?;
     cells.iter().find(|c| c.setter == Some(setter))
+}
+
+fn is_guarded_set(cx: &Cx, body: NodeId, call: &CallExpression) -> bool {
+    let body_span = cx.semantic.nodes().kind(body).span();
+    let has_early_return = |statements: &[Statement]| {
+        statements.iter().take_while(|s| s.span().end <= call.span.start).any(|s| {
+            let Statement::IfStatement(i) = s else { return false };
+            ends_in_return(&i.consequent) || i.alternate.as_ref().is_some_and(ends_in_return)
+        })
+    };
+    cx.ancestors(call.node_id()).take_while(|(id, _)| *id != body).any(|(_, kind)| match kind {
+        AstKind::IfStatement(_) | AstKind::ConditionalExpression(_) | AstKind::LogicalExpression(_) | AstKind::SwitchStatement(_) => true,
+        AstKind::BlockStatement(b) if body_span.contains_inclusive(b.span) => has_early_return(&b.body),
+        AstKind::FunctionBody(b) if body_span.contains_inclusive(b.span) => has_early_return(&b.statements),
+        _ => false,
+    })
+}
+
+fn ends_in_return(statement: &Statement) -> bool {
+    match statement {
+        Statement::ReturnStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.last().is_some_and(ends_in_return),
+        _ => false,
+    }
 }
 
 fn same_value(cx: &Cx, a: &Expression, b: &Expression) -> bool {
@@ -739,7 +769,8 @@ fn acquisition(run: &EffectRun, node: &AstNode, refs: &BTreeSet<SymbolId>) -> Op
     let cx = run.cx;
     let (kind, call) = match node.kind() {
         AstKind::CallExpression(c) => match callee_name(&c.callee)? {
-            k @ ("setInterval" | "subscribe" | "watch" | "addEventListener" | "on") => (k, Some(c)),
+            k @ ("setInterval" | "addEventListener" | "on") => (k, Some(c)),
+            k @ ("subscribe" | "watch") if c.callee.get_inner_expression().as_member_expression().is_some() => (k, Some(c)),
             _ => return None,
         },
         AstKind::NewExpression(n) => match callee_name(&n.callee)? {
@@ -762,6 +793,7 @@ fn acquisition(run: &EffectRun, node: &AstNode, refs: &BTreeSet<SymbolId>) -> Op
                 | AstKind::TSAsExpression(_)
                 | AstKind::TSNonNullExpression(_)
                 | AstKind::ChainExpression(_)
+                | AstKind::ConditionalExpression(_)
         )
     });
     let (handle, handle_name, stored_in_ref) = match parent.map(|(_, k)| k) {

@@ -387,6 +387,25 @@ pub fn analyze_as(program: &Program, policy: &Policy, file: FileId, text: &str) 
     )
 }
 
+fn diff_byte_range(before: &str, after: &str) -> (usize, usize) {
+    let b = before.as_bytes();
+    let a = after.as_bytes();
+    let start = b.iter().zip(a.iter()).take_while(|(x, y)| x == y).count();
+    let tail = b[start..].iter().rev().zip(a[start..].iter().rev()).take_while(|(x, y)| x == y).count();
+    (start, b.len().saturating_sub(tail))
+}
+
+fn touches_program_finding(change: &super::patch::FileChange, after: &str, reported: &[crate::diff::Reported]) -> bool {
+    let Some(before) = change.before.as_deref() else { return false };
+    let (diff_start, diff_end) = diff_byte_range(before, after);
+    reported.iter().any(|r| {
+        r.finding.path == change.path
+            && !matches!(r.finding.rule.rule().run, Run::Local(_) | Run::TypeAware(_))
+            && (r.finding.span.start as usize) < diff_end
+            && (r.finding.span.end as usize) > diff_start
+    })
+}
+
 use super::patch::{Blocker, Patch};
 use crate::finding::{Key, Status};
 use crate::{closure, diff, gate, program};
@@ -616,6 +635,9 @@ impl<'a> Judge<'a> {
         patch.files.iter().all(|change| {
             let Some(after) = change.after.as_deref() else { return false };
             let Some(file_id) = self.base.file(&change.path) else { return false };
+            if touches_program_finding(change, after, reported) {
+                return false;
+            }
             let analysis = analyze_as(self.base, self.policy, file_id, after);
             analysis.facts.parsed && same_module_surface(&self.base.files[file_id], &analysis.facts)
         })
@@ -664,6 +686,9 @@ impl<'a> Judge<'a> {
         let mut analyzed: Vec<(FileId, &crate::model::RepoPath, crate::front::FileAnalysis)> = Vec::with_capacity(patch.files.len());
         for change in &patch.files {
             let after = change.after.as_deref()?;
+            if touches_program_finding(change, after, reported) {
+                return None;
+            }
             let file_id = self.base.file(&change.path)?;
             let analysis = analyze_as(self.base, self.policy, file_id, after);
             if !analysis.facts.parsed {

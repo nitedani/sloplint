@@ -31,8 +31,10 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             let [Statement::VariableDeclaration(d), Statement::ReturnStatement(r)] = pair else { continue };
             let [declarator] = d.declarations.as_slice() else { continue };
             let BindingPattern::BindingIdentifier(id) = &declarator.id else { continue };
-            let returned =
-                matches!(r.argument.as_ref().map(Expression::get_inner_expression), Some(Expression::Identifier(x)) if x.name == id.name);
+            let returned = matches!(
+                r.argument.as_ref().map(Expression::without_parentheses),
+                Some(Expression::Identifier(x)) if x.name == id.name
+            );
             let once = id.symbol_id.get().is_some_and(|s| scoping.get_resolved_references(s).count() == 1);
             if d.kind == VariableDeclarationKind::Const
                 && declarator.type_annotation.is_none()

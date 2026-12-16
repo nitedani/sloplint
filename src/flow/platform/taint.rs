@@ -69,14 +69,26 @@ pub static ROWS: &[Row] = &[
     Row { sink: Some((SinkKind::Html, 0)), ..Row::io(Of::Any, "setHTMLUnsafe") },
     Row { sink: Some((SinkKind::Html, 0)), returns: Returns::Fresh, ..Row::pure(Of::Any, "createContextualFragment") },
     // Storage, and what a person types.
-    Row { source: TaintSet::STORAGE, nullable: true, tag: TyTag::String, ..Row::io(Of::Namespace("localStorage"), "getItem") },
+    Row {
+        source: TaintSet::STORAGE,
+        nullable: true,
+        throws: true,
+        tag: TyTag::String,
+        ..Row::io(Of::Namespace("localStorage"), "getItem")
+    },
     Row { throws: true, ..Row::io(Of::Namespace("localStorage"), "setItem") },
-    Row::io(Of::Namespace("localStorage"), "removeItem"),
-    Row::io(Of::Namespace("localStorage"), "clear"),
-    Row { source: TaintSet::STORAGE, nullable: true, tag: TyTag::String, ..Row::io(Of::Namespace("sessionStorage"), "getItem") },
+    Row { throws: true, ..Row::io(Of::Namespace("localStorage"), "removeItem") },
+    Row { throws: true, ..Row::io(Of::Namespace("localStorage"), "clear") },
+    Row {
+        source: TaintSet::STORAGE,
+        nullable: true,
+        throws: true,
+        tag: TyTag::String,
+        ..Row::io(Of::Namespace("sessionStorage"), "getItem")
+    },
     Row { throws: true, ..Row::io(Of::Namespace("sessionStorage"), "setItem") },
-    Row::io(Of::Namespace("sessionStorage"), "removeItem"),
-    Row::io(Of::Namespace("sessionStorage"), "clear"),
+    Row { throws: true, ..Row::io(Of::Namespace("sessionStorage"), "removeItem") },
+    Row { throws: true, ..Row::io(Of::Namespace("sessionStorage"), "clear") },
     Row { source: TaintSet::TEXT, nullable: true, tag: TyTag::String, ..Row::io(Of::Global, "prompt") },
     Row { tag: TyTag::Bool, ..Row::io(Of::Global, "confirm") },
     Row::io(Of::Global, "alert"),

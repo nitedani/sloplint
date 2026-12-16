@@ -52,6 +52,11 @@ fn adjacent(cx: &Cx, a: &Comment, b: &Comment) -> bool {
 
 fn documents_private_declaration(cx: &Cx, comment: &Comment) -> bool {
     let Some(node) = cx.commented_node(comment) else { return false };
+    let node_start = oxc_span::GetSpan::span(&cx.semantic.nodes().kind(node)).start as usize;
+    let between = cx.text().get(comment.span.end as usize..node_start).unwrap_or("");
+    if between.bytes().filter(|&b| b == b'\n').count() > 1 {
+        return false;
+    }
     let declaration = matches!(
         cx.semantic.nodes().kind(node),
         AstKind::Function(_)

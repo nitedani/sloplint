@@ -30,7 +30,7 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
             AstKind::TSTypeAssertion(e) => (&e.expression, &e.type_annotation),
             _ => continue,
         };
-        if matches!(ty, TSType::TSUnknownKeyword(_) | TSType::TSAnyKeyword(_)) || is_const(ty) {
+        if matches!(ty, TSType::TSUnknownKeyword(_) | TSType::TSAnyKeyword(_)) || is_const(ty) || is_unknown_record(ty) {
             continue;
         }
         let mut inner = expression.get_inner_expression();
@@ -54,4 +54,25 @@ fn check(cx: &Cx, out: &mut Vec<Finding>) {
 
 fn is_const(ty: &TSType) -> bool {
     matches!(ty, TSType::TSTypeReference(r) if matches!(&r.type_name, oxc_ast::ast::TSTypeName::IdentifierReference(id) if id.name == "const"))
+}
+
+fn is_unknown_record(ty: &TSType) -> bool {
+    match ty {
+        TSType::TSParenthesizedType(p) => is_unknown_record(&p.type_annotation),
+        TSType::TSTypeReference(r) => {
+            let is_record = matches!(&r.type_name, oxc_ast::ast::TSTypeName::IdentifierReference(id) if id.name == "Record");
+            let args = r.type_arguments.as_ref().map(|a| a.params.as_slice()).unwrap_or_default();
+            is_record && matches!(args, [TSType::TSStringKeyword(_), TSType::TSUnknownKeyword(_)])
+        }
+        TSType::TSTypeLiteral(l) if !l.members.is_empty() => l.members.iter().all(|m| match m {
+            oxc_ast::ast::TSSignature::TSIndexSignature(i) => {
+                matches!(i.type_annotation.type_annotation, TSType::TSUnknownKeyword(_))
+            }
+            oxc_ast::ast::TSSignature::TSPropertySignature(p) => {
+                p.type_annotation.as_ref().is_some_and(|t| matches!(t.type_annotation, TSType::TSUnknownKeyword(_)))
+            }
+            _ => false,
+        }),
+        _ => false,
+    }
 }

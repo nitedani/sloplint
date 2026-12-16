@@ -378,15 +378,18 @@ impl<'p> Trace<'p> {
             }
             (Fact::Bytes { .. }, "then") => self.callback(first, 0, false),
             (_, "read" | "readSync") => {
-                let boundary = body
+                let loop_span = body
                     .blocks
                     .iter()
                     .filter(|b| matches!(b.term, Term::Goto(to) if body.order.contains(&(to, true))))
                     .map(|b| b.span)
                     .filter(|s| s.contains(body.spans[at]))
-                    .min_by_key(|s| s.end - s.start)
-                    .or_else(|| cx.map(|c| c.function.span))
-                    .unwrap_or(body.spans[at]);
+                    .min_by_key(|s| s.end - s.start);
+                let has_persistent_state = body.ops.iter().any(|op| matches!(op, Op::Store { .. } | Op::StoreOuter { .. }));
+                if loop_span.is_none() && !has_persistent_state {
+                    return Fact::Unknown;
+                }
+                let boundary = loop_span.or_else(|| cx.map(|c| c.function.span)).unwrap_or(body.spans[at]);
                 let buffer = usize::from(matches!(arg(1), Fact::Buffer));
                 if let Some(last) = args.last() {
                     self.callback(locals[last.value as usize], 2, true);

@@ -21,6 +21,9 @@ pub static RULE: Rule = Rule {
 const MIN_LINES: u32 = 5;
 
 fn check(cx: &Cx, out: &mut Vec<Finding>) {
+    if cx.is_test() {
+        return;
+    }
     let scoping = cx.semantic.scoping();
     for node in cx.of_kind(AstType::Function) {
         let AstKind::Function(f) = node.kind() else { continue };

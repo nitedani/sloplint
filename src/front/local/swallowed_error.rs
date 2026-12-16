@@ -200,7 +200,7 @@ fn leaves_without_using(cx: &Cx, clause: &CatchClause, error: Option<oxc_semanti
         let mut successors = cfg
             .graph()
             .edges_directed(block_id, Direction::Outgoing)
-            .filter(|e| matches!(e.weight(), EdgeType::Jump | EdgeType::Normal | EdgeType::Backedge | EdgeType::Finalize | EdgeType::Join))
+            .filter(|e| matches!(e.weight(), EdgeType::Jump | EdgeType::Normal | EdgeType::Backedge | EdgeType::Join))
             .map(|e| e.target())
             .peekable();
         if successors.peek().is_none() {

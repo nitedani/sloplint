@@ -32,7 +32,7 @@ pub fn seams(cx: &Cx, functions: &[Function], bindings: &ImportBindings) -> Seam
     let scan = Scan {
         cx,
         functions,
-        decoders: index.functions().iter().map(|n| returns_predicate(&cx.semantic.nodes().kind(*n))).collect(),
+        decoders: index.functions().iter().map(|n| is_decoder(cx, *n)).collect(),
         references: names.references(),
         containers: module_containers(cx),
     };
@@ -306,13 +306,32 @@ fn is_loose(ty: &TSType) -> bool {
     }
 }
 
-fn returns_predicate(kind: &AstKind) -> bool {
-    let returns = match kind {
-        AstKind::Function(f) => f.return_type.as_ref(),
-        AstKind::ArrowFunctionExpression(f) => f.return_type.as_ref(),
-        _ => None,
+fn is_decoder(cx: &Cx, node: NodeId) -> bool {
+    let kind = cx.semantic.nodes().kind(node);
+    let (params, returns) = match kind {
+        AstKind::Function(f) => (&f.params.items, f.return_type.as_ref()),
+        AstKind::ArrowFunctionExpression(f) => (&f.params.items, f.return_type.as_ref()),
+        _ => return false,
     };
-    returns.is_some_and(|r| matches!(r.type_annotation, TSType::TSTypePredicate(_)))
+    let Some(returns) = returns else { return false };
+    if matches!(returns.type_annotation, TSType::TSTypePredicate(_)) {
+        return true;
+    }
+    if matches!(returns.type_annotation, TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) | TSType::TSVoidKeyword(_)) {
+        return false;
+    }
+    let takes_raw = params.iter().any(|p| {
+        p.type_annotation.as_ref().is_some_and(|t| {
+            matches!(t.type_annotation, TSType::TSUnknownKeyword(_) | TSType::TSStringKeyword(_)) || is_loose(&t.type_annotation)
+        })
+    });
+    if !takes_raw {
+        return false;
+    }
+    let span = kind.span();
+    cx.nodes().any(|n| {
+        span.contains_inclusive(n.kind().span()) && matches!(n.kind(), AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof)
+    })
 }
 
 impl Scan<'_, '_, '_> {
