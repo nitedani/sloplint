@@ -74,7 +74,7 @@ fn json_schema_carries_targets_history_health_budget_and_the_plan() {
     assert!(plan["lines"].is_array() && plan["groups"].is_array() && plan["advice"].is_array(), "{plan}");
     assert!(plan["stats"]["positions"].is_u64() && plan["stats"]["capped"] == false, "{plan}");
     assert!(plan["dag"]["nodes"].is_array() && plan["dag"]["roots"].is_array() && plan["dag"]["waves"].is_array(), "{plan}");
-    assert_eq!(plan["budget"]["limit_ms"], 20_000);
+    assert!(plan["budget"]["limit_ms"].is_null());
     assert_eq!(plan["budget"]["complete"], true);
     assert!(plan["budget"]["analysis_ms"].is_u64() && plan["budget"]["planning_ms"].is_u64());
     assert!(plan["budget"]["fixes"]["checked"].as_u64().unwrap() >= 2, "{plan}");

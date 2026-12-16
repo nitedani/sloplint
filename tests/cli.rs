@@ -520,7 +520,7 @@ fn findings_sort_canonically_by_priority_and_impact() {
     assert!(text.contains("slopzero: 3 finding(s) (P1: 2, P2: 0, P3: 1, P4: 0)"), "{text}");
     assert_eq!(text.matches("-- P1 critical").count(), 1, "{text}");
     assert!(text.contains("\n-- P3 medium (1) --\n\nP3[nested-ternary]: "), "{text}");
-    assert!(text.contains("\nBudget 20s: analysis "), "{text}");
+    assert!(!text.contains("\nBudget "), "{text}");
 }
 
 #[test]
@@ -529,8 +529,17 @@ fn budget_flag_and_config_control_limit_without_altering_exit_code() {
     write(td.path(), "src/load.ts", LOST_ERROR);
     let (status, report) = json(td.path(), &[]);
     assert_eq!(status, 1);
+    assert!(report["plan"]["budget"]["limit_ms"].is_null());
+    assert_eq!(report["plan"]["budget"]["complete"], true);
+
+    let (status, report) = json(td.path(), &["--budget", "20s"]);
+    assert_eq!(status, 1);
     assert_eq!(report["plan"]["budget"]["limit_ms"], 20_000);
     assert_eq!(report["plan"]["budget"]["complete"], true);
+
+    let out = slopzero(td.path(), &["--budget", "20s"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\nBudget 20s: analysis "), "{text}");
 
     let (status, report) = json(td.path(), &["--budget", "1m"]);
     assert_eq!(status, 1);

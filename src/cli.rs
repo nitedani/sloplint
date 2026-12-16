@@ -108,7 +108,7 @@ struct Cli {
     #[arg(help_heading = "Report", long)]
     compact: bool,
 
-    /// Stop looking for more fixes after this long: 20s, 1m, or none. Every rule always runs and every finding is always reported; a longer budget checks more fixes [default: 20s]
+    /// Stop looking for more fixes after this long: none, 20s, 60s, or 1m. Every rule always runs and every finding is always reported [default: none]
     #[arg(help_heading = "Report", value_name = "DURATION", long, value_parser = parse_budget_arg)]
     budget: Option<BudgetArg>,
 
@@ -363,7 +363,7 @@ fn lint(cli: &Cli, started: Instant) -> Result<ExitCode, String> {
     let budget_limit = match (cli.budget, policy.budget) {
         (Some(arg), _) => arg.0,
         (None, Some(cfg)) => cfg,
-        (None, None) => Some(plan::budget::DEFAULT_BUDGET),
+        (None, None) => None,
     };
     let _plan_run: fn(&Program, &Policy, &[Reported], &targets::Targets, Vec<crate::finding::Finding>) -> plan::Plan = plan::run;
     let budget = plan::Budget::from_option(budget_limit, started);
@@ -875,7 +875,7 @@ const INIT_CONFIG: &str = r#"# slopzero settings: every rule is on by default, s
 # `slopzero --explain <rule>` prints a rule's settings; `slopzero --list-rules` lists every rule.
 
 # fail_on = "p2"                 # p1 (default), p2, p3, p4 or none; --fail-on overrides it
-# budget = "20s"                 # max time spent checking fixes: 20s, 60s, 1m or none; --budget overrides it
+# budget = "none"                # max time spent checking fixes: none (default), 20s, 60s or 1m; --budget overrides it
 # exclude = ["scripts/**"]       # added to node_modules, dist, build and the other built-in excludes
 
 [rules]

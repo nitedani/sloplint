@@ -34,7 +34,7 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 
 | Command | Result |
 |---|---|
-| `slopzero` | Terminal report with every finding and verified fixes (default `20s` budget) |
+| `slopzero` | Terminal report with every finding and full verified fixes |
 | `slopzero --fix` | Apply every verified fix and refactor from the combined end-state directly to disk (like `eslint --fix`) |
 | `slopzero --fix --dry-run` | Preview affected files, rules and line stats without modifying any files on disk |
 | `slopzero --patch fixes.patch` | Write the composed verified fixes as a `git apply`-compatible unified diff without mutating the repository |
@@ -46,9 +46,9 @@ The read-only job runs the latest published Linux binary against the two GitHub 
 | `slopzero --format sarif > report.sarif` | SARIF 2.1.0 results for code scanning |
 | `slopzero packages/app` | Findings under one path, with callers elsewhere in the repository |
 | `slopzero --only floating-promise,swallowed-error` | Only the named rules |
-| `slopzero --budget none` | Check every candidate fix with no time limit |
+| `slopzero --budget 20s` | Cap time spent checking candidate fixes (default is unlimited) |
 
-Every enabled rule runs by default, including all 57 whole-program offline proof engines. The `absent-consumer-break` check runs on a diff. The `--budget` option (`20s` by default, `60s`, `1m`, `500ms` or `none`) limits time spent checking candidate fixes. The report still includes every finding in full and the exit code stays the same.
+Every enabled rule runs by default, including all 57 whole-program offline proof engines. The `absent-consumer-break` check runs on a diff. By default, slopzero checks every candidate fix with no time limit; pass `--budget` (`20s`, `60s`, `1m`, `500ms`, or `none`) to cap fix verification time. The report still includes every finding in full and the exit code stays the same.
 
 Use `--fix --dry-run` to preview planned file modifications, additions, deletions and line counts without writing to disk. Use `--patch <FILE>` to export the composed diff for `git apply` without mutating the working tree. Add `--fix-rules <RULES>` (comma-separated or repeated) to restrict `--fix` or `--patch` to verified moves for those rules.
 
@@ -80,7 +80,7 @@ Run `slopzero --init` to create `.slopzero.toml` at the repository root.
 
 ```toml
 fail_on = "p2"
-budget = "20s"
+budget = "none"
 exclude = ["scripts/**"]
 
 [rules]
