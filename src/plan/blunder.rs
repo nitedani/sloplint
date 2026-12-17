@@ -414,7 +414,8 @@ fn check_rewritten_file(
                 | "consolidate-import-emission"
                 | "consolidate-issue-path"
                 | "consolidate-generated-encoder"
-                | "drop-unused-result",
+                | "drop-unused-result"
+                | "flatten-then-pyramid-to-async",
             ..
         }
     ) {

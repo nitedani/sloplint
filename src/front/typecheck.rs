@@ -1230,9 +1230,9 @@ fn findings_on(
     saved: Vec<Arc<Saved>>,
     after_facts: Option<&BTreeMap<FileId, &crate::model::FileFacts>>,
 ) -> Result<Vec<Finding>, String> {
-    for project in &saved {
+    saved.par_iter().for_each(|project| {
         project.prepared.get_or_init(|| prepare_saved(&project.answers.frames, snapshot, root));
-    }
+    });
     let mut missing = BTreeSet::new();
     let mut by_file: BTreeMap<RepoPath, FileWork<'_>> = BTreeMap::new();
     for (project_idx, project) in saved.iter().enumerate() {

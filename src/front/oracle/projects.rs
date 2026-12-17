@@ -54,7 +54,7 @@ pub(in crate::front) struct Saved {
     pub(in crate::front) prepared: std::sync::OnceLock<typecheck::PreparedFrames>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Key {
     pub(super) group: Vec<RepoPath>,
     pub(super) lint_files: Vec<RepoPath>,
@@ -333,99 +333,126 @@ pub(in crate::front) fn with_projects_ignoring(
         return Ok(batch);
     }
 
-    // Bound concurrent `tsrs` programs per call so large multi-tsconfig monorepos stay well below
-    // `tsrs_core`'s 32 GiB compressed-pointer address range while leaving Rayon threads free for
-    // each project's internal parallel loader/checker.
-    const MAX_PARALLEL_PROJECTS: usize = 4;
+    // Process-wide concurrency permit for live `tsrs` compiler programs so all 32 cores stay
+    // saturated across multi-tsconfig monorepos and parallel Tier 3 verification workers while
+    // staying cleanly inside `tsrs_core`'s 32 GiB compressed-pointer address range.
     let misses_len = misses.len();
+    // Longest-Processing-Time (LPT) scheduling: start the largest tsconfigs immediately so
+    // smaller projects backfill the tail instead of stalling on a late straggler.
+    misses.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    let checker_threads = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get).clamp(4, 32));
+    let max_par = misses_len.min(checker_threads.div_ceil(2).clamp(4, 16));
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    type CompileSlot = Mutex<Option<Result<(Option<String>, Arc<Saved>), String>>>;
+    let results: Vec<CompileSlot> = (0..misses_len).map(|_| Mutex::new(None)).collect();
+    let compile_one = |idx: usize| -> Result<(Option<String>, Arc<Saved>), String> {
+        // Acquire permit OUTSIDE `CHECKER_POOL` so checker-pool threads never block on `Condvar`
+        // while `tsrs_compiler::new_program` schedules parallel binder/checker tasks on the pool.
+        let _permit = TsrsPermit::acquire();
+        let (path, group, key) = &misses[idx];
+        typecheck::on_checker_thread(|| -> Result<(Option<String>, Arc<Saved>), String> {
+            let group_region = tsrs_core::arena::Region::new_scratch(1 << 20);
+            let _group = group_region.enter();
+            let recorder = Arc::new(reads::Recorder::new(Arc::clone(&snapshot_fs)));
+            let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::clone(&recorder)));
+            let host = ConfigHost::new(Arc::clone(&fs), root.clone());
+            let config = path.as_ref().and_then(|tsconfig| {
+                let (config, diagnostics) = tsrs_tsoptions::get_parsed_command_line_of_config_file(tsconfig, None, None, &host, None);
+                diagnostics
+                    .is_empty()
+                    .then_some(config)
+                    .flatten()
+                    .filter(|config| config.config_file.is_none_or(|file| file.source_file.diagnostics().is_empty()))
+            });
+            let mut config = config.unwrap_or_else(|| inferred(&root, &*fs, group.iter().copied().map(absolute).collect()));
+            // A same-stem file of higher extension priority can hide a requested source.
+            let mut roots = config.file_names().to_vec();
+            let known: BTreeSet<_> = config.file_names().iter().collect();
+            roots.extend(group.iter().copied().map(absolute).filter(|path| !known.contains(path)));
+            if roots.len() != config.file_names().len() {
+                config = config.with_file_names(roots);
+            }
+            let mut options = (*config.compiler_options().expect("a parsed config has compiler options")).clone();
+            if let Ok(threads) = std::env::var("RAYON_NUM_THREADS")
+                && let Ok(count) = threads.parse::<i64>()
+                && count > 0
+            {
+                options.checkers = Some(count);
+            }
+            let paths = Arc::make_mut(options.paths.get_or_insert_with(Default::default));
+            for (name, targets) in &key.aliases {
+                paths.entry(name.clone()).or_insert_with(|| targets.clone());
+            }
+            let settings = Arc::new(Config {
+                path: path.as_deref().map(|p| p.strip_prefix(&root).unwrap_or(p).trim_start_matches('/').to_owned()),
+                strict_null_checks: options.get_strict_option_value(options.strict_null_checks),
+                no_unchecked_indexed_access: options.no_unchecked_indexed_access.is_true(),
+                exact_optional_property_types: options.exact_optional_property_types.is_true(),
+            });
+            config.parsed_config.compiler_options = Some(P::new(options));
+            let directory = path.as_deref().map(tspath::get_directory_path).unwrap_or_else(|| root.clone());
+            let host = tsrs_compiler::new_compiler_host(&directory, Arc::clone(&fs), &bundled::default_lib_path(), None, None, None);
+            let mut options = ProgramOptions::new(P::new(config), host);
+            options.use_source_of_project_reference = true;
+            // The compiler's parallel loader and binder run on long-lived pool threads.
+            // Their arenas need the same lifetime as this program, including its teardown.
+            let loaders = Arc::new(tsrs_compiler::ProgramRegions::default());
+            options.regions = Some(Arc::clone(&loaders));
+            options.checker_regions = true;
+            options.checker_diagnostic_regions = true;
+            options.size_load_pool = true;
+            if misses_len > 1 || group.len() >= 16 {
+                options.build_checkers = true;
+                options.min_parallel_round_files = 8;
+            }
+            let tsrs = tsrs_compiler::new_program(&Context::default(), options).expect("a program without cancellation is always created");
+            let owner = Owner { program: tsrs, _loaders: loaders };
+            let sources: Vec<_> = group.iter().filter_map(|&f| tsrs.get_source_file(&absolute(f)).map(|source| (f, source))).collect();
+            if sources.len() != group.len() {
+                return Err("a configured source is missing from its TypeScript project".into());
+            }
+            let answers = visit(owner.program, &sources, &settings)?;
+            drop(owner);
+            Ok((
+                path.clone(),
+                Arc::new(Saved {
+                    key: key.clone(),
+                    answers,
+                    inputs: recorder.take(),
+                    origin_files: Arc::clone(&origin_files),
+                    prepared: std::sync::OnceLock::new(),
+                }),
+            ))
+        })?
+    };
+    if max_par <= 1 {
+        for (idx, slot) in results.iter().enumerate() {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(compile_one(idx));
+        }
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..max_par {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= misses_len {
+                            break;
+                        }
+                        let res = compile_one(idx);
+                        *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
+            }
+        });
+    }
     let mut compiled: Vec<(Option<String>, Arc<Saved>)> = Vec::with_capacity(misses_len);
-    while !misses.is_empty() {
-        let take = misses.len().min(MAX_PARALLEL_PROJECTS);
-        let chunk: Vec<_> = misses.drain(..take).collect();
-        let wave: Vec<(Option<String>, Arc<Saved>)> = typecheck::on_checker_thread(|| {
-            chunk
-                .into_par_iter()
-                .map(|(path, group, key)| -> Result<(Option<String>, Arc<Saved>), String> {
-                    let group_region = tsrs_core::arena::Region::new_scratch(1 << 20);
-                    let _group = group_region.enter();
-                    let recorder = Arc::new(reads::Recorder::new(Arc::clone(&snapshot_fs)));
-                    let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::clone(&recorder)));
-                    let host = ConfigHost::new(Arc::clone(&fs), root.clone());
-                    let config = path.as_ref().and_then(|tsconfig| {
-                        let (config, diagnostics) =
-                            tsrs_tsoptions::get_parsed_command_line_of_config_file(tsconfig, None, None, &host, None);
-                        diagnostics
-                            .is_empty()
-                            .then_some(config)
-                            .flatten()
-                            .filter(|config| config.config_file.is_none_or(|file| file.source_file.diagnostics().is_empty()))
-                    });
-                    let mut config = config.unwrap_or_else(|| inferred(&root, &*fs, group.iter().copied().map(absolute).collect()));
-                    // A same-stem file of higher extension priority can hide a requested source.
-                    let mut roots = config.file_names().to_vec();
-                    let known: BTreeSet<_> = config.file_names().iter().collect();
-                    roots.extend(group.iter().copied().map(absolute).filter(|path| !known.contains(path)));
-                    if roots.len() != config.file_names().len() {
-                        config = config.with_file_names(roots);
-                    }
-                    let mut options = (*config.compiler_options().expect("a parsed config has compiler options")).clone();
-                    if let Ok(threads) = std::env::var("RAYON_NUM_THREADS")
-                        && let Ok(count) = threads.parse::<i64>()
-                        && count > 0
-                    {
-                        options.checkers = Some(count);
-                    }
-                    let paths = Arc::make_mut(options.paths.get_or_insert_with(Default::default));
-                    for (name, targets) in &key.aliases {
-                        paths.entry(name.clone()).or_insert_with(|| targets.clone());
-                    }
-                    let settings = Arc::new(Config {
-                        path: path.as_deref().map(|p| p.strip_prefix(&root).unwrap_or(p).trim_start_matches('/').to_owned()),
-                        strict_null_checks: options.get_strict_option_value(options.strict_null_checks),
-                        no_unchecked_indexed_access: options.no_unchecked_indexed_access.is_true(),
-                        exact_optional_property_types: options.exact_optional_property_types.is_true(),
-                    });
-                    config.parsed_config.compiler_options = Some(P::new(options));
-                    let directory = path.as_deref().map(tspath::get_directory_path).unwrap_or_else(|| root.clone());
-                    let host =
-                        tsrs_compiler::new_compiler_host(&directory, Arc::clone(&fs), &bundled::default_lib_path(), None, None, None);
-                    let mut options = ProgramOptions::new(P::new(config), host);
-                    options.use_source_of_project_reference = true;
-                    // The compiler's parallel loader and binder run on long-lived pool threads.
-                    // Their arenas need the same lifetime as this program, including its teardown.
-                    let loaders = Arc::new(tsrs_compiler::ProgramRegions::default());
-                    options.regions = Some(Arc::clone(&loaders));
-                    options.checker_regions = true;
-                    options.checker_diagnostic_regions = true;
-                    options.size_load_pool = true;
-                    if misses_len > 1 {
-                        options.build_checkers = true;
-                        options.min_parallel_round_files = 8;
-                    }
-                    let tsrs =
-                        tsrs_compiler::new_program(&Context::default(), options).expect("a program without cancellation is always created");
-                    let owner = Owner { program: tsrs, _loaders: loaders };
-                    let sources: Vec<_> =
-                        group.iter().filter_map(|&f| tsrs.get_source_file(&absolute(f)).map(|source| (f, source))).collect();
-                    if sources.len() != group.len() {
-                        return Err("a configured source is missing from its TypeScript project".into());
-                    }
-                    let answers = visit(owner.program, &sources, &settings)?;
-                    drop(owner);
-                    Ok((
-                        path,
-                        Arc::new(Saved {
-                            key,
-                            answers,
-                            inputs: recorder.take(),
-                            origin_files: Arc::clone(&origin_files),
-                            prepared: std::sync::OnceLock::new(),
-                        }),
-                    ))
-                })
-                .collect::<Result<Vec<_>, String>>()
-        })??;
-        compiled.extend(wave);
+    for slot in results {
+        let res = slot.into_inner().unwrap_or_else(|e| e.into_inner()).expect("every miss is processed");
+        compiled.push(res?);
     }
     if use_disk_cache {
         compiled.par_iter().for_each(|(path, saved)| {
@@ -436,4 +463,42 @@ pub(in crate::front) fn with_projects_ignoring(
         batch.projects.insert(path, saved);
     }
     Ok(batch)
+}
+
+/// Process-wide semaphore bounding simultaneous live `tsrs` compiler instances so we saturate
+/// multi-core CPUs without exceeding `tsrs_core`'s 32 GiB compressed-pointer arena.
+pub(super) struct TsrsPermit;
+
+fn tsrs_gate() -> &'static (Mutex<usize>, std::sync::Condvar, usize) {
+    static GATE: std::sync::OnceLock<(Mutex<usize>, std::sync::Condvar, usize)> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| {
+        let limit = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.div_ceil(2).clamp(1, 16))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get).div_ceil(2).clamp(4, 16));
+        (Mutex::new(0), std::sync::Condvar::new(), limit)
+    })
+}
+
+impl TsrsPermit {
+    pub(super) fn acquire() -> Self {
+        let (lock, cvar, limit) = tsrs_gate();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= *limit {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for TsrsPermit {
+    fn drop(&mut self) {
+        let (lock, cvar, _) = tsrs_gate();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
 }

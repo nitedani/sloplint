@@ -1338,7 +1338,7 @@ function stats(file) {
   return el('span','stats',el('span','plus','+'+plus),el('span','minus','−'+minus));
 }
 
-function diff(file, {single, original, inline, multiple, collapsible = false}) {
+function diff(file, {single, original, inline, multiple, collapsible = false, fixes = []}) {
   const title = el('figcaption','tools file-head',icon('file'),pathLabel(fileName(file)));
   const renamed = file.path && file.path !== file.oldPath;
   const from = file.renamedFrom ?? (renamed && file.oldPath);
@@ -1354,7 +1354,9 @@ function diff(file, {single, original, inline, multiple, collapsible = false}) {
     if (file.hunks.length > 1) {
       body.append(el('div','tools hunk',el('code','',text.split('\n',1)[0]),copyButton('Copy hunk',() => file.header+text)));
     }
-    body.append(hunk(text,single,highlight));
+    const block = hunk(text,single,highlight);
+    diffFixOps.attachHunkTip(block, fixes, text);
+    body.append(block);
   }
   if (inline) return body;
   if (collapsible) {
@@ -1367,7 +1369,7 @@ function diff(file, {single, original, inline, multiple, collapsible = false}) {
     fold.setAttribute(expanded,'true');
     title.append(fold);
   }
-  return el('figure','',title,body);
+  return diffFixOps.decorateFigure(title, body, fixes);
 }
 
 function differentFiles(files,parent) {
@@ -2272,6 +2274,99 @@ function filesTotals(files) {
   }, {plus: 0, minus: 0});
 }
 
+const diffFixOps = {
+  findingOf(move) {
+    const idx = move.clearsIndices?.[0];
+    if (Number.isInteger(idx) && findings[idx]) return findings[idx];
+    const key = move.clears?.[0] ?? move.aims?.[0];
+    return key ? findings.find(f => f.key === key) : null;
+  },
+  hunkRange(text) {
+    const m = text.split('\n', 1)[0]?.match(fullHunkHeader);
+    if (!m) return null;
+    const start = Number(m[1]);
+    const count = m[2] == null ? 1 : Math.max(Number(m[2]), 1);
+    return [start, start + count];
+  },
+  entryForMove(id, file) {
+    const m = moves[id];
+    if (!m) return null;
+    const f = diffFixOps.findingOf(m);
+    const ranges = file.hunks.map(diffFixOps.hunkRange).filter(Boolean);
+    return {
+      priority: f?.priority ?? '',
+      rule: f?.rule ?? m.kind ?? '',
+      title: moveTitle(m),
+      ranges,
+    };
+  },
+  indexForSelected(selectedSet) {
+    const byFile = new Map();
+    for (const id of includedMoves) {
+      if (!selectedSet.has(id)) continue;
+      for (const f of patches.get(moves[id]?.patchId) ?? []) {
+        const entry = diffFixOps.entryForMove(id, f);
+        if (!entry) continue;
+        const key = fileName(f);
+        const list = byFile.get(key) ?? [];
+        list.push(entry);
+        byFile.set(key, list);
+      }
+    }
+    return byFile;
+  },
+  formatLine(entry) {
+    const tag = entry.priority ? entry.priority.toUpperCase() + ' ' : '';
+    const rule = entry.rule ? '[' + entry.rule + '] ' : '';
+    return tag + rule + entry.title;
+  },
+  tooltipText(entries) {
+    if (!entries.length) return undefined;
+    return entries.map(diffFixOps.formatLine).join('\n');
+  },
+  tooltipForHunk(entries, text) {
+    if (!entries.length) return undefined;
+    const range = diffFixOps.hunkRange(text);
+    if (!range) return diffFixOps.tooltipText(entries);
+    const hits = entries.filter(e => e.ranges.some(([s, end]) => s < range[1] && range[0] < end));
+    return diffFixOps.tooltipText(hits.length ? hits : entries);
+  },
+  attachHunkTip(block, entries, text) {
+    const tip = diffFixOps.tooltipForHunk(entries, text);
+    if (tip) block.title = tip;
+  },
+  decorateFigure(title, body, entries) {
+    const strip = diffFixOps.renderStrip(entries);
+    const fig = strip ? el('figure', '', title, strip, body) : el('figure', '', title, body);
+    const tip = diffFixOps.tooltipText(entries);
+    if (tip) {
+      title.title = tip;
+      fig.dataset.fixes = String(entries.length);
+    }
+    return fig;
+  },
+  renderPill(entry) {
+    const pill = el('span', 'diff-fix-pill');
+    if (entry.priority) pill.append(el('span', 'badge ' + entry.priority, entry.priority.toUpperCase()));
+    if (entry.rule) pill.append(el('span', 'diff-fix-rule', entry.rule));
+    pill.append(el('span', 'diff-fix-text', clipped(entry.title, 72)));
+    pill.title = diffFixOps.formatLine(entry);
+    return pill;
+  },
+  renderStrip(entries) {
+    if (!entries.length) return null;
+    const strip = el('div', 'diff-fixes');
+    const visible = entries.slice(0, 3);
+    for (const entry of visible) strip.append(diffFixOps.renderPill(entry));
+    if (entries.length > visible.length) {
+      const more = el('span', 'diff-fix-more', '+' + (entries.length - visible.length) + ' more');
+      more.title = diffFixOps.tooltipText(entries.slice(visible.length));
+      strip.append(more);
+    }
+    return strip;
+  },
+};
+
 function renderDiffSlots(shown, opts) {
   const {list, indexSlot, patch, single, setAllSelected} = opts;
   for (const slot of list.children) {
@@ -2287,24 +2382,27 @@ function renderDiffSlots(shown, opts) {
       reselect.className = 'picker-action';
       list.append(el('div', 'picker-empty', el('p', 'muted', 'No refactors selected.'), reselect));
     } else if (includedMoves.length === 0 && groups.length > 0) {
-      list.append(el('p', 'muted', 'No verified patch selected. Inspect alternatives below.'));
+      list.append(el('p', 'muted', 'No verified patch selected.'));
     } else {
       list.append(el('p', 'muted', 'No matching file diffs.'));
     }
     return;
   }
+  const fixesByFile = diffFixOps.indexForSelected(reader.selectedMoves);
   if (shown.length > 6) {
     indexSlot.append(el('div', 'file-index', ...shown.map((file, idx) => fileIndexRow(file, idx, patch))));
   }
   for (const [idx, file] of shown.entries()) {
     const slot = el('div', 'file');
     slot.dataset.fileIndex = String(idx);
+    const fileFixes = fixesByFile.get(fileName(file)) ?? [];
     const drawFile = () => slot.append(diff(file, {
       single,
       original: file,
       inline: false,
       multiple: shown.length > 1,
       collapsible: shown.length > 1,
+      fixes: fileFixes,
     }));
     list.append(slot);
     if (shown.length > 6) {
@@ -2392,7 +2490,6 @@ function combinedReview(rows) {
   const editSel = includedMoves.length > 0
     ? archMapOps.buildEditSelection(checkboxes, setAllSelected, () => refreshDiffs())
     : null;
-  const alternatives = archMapOps.buildAlternatives(allowedNames);
 
   function refreshDiffs() {
     const verified = !includedMoves.length || archMapOps.isVerifiedSelection(reader.selectedMoves);
@@ -2406,9 +2503,7 @@ function combinedReview(rows) {
     });
     const diffsEntry = entries.get('diffs');
     if (diffsEntry) {
-      diffsEntry.number.textContent = combined.length || shown.length
-        ? count(shown.length, 'file')
-        : count(archMapOps.alternativeEntries().length, 'alternative');
+      diffsEntry.number.textContent = count(shown.length, 'file');
     }
 
     pressed(split, !single);
@@ -2426,7 +2521,6 @@ function combinedReview(rows) {
   box.append(patchBar);
   if (editSel) box.append(editSel.disclosure);
   box.append(cycleSlot, patch);
-  if (alternatives) box.append(alternatives);
   refreshDiffs();
   return box;
 }
@@ -2527,10 +2621,8 @@ function updateViewEntry(view, opts) {
       const selectedFiles = composeSelectedFiles(reader.selectedMoves);
       const shownCount = filtering ? selectedFiles.filter(f => view.filtered.some(r => fileName(r.item) === fileName(f))).length : selectedFiles.length;
       view.number.textContent = count(shownCount,'file');
-    } else if (combined.length > 0) {
-      view.number.textContent = count(total,'file');
     } else {
-      view.number.textContent = count(archMapOps.alternativeEntries().length,'alternative');
+      view.number.textContent = count(total,'file');
     }
   } else {
     view.number.textContent = total;
@@ -3091,18 +3183,6 @@ const archMapOps = {
     for (const id of includedMoves) if (!selectedSet.has(id)) return false;
     return true;
   },
-  alternativeEntries() {
-    const out = [];
-    const seen = new Set();
-    for (const group of groups) {
-      for (const e of group) {
-        if (included.has(e.move) || seen.has(e.move)) continue;
-        seen.add(e.move);
-        out.push({entry: e, group});
-      }
-    }
-    return out;
-  },
   buildEditSelection(checkboxes, setAllSelected, onChange) {
     const editCountNode = el('span', 'patch-disclosure-meta', reader.selectedMoves.size + ' of ' + includedMoves.length + ' refactors');
     const summary = el('summary', '', el('span', 'patch-disclosure-title', 'Edit selection'), editCountNode);
@@ -3154,47 +3234,6 @@ const archMapOps = {
     );
     const disclosure = el('details', 'patch-disclosure patch-edit-selection', summary, body);
     return {disclosure, editCountNode};
-  },
-  buildAlternatives(allowedNames) {
-    const query = fields[0]?.value.trim().toLowerCase() ?? '';
-    const alts = archMapOps.alternativeEntries().filter(({entry}) => {
-      if (!allowedNames) return true;
-      const m = moves[entry.move];
-      if (!m) return false;
-      const files = patches.get(m.patchId) ?? [];
-      if (files.some(f => allowedNames.has(fileName(f))) || allowedNames.has(m.path)) return true;
-      if (query) {
-        const hay = (moveTitle(m) + ' ' + m.path + ' ' + (m.kind ?? '') + ' ' + (m.aims ?? []).join(' ')).toLowerCase();
-        return hay.includes(query);
-      }
-      return false;
-    });
-    if (!alts.length) return null;
-    const onlyOrInstead = alts.every(({entry}) => entry.relation === 'orinstead');
-    const summary = el('summary', '',
-      el('span', 'patch-disclosure-title', (onlyOrInstead ? 'Alternatives' : 'Other verified fixes') + ' (' + alts.length + ')'),
-      el('span', 'patch-disclosure-meta', onlyOrInstead ? 'Alternate ways to fix the same issues' : 'Not included in the combined patch above'),
-    );
-    const list = el('div', 'alt-list');
-    for (const {entry, group} of alts) {
-      const m = moves[entry.move];
-      const files = patches.get(m.patchId);
-      const excluded = plan.endstate.excluded?.find(x => x.node === nodes.get(entry.move));
-      const reason = excluded?.reason ?? entry.delta ?? '';
-      const title = el('span', 'outcome',
-        prose(clipped(moveTitle(m))),
-        el('small', 'alternative', entry.relation === 'orinstead' ? 'Alternative' : 'Not in combined patch'),
-      );
-      const meta = el('span', 'meta', el('bdi', 'where', shortPath(m.path)));
-      if (files?.length > 1) meta.append(count(files.length, 'file'));
-      if (reason) meta.append(el('span', 'alt-reason', prose(clipped(reason, 90))));
-      const section = expand(el('span', 'move-title', title, meta), () => moveBody(entry, group), false);
-      section.id = 'm-' + entry.move;
-      section.className = 'alt-move';
-      section.tabIndex = -1;
-      list.append(section);
-    }
-    return el('details', 'patch-disclosure patch-alternatives', summary, el('div', 'patch-disclosure-body', list));
   },
   targetLineTotals(clearedIndices, clearedKeys) {
     const byFile = new Map();

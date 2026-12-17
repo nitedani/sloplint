@@ -156,11 +156,15 @@ fn internal_only_changes(program: &Program, previous: &Program, root: &str, requ
             if b_slice.is_some() && b_slice == a_slice {
                 return true;
             }
-            if bd.kind == DeclKind::Function
+            if matches!(bd.kind, DeclKind::Function | DeclKind::Const)
                 && let (Some(bf_idx), Some(af_idx)) = (bd.function, ad.function)
                 && let (Some(bf), Some(af)) = (before.functions.get(bf_idx), after.functions.get(af_idx))
             {
-                return (!require_explicit_return || bf.returns.is_some())
+                let same_const_head = bd.kind == DeclKind::Function
+                    || old_text.get(bd.span.start as usize..bf.span.start as usize)
+                        == after_text.get(ad.span.start as usize..af.span.start as usize);
+                return same_const_head
+                    && (!require_explicit_return || bf.returns.is_some())
                     && bf.returns == af.returns
                     && bf.name == af.name
                     && bf.is_async == af.is_async
@@ -263,6 +267,62 @@ pub fn check_files_fast(
     }
     let findings = checks.finish_fast(base, snapshot, after_facts)?;
     Ok((projects, findings))
+}
+
+/// Fast single-tsconfig TypeScript semantic diagnostic count for ONE target file (including
+/// test/spec files skipped by lint scheduling), running zero lint rules and zero oracle queries.
+pub fn type_errors_for_file(base: &Program, snapshot: &crate::snapshot::Snapshot, target: FileId) -> Result<BTreeMap<u32, usize>, String> {
+    let snapshot_files = typecheck::sources_from(snapshot);
+    let empty = Queries::new();
+    let request = Request {
+        program: base,
+        files: vec![target],
+        lint_only: false,
+        disk_cache: false,
+        checks: None,
+        lint_files: None,
+        queries: &empty,
+        snapshot_files,
+    };
+    let batch = with_projects_ignoring(request, None, None, |tsrs, sources, _| {
+        let mut out = Answers::default();
+        if sources.is_empty() {
+            return Ok(out);
+        }
+        tsrs.bind_source_files();
+        let list: Vec<_> = sources.iter().map(|&(_, s)| s).collect();
+        let errs: Vec<Mutex<BTreeMap<u32, usize>>> = sources.iter().map(|_| Mutex::new(BTreeMap::new())).collect();
+        let pooled = tsrs.for_each_checker_group(&Context::default(), &list, |checker, index, file| {
+            let diagnostics = tsrs.get_semantic_diagnostics_with_checker(&Context::default(), checker, file);
+            let mut map = errs[index].lock().unwrap_or_else(|e| e.into_inner());
+            for diagnostic in diagnostics {
+                if diagnostic.file() != Some(file) {
+                    continue;
+                }
+                if let Ok(code) = u32::try_from(diagnostic.code()) {
+                    *map.entry(code).or_default() += 1;
+                }
+            }
+        });
+        assert!(pooled, "a program tsrs_compiler creates has a checker pool");
+        for ((fid, _), slot) in sources.iter().zip(errs) {
+            let map = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+            if !map.is_empty() {
+                out.type_errors.insert(base.files[*fid].path.clone(), map);
+            }
+        }
+        Ok(out)
+    })?;
+    let path = &base.files[target].path;
+    let mut counts = BTreeMap::new();
+    for saved in batch.projects.values() {
+        if let Some(map) = saved.answers.type_errors.get(path) {
+            for (&code, &n) in map {
+                counts.entry(code).and_modify(|cur: &mut usize| *cur = (*cur).max(n)).or_insert(n);
+            }
+        }
+    }
+    Ok(counts)
 }
 
 #[doc(hidden)]

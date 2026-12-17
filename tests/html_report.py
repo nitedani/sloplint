@@ -1344,19 +1344,17 @@ def twin_key_counting_and_alternatives(page, binary, root):
     assert summary.get_attribute("data-sim-findings") == "2"
     assert page.locator("#diffs .patch-preview-bar").is_hidden()
 
-    # 4. Alternatives disclosure preserves exclusion reasons, respects search filter, & supports #m-3 deep-link.
-    alts = page.locator("#diffs .patch-alternatives")
-    assert not alts.evaluate("d => d.open")
-    assert "Alternatives (1)" in alts.locator("> summary").inner_text()
+    # 4. Patch tab never renders the removed Alternatives / "Not in combined patch" disclosure,
+    # and renders inline fix badges + hover tooltips on every file diff.
+    assert page.locator("#diffs .patch-alternatives").count() == 0
+    assert page.locator("#diffs .diff-fixes").count() >= 1
+    assert page.locator("#diffs .diff-fix-pill").count() >= 1
+    first_tip = page.locator("#diffs figure figcaption.file-head").first.get_attribute("title") or ""
+    assert first_tip.strip(), f"expected hover tooltip on file diff header, got {first_tip!r}"
     page.locator("#q").fill("zzz_no_match_zzz")
     assert page.locator("#diffs .patch-alternatives").count() == 0
     assert "Download all 2 files" in page.locator('#diffs button[data-action="download-patch"]').inner_text()
     page.locator("#q").fill("")
-    page.goto(twin_path.as_uri() + "#m-3")
-    page.locator("#m-3 .unified").first.wait_for()
-    assert alts.evaluate("d => d.open")
-    assert page.locator("#m-3").evaluate("n => n.open && n === document.activeElement")
-    assert "Excluded because move #1 already clears this finding" in alts.inner_text()
     assert not errors, errors
 
 

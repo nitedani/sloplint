@@ -48,6 +48,7 @@ pub(super) fn compose_with(
         let mut position = start.clone();
         let mut made = Vec::<Move>::new();
         let mut made_ids = Vec::<usize>::new();
+        let mut structural_modules = BTreeSet::new();
         let mut failed = None;
         for &node in waves.iter().flatten() {
             let mv = &moves[dag.nodes[node].move_index].mv;
@@ -55,8 +56,28 @@ pub(super) fn compose_with(
                 failed = Some((node, "the binding already moved".to_string()));
                 break;
             };
+            let syntax_only = rebased
+                .edits
+                .iter()
+                .all(|e| matches!(e, super::Edit::Rewrite { .. } | super::Edit::Unite { .. } | super::Edit::Create { .. }));
+            let untouched_by_structural = syntax_only
+                && rebased.edits.iter().all(|e| match e {
+                    super::Edit::Rewrite { file, .. } | super::Edit::Unite { file, .. } => !structural_modules.contains(file),
+                    super::Edit::Create { .. } => true,
+                    _ => false,
+                });
+            if untouched_by_structural {
+                // Syntax-only move on a module untouched by prior structural moves already passed
+                // `blunder::check` at `start` and `Judge` in Phase 1, and `Board::apply` is a no-op.
+                made.push(rebased);
+                made_ids.push(node);
+                continue;
+            }
             match search::step(&position, &rebased, cx, links) {
                 Ok((next, _)) => {
+                    if !syntax_only {
+                        structural_modules.extend(search::edited_modules(&position.board, &[&rebased]));
+                    }
                     position = next;
                     made.push(rebased);
                     made_ids.push(node);
@@ -65,6 +86,9 @@ pub(super) fn compose_with(
                     // A zero-credit provider is legal only as part of the line
                     // whose concrete postcondition it enables. All other
                     // blunder checks precede OnlyMoves.
+                    if !syntax_only {
+                        structural_modules.extend(search::edited_modules(&position.board, &[&rebased]));
+                    }
                     position = position.after(&rebased);
                     made.push(rebased);
                     made_ids.push(node);

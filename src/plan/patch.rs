@@ -174,6 +174,15 @@ impl Patch {
     }
 
     pub fn ensure_unified(&mut self) {
+        if self.files.len() > 1 {
+            use rayon::prelude::*;
+            self.files.par_iter_mut().for_each(|file| {
+                if file.unified.is_empty() {
+                    file.unified = unified(&file.path, file.before.as_deref(), file.after.as_deref());
+                }
+            });
+            return;
+        }
         for file in &mut self.files {
             if file.unified.is_empty() {
                 file.unified = unified(&file.path, file.before.as_deref(), file.after.as_deref());

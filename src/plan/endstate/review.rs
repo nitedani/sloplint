@@ -681,8 +681,20 @@ pub fn select(dag: &RefactorDag, moves: &[Scored], patches: &[Patch], cx: &PlanC
         }
         states = next.into_iter().flat_map(|((s, ..), v)| v.into_iter().map(move |c| (s.clone(), c))).collect();
         if states.len() > max_dp_states {
-            states.sort_by_key(|(s, c)| Reverse((s.used.refuted.len(), impact::score(&c.causes, &c.effects, &c.work))));
-            states.truncate(max_dp_states);
+            // Retain the top states per `(refuted, files)` bucket sorted by total value cured
+            // (never truncating by ROI alone, which would drop 100-file states in favor of tiny ones).
+            let mut by_bucket: BTreeMap<(usize, usize), Vec<(Space, Candidate)>> = BTreeMap::new();
+            for st in states {
+                by_bucket.entry((st.0.used.refuted.len(), st.0.used.files)).or_default().push(st);
+            }
+            let mut pruned = Vec::with_capacity(by_bucket.len() * 2);
+            for (_, mut bucket) in by_bucket {
+                bucket
+                    .sort_by_key(|(s, c)| Reverse((c.causes.value, Reverse(s.used.lines), impact::score(&c.causes, &c.effects, &c.work))));
+                bucket.truncate(2);
+                pruned.extend(bucket);
+            }
+            states = pruned;
         }
     }
     let mut chosen = states

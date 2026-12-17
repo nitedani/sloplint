@@ -524,7 +524,6 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
   border:1px solid var(--line); border-radius:10px; background:var(--paper);
   margin-bottom:12px; overflow:hidden;
 }
-.patch-alternatives { margin-top:16px; margin-bottom:0 }
 .patch-disclosure > summary {
   width:100%; min-height:40px; padding:8px 12px; gap:8px; color:var(--ink);
   font:550 13px/20px var(--sans);
@@ -548,11 +547,19 @@ textarea { width:100%; display:block; min-height:150px; margin:12px 0; color:inh
 .move-inspect[open] { flex-basis:100%; padding:8px 8px 4px; border-top:1px solid var(--line) }
 .move-inspect > summary { min-height:30px; padding:4px 8px; font-size:12px; color:var(--muted) }
 .picker-empty { display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:16px 0 }
-.alt-list { display:grid }
-.alt-move { padding-block:6px }
-.alt-move:not(:first-child) { border-top:1px solid var(--line) }
-.alt-move > summary { width:100%; padding:6px 4px; gap:10px }
-.alt-reason { color:var(--muted); font-size:12px }
+.diff-fixes {
+  display:flex; flex-wrap:wrap; align-items:center; gap:6px;
+  padding:6px 12px; border-bottom:1px solid var(--line);
+  background:var(--surface-card); font:450 12px/18px var(--sans); color:var(--muted);
+}
+.diff-fix-pill {
+  display:inline-flex; align-items:center; gap:5px; max-width:100%;
+  padding:2px 8px; border-radius:999px; border:1px solid var(--line);
+  background:var(--paper); color:var(--ink); font-size:12px; line-height:17px;
+}
+.diff-fix-pill .diff-fix-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:52ch }
+.diff-fix-pill .diff-fix-rule { font:500 11px/16px var(--mono); color:var(--muted) }
+.diff-fix-more { font:500 11px/16px var(--mono); color:var(--muted); padding:2px 4px }
 .review .export-actions { display:inline-flex; flex-wrap:wrap; align-items:center; gap:8px }
 .embedded .checked-status,.embedded .summary-actions { display:none!important }
 

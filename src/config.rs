@@ -300,6 +300,13 @@ impl Policy {
     pub fn is_excluded(&self, path: &RepoPath) -> bool {
         self.exclude.is_match(path.as_str())
     }
+
+    /// Only cap the auto-fix combined patch by `pr-oversized` when the caller explicitly asked
+    /// for `pr-oversized` via `--only`; normal whole-repo runs include every compatible verified
+    /// fix in the final patch.
+    pub fn enforce_pr_size_on_plan(&self) -> bool {
+        self.only.contains(&RuleId::of(&crate::rules::pr_oversized::RULE))
+    }
 }
 
 fn is_parse_error(rule: RuleId) -> bool {

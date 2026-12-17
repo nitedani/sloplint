@@ -177,6 +177,7 @@ fn run_tsconfig_program(
     let workspace_aliases = aliases(program, &root, &all_ids);
     let tsconfig_owned = tsconfig.clone();
 
+    let _permit = super::projects::TsrsPermit::acquire();
     typecheck::on_checker_thread(move || -> Result<ProgramRun, String> {
         let region = tsrs_core::arena::Region::new_scratch(1 << 20);
         let _entered = region.enter();

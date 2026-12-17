@@ -889,7 +889,7 @@ impl<'a> Judge<'a> {
             after_arc: std::sync::Arc<str>,
             analysis: FileAnalysis,
         }
-        let mut ready: Vec<Prepared<'_>> = Vec::with_capacity(items.len());
+        let mut eligible: Vec<(usize, FileId, &crate::model::RepoPath, &std::sync::Arc<str>)> = Vec::with_capacity(items.len());
         let mut seen_files: BTreeSet<FileId> = BTreeSet::new();
         for (slot, &(_, mv, patch)) in items.iter().enumerate() {
             if !patch.mapping.is_empty() || patch.files.len() != 1 || mv.payoff.cyclic_files != 0 || mv.mv.aims.is_empty() {
@@ -912,15 +912,25 @@ impl<'a> Judge<'a> {
             if !seen_files.insert(file_id) {
                 continue;
             }
-            let analysis = analyze_as(self.base, self.policy, file_id, after_arc);
+            eligible.push((slot, file_id, &change.path, after_arc));
+        }
+        use rayon::prelude::*;
+        let analyzed: Vec<_> = eligible
+            .into_par_iter()
+            .map(|(slot, file_id, path, after_arc)| {
+                (slot, file_id, path, after_arc, analyze_as(self.base, self.policy, file_id, after_arc))
+            })
+            .collect();
+        let mut ready: Vec<Prepared<'_>> = Vec::with_capacity(analyzed.len());
+        for (slot, file_id, path, after_arc, analysis) in analyzed {
             if !analysis.facts.parsed {
-                results[slot].1 = Some(Err(Blocker::Regression(format!("cannot parse {}", change.path))));
+                results[slot].1 = Some(Err(Blocker::Regression(format!("cannot parse {path}"))));
                 continue;
             }
             if !same_module_surface(&self.base.files[file_id], &analysis.facts) {
                 continue;
             }
-            ready.push(Prepared { slot, file_id, path: &change.path, after_arc: std::sync::Arc::clone(after_arc), analysis });
+            ready.push(Prepared { slot, file_id, path, after_arc: std::sync::Arc::clone(after_arc), analysis });
         }
         if ready.is_empty() {
             return results;
@@ -1225,6 +1235,19 @@ impl<'a> Judge<'a> {
         Ok((reg_by_path, closed))
     }
 
+    /// Fast single-tsconfig TypeScript check for `target` under `patch` (~0.25s instead of a full
+    /// whole-program rebuild), used by `choose()` to binary-search the exact culprit move behind
+    /// a cross-package `new TS<code> type error in <target>`.
+    pub fn has_ts_regression_in_file(&self, patch: &Patch, target: &crate::model::RepoPath) -> bool {
+        let Some(target_id) = self.base.file(target) else { return false };
+        let Ok(snapshot) = patch.apply(&self.base.snapshot) else { return false };
+        let Ok(after) = crate::front::oracle::type_errors_for_file(self.base, &snapshot, target_id) else {
+            return false;
+        };
+        let prior = self.base.checker.type_errors_for(target);
+        after.into_iter().any(|(code, count)| count > prior.get(&code).copied().unwrap_or_default())
+    }
+
     /// 1-shot parallel TypeScript type-error pre-filter for a wave of cone-disjoint modify-only
     /// Tier 3 candidates. Runs ONE `oracle::check_files_fast` pass over the merged wave and
     /// returns `Some(Blocker::Regression("new TS..."))` for any candidate whose cone introduces a
@@ -1379,142 +1402,145 @@ impl<'a> Judge<'a> {
         let empty_created: Vec<(crate::model::RepoPath, FileAnalysis)> = Vec::new();
         let empty_deleted: BTreeSet<FileId> = BTreeSet::new();
 
-        for (slot, &(_, mv, patch)) in items.iter().enumerate() {
-            if patch.files.is_empty() || patch.files.len() > SCOPED_CONE_MAX_TOUCHED {
-                continue;
-            }
-            if mv.mv.aims.is_empty() && mv.payoff.cyclic_files >= 0 {
-                continue;
-            }
-            if !mv.mv.aims.iter().all(|&aim| reported.get(aim).is_some_and(|r| is_scoped_cone_aim(r.finding.rule.rule()))) {
-                continue;
-            }
-            let mut valid_paths = true;
-            for change in &patch.files {
-                if is_manifest_path(&change.path) || !crate::workspace::is_source(&change.path) || self.policy.is_excluded(&change.path) {
-                    valid_paths = false;
-                    break;
+        enum ConePrep<'a> {
+            Skip,
+            Early(Result<FastChecked, Blocker>),
+            Ready(ConeItem<'a>, BTreeSet<FileId>),
+        }
+        use rayon::prelude::*;
+        let prepared: Vec<(usize, ConePrep<'_>)> = items
+            .par_iter()
+            .enumerate()
+            .map(|(slot, &(_, mv, patch))| {
+                if patch.files.is_empty() || patch.files.len() > SCOPED_CONE_MAX_TOUCHED {
+                    return (slot, ConePrep::Skip);
                 }
-                if change.after.is_none()
-                    || !self
-                        .base
-                        .file(&change.path)
-                        .is_some_and(|id| self.base.files[id].kind == FileKind::Source && !self.base.templated[id])
-                {
-                    valid_paths = false;
-                    break;
+                if mv.mv.aims.is_empty() && mv.payoff.cyclic_files >= 0 {
+                    return (slot, ConePrep::Skip);
                 }
-            }
-            if !valid_paths {
-                continue;
-            }
-            let Ok(item_snapshot) = patch.apply(&self.base.snapshot) else { continue };
-            let mut modified: BTreeMap<FileId, FileAnalysis> = BTreeMap::new();
-            let mut surface_changed_base: BTreeSet<FileId> = BTreeSet::new();
-            let mut early_err: Option<Blocker> = None;
-            let mut bail = false;
-            for change in &patch.files {
-                let Some(id) = self.base.file(&change.path) else {
-                    bail = true;
-                    break;
+                if !mv.mv.aims.iter().all(|&aim| reported.get(aim).is_some_and(|r| is_scoped_cone_aim(r.finding.rule.rule()))) {
+                    return (slot, ConePrep::Skip);
+                }
+                for change in &patch.files {
+                    if is_manifest_path(&change.path) || !crate::workspace::is_source(&change.path) || self.policy.is_excluded(&change.path)
+                    {
+                        return (slot, ConePrep::Skip);
+                    }
+                    if change.after.is_none()
+                        || !self
+                            .base
+                            .file(&change.path)
+                            .is_some_and(|id| self.base.files[id].kind == FileKind::Source && !self.base.templated[id])
+                    {
+                        return (slot, ConePrep::Skip);
+                    }
+                }
+                let Ok(item_snapshot) = patch.apply(&self.base.snapshot) else { return (slot, ConePrep::Skip) };
+                let mut modified: BTreeMap<FileId, FileAnalysis> = BTreeMap::new();
+                let mut surface_changed_base: BTreeSet<FileId> = BTreeSet::new();
+                for change in &patch.files {
+                    let Some(id) = self.base.file(&change.path) else { return (slot, ConePrep::Skip) };
+                    let Some(after) = change.after.as_deref() else { return (slot, ConePrep::Skip) };
+                    let analysis = analyze_as(self.base, self.policy, id, after);
+                    if !analysis.facts.parsed {
+                        return (slot, ConePrep::Early(Err(Blocker::Regression(format!("cannot parse {}", change.path)))));
+                    }
+                    if analysis.facts.kind != FileKind::Source {
+                        return (slot, ConePrep::Skip);
+                    }
+                    if self.base.roots.contains(&id) && public_exports(&analysis.facts) != public_exports(&self.base.files[id]) {
+                        return (slot, ConePrep::Early(Err(Blocker::Open(format!("changes entry point exports of {}", change.path)))));
+                    }
+                    if exported_surface_affects_importers(self.base, id, &analysis.facts) {
+                        surface_changed_base.insert(id);
+                    }
+                    modified.insert(id, analysis);
+                }
+                if surface_changed_base.len() > SCOPED_CONE_MAX_TOUCHED {
+                    return (slot, ConePrep::Skip);
+                }
+                let touched_base: BTreeSet<FileId> = modified.keys().copied().collect();
+                if has_risky_semantic_state(self.base, patch, &[mv], reported, &touched_base, &self.visible, self.policy) {
+                    return (slot, ConePrep::Skip);
+                }
+                match check_delta_safety(self.base, self.policy, &modified, &empty_created) {
+                    DeltaCheck::Ok => {}
+                    DeltaCheck::Regression(msg) => return (slot, ConePrep::Early(Err(Blocker::Regression(msg)))),
+                    DeltaCheck::Ambiguous => return (slot, ConePrep::Skip),
+                }
+                let importer_cone = transitive_importers(self.base, &surface_changed_base, &touched_base);
+                if importer_cone.len() > SCOPED_CONE_MAX_IMPORTERS {
+                    return (slot, ConePrep::Skip);
+                }
+                let new_bare = modified.iter().any(|(&id, a)| {
+                    let old_bare: BTreeSet<&str> = self.base.files[id]
+                        .imports
+                        .iter()
+                        .map(|i| i.specifier.as_str())
+                        .filter(|s| !s.starts_with('.') && !s.starts_with('/'))
+                        .collect();
+                    a.facts
+                        .imports
+                        .iter()
+                        .any(|i| !i.specifier.starts_with('.') && !i.specifier.starts_with('/') && !old_bare.contains(i.specifier.as_str()))
+                });
+                if new_bare {
+                    return (slot, ConePrep::Skip);
+                }
+                let Some(overlay) =
+                    GraphOverlay::build(self.base, &item_snapshot, &modified, &empty_created, &empty_deleted, &surface_changed_base)
+                else {
+                    return (slot, ConePrep::Skip);
                 };
-                let Some(after) = change.after.as_deref() else {
-                    bail = true;
-                    break;
+                let mut regressions = Vec::new();
+                let mut closed: BTreeMap<Key, usize> = BTreeMap::new();
+                overlay.check_missing_imports(&mut regressions, &mut closed, &self.visible);
+                if !regressions.is_empty() {
+                    return (slot, ConePrep::Early(Ok(FastChecked { closed, cycles_delta: 0, regressions })));
+                }
+                let Some(cycles_delta) = overlay.check_cycles(self.policy, &self.visible, &mut regressions, &mut closed) else {
+                    return (slot, ConePrep::Skip);
                 };
-                let analysis = analyze_as(self.base, self.policy, id, after);
-                if !analysis.facts.parsed {
-                    early_err = Some(Blocker::Regression(format!("cannot parse {}", change.path)));
-                    break;
+                let Some(surviving_god_modules) = overlay.check_structural_rules(self.policy, &self.visible, &mut regressions, &mut closed)
+                else {
+                    return (slot, ConePrep::Skip);
+                };
+                let mut cone_paths = BTreeSet::new();
+                let mut cone_ids = BTreeSet::new();
+                for &id in modified.keys().chain(&importer_cone) {
+                    cone_paths.insert(self.base.files[id].path.clone());
+                    cone_ids.insert(id);
                 }
-                if analysis.facts.kind != FileKind::Source {
-                    bail = true;
-                    break;
+                (
+                    slot,
+                    ConePrep::Ready(
+                        ConeItem {
+                            slot,
+                            patch,
+                            modified,
+                            importer_cone,
+                            cone_paths,
+                            surviving_god_modules,
+                            cycles_delta,
+                            regressions,
+                            closed,
+                        },
+                        cone_ids,
+                    ),
+                )
+            })
+            .collect();
+        for (slot, prep) in prepared {
+            match prep {
+                ConePrep::Skip => {}
+                ConePrep::Early(res) => results[slot].1 = Some(res),
+                ConePrep::Ready(item, cone_ids) => {
+                    if cone_ids.is_disjoint(&used_cone) {
+                        used_cone.extend(cone_ids);
+                        ready.push(item);
+                    }
                 }
-                if self.base.roots.contains(&id) && public_exports(&analysis.facts) != public_exports(&self.base.files[id]) {
-                    early_err = Some(Blocker::Open(format!("changes entry point exports of {}", change.path)));
-                    break;
-                }
-                if exported_surface_affects_importers(self.base, id, &analysis.facts) {
-                    surface_changed_base.insert(id);
-                }
-                modified.insert(id, analysis);
             }
-            if let Some(err) = early_err {
-                results[slot].1 = Some(Err(err));
-                continue;
-            }
-            if bail || surface_changed_base.len() > SCOPED_CONE_MAX_TOUCHED {
-                continue;
-            }
-            let touched_base: BTreeSet<FileId> = modified.keys().copied().collect();
-            if has_risky_semantic_state(self.base, patch, &[mv], reported, &touched_base, &self.visible, self.policy) {
-                continue;
-            }
-            match check_delta_safety(self.base, self.policy, &modified, &empty_created) {
-                DeltaCheck::Ok => {}
-                DeltaCheck::Regression(msg) => {
-                    results[slot].1 = Some(Err(Blocker::Regression(msg)));
-                    continue;
-                }
-                DeltaCheck::Ambiguous => continue,
-            }
-            let importer_cone = transitive_importers(self.base, &surface_changed_base, &touched_base);
-            if importer_cone.len() > SCOPED_CONE_MAX_IMPORTERS {
-                continue;
-            }
-            // Ensure this item's full cone is disjoint from every previously queued item in the batch.
-            if touched_base.iter().chain(&importer_cone).any(|f| used_cone.contains(f)) {
-                continue;
-            }
-            let new_bare = modified.iter().any(|(&id, a)| {
-                let old_bare: BTreeSet<&str> = self.base.files[id]
-                    .imports
-                    .iter()
-                    .map(|i| i.specifier.as_str())
-                    .filter(|s| !s.starts_with('.') && !s.starts_with('/'))
-                    .collect();
-                a.facts
-                    .imports
-                    .iter()
-                    .any(|i| !i.specifier.starts_with('.') && !i.specifier.starts_with('/') && !old_bare.contains(i.specifier.as_str()))
-            });
-            if new_bare {
-                continue;
-            }
-            let Some(overlay) =
-                GraphOverlay::build(self.base, &item_snapshot, &modified, &empty_created, &empty_deleted, &surface_changed_base)
-            else {
-                continue;
-            };
-            let mut regressions = Vec::new();
-            let mut closed: BTreeMap<Key, usize> = BTreeMap::new();
-            overlay.check_missing_imports(&mut regressions, &mut closed, &self.visible);
-            if !regressions.is_empty() {
-                results[slot].1 = Some(Ok(FastChecked { closed, cycles_delta: 0, regressions }));
-                continue;
-            }
-            let Some(cycles_delta) = overlay.check_cycles(self.policy, &self.visible, &mut regressions, &mut closed) else { continue };
-            let Some(surviving_god_modules) = overlay.check_structural_rules(self.policy, &self.visible, &mut regressions, &mut closed)
-            else {
-                continue;
-            };
-            let mut cone_paths = BTreeSet::new();
-            for &id in modified.keys().chain(&importer_cone) {
-                cone_paths.insert(self.base.files[id].path.clone());
-                used_cone.insert(id);
-            }
-            ready.push(ConeItem {
-                slot,
-                patch,
-                modified,
-                importer_cone,
-                cone_paths,
-                surviving_god_modules,
-                cycles_delta,
-                regressions,
-                closed,
-            });
         }
         if ready.is_empty() {
             return results;
