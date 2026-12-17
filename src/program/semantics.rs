@@ -482,10 +482,21 @@ pub fn solve(program: &Program, previous: Option<&Program>) -> Solution {
     }
     let dependencies = Dependencies::new(program);
     let needs = demand::backward(program);
+    #[cfg(feature = "profiling")]
+    let dirty_before_inv = changes.as_ref().map_or(program.files.len(), |ch| ch.dirty.len());
     if let (Some(old), Some(ch)) = (previous, &mut changes) {
         dependencies.invalidate(program, old, &needs, ch);
     }
     let mut dirty = changes.as_ref().map_or_else(|| (0..program.files.len()).collect(), |ch| ch.dirty.clone());
+    #[cfg(feature = "profiling")]
+    if previous.is_some() {
+        let barrels = program.files.iter().filter(|f| super::dependencies::is_pure_barrel(f)).count();
+        eprintln!(
+            "{{\"stage\":\"sem-dirty\",\"before_inv\":{dirty_before_inv},\"after_inv\":{},\"barrels\":{barrels},\"total\":{}}}",
+            dirty.len(),
+            program.files.len()
+        );
+    }
     let old_to_new_file = changes.as_ref().filter(|ch| !ch.map.identity).map(|ch| ch.map.old_to_new_file.as_slice());
     let new_to_old_fn = changes.as_ref().map(|ch| ch.map.new_to_old_fn.as_slice());
     let summaries = summaries::update(program, previous, &mut dirty, old_to_new_file, new_to_old_fn);

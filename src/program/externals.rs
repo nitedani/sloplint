@@ -160,21 +160,7 @@ fn try_reuse(
     if program.snapshot.root != key.root || program.snapshot.rev != key.rev || manifests != key.manifests.as_slice() {
         return None;
     }
-    let exact_demands = sigs == key.demands.as_slice();
-    if !exact_demands {
-        if key.lib_touches_user || key.has_user_refs || sigs.len() > key.demands.len() {
-            return None;
-        }
-        // Subset reuse: deleting/simplifying imports in a refactor leaves every remaining
-        // library summary valid when libraries never reference user code.
-        if !sigs.iter().all(|s| key.demands.binary_search(s).is_ok()) {
-            return None;
-        }
-    }
     let same_counts = program.files.len() == key.user_file_count && program.calls.functions.len() == key.user_fn_count;
-    if key.has_user_refs && !same_counts {
-        return None;
-    }
     if key.lib_touches_user || key.has_user_refs {
         for path in &key.user_deps {
             let old_f = prev.file(path)?;
@@ -182,9 +168,30 @@ fn try_reuse(
             if !std::ptr::eq(&*prev.files[old_f], &*program.files[new_f]) {
                 return None;
             }
-            if key.has_user_refs && old_f != new_f {
+            if key.has_user_refs && (old_f != new_f || prev.functions_of(old_f) != program.functions_of(new_f)) {
                 return None;
             }
+        }
+    }
+    fn parent_dir(p: &RepoPath) -> &Path {
+        Path::new(p.as_str()).parent().unwrap_or_else(|| Path::new(""))
+    }
+    let exact_demands = sigs == key.demands.as_slice();
+    if !exact_demands {
+        let dir_demands: BTreeSet<_> = key
+            .demands
+            .iter()
+            .map(|d| (parent_dir(&d.importer), &d.specifier, d.edge_kind, d.conditions, &d.export_path, &d.resolution))
+            .collect();
+        // Subset & same-directory sibling reuse: deleting/moving imports within an existing
+        // package directory leaves every library resolution and summary identical once every
+        // `user_deps` file is verified unchanged above.
+        let all_covered = sigs.iter().all(|s| {
+            key.demands.binary_search(s).is_ok()
+                || dir_demands.contains(&(parent_dir(&s.importer), &s.specifier, s.edge_kind, s.conditions, &s.export_path, &s.resolution))
+        });
+        if !all_covered {
+            return None;
         }
     }
     let disk_unchanged =
@@ -205,15 +212,37 @@ fn try_reuse(
     }
     let prev_lib = &prev.installed.library;
     let mut entries: BTreeMap<(FileId, usize), BTreeMap<String, usize>> = BTreeMap::new();
+    let mut matched_exact: BTreeSet<(RepoPath, String, Edge, String)> = BTreeSet::new();
     for (path, specifier, edge_kind, name, target_idx) in &key.entry_paths {
-        let Some(locs) = demanded_imports.get(&(path.clone(), specifier.clone(), *edge_kind, name.clone())) else {
+        let lookup = (path.clone(), specifier.clone(), *edge_kind, name.clone());
+        let Some(locs) = demanded_imports.get(&lookup) else {
             if exact_demands {
                 return None;
             }
             continue;
         };
+        matched_exact.insert(lookup);
         for &(new_file, import_idx) in locs {
             entries.entry((new_file, import_idx)).or_default().insert(name.clone(), *target_idx);
+        }
+    }
+    if !exact_demands && matched_exact.len() < demanded_imports.len() {
+        let mut by_dir: BTreeMap<(&Path, &str, Edge, &str, Vec<Runtime>), usize> = BTreeMap::new();
+        for (path, specifier, edge_kind, name, target_idx) in &key.entry_paths {
+            let runtimes = Runtime::of(path.as_str()).to_vec();
+            by_dir.entry((parent_dir(path), specifier.as_str(), *edge_kind, name.as_str(), runtimes)).or_insert(*target_idx);
+        }
+        for (lookup, locs) in demanded_imports {
+            if matched_exact.contains(lookup) {
+                continue;
+            }
+            let (path, specifier, edge_kind, name) = lookup;
+            let runtimes = Runtime::of(path.as_str()).to_vec();
+            if let Some(&target_idx) = by_dir.get(&(parent_dir(path), specifier.as_str(), *edge_kind, name.as_str(), runtimes)) {
+                for &(new_file, import_idx) in locs {
+                    entries.entry((new_file, import_idx)).or_default().insert(name.clone(), target_idx);
+                }
+            }
         }
     }
     let mut summaries = prev_lib.summaries.clone();
@@ -221,9 +250,12 @@ fn try_reuse(
         let new_files = program.files.len();
         let new_fns = program.calls.functions.len();
         for summary in &mut summaries {
-            summary.forwards_to = summary.forwards_to.map(|to| new_fns + (to - key.user_fn_count));
+            summary.forwards_to =
+                summary.forwards_to.map(|to| if to >= key.user_fn_count { new_fns + (to - key.user_fn_count) } else { to });
             for fact in &mut summary.outer {
-                fact.file = new_files + (fact.file - key.user_file_count);
+                if fact.file >= key.user_file_count {
+                    fact.file = new_files + (fact.file - key.user_file_count);
+                }
             }
         }
     }
@@ -1113,6 +1145,7 @@ impl Graph {
             installed: Report::default(),
             flow: FlowResults::default(),
             ci_findings: std::sync::Arc::from([]),
+            program_rule_findings: Default::default(),
         };
         (joined, user_deps)
     }

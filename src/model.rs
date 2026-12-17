@@ -1575,6 +1575,9 @@ pub struct Program {
     pub flow: FlowResults,
     /// Cached `ci-typecheck-blind-spot` findings reused across `same_ci_layout` rebuilds.
     pub(crate) ci_findings: std::sync::Arc<[crate::finding::Finding]>,
+    /// Cached per-rule `Run::Program` findings reused across incremental rebuilds when the
+    /// edited connected component cannot trigger a proof engine.
+    pub(crate) program_rule_findings: std::sync::Arc<std::collections::BTreeMap<&'static str, std::sync::Arc<[crate::finding::Finding]>>>,
 }
 
 /// An index into `SymbolGraph::decls`.

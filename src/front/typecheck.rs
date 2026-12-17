@@ -5,7 +5,7 @@
 
 pub use super::extract::exposed_types;
 use super::local::LineIndex;
-use super::oracle::projects::{Answers, Batch, Request, Saved, with_projects};
+use super::oracle::projects::{Answers, Batch, Request, Saved, with_projects_ignoring};
 use super::{fingerprint, narrowing};
 use crate::config::Policy;
 use crate::finding::{Finding, MODULE_ANCHOR, RuleId, TraceStep, Witness};
@@ -824,7 +824,7 @@ impl Checks {
     #[cfg(test)]
     pub(super) fn separate(&mut self, program: &Program, previous: Option<&Batch>) -> Result<Batch, String> {
         let snapshot_files = sources(program);
-        self.separate_files(program, self.files.clone(), snapshot_files, previous, true)
+        self.separate_files(program, self.files.clone(), snapshot_files, previous, true, None)
     }
 
     pub(super) fn separate_files(
@@ -834,6 +834,7 @@ impl Checks {
         snapshot_files: Arc<BTreeMap<String, Arc<str>>>,
         previous: Option<&Batch>,
         disk_cache: bool,
+        ignored_sources: Option<&BTreeSet<String>>,
     ) -> Result<Batch, String> {
         if files.is_empty() {
             return Ok(Batch::default());
@@ -849,7 +850,7 @@ impl Checks {
             queries: &BTreeMap::new(),
             snapshot_files,
         };
-        let batch = with_projects(request, previous, |project, sources, _| {
+        let batch = with_projects_ignoring(request, previous, ignored_sources, |project, sources, _| {
             let mut answers = Answers::default();
             let (frames, type_errors) = self.collect(program, project, sources)?;
             answers.frames = frames;

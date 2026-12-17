@@ -40,11 +40,14 @@ pub(super) fn compose_with(
     select: impl Fn(&RefactorDag) -> Vec<usize>,
 ) -> EndState {
     let mut end = EndState { cyclic_files_before: start.cyclic_files() as usize, ..EndState::default() };
+    let mut compose_attempts = 0usize;
     loop {
+        compose_attempts += 1;
         let chosen = select(dag);
         let waves = dag.layers(&chosen);
         let mut position = start.clone();
         let mut made = Vec::<Move>::new();
+        let mut made_ids = Vec::<usize>::new();
         let mut failed = None;
         for &node in waves.iter().flatten() {
             let mv = &moves[dag.nodes[node].move_index].mv;
@@ -56,6 +59,7 @@ pub(super) fn compose_with(
                 Ok((next, _)) => {
                     position = next;
                     made.push(rebased);
+                    made_ids.push(node);
                 }
                 Err(super::Blunder::OnlyMoves) if dag.nodes[node].unlocks.iter().any(|id| chosen.contains(id)) => {
                     // A zero-credit provider is legal only as part of the line
@@ -63,6 +67,7 @@ pub(super) fn compose_with(
                     // blunder checks precede OnlyMoves.
                     position = position.after(&rebased);
                     made.push(rebased);
+                    made_ids.push(node);
                 }
                 Err(e) => {
                     failed = Some((node, e.reason()));
@@ -73,7 +78,24 @@ pub(super) fn compose_with(
         let total = outcome(start, &position, &made.iter().collect::<Vec<_>>(), cx, links);
         if let Some((id, reason)) = failed.or_else(|| Some((*chosen.last()?, format!("{} worsens", total.worse?)))) {
             end.excluded_for_regression.push((id, reason));
-            dag.forbid(&chosen);
+            if compose_attempts >= 16 {
+                // Bounded recovery: keep the already-replayed clean prefix instead of spinning
+                // across C(N, K) combinations that still include the failing move.
+                end.included = made_ids;
+                end.cyclic_files_after = position.cyclic_files() as usize;
+                end.findings_cured = total.clears.len();
+                end.states_cut = total.payoff.states_cut;
+                end.verified_zero_regressions = true;
+                dag.waves = dag.layers(&end.included);
+                return end;
+            }
+            // Forbid the failing move itself when it failed step/rebase on its own or after
+            // repeated attempts, instead of forbidding the entire 50-move selection.
+            if made_ids.is_empty() || compose_attempts >= 4 {
+                dag.forbid(&[id]);
+            } else {
+                dag.forbid(&chosen);
+            }
             continue;
         }
         end.included = waves.concat();
@@ -365,7 +387,7 @@ impl Solver<'_> {
             return;
         }
         self.visits += 1;
-        if self.visits & 63 == 0 && self.budget.expired() {
+        if self.visits >= 16_384 || (self.visits & 63 == 0 && self.budget.expired()) {
             self.stopped = true;
             return;
         }

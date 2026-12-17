@@ -519,52 +519,95 @@ pub fn search<'p>(
 
     #[cfg(feature = "profiling")]
     let t_mp = Instant::now();
+    // Pre-filter seeds that can participate in multi-ply continuations (skipping ~95% pure
+    // syntax-rewrite seeds once instead of scanning all 1,400+ seeds on every ply node).
+    let structural_seeds: Vec<(usize, &Move)> = seeds
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            !candidate.edits.is_empty()
+                && !(candidate.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. } | Edit::Create { .. }))
+                    && !candidate.aims.is_empty())
+        })
+        .collect();
     survivors.extend(enablers);
     let mut plies: Vec<Vec<Node>> = vec![survivors];
     let mut capped = false;
     while plies.len() < MAX_MULTI_PLY_DEPTH && plies.last().is_some_and(|p| !p.is_empty()) {
         let mut next: Vec<Node> = Vec::new();
-        for node in plies.last().into_iter().flatten() {
-            if node.key.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. } | Edit::Create { .. })) {
-                continue;
-            }
+        let last_ply = plies.last().expect("non-empty ply");
+        let eligible: Vec<usize> = (0..last_ply.len())
+            .filter(|&i| !last_ply[i].key.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. } | Edit::Create { .. })))
+            .collect();
+        for node_chunk in eligible.chunks(32) {
             if stop_multi_ply(multi_ply_positions) {
                 capped = true;
                 break;
             }
-            let line = Continuation::new(node, &cluster_of);
-            let fresh: Vec<Move> = generators.par_iter().flat_map_iter(|g| g.on_line(&node.position.board, cx, &line)).collect();
-            let unplayed = seeds.iter().enumerate().filter(|(i, _)| !node.seeds.contains(i)).map(|(i, m)| (Some(i), m));
-            for (seed, candidate) in unplayed.chain(fresh.iter().map(|m| (None, m))) {
-                if candidate.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. } | Edit::Create { .. }))
-                    && !candidate.aims.is_empty()
-                {
-                    continue;
-                }
-                if candidate.edits.iter().any(|e| node.key.contains(e)) {
-                    continue;
-                }
-                if !candidate.aims.is_empty() && candidate.aims.iter().all(|i| node.total.clears.contains(i)) {
-                    continue;
-                }
-                if candidate.edits.is_empty() || !line.interacts(&node.position.board, candidate) {
-                    continue;
-                }
-                let mut key = node.key.clone();
-                key.extend(candidate.edits.iter().cloned());
-                key.sort();
-                if seen.contains(&key) {
-                    continue;
-                }
+            let generated: Vec<(usize, Continuation<'_>, Vec<Move>)> = node_chunk
+                .par_iter()
+                .map(|&idx| {
+                    let node = &last_ply[idx];
+                    let line = Continuation::new(node, &cluster_of);
+                    let fresh: Vec<Move> = generators.iter().flat_map(|g| g.on_line(&node.position.board, cx, &line)).collect();
+                    (idx, line, fresh)
+                })
+                .collect();
+            let mut work: Vec<(usize, Option<usize>, Move, Vec<Edit>)> = Vec::new();
+            let mut queued: BTreeSet<Vec<Edit>> = BTreeSet::new();
+            for (idx, line, fresh) in generated {
                 if stop_multi_ply(multi_ply_positions) {
                     capped = true;
                     break;
                 }
-                plan.stats.positions += 1;
-                multi_ply_positions += 1;
-                if let Ok(child) = play(&start, &node.position, &node.moves, candidate, cx, &links)
+                let node = &last_ply[idx];
+                let unplayed = structural_seeds.iter().filter(|(i, _)| !node.seeds.contains(i)).map(|&(i, m)| (Some(i), m));
+                for (seed, candidate) in unplayed.chain(fresh.iter().map(|m| (None, m))) {
+                    if candidate.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Unite { .. } | Edit::Create { .. }))
+                        && !candidate.aims.is_empty()
+                    {
+                        continue;
+                    }
+                    if candidate.edits.iter().any(|e| node.key.contains(e)) {
+                        continue;
+                    }
+                    if !candidate.aims.is_empty() && candidate.aims.iter().all(|i| node.total.clears.contains(i)) {
+                        continue;
+                    }
+                    if candidate.edits.is_empty() || !line.interacts(&node.position.board, candidate) {
+                        continue;
+                    }
+                    let mut key = node.key.clone();
+                    key.extend(candidate.edits.iter().cloned());
+                    key.sort();
+                    if seen.contains(&key) || !queued.insert(key.clone()) {
+                        continue;
+                    }
+                    if stop_multi_ply(multi_ply_positions) {
+                        capped = true;
+                        break;
+                    }
+                    plan.stats.positions += 1;
+                    multi_ply_positions += 1;
+                    work.push((idx, seed, candidate.clone(), key));
+                }
+                if capped {
+                    break;
+                }
+            }
+            let played: Vec<_> = work
+                .into_par_iter()
+                .map(|(idx, seed, candidate, key)| {
+                    let node = &last_ply[idx];
+                    let res = play(&start, &node.position, &node.moves, &candidate, cx, &links);
+                    (idx, seed, key, res)
+                })
+                .collect();
+            for (idx, seed, key, res) in played {
+                if let Ok(child) = res
                     && seen.insert(key)
                 {
+                    let node = &last_ply[idx];
                     let seeds = node.seeds.iter().copied().chain(seed).collect();
                     next.push(Node { steps: [node.steps.clone(), child.steps].concat(), seeds, ..child });
                 }

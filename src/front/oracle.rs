@@ -56,7 +56,7 @@ mod disk_cache;
 pub(super) mod projects;
 mod reads;
 pub(crate) use projects::Projects;
-use projects::{Answers, Batch, Request, with_projects};
+use projects::{Answers, Batch, Request, with_projects_ignoring};
 
 type SharedTypes = BTreeMap<FileId, Arc<crate::model::SpanTypes>>;
 
@@ -71,7 +71,12 @@ pub struct Enriched {
 pub fn enrich_readonly(program: &Program, policy: &crate::config::Policy, previous: Option<&Program>) -> Result<Enriched, String> {
     let queries = crate::flow::report::oracle_queries(program);
     let mut checks = typecheck::Checks::schedule(program, policy);
-    let old = previous.filter(|old| typecheck::root(old) == typecheck::root(program)).map(|old| &old.checker);
+    let root = typecheck::root(program);
+    let old = previous.filter(|old| typecheck::root(old) == root).map(|old| &old.checker);
+    let ignored = previous
+        .filter(|old| typecheck::root(old) == root)
+        .map(|prev| internal_only_changes(program, prev, &root, true))
+        .filter(|s| !s.is_empty());
     let unconfigured: BTreeSet<&RepoPath> = typecheck::unconfigured_ts(program).into_iter().collect();
     let (separate_lint, shared_lint): (Vec<FileId>, Vec<FileId>) = if checks.files.is_empty() || unconfigured.is_empty() {
         (Vec::new(), checks.files.clone())
@@ -81,12 +86,141 @@ pub fn enrich_readonly(program: &Program, policy: &crate::config::Policy, previo
     let snapshot_files = typecheck::sources(program);
     let mut projects = Projects::default();
     if !separate_lint.is_empty() {
-        projects.lint = checks.separate_files(program, separate_lint, Arc::clone(&snapshot_files), old.map(|old| &old.lint), true)?;
+        projects.lint =
+            checks.separate_files(program, separate_lint, Arc::clone(&snapshot_files), old.map(|old| &old.lint), true, ignored.as_ref())?;
     }
     let shared = (!shared_lint.is_empty()).then_some((&mut checks, shared_lint));
-    let (answers, batch) = collect(program, &queries, shared, snapshot_files, old.map(|old| &old.oracle), true)?;
+    let (answers, batch) = collect(program, &queries, shared, snapshot_files, old.map(|old| &old.oracle), true, ignored.as_ref())?;
     projects.oracle = batch;
     Ok(Enriched { checks, projects, types: answers })
+}
+
+/// Files modified between `previous` and `program` whose exported surface (imports, exports,
+/// ambient/namespace declarations, exported non-function declarations, and exported function
+/// explicit signatures) is strictly identical. Downstream `tsconfig` projects that do not own
+/// these files cannot observe any type change from them.
+fn internal_only_changes(program: &Program, previous: &Program, root: &str, require_explicit_return: bool) -> BTreeSet<String> {
+    use crate::model::{DeclKind, Uses};
+    let same_uses = |a: &Uses, b: &Uses| match (a, b) {
+        (Uses::Nothing, Uses::Nothing) => true,
+        (Uses::All { type_only: x }, Uses::All { type_only: y }) => x == y,
+        (Uses::Names(xs), Uses::Names(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.name == y.name && x.value == y.value)
+        }
+        _ => false,
+    };
+    let mut ignored = BTreeSet::new();
+    for after in &program.files {
+        let Some(after_text) = program.snapshot.text(&after.path) else { continue };
+        let Some(old_text) = previous.snapshot.text(&after.path) else { continue };
+        if Arc::ptr_eq(after_text, old_text) || after_text == old_text {
+            continue;
+        }
+        let Some(old_id) = previous.file(&after.path) else { continue };
+        let before = &previous.files[old_id];
+        if !before.parsed || !after.parsed {
+            continue;
+        }
+        if before.imports.len() != after.imports.len()
+            || !before
+                .imports
+                .iter()
+                .zip(&after.imports)
+                .all(|(a, b)| a.specifier == b.specifier && a.kind == b.kind && a.type_only == b.type_only && same_uses(&a.uses, &b.uses))
+        {
+            continue;
+        }
+        if before.exports.len() != after.exports.len()
+            || !before
+                .exports
+                .iter()
+                .zip(&after.exports)
+                .all(|(a, b)| a.name == b.name && a.type_only == b.type_only && a.decorators == b.decorators)
+        {
+            continue;
+        }
+        fn surface_decls(facts: &crate::model::FileFacts) -> Vec<&crate::model::TopDecl> {
+            facts.decls.iter().filter(|d| !d.exports.is_empty() || d.kind == crate::model::DeclKind::Namespace).collect()
+        }
+        let b_decls = surface_decls(before);
+        let a_decls = surface_decls(after);
+        if b_decls.len() != a_decls.len() {
+            continue;
+        }
+        let all_match = b_decls.iter().zip(&a_decls).all(|(bd, ad)| {
+            if bd.kind != ad.kind || bd.names != ad.names {
+                return false;
+            }
+            let b_slice = old_text.get(bd.span.start as usize..bd.span.end as usize);
+            let a_slice = after_text.get(ad.span.start as usize..ad.span.end as usize);
+            if b_slice.is_some() && b_slice == a_slice {
+                return true;
+            }
+            if bd.kind == DeclKind::Function
+                && let (Some(bf_idx), Some(af_idx)) = (bd.function, ad.function)
+                && let (Some(bf), Some(af)) = (before.functions.get(bf_idx), after.functions.get(af_idx))
+            {
+                return (!require_explicit_return || bf.returns.is_some())
+                    && bf.returns == af.returns
+                    && bf.name == af.name
+                    && bf.is_async == af.is_async
+                    && bf.is_generator == af.is_generator
+                    && bf.params.len() == af.params.len()
+                    && bf.params.iter().zip(&af.params).all(|(x, y)| x.type_text == y.type_text);
+            }
+            false
+        });
+        if all_match {
+            ignored.insert(format!("{root}/{}", after.path));
+        }
+    }
+    ignored
+}
+
+/// Fast incremental `oracle` pass for `program::rebuild_light`: skips `oracle_queries`, the
+/// 31,660-entry `SourcePositions` map, and disk-cache writes, reuses all unchanged `tsconfig`
+/// projects from `previous.checker`, and carries forward `Arc`-shared `oracle_types` for
+/// unchanged files so `checks.finish(&program)` keeps exact callee evidence.
+pub fn enrich_light_readonly(program: &Program, policy: &crate::config::Policy, previous: &Program) -> Result<Enriched, String> {
+    let mut checks = typecheck::Checks::schedule(program, policy);
+    let root = typecheck::root(program);
+    let old = (typecheck::root(previous) == root).then_some(&previous.checker);
+    let ignored = old.map(|_| internal_only_changes(program, previous, &root, false)).filter(|s| !s.is_empty());
+    let unconfigured: BTreeSet<&RepoPath> = typecheck::unconfigured_ts(program).into_iter().collect();
+    let (separate_lint, shared_lint): (Vec<FileId>, Vec<FileId>) = if checks.files.is_empty() || unconfigured.is_empty() {
+        (Vec::new(), checks.files.clone())
+    } else {
+        checks.files.iter().copied().partition(|&f| unconfigured.contains(&program.files[f].path))
+    };
+    let snapshot_files = typecheck::sources(program);
+    let mut projects = Projects::default();
+    if !separate_lint.is_empty() {
+        projects.lint = checks.separate_files(
+            program,
+            separate_lint,
+            Arc::clone(&snapshot_files),
+            old.map(|old| &old.lint),
+            false,
+            ignored.as_ref(),
+        )?;
+    }
+    let shared = (!shared_lint.is_empty()).then_some((&mut checks, shared_lint));
+    let empty = Queries::new();
+    let (_, batch) = collect(program, &empty, shared, snapshot_files, old.map(|old| &old.oracle), false, ignored.as_ref())?;
+    projects.oracle = batch;
+    let mut types = BTreeMap::new();
+    for (file, facts) in program.files.iter().enumerate() {
+        if let Some(old_id) = previous.file(&facts.path)
+            && !previous.files[old_id].oracle_types.is_empty()
+            && match (program.snapshot.text(&facts.path), previous.snapshot.text(&facts.path)) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                _ => false,
+            }
+        {
+            types.insert(file, Arc::clone(&previous.files[old_id].oracle_types));
+        }
+    }
+    Ok(Enriched { checks, projects, types })
 }
 
 pub fn apply_enriched(program: &mut Program, enriched: Enriched) -> typecheck::Checks {
@@ -120,11 +254,11 @@ pub fn check_files_fast(
     let snapshot_files = typecheck::sources_from(snapshot);
     let mut projects = Projects::default();
     if !separate_lint.is_empty() {
-        projects.lint = checks.separate_files(base, separate_lint, Arc::clone(&snapshot_files), None, false)?;
+        projects.lint = checks.separate_files(base, separate_lint, Arc::clone(&snapshot_files), None, false, None)?;
     }
     if !shared_lint.is_empty() {
         let empty = Queries::new();
-        let (_, batch) = collect(base, &empty, Some((&mut checks, shared_lint)), snapshot_files, None, false)?;
+        let (_, batch) = collect(base, &empty, Some((&mut checks, shared_lint)), snapshot_files, None, false, None)?;
         projects.oracle = batch;
     }
     let findings = checks.finish_fast(base, snapshot, after_facts)?;
@@ -139,7 +273,7 @@ pub fn types(program: &Program, queries: &Queries) -> Result<Types, String> {
 #[doc(hidden)]
 pub fn evidence(program: &Program, queries: &Queries) -> Result<Evidence, String> {
     let snapshot_files = typecheck::sources(program);
-    let (answers, _) = collect(program, queries, None, snapshot_files, None, false)?;
+    let (answers, _) = collect(program, queries, None, snapshot_files, None, false, None)?;
     Ok(answers.into_iter().map(|(f, types)| (f, Arc::unwrap_or_clone(types))).collect())
 }
 
@@ -150,6 +284,7 @@ fn collect(
     snapshot_files: Arc<BTreeMap<String, Arc<str>>>,
     previous: Option<&Batch>,
     disk_cache: bool,
+    ignored_sources: Option<&BTreeSet<String>>,
 ) -> Result<(SharedTypes, Batch), String> {
     let root = typecheck::root(program);
     let mut asked = queries.clone();
@@ -162,14 +297,18 @@ fn collect(
         spans.dedup();
     }
     let absolute = |file: FileId| format!("{root}/{}", program.files[file].path);
-    let files = SourcePositions {
-        ids: (0..program.files.len()).map(|file| (absolute(file), file)).collect(),
-        functions: program
-            .files
-            .iter()
-            .enumerate()
-            .flat_map(|(file, facts)| facts.functions.iter().map(move |f| ((file, f.span.end), f.span.start)))
-            .collect(),
+    let files = if asked.is_empty() {
+        SourcePositions::default()
+    } else {
+        SourcePositions {
+            ids: (0..program.files.len()).map(|file| (absolute(file), file)).collect(),
+            functions: program
+                .files
+                .iter()
+                .enumerate()
+                .flat_map(|(file, facts)| facts.functions.iter().map(move |f| ((file, f.span.end), f.span.start)))
+                .collect(),
+        }
     };
     let lint_set: Option<BTreeSet<FileId>> = shared.as_ref().map(|(_, lint_files)| lint_files.iter().copied().collect());
     let files_to_check = if let Some((_, lint_files)) = shared.as_ref() {
@@ -192,7 +331,7 @@ fn collect(
         queries: &asked,
         snapshot_files,
     };
-    let batch = with_projects(request, previous, |tsrs, sources, settings| {
+    let batch = with_projects_ignoring(request, previous, ignored_sources, |tsrs, sources, settings| {
         let mut out = Answers::default();
         let work: Vec<_> = sources
             .iter()
@@ -390,7 +529,7 @@ impl SnapshotFs {
         Self { root, files, synthetic_tsconfig, installed }
     }
 
-    fn resolve<'a>(&self, path: &'a str) -> (std::borrow::Cow<'a, str>, bool) {
+    pub(super) fn resolve<'a>(&self, path: &'a str) -> (std::borrow::Cow<'a, str>, bool) {
         let dependency = |path: &str| {
             self.installed
                 .as_ref()
@@ -1038,6 +1177,7 @@ fn literals(checker: &Checker, t: P<Type>) -> Vec<Literal> {
     parts.iter().map(|&part| literal(part)).collect::<Option<_>>().unwrap_or_default()
 }
 
+#[derive(Default)]
 struct SourcePositions {
     ids: HashMap<String, FileId>,
     functions: HashMap<Position, u32>,

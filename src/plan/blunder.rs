@@ -413,7 +413,8 @@ fn check_rewritten_file(
                 | "consolidate-index-policy"
                 | "consolidate-import-emission"
                 | "consolidate-issue-path"
-                | "consolidate-generated-encoder",
+                | "consolidate-generated-encoder"
+                | "drop-unused-result",
             ..
         }
     ) {

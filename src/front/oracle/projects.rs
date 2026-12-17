@@ -26,6 +26,19 @@ impl Projects {
         }
         counts
     }
+
+    /// Map each known file path to its `tsconfig.json` project key so batched verification waves
+    /// compile one TypeScript project per wave instead of straddling multiple projects.
+    pub(crate) fn project_keys(&self) -> BTreeMap<RepoPath, String> {
+        let mut map = BTreeMap::new();
+        for (key, saved) in self.oracle.projects.iter().chain(self.lint.projects.iter()) {
+            let label = key.as_deref().unwrap_or("__inferred__");
+            for path in &saved.key.group {
+                map.entry(path.clone()).or_insert_with(|| label.to_owned());
+            }
+        }
+        map
+    }
 }
 
 #[derive(Default)]
@@ -178,6 +191,15 @@ pub(in crate::front) fn with_projects(
     previous: Option<&Batch>,
     visit: impl Fn(&'static tsrs_compiler::Program, &[(FileId, P<SourceFile>)], &Arc<Config>) -> Result<Answers, String> + Send + Sync,
 ) -> Result<Batch, String> {
+    with_projects_ignoring(request, previous, None, visit)
+}
+
+pub(in crate::front) fn with_projects_ignoring(
+    request: Request<'_>,
+    previous: Option<&Batch>,
+    ignored_sources: Option<&BTreeSet<String>>,
+    visit: impl Fn(&'static tsrs_compiler::Program, &[(FileId, P<SourceFile>)], &Arc<Config>) -> Result<Answers, String> + Send + Sync,
+) -> Result<Batch, String> {
     use rayon::prelude::*;
 
     let Request { program, files: project_files, lint_only: lint, disk_cache, checks, lint_files, queries, snapshot_files } = request;
@@ -224,14 +246,70 @@ pub(in crate::front) fn with_projects(
             aliases,
             group: group_paths,
         };
+        let inputs_match = |saved: &Saved| {
+            if let Some(ignored) = ignored_sources {
+                let group_abs: BTreeSet<String> = group.iter().map(|&f| absolute(f)).collect();
+                let refs_ignored = !key.queries.is_empty()
+                    && saved.answers.types.values().any(|map| {
+                        map.values().any(|ty| {
+                            let hit = |file: FileId| saved.origin_files.get(file).is_some_and(|p| ignored.contains(&format!("{root}/{p}")));
+                            ty.declaration.is_some_and(|(f, _)| hit(f))
+                                || ty.callee.is_some_and(|(f, _)| hit(f))
+                                || ty.callee_candidates.iter().any(|&(f, _)| hit(f))
+                                || ty.initial_state.is_some_and(|(f, _)| hit(f))
+                        })
+                    });
+                if !refs_ignored && reads::matches_snapshot_ignoring(&snapshot_fs, &saved.inputs, ignored, &group_abs) {
+                    return true;
+                }
+            }
+            reads::matches_snapshot(&snapshot_fs, &saved.inputs)
+        };
+        let key_matches = |saved: &Saved| {
+            if key.queries.is_empty() {
+                saved.key.lint_files == key.lint_files
+                    && saved.key.rules == key.rules
+                    && (saved.key.group == key.group || key.group.iter().all(|p| saved.key.group.binary_search(p).is_ok()))
+                    && (saved.key.aliases == key.aliases || key.aliases.iter().all(|a| saved.key.aliases.contains(a)))
+            } else {
+                saved.key == key
+            }
+        };
         if let Some(saved) = previous.and_then(|old| old.projects.get(&path))
-            && saved.key == key
-            && reads::matches_snapshot(&snapshot_fs, &saved.inputs)
+            && key_matches(saved)
+            && inputs_match(saved)
         {
             batch.projects.insert(path, Arc::clone(saved));
         } else if use_disk_cache {
             disk_candidates.push((path, group, key));
         } else {
+            #[cfg(feature = "profiling")]
+            if let Some(saved) = previous.and_then(|old| old.projects.get(&path))
+                && misses.len() < 2
+            {
+                let group_abs: BTreeSet<String> = group.iter().map(|&f| absolute(f)).collect();
+                let why = if !key_matches(saved) {
+                    format!(
+                        "key(group={} lint={} rules={} aliases={} queries={})",
+                        saved.key.group == key.group,
+                        saved.key.lint_files == key.lint_files,
+                        saved.key.rules == key.rules,
+                        saved.key.aliases == key.aliases,
+                        saved.key.queries == key.queries
+                    )
+                } else if let Some((op, p)) = reads::first_mismatch(&snapshot_fs, &saved.inputs, ignored_sources, &group_abs) {
+                    format!("read({op}:{p})")
+                } else {
+                    "refs_ignored".to_owned()
+                };
+                eprintln!(
+                    "{{\"stage\":\"proj-miss\",\"proj\":{:?},\"light\":{},\"ignored\":{},\"why\":{:?}}}",
+                    path,
+                    key.queries.is_empty(),
+                    ignored_sources.map_or(0, BTreeSet::len),
+                    why
+                );
+            }
             misses.push((path, group, key));
         }
     }

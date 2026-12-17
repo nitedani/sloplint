@@ -305,8 +305,8 @@ fn build_metas(
             let local_semantic = matches!(mv.mv.proof, super::Proof::Semantic { .. })
                 && mv.mv.edits.iter().all(|e| matches!(e, Edit::Rewrite { .. } | Edit::Create { .. }))
                 && mv.payoff.cyclic_files == 0;
-            let fast_eligible = local_semantic
-                && patch.mapping.is_empty()
+            let fast_eligible = patch.mapping.is_empty()
+                && mv.payoff.cyclic_files == 0
                 && !mv.mv.aims.is_empty()
                 && patch.files.iter().all(|f| f.after.is_some() && cx.program.file(&f.path).is_some())
                 && mv.mv.aims.iter().all(|&a| {
@@ -514,7 +514,7 @@ struct PoolView<'a> {
 struct BatchOutcome {
     ids: Vec<usize>,
     observed: Result<Observation, Blocker>,
-    reg_paths: BTreeSet<RepoPath>,
+    reg_paths: BTreeMap<RepoPath, String>,
     partial_obs: Option<Observation>,
 }
 
@@ -558,20 +558,41 @@ impl PoolState {
                             self.verified_batches.push(ids.clone());
                             credited = true;
                         } else if !per_move.is_empty() {
-                            // Zero-regression batch where only a few moves had NoBenefit: re-verify
-                            // the passing subset in one shot instead of binary-splitting everything.
-                            let passing_ids: Vec<usize> = per_move.iter().map(|&(id, _, _)| id).collect();
-                            self.bisect_queue.push_front(passing_ids);
-                            for uid in uncredited {
-                                let shares_write =
-                                    ids.iter().any(|&other| other != uid && !metas[uid].writes.is_disjoint(&metas[other].writes));
-                                if shares_write {
-                                    self.bisect_queue.push_back(vec![uid]);
-                                } else {
+                            // Zero-regression batch where only a few moves had NoBenefit: if every
+                            // NoBenefit move is write/read-isolated from every passing move, credit
+                            // the passing moves immediately without re-running the whole batch.
+                            let all_uncredited_isolated = uncredited.iter().all(|&uid| {
+                                ids.iter().all(|&other| {
+                                    other == uid
+                                        || (metas[uid].writes.is_disjoint(&metas[other].writes)
+                                            && metas[uid].writes.is_disjoint(&metas[other].reads)
+                                            && metas[other].writes.is_disjoint(&metas[uid].reads))
+                                })
+                            });
+                            if all_uncredited_isolated {
+                                let passing_ids: Vec<usize> = per_move.iter().map(|&(id, _, _)| id).collect();
+                                for (id, gain, cyc) in per_move {
+                                    self.verified.insert(id, (gain, cyc));
+                                }
+                                self.verified_batches.push(passing_ids);
+                                for uid in uncredited {
                                     self.failed.insert(uid, Blocker::NoBenefit);
                                 }
+                                credited = true;
+                            } else {
+                                let passing_ids: Vec<usize> = per_move.iter().map(|&(id, _, _)| id).collect();
+                                self.bisect_queue.push_front(passing_ids);
+                                for uid in uncredited {
+                                    let shares_write =
+                                        ids.iter().any(|&other| other != uid && !metas[uid].writes.is_disjoint(&metas[other].writes));
+                                    if shares_write {
+                                        self.bisect_queue.push_back(vec![uid]);
+                                    } else {
+                                        self.failed.insert(uid, Blocker::NoBenefit);
+                                    }
+                                }
+                                return;
                             }
-                            return;
                         }
                     }
                     credited
@@ -581,21 +602,70 @@ impl PoolState {
                 if let [id] = ids[..] {
                     self.failed.insert(id, why);
                 } else if !reg_paths.is_empty() {
-                    // Culprit attribution: eject only moves touching the failing file(s) (or exporting into them)
-                    // and immediately re-queue the remaining clean moves as one batch instead of blind binary split.
-                    let mut bad_closure: BTreeSet<RepoPath> = reg_paths.clone();
-                    for p in reg_paths {
+                    // Per-path culprit attribution: for each failing path `p`, identify every move
+                    // in the batch that could possibly affect `p` (writes `p`, writes a file
+                    // imported by `p`, or reads `p`). When `owners(p)` has size 1 and the rule is
+                    // not a cross-batch global rule, reject that move in 1 shot without re-running!
+                    let mut proven_failed: BTreeMap<usize, String> = BTreeMap::new();
+                    let mut ambiguous: BTreeSet<usize> = BTreeSet::new();
+                    let mut all_culprits: BTreeSet<usize> = BTreeSet::new();
+                    for (p, msg) in reg_paths {
+                        let mut p_closure: BTreeSet<RepoPath> = BTreeSet::from([p.clone()]);
                         if let Some(bf) = cx.program.file(p) {
                             for (_, to, _) in cx.program.imports.of(bf) {
-                                bad_closure.insert(cx.program.files[to].path.clone());
+                                p_closure.insert(cx.program.files[to].path.clone());
+                            }
+                            for to in crate::program::dependencies::precise_file_deps(cx.program, bf) {
+                                p_closure.insert(cx.program.files[to].path.clone());
+                            }
+                        }
+                        let caller_usage_rule = [
+                            "unused-export",
+                            "test-only-export",
+                            "unused-file",
+                            "speculative-option",
+                            "unpassed-prop",
+                            "dead-default",
+                            "phantom-option-member",
+                            "write-only-field",
+                            "constant-parameter",
+                        ]
+                        .iter()
+                        .any(|k| msg.contains(k));
+                        let owners: Vec<usize> = ids
+                            .iter()
+                            .copied()
+                            .filter(|&id| {
+                                patches[id].files.iter().any(|f| &f.path == p)
+                                    || !metas[id].writes.is_disjoint(&p_closure)
+                                    || (caller_usage_rule && metas[id].reads.contains(p))
+                            })
+                            .collect();
+                        let cross_batch_rule =
+                            ["duplicate-", "near-duplicate", "module-cycle", "package-cycle", "tangle"].iter().any(|k| msg.contains(k));
+                        if owners.len() == 1 && !cross_batch_rule {
+                            let c = owners[0];
+                            let isolated = ids.iter().all(|&other| other == c || metas[c].writes.is_disjoint(&metas[other].writes));
+                            all_culprits.insert(c);
+                            if isolated {
+                                proven_failed.entry(c).or_insert_with(|| msg.clone());
+                            } else {
+                                ambiguous.insert(c);
+                            }
+                        } else {
+                            for &c in &owners {
+                                all_culprits.insert(c);
+                                ambiguous.insert(c);
                             }
                         }
                     }
-                    let (culprits, clean): (Vec<usize>, Vec<usize>) = ids.iter().copied().partition(|&id| {
-                        patches[id].files.iter().any(|f| reg_paths.contains(&f.path)) || !metas[id].writes.is_disjoint(&bad_closure)
-                    });
-                    if !culprits.is_empty() && !clean.is_empty() {
-                        // Also drop file-disjoint NoBenefit moves from `clean` before re-submitting.
+                    let clean: Vec<usize> = ids.iter().copied().filter(|id| !all_culprits.contains(id)).collect();
+                    let made_progress = !proven_failed.is_empty() || (!all_culprits.is_empty() && !clean.is_empty());
+                    if made_progress {
+                        for (c, msg) in proven_failed {
+                            ambiguous.remove(&c);
+                            self.failed.insert(c, Blocker::Regression(msg));
+                        }
                         let mut clean_pass = Vec::with_capacity(clean.len());
                         for cid in clean {
                             if let Some(obs) = partial_obs {
@@ -612,20 +682,23 @@ impl PoolState {
                             clean_pass.push(cid);
                         }
                         if !clean_pass.is_empty() {
-                            self.bisect_queue.push_front(clean_pass);
-                        }
-                        if culprits.len() == 1 {
-                            let c = culprits[0];
-                            let isolated = ids.iter().all(|&other| other == c || metas[c].writes.is_disjoint(&metas[other].writes));
-                            if isolated {
-                                self.failed.insert(c, why);
+                            if clean_pass.len() < 8 && !self.remaining.is_empty() {
+                                clean_pass.extend(std::mem::take(&mut self.remaining));
+                                self.remaining = clean_pass;
                             } else {
-                                self.bisect_queue.push_back(culprits);
+                                self.bisect_queue.push_front(clean_pass);
                             }
-                        } else {
-                            self.bisect_queue.push_back(culprits);
                         }
-                        self.target_batch = (self.target_batch.saturating_sub(2)).max(4);
+                        if !ambiguous.is_empty() {
+                            let amb: Vec<usize> = ambiguous.into_iter().collect();
+                            if amb.len() < ids.len() {
+                                self.bisect_queue.push_back(amb);
+                            } else {
+                                let mid = amb.len() / 2;
+                                self.bisect_queue.push_back(amb[..mid].to_vec());
+                                self.bisect_queue.push_back(amb[mid..].to_vec());
+                            }
+                        }
                         return;
                     }
                 }
@@ -784,7 +857,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
     let max_full_judges = full_judge_limit(cx);
     let run_judge = |ids: &[usize], patch: &Patch, allow_full: bool| {
         let started = Instant::now();
-        let mut reg_paths = BTreeSet::new();
+        let mut reg_paths: BTreeMap<RepoPath, String> = BTreeMap::new();
         let mut partial_obs = None;
         let batch_moves: Vec<&Scored> = ids.iter().map(|&i| &proposals[i]).collect();
         if batch_moves.iter().any(|m| matches!(m.mv.proof, super::Proof::Semantic { strategy: "consolidate-index-policy", .. }))
@@ -869,8 +942,8 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             fast_res.and_then(|checked| {
                 let obs = Observation { closed: checked.closed, cycles: checked.cycles_delta };
                 if let Some((_, why)) = checked.regressions.first() {
-                    for (p, _) in &checked.regressions {
-                        reg_paths.insert(p.clone());
+                    for (p, msg) in &checked.regressions {
+                        reg_paths.entry(p.clone()).or_insert_with(|| msg.clone());
                     }
                     partial_obs = Some(obs);
                     return Err(Blocker::Regression(why.clone()));
@@ -881,8 +954,8 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             cone_res.and_then(|checked| {
                 let obs = Observation { closed: checked.closed, cycles: checked.cycles_delta };
                 if let Some((_, why)) = checked.regressions.first() {
-                    for (p, _) in &checked.regressions {
-                        reg_paths.insert(p.clone());
+                    for (p, msg) in &checked.regressions {
+                        reg_paths.entry(p.clone()).or_insert_with(|| msg.clone());
                     }
                     partial_obs = Some(obs);
                     return Err(Blocker::Regression(why.clone()));
@@ -893,13 +966,23 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             return None;
         } else {
             used_full_rebuild = true;
-            judge_ref.judge(patch).and_then(|checked| {
+            let has_study_aim = batch_moves
+                .iter()
+                .any(|m| m.mv.aims.iter().any(|&a| crate::program::is_study_proof_rule(cx.reported[a].finding.rule.name())));
+            let judged = if !has_study_aim {
+                judge_ref.judge_semantic(patch, ids.len() > 1)
+            } else if ids.len() > 1 {
+                judge_ref.judge_batch(patch)
+            } else {
+                judge_ref.judge(patch)
+            };
+            judged.and_then(|checked| {
                 let cycles = cyclic_files(&checked.program);
                 let has_closed = !checked.closed.is_empty();
                 let obs = Observation { closed: checked.closed, cycles: cycles - base_cycles };
                 if let Some((_, why)) = checked.regressions.first() {
-                    for (p, _) in &checked.regressions {
-                        reg_paths.insert(p.clone());
+                    for (p, msg) in &checked.regressions {
+                        reg_paths.entry(p.clone()).or_insert_with(|| msg.clone());
                     }
                     if has_closed {
                         partial_obs = Some(obs);
@@ -928,58 +1011,841 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
         .budget
         .is_limited()
     {
-        // Unlimited mode runs deterministic parallel waves, separating quick (fast/scoped-cone)
-        // waves from full-rebuild waves so fast batches never stall waiting on a slow rebuild,
-        // while committing in canonical order so output (including `judge_runs`) is reproducible.
+        // Unlimited mode runs a 3-tier deterministic parallel pipeline:
+        //   Tier 1: 1-shot per-file independent batching for signature-stable single-file moves
+        //           (one `tsrs` pass per package-wave, zero bisection).
+        //   Tier 2: 1-shot per-cone independent batching for cone-disjoint `ScopedCone` moves
+        //           (one `tsrs` pass per package-wave, zero bisection).
+        //   Tier 3: Bounded-concurrency waves for remaining true cross-program `Full` moves.
         let mut st = pool_state.into_inner().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let has_quick_work = st.bisect_queue.iter().any(|h| h.iter().all(|&id| !metas[id].needs_full_rebuild()))
-                || st.remaining.iter().any(|&id| !metas[id].needs_full_rebuild());
-            let wave_cap = if has_quick_work { max_workers } else { max_full_judges.min(max_workers) };
-            let mut wave: Vec<(Vec<usize>, Revision, Patch)> = Vec::with_capacity(wave_cap);
-            let mut full_in_wave = 0usize;
-            while wave.len() < wave_cap {
-                let ids = if has_quick_work {
-                    if let Some(pos) = st.bisect_queue.iter().position(|h| h.iter().all(|&id| !metas[id].needs_full_rebuild())) {
-                        st.bisect_queue.remove(pos).unwrap_or_default()
-                    } else if st.remaining.iter().any(|&id| !metas[id].needs_full_rebuild()) {
-                        let batch = pack_next_batch(
-                            &mut st.remaining,
-                            &proposals,
-                            &metas,
-                            dag_ref,
-                            &patches,
-                            PackPolicy { quick_only: true, prefer_structural: false, lane_cap: st.target_batch },
-                        );
-                        if batch.iter().any(|&id| metas[id].needs_full_rebuild()) {
-                            st.bisect_queue.push_front(batch);
-                            break;
+        let has_custom_proof = |id: usize| {
+            matches!(
+                proposals[id].mv.proof,
+                super::Proof::Semantic {
+                    strategy: "consolidate-index-policy"
+                        | "consolidate-import-emission"
+                        | "consolidate-response-encoding"
+                        | "consolidate-generated-encoder"
+                        | "consolidate-retry-snapshot"
+                        | "consolidate-issue-path"
+                        | "consolidate-length-unit",
+                    ..
+                }
+            )
+        };
+        let commit_independent = |st: &mut PoolState, id: usize, outcome: Result<recheck::FastChecked, Blocker>| {
+            let rev: Revision = patches[id].files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+            let observed = outcome.and_then(|checked| {
+                if let Some((_, why)) = checked.regressions.first() {
+                    return Err(Blocker::Regression(why.clone()));
+                }
+                Ok(Observation { closed: checked.closed, cycles: checked.cycles_delta })
+            });
+            st.seen.insert(rev, observed.clone());
+            match observed {
+                Ok(obs) => {
+                    let (gain, cycles) = obs.marginal(&Observation::default(), cx, &proposals[id]);
+                    if !gain.is_empty() || cycles < 0 {
+                        st.verified.insert(id, (gain, cycles));
+                        st.verified_batches.push(vec![id]);
+                    } else {
+                        st.failed.insert(id, Blocker::NoBenefit);
+                    }
+                }
+                Err(why) => {
+                    st.failed.insert(id, why);
+                }
+            }
+        };
+
+        let project_keys = cx.program.checker.project_keys();
+        fn proj_key_of<'a>(project_keys: &'a BTreeMap<RepoPath, String>, path: &'a RepoPath) -> &'a str {
+            project_keys.get(path).map(String::as_str).unwrap_or_else(|| package_key(path))
+        }
+
+        // --- Tier 1: 1-shot per-file independent Fast batching ---
+        #[cfg(feature = "profiling")]
+        let t1_start = Instant::now();
+        let (tier1_ids, rest_after_t1): (Vec<usize>, Vec<usize>) =
+            st.remaining.drain(..).partition(|&id| metas[id].fast_eligible && patches[id].files.len() == 1 && !has_custom_proof(id));
+        st.remaining = rest_after_t1;
+        #[cfg(feature = "profiling")]
+        let t1_entered = tier1_ids.len();
+        #[cfg(feature = "profiling")]
+        let mut t1_waves_count = 0usize;
+        #[cfg(feature = "profiling")]
+        let mut t1_done = 0usize;
+        #[cfg(feature = "profiling")]
+        let mut t1_fallback = 0usize;
+        if !tier1_ids.is_empty() {
+            let mut by_pkg: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            for id in tier1_ids {
+                by_pkg.entry(proj_key_of(&project_keys, &patches[id].files[0].path)).or_default().push(id);
+            }
+            let mut waves: Vec<Vec<usize>> = Vec::new();
+            for (_, pkg_ids) in by_pkg {
+                let mut pending = pkg_ids;
+                while !pending.is_empty() {
+                    let mut wave = Vec::new();
+                    let mut wave_files: BTreeSet<&RepoPath> = BTreeSet::new();
+                    let mut next = Vec::new();
+                    for id in pending {
+                        let p = &patches[id].files[0].path;
+                        if wave.len() < 128 && wave_files.insert(p) {
+                            wave.push(id);
+                        } else {
+                            next.push(id);
                         }
+                    }
+                    waves.push(wave);
+                    pending = next;
+                }
+            }
+            #[cfg(feature = "profiling")]
+            {
+                t1_waves_count = waves.len();
+            }
+            let t1_outcomes: Vec<_> = waves
+                .into_par_iter()
+                .map(|wave| {
+                    let started = Instant::now();
+                    let items: Vec<(usize, &Scored, &Patch)> = wave.iter().map(|&id| (id, &proposals[id], &patches[id])).collect();
+                    let res = judge_ref.judge_fast_independent(&items, cx.reported);
+                    (started.elapsed(), res)
+                })
+                .collect();
+            for (elapsed, wave_res) in t1_outcomes {
+                st.escrow.record_judge_kind(elapsed, false);
+                for (id, maybe_res) in wave_res {
+                    match maybe_res {
+                        Some(res) => {
+                            #[cfg(feature = "profiling")]
+                            {
+                                t1_done += 1;
+                            }
+                            commit_independent(&mut st, id, res);
+                        }
+                        None => {
+                            #[cfg(feature = "profiling")]
+                            {
+                                t1_fallback += 1;
+                            }
+                            st.remaining.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "profiling")]
+        eprintln!(
+            "{{\"stage\":\"tier1\",\"entered\":{t1_entered},\"waves\":{t1_waves_count},\"done\":{t1_done},\"fallback\":{t1_fallback},\"ms\":{}}}",
+            t1_start.elapsed().as_millis()
+        );
+
+        // --- Tier 2A: Per-cone independent ScopedCone batching (exact surface-aware cones) ---
+        #[cfg(feature = "profiling")]
+        let t2_start = Instant::now();
+        let mut tier2_mod_candidates: Vec<usize> = Vec::new();
+        let mut tier2_create_delete: Vec<usize> = Vec::new();
+        let mut rest_after_t2 = Vec::with_capacity(st.remaining.len());
+        for id in st.remaining.drain(..) {
+            let scoped = !has_custom_proof(id)
+                && (metas[id].scoped_cone_eligible || judge_ref.is_scoped_cone_move(&proposals[id], &patches[id], cx.reported));
+            if scoped && patches[id].files.iter().all(|f| f.after.is_some()) {
+                tier2_mod_candidates.push(id);
+            } else if scoped {
+                tier2_create_delete.push(id);
+            } else {
+                rest_after_t2.push(id);
+            }
+        }
+        let exact_cones: Vec<(usize, Option<BTreeSet<crate::model::FileId>>)> =
+            tier2_mod_candidates.into_par_iter().map(|id| (id, judge_ref.exact_cone_files(&patches[id]))).collect();
+        let mut tier2_items: Vec<(usize, BTreeSet<crate::model::FileId>)> = Vec::new();
+        for (id, cone) in exact_cones {
+            if let Some(cone) = cone {
+                tier2_items.push((id, cone));
+            } else {
+                rest_after_t2.push(id);
+            }
+        }
+        st.remaining = rest_after_t2;
+        #[cfg(feature = "profiling")]
+        let t2_entered = tier2_items.len();
+        #[cfg(feature = "profiling")]
+        let mut t2_waves_count = 0usize;
+        #[cfg(feature = "profiling")]
+        let mut t2_done = 0usize;
+        #[cfg(feature = "profiling")]
+        let mut t2_fallback = 0usize;
+        if !tier2_items.is_empty() {
+            let mut by_pkg: BTreeMap<&str, Vec<(usize, BTreeSet<crate::model::FileId>)>> = BTreeMap::new();
+            for (id, cone) in tier2_items {
+                by_pkg.entry(proj_key_of(&project_keys, &patches[id].files[0].path)).or_default().push((id, cone));
+            }
+            let mut cone_waves: Vec<Vec<usize>> = Vec::new();
+            for (_, mut pkg_items) in by_pkg {
+                pkg_items.sort_by_key(|(id, cone)| (cone.len(), *id));
+                let mut pending = pkg_items;
+                while !pending.is_empty() {
+                    let mut wave = Vec::new();
+                    let mut used_cone: BTreeSet<crate::model::FileId> = BTreeSet::new();
+                    let mut next = Vec::new();
+                    for (id, cone) in pending {
+                        if wave.len() < 64 && cone.is_disjoint(&used_cone) {
+                            used_cone.extend(cone);
+                            wave.push(id);
+                        } else {
+                            next.push((id, cone));
+                        }
+                    }
+                    cone_waves.push(wave);
+                    pending = next;
+                }
+            }
+            #[cfg(feature = "profiling")]
+            {
+                t2_waves_count = cone_waves.len();
+            }
+            let t2_outcomes: Vec<_> = cone_waves
+                .into_par_iter()
+                .map(|wave| {
+                    let started = Instant::now();
+                    let items: Vec<(usize, &Scored, &Patch)> = wave.iter().map(|&id| (id, &proposals[id], &patches[id])).collect();
+                    let res = judge_ref.judge_scoped_cone_independent(&items, cx.reported);
+                    (started.elapsed(), res)
+                })
+                .collect();
+            for (elapsed, wave_res) in t2_outcomes {
+                st.escrow.record_judge_kind(elapsed, false);
+                for (id, maybe_res) in wave_res {
+                    match maybe_res {
+                        Some(res) => {
+                            #[cfg(feature = "profiling")]
+                            {
+                                t2_done += 1;
+                            }
+                            commit_independent(&mut st, id, res);
+                        }
+                        None => {
+                            #[cfg(feature = "profiling")]
+                            {
+                                t2_fallback += 1;
+                            }
+                            st.remaining.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        // --- Tier 2B: Parallel ScopedCone for create/delete structural moves ---
+        #[cfg(feature = "profiling")]
+        let t2b_entered = tier2_create_delete.len();
+        #[cfg(feature = "profiling")]
+        let mut t2b_done = 0usize;
+        if !tier2_create_delete.is_empty() {
+            let t2b_outcomes: Vec<_> = tier2_create_delete
+                .into_par_iter()
+                .map(|id| {
+                    let started = Instant::now();
+                    let res = judge_ref.try_judge_scoped_cone(&patches[id], &[&proposals[id]], cx.reported);
+                    (id, started.elapsed(), res)
+                })
+                .collect();
+            for (id, elapsed, maybe_res) in t2b_outcomes {
+                st.escrow.record_judge_kind(elapsed, false);
+                match maybe_res {
+                    Some(res) => {
+                        #[cfg(feature = "profiling")]
+                        {
+                            t2b_done += 1;
+                        }
+                        commit_independent(&mut st, id, res);
+                    }
+                    None => st.remaining.push(id),
+                }
+            }
+        }
+        #[cfg(feature = "profiling")]
+        eprintln!(
+            "{{\"stage\":\"tier2\",\"entered\":{t2_entered},\"waves\":{t2_waves_count},\"done\":{t2_done},\"fallback\":{t2_fallback},\"t2b_entered\":{t2b_entered},\"t2b_done\":{t2b_done},\"ms\":{}}}",
+            t2_start.elapsed().as_millis()
+        );
+
+        // --- Tier 3A: Fast parallel parse/Delta + 1-hop touched/deps TS pre-filter ---
+        #[cfg(feature = "profiling")]
+        let t3a_start = Instant::now();
+        #[cfg(feature = "profiling")]
+        let mut t3a_rejected = 0usize;
+        if !st.remaining.is_empty() {
+            let mut rejected_ids = BTreeSet::new();
+            // Step 1: 0.2ms Oxc parse + Run::Delta contract check in parallel before any `tsrs`.
+            let quick_pre: Vec<(usize, Option<Blocker>)> = st
+                .remaining
+                .par_iter()
+                .filter(|&&id| !has_custom_proof(id))
+                .map(|&id| (id, judge_ref.prefilter_parse_and_delta(&patches[id])))
+                .collect();
+            for (id, maybe_err) in quick_pre {
+                if let Some(err) = maybe_err {
+                    let rev: Revision = patches[id].files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                    st.seen.insert(rev, Err(err.clone()));
+                    st.failed.insert(id, err);
+                    rejected_ids.insert(id);
+                    #[cfg(feature = "profiling")]
+                    {
+                        t3a_rejected += 1;
+                    }
+                }
+            }
+            if !rejected_ids.is_empty() {
+                st.remaining.retain(|id| !rejected_ids.contains(id));
+                rejected_ids.clear();
+            }
+            // Step 2: Batched pure-graph pre-filter (~250ms per 24-move wave, zero `tsrs`, zero
+            // `externals`) — rejects every isolated pure-graph regression (`tangle`, `hub-module`,
+            // `duplicate-code`, `unused-export`, `deps-bag`, `unpassed-prop`, `dead-default`,
+            // `layer-inversion`, `hotspot-function`, unresolved imports) and pure-graph `NoBenefit`
+            // in ~3 seconds total instead of 60+ seconds of 1-by-1 rebuilds.
+            let mut graph_pending: Vec<usize> = st.remaining.iter().copied().filter(|&id| !has_custom_proof(id)).collect();
+            let mut graph_waves: Vec<Vec<usize>> = Vec::new();
+            while !graph_pending.is_empty() {
+                let mut wave = Vec::new();
+                let mut used_writes: BTreeSet<RepoPath> = BTreeSet::new();
+                let mut next = Vec::new();
+                for id in graph_pending {
+                    if wave.len() < 24 && metas[id].writes.is_disjoint(&used_writes) {
+                        used_writes.extend(metas[id].writes.iter().cloned());
+                        wave.push(id);
+                    } else {
+                        next.push(id);
+                    }
+                }
+                graph_waves.push(wave);
+                graph_pending = next;
+            }
+            const SHADOWED_BY_TA: &[&str] = &["type-assertion", "ignored-pure-return", "misused-promise", "unsafe-template-value"];
+            let mut graph_ambiguous: BTreeSet<usize> = BTreeSet::new();
+            #[cfg(feature = "profiling")]
+            let t3a_s2 = Instant::now();
+            for wave_chunk in graph_waves.chunks(4) {
+                let outcomes: Vec<_> = wave_chunk
+                    .par_iter()
+                    .map(|wave| {
+                        let built = if let [id] = wave[..] { Ok(patches[id].clone()) } else { together(cx.program, &patches, wave) };
+                        let Ok(merged) = built else { return (wave.clone(), None) };
+                        (wave.clone(), judge_ref.prefilter_graph_batch(&merged).ok())
+                    })
+                    .collect();
+                for (wave, res) in outcomes {
+                    let Some((reg_by_path, closed)) = res else { continue };
+                    let mut blamed = BTreeSet::new();
+                    for (p, msg) in &reg_by_path {
+                        let mut p_closure = BTreeSet::from([p.clone()]);
+                        if let Some(bf) = cx.program.file(p) {
+                            for (_, to, _) in cx.program.imports.of(bf) {
+                                p_closure.insert(cx.program.files[to].path.clone());
+                            }
+                            for to in crate::program::dependencies::precise_file_deps(cx.program, bf) {
+                                p_closure.insert(cx.program.files[to].path.clone());
+                            }
+                        }
+                        let caller_usage = [
+                            "unused-export",
+                            "test-only-export",
+                            "unused-file",
+                            "speculative-option",
+                            "unpassed-prop",
+                            "dead-default",
+                            "phantom-option-member",
+                            "write-only-field",
+                            "constant-parameter",
+                        ]
+                        .iter()
+                        .any(|k| msg.contains(k));
+                        let owners: Vec<usize> = wave
+                            .iter()
+                            .copied()
+                            .filter(|&id| {
+                                patches[id].files.iter().any(|f| &f.path == p)
+                                    || !metas[id].writes.is_disjoint(&p_closure)
+                                    || (caller_usage && metas[id].reads.contains(p))
+                            })
+                            .collect();
+                        let cross_batch =
+                            ["duplicate-", "near-duplicate", "module-cycle", "package-cycle", "tangle"].iter().any(|k| msg.contains(k));
+                        if owners.len() == 1 && (!cross_batch || wave.len() == 1) {
+                            let c = owners[0];
+                            if blamed.insert(c) {
+                                let err = Blocker::Regression(msg.clone());
+                                let rev: Revision = patches[c].files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                                st.seen.insert(rev, Err(err.clone()));
+                                st.failed.insert(c, err);
+                                rejected_ids.insert(c);
+                                #[cfg(feature = "profiling")]
+                                {
+                                    t3a_rejected += 1;
+                                }
+                            }
+                        } else {
+                            for &c in &owners {
+                                blamed.insert(c);
+                                if wave.len() > 1
+                                    && (!cross_batch
+                                        || patches[c].files.iter().any(|f| &f.path == p)
+                                        || matches!(
+                                            proposals[c].mv.kind,
+                                            super::MoveKind::BreakCycle
+                                                | super::MoveKind::SplitModule
+                                                | super::MoveKind::Delete
+                                                | super::MoveKind::Inline
+                                                | super::MoveKind::Extract
+                                        ))
+                                {
+                                    graph_ambiguous.insert(c);
+                                }
+                            }
+                        }
+                    }
+                    // Also reject clean pure-graph `NoBenefit` moves in the wave when all their
+                    // aims are pure non-heavy, non-TypeAware rules and none closed.
+                    if !closed.is_empty() || reg_by_path.is_empty() {
+                        for &id in &wave {
+                            if blamed.contains(&id) {
+                                continue;
+                            }
+                            let mv = &proposals[id];
+                            let all_graph_aims = !mv.mv.aims.is_empty()
+                                && mv.payoff.cyclic_files >= 0
+                                && mv.mv.aims.iter().all(|&a| {
+                                    let rule = cx.reported[a].finding.rule.rule();
+                                    matches!(
+                                        rule.run,
+                                        crate::rules::Run::Local(_)
+                                            | crate::rules::Run::Pack(_)
+                                            | crate::rules::Run::Program(_)
+                                            | crate::rules::Run::LocalAndProgram(..)
+                                    ) && !crate::program::is_heavy_program_rule(rule.id)
+                                        && !SHADOWED_BY_TA.contains(&rule.id)
+                                });
+                            if all_graph_aims
+                                && mv
+                                    .mv
+                                    .aims
+                                    .iter()
+                                    .chain(&mv.clears)
+                                    .all(|&a| closed.get(&cx.reported[a].finding.key()).copied().unwrap_or(0) == 0)
+                            {
+                                let rev: Revision = patches[id].files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                                st.seen.insert(rev, Err(Blocker::NoBenefit));
+                                st.failed.insert(id, Blocker::NoBenefit);
+                                rejected_ids.insert(id);
+                                #[cfg(feature = "profiling")]
+                                {
+                                    t3a_rejected += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "profiling")]
+            let t3a_s2_ms = t3a_s2.elapsed().as_millis();
+            #[cfg(feature = "profiling")]
+            let t3a_amb = Instant::now();
+            // Solo pure-graph confirmation (~200ms each, zero `tsrs`) for the small handful of
+            // multi-owner / cross-batch (`tangle`, `near-duplicate`, `hub-module`) culprits so
+            // they are rejected before any TypeScript compilation or full rebuild.
+            let amb_ids: Vec<usize> = graph_ambiguous.into_iter().filter(|id| !rejected_ids.contains(id)).collect();
+            #[cfg(feature = "profiling")]
+            let t3a_amb_len = amb_ids.len();
+            for chunk in amb_ids.chunks(4) {
+                let solo: Vec<_> = chunk.par_iter().map(|&id| (id, judge_ref.prefilter_graph_batch(&patches[id]).ok())).collect();
+                for (id, res) in solo {
+                    let Some((reg_by_path, _)) = res else { continue };
+                    if let Some((_, msg)) = reg_by_path.into_iter().next() {
+                        let err = Blocker::Regression(msg);
+                        let rev: Revision = patches[id].files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                        st.seen.insert(rev, Err(err.clone()));
+                        st.failed.insert(id, err);
+                        rejected_ids.insert(id);
+                        #[cfg(feature = "profiling")]
+                        {
+                            t3a_rejected += 1;
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "profiling")]
+            eprintln!(
+                "{{\"stage\":\"t3a-graph\",\"waves\":{},\"waves_ms\":{t3a_s2_ms},\"amb\":{t3a_amb_len},\"amb_ms\":{}}}",
+                graph_waves.len(),
+                t3a_amb.elapsed().as_millis()
+            );
+            if !rejected_ids.is_empty() {
+                st.remaining.retain(|id| !rejected_ids.contains(id));
+                rejected_ids.clear();
+            }
+            // Step 3: 1-hop `touched`/`deps`-disjoint TS pre-filter waves (`check_files_fast` on
+            // ONLY the owning `tsconfig` project, bounded to `chunks(4)`) rejecting broken TS
+            // edits in ~0.4s before `tier3-light` or `tier3-full`.
+            type ModPreItem = (usize, BTreeSet<crate::model::FileId>, BTreeSet<crate::model::FileId>);
+            let mut mod_pre: Vec<ModPreItem> = Vec::new();
+            let mut create_pre: Vec<usize> = Vec::new();
+            for &id in &st.remaining {
+                if has_custom_proof(id) {
+                    continue;
+                }
+                if patches[id].files.iter().all(|f| f.after.is_some() && cx.program.file(&f.path).is_some()) {
+                    let touched: BTreeSet<crate::model::FileId> =
+                        patches[id].files.iter().filter_map(|f| cx.program.file(&f.path)).collect();
+                    let mut deps: BTreeSet<crate::model::FileId> = touched.clone();
+                    for &fid in &touched {
+                        deps.extend(crate::program::dependencies::precise_file_deps(cx.program, fid));
+                    }
+                    mod_pre.push((id, touched, deps));
+                } else if patches[id].files.iter().any(|f| f.after.is_some() && cx.program.file(&f.path).is_some()) {
+                    create_pre.push(id);
+                }
+            }
+            if !mod_pre.is_empty() {
+                let mut by_pkg: BTreeMap<&str, Vec<ModPreItem>> = BTreeMap::new();
+                for item in mod_pre {
+                    by_pkg.entry(proj_key_of(&project_keys, &patches[item.0].files[0].path)).or_default().push(item);
+                }
+                let mut pre_waves: Vec<Vec<(usize, BTreeSet<crate::model::FileId>)>> = Vec::new();
+                for (_, mut pkg_items) in by_pkg {
+                    pkg_items.sort_by_key(|(id, t, _)| (t.len(), *id));
+                    let mut pending = pkg_items;
+                    while !pending.is_empty() {
+                        let mut wave: Vec<(usize, BTreeSet<crate::model::FileId>)> = Vec::new();
+                        let mut wave_touched: BTreeSet<crate::model::FileId> = BTreeSet::new();
+                        let mut wave_deps: BTreeSet<crate::model::FileId> = BTreeSet::new();
+                        let mut next = Vec::new();
+                        for (id, touched, deps) in pending {
+                            if wave.len() < 48 && touched.is_disjoint(&wave_deps) && deps.is_disjoint(&wave_touched) {
+                                wave_touched.extend(touched.iter().copied());
+                                wave_deps.extend(deps);
+                                wave.push((id, touched));
+                            } else {
+                                next.push((id, touched, deps));
+                            }
+                        }
+                        pre_waves.push(wave);
+                        pending = next;
+                    }
+                }
+                let mut pre_outcomes = Vec::with_capacity(pre_waves.len());
+                for chunk in pre_waves.chunks(4) {
+                    let batch_res: Vec<_> = chunk
+                        .par_iter()
+                        .map(|wave| {
+                            let started = Instant::now();
+                            let items: Vec<(usize, &Patch, &BTreeSet<crate::model::FileId>)> =
+                                wave.iter().map(|(id, touched)| (*id, &patches[*id], touched)).collect();
+                            let res = judge_ref.prefilter_type_errors(&items);
+                            (started.elapsed(), res)
+                        })
+                        .collect();
+                    pre_outcomes.extend(batch_res);
+                }
+                for (elapsed, wave_res) in pre_outcomes {
+                    st.escrow.record_judge_kind(elapsed, false);
+                    for (id, maybe_err) in wave_res {
+                        if let Some(err) = maybe_err {
+                            let rev: Revision = patches[id].files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                            st.seen.insert(rev, Err(err.clone()));
+                            st.failed.insert(id, err);
+                            rejected_ids.insert(id);
+                            #[cfg(feature = "profiling")]
+                            {
+                                t3a_rejected += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if !create_pre.is_empty() && create_pre.len() <= 8 {
+                let single_outcomes: Vec<_> = create_pre
+                    .into_par_iter()
+                    .map(|id| {
+                        let started = Instant::now();
+                        let res = judge_ref.prefilter_single_type_errors(&patches[id]);
+                        (id, started.elapsed(), res)
+                    })
+                    .collect();
+                for (id, elapsed, maybe_err) in single_outcomes {
+                    st.escrow.record_judge_kind(elapsed, false);
+                    if let Some(err) = maybe_err {
+                        let rev: Revision = patches[id].files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                        st.seen.insert(rev, Err(err.clone()));
+                        st.failed.insert(id, err);
+                        rejected_ids.insert(id);
+                        #[cfg(feature = "profiling")]
+                        {
+                            t3a_rejected += 1;
+                        }
+                    }
+                }
+            }
+            if !rejected_ids.is_empty() {
+                st.remaining.retain(|id| !rejected_ids.contains(id));
+            }
+        }
+        #[cfg(feature = "profiling")]
+        {
+            let mut by_rule: BTreeMap<String, usize> = BTreeMap::new();
+            for &id in &st.remaining {
+                let kind = format!("{:?}", proposals[id].mv.kind);
+                let rules: Vec<&str> = proposals[id].mv.aims.iter().map(|&a| cx.reported[a].finding.rule.name()).collect();
+                let key = format!("{kind}:{}", rules.join("+"));
+                *by_rule.entry(key).or_default() += 1;
+            }
+            eprintln!(
+                "{{\"stage\":\"tier3-queue\",\"prefilter_rejected\":{t3a_rejected},\"prefilter_ms\":{},\"total\":{},\"by_rule\":{:?}}}",
+                t3a_start.elapsed().as_millis(),
+                st.remaining.len(),
+                by_rule
+            );
+        }
+
+        // --- Tier 3B: Lightweight whole-program Judge for non-flow/non-machine/non-study moves ---
+        // Keeps each batch inside a single `tsconfig` project (so incremental `tsrs` stays ~0.3s)
+        // and skips `semantics::solve`, `MachineIndex`, `flow::report`, and 57 `study/*` engines.
+        let (mut tier3_light, mut tier3_full): (Vec<usize>, Vec<usize>) = st
+            .remaining
+            .drain(..)
+            .partition(|&id| !has_custom_proof(id) && judge_ref.is_light_program_move(&proposals[id], &patches[id], cx.reported));
+        let sort_by_proj = |list: &mut Vec<usize>| {
+            list.sort_by(|&a, &b| {
+                let pa = patches[a].files.first().map(|f| proj_key_of(&project_keys, &f.path)).unwrap_or("");
+                let pb = patches[b].files.first().map(|f| proj_key_of(&project_keys, &f.path)).unwrap_or("");
+                pa.cmp(pb).then_with(|| blast_radius(&metas[a]).cmp(&blast_radius(&metas[b]))).then_with(|| a.cmp(&b))
+            });
+        };
+        sort_by_proj(&mut tier3_light);
+        sort_by_proj(&mut tier3_full);
+        #[cfg(feature = "profiling")]
+        let t3b_start = Instant::now();
+        #[cfg(feature = "profiling")]
+        let t3b_entered = tier3_light.len();
+        #[cfg(feature = "profiling")]
+        let mut t3b_batches = 0usize;
+        if !tier3_light.is_empty() {
+            st.remaining = tier3_light;
+            let light_wave_cap = 4usize.min(max_workers);
+            loop {
+                let mut wave: Vec<(Vec<usize>, Revision, Patch)> = Vec::with_capacity(light_wave_cap);
+                while wave.len() < light_wave_cap {
+                    let ids = if let Some(half) = st.bisect_queue.pop_front() {
+                        half
+                    } else if !st.remaining.is_empty() {
+                        let mut batch = Vec::new();
+                        let mut deferred = Vec::new();
+                        let mut next = Vec::new();
+                        let mut batch_files = 0usize;
+                        let mut batch_projs: BTreeSet<&str> = BTreeSet::new();
+                        let light_compatible = |a: usize, b: usize| {
+                            metas[a].writes.is_disjoint(&metas[b].writes)
+                                && metas[a].finding_ids.is_disjoint(&metas[b].finding_ids)
+                                && metas[a].finding_keys.is_disjoint(&metas[b].finding_keys)
+                                && !(metas[a].changes_cycles && metas[b].changes_cycles)
+                                && !dag_ref.nodes[metas[a].old].conflicts.contains(&metas[b].old)
+                                && !dag_ref.nodes[metas[b].old].conflicts.contains(&metas[a].old)
+                                && !dag_ref.nodes[metas[a].old].benefits_after.contains(&metas[b].old)
+                                && !dag_ref.nodes[metas[b].old].benefits_after.contains(&metas[a].old)
+                                && !intersect(&patches[a], &patches[b])
+                        };
+                        let solo_fits_pr = |id: usize| !endstate::review::exceeds_limits(&patches[id], cx);
+                        for id in std::mem::take(&mut st.remaining) {
+                            let proj = patches[id].files.first().map(|f| proj_key_of(&project_keys, &f.path)).unwrap_or("");
+                            let fits = batch.is_empty()
+                                || (solo_fits_pr(id)
+                                    && batch.iter().all(|&other| solo_fits_pr(other))
+                                    && batch.len() < 24
+                                    && batch_files + metas[id].file_count <= 96
+                                    && batch.iter().all(|&other| light_compatible(id, other)));
+                            if fits && (batch_projs.is_empty() || batch_projs.contains(proj)) {
+                                batch_projs.insert(proj);
+                                batch_files += metas[id].file_count;
+                                batch.push(id);
+                            } else if fits {
+                                deferred.push((id, proj));
+                            } else {
+                                next.push(id);
+                            }
+                        }
+                        for (id, proj) in deferred {
+                            let proj_ok = batch_projs.contains(proj) || batch_projs.len() < 8;
+                            if proj_ok
+                                && solo_fits_pr(id)
+                                && batch.iter().all(|&other| solo_fits_pr(other))
+                                && batch.len() < 24
+                                && batch_files + metas[id].file_count <= 96
+                                && batch.iter().all(|&other| light_compatible(id, other))
+                            {
+                                batch_projs.insert(proj);
+                                batch_files += metas[id].file_count;
+                                batch.push(id);
+                            } else {
+                                next.push(id);
+                            }
+                        }
+                        st.remaining = next;
                         batch
                     } else {
                         break;
+                    };
+                    if ids.is_empty() {
+                        continue;
                     }
-                } else if let Some(half) = st.bisect_queue.pop_front() {
+                    let built = if let [id] = ids[..] { Ok(patches[id].clone()) } else { together(cx.program, &patches, &ids) };
+                    let patch = match built {
+                        Ok(p) => p,
+                        Err(why) => {
+                            st.commit_outcome(
+                                &pool_view,
+                                BatchOutcome { ids, observed: Err(why), reg_paths: BTreeMap::new(), partial_obs: None },
+                            );
+                            continue;
+                        }
+                    };
+                    let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                    if let Some(cached) = st.seen.get(&rev).cloned() {
+                        st.commit_outcome(
+                            &pool_view,
+                            BatchOutcome { ids, observed: cached, reg_paths: BTreeMap::new(), partial_obs: None },
+                        );
+                        continue;
+                    }
+                    st.dispatched += 1;
+                    wave.push((ids, rev, patch));
+                }
+                if wave.is_empty() {
+                    break;
+                }
+                #[cfg(feature = "profiling")]
+                {
+                    t3b_batches += wave.len();
+                }
+                let outcomes: Vec<_> = wave
+                    .into_par_iter()
+                    .map(|(ids, rev, patch)| {
+                        let started = Instant::now();
+                        let batch_moves: Vec<&Scored> = ids.iter().map(|&id| &proposals[id]).collect();
+                        let mut reg_paths: BTreeMap<RepoPath, String> = BTreeMap::new();
+                        let mut partial_obs = None;
+                        let maybe = judge_ref.try_judge_light(&patch, &batch_moves, cx.reported).map(|res| {
+                            res.and_then(|checked| {
+                                let cycles = cyclic_files(&checked.program);
+                                let has_closed = !checked.closed.is_empty();
+                                let obs = Observation { closed: checked.closed, cycles: cycles - base_cycles };
+                                if let Some((_, why)) = checked.regressions.first() {
+                                    for (p, msg) in &checked.regressions {
+                                        reg_paths.entry(p.clone()).or_insert_with(|| msg.clone());
+                                    }
+                                    if has_closed {
+                                        partial_obs = Some(obs);
+                                    }
+                                    return Err(Blocker::Regression(why.clone()));
+                                }
+                                Ok(obs)
+                            })
+                        });
+                        let elapsed = started.elapsed();
+                        #[cfg(feature = "profiling")]
+                        eprintln!(
+                            "{{\"stage\":\"light-batch\",\"n\":{},\"ms\":{},\"ok\":{},\"reg_paths\":{},\"why\":{:?}}}",
+                            ids.len(),
+                            elapsed.as_millis(),
+                            maybe.as_ref().is_some_and(Result::is_ok),
+                            reg_paths.len(),
+                            maybe.as_ref().and_then(|r| r.as_ref().err()).map(Blocker::reason).unwrap_or_default()
+                        );
+                        (ids, rev, elapsed, maybe, reg_paths, partial_obs)
+                    })
+                    .collect();
+                for (ids, rev, elapsed, maybe_res, reg_paths, partial_obs) in outcomes {
+                    st.escrow.record_judge_kind(elapsed, false);
+                    match maybe_res {
+                        Some(res) => {
+                            st.seen.insert(rev, res.clone());
+                            st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
+                        }
+                        None => tier3_full.extend(ids),
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "profiling")]
+        eprintln!(
+            "{{\"stage\":\"tier3-light\",\"entered\":{t3b_entered},\"batches\":{t3b_batches},\"fallback_to_full\":{},\"ms\":{}}}",
+            tier3_full.len(),
+            t3b_start.elapsed().as_millis()
+        );
+
+        // --- Tier 3C: Remaining true semantic/flow/machine Full moves (same-project batches) ---
+        sort_by_proj(&mut tier3_full);
+        st.remaining = tier3_full;
+        #[cfg(feature = "profiling")]
+        let t3_start = Instant::now();
+        let tier3_wave_cap = max_full_judges.min(max_workers);
+        loop {
+            let mut wave: Vec<(Vec<usize>, Revision, Patch)> = Vec::with_capacity(tier3_wave_cap);
+            while wave.len() < tier3_wave_cap {
+                let ids = if let Some(half) = st.bisect_queue.pop_front() {
                     half
                 } else if !st.remaining.is_empty() {
-                    pack_next_batch(
-                        &mut st.remaining,
-                        &proposals,
-                        &metas,
-                        dag_ref,
-                        &patches,
-                        PackPolicy { quick_only: false, prefer_structural: false, lane_cap: st.target_batch },
-                    )
+                    let mut batch = Vec::new();
+                    let mut deferred = Vec::new();
+                    let mut next = Vec::new();
+                    let mut batch_files = 0usize;
+                    let mut batch_proj: Option<&str> = None;
+                    let solo_fits_pr = |id: usize| !endstate::review::exceeds_limits(&patches[id], cx);
+                    for id in std::mem::take(&mut st.remaining) {
+                        let proj = patches[id].files.first().map(|f| proj_key_of(&project_keys, &f.path)).unwrap_or("");
+                        let indep = batch.is_empty()
+                            || (solo_fits_pr(id)
+                                && batch.iter().all(|&other| solo_fits_pr(other))
+                                && batch.len() < 12
+                                && batch_files + metas[id].file_count <= 96
+                                && batch
+                                    .iter()
+                                    .all(|&other| independent_pair(&metas[id], &metas[other], dag_ref, &patches[id], &patches[other])));
+                        if indep && (batch_proj.is_none() || batch_proj == Some(proj)) {
+                            if batch_proj.is_none() {
+                                batch_proj = Some(proj);
+                            }
+                            batch_files += metas[id].file_count;
+                            batch.push(id);
+                        } else if indep {
+                            deferred.push(id);
+                        } else {
+                            next.push(id);
+                        }
+                    }
+                    for id in deferred {
+                        if solo_fits_pr(id)
+                            && batch.iter().all(|&other| solo_fits_pr(other))
+                            && batch.len() < 12
+                            && batch_files + metas[id].file_count <= 96
+                            && batch
+                                .iter()
+                                .all(|&other| independent_pair(&metas[id], &metas[other], dag_ref, &patches[id], &patches[other]))
+                        {
+                            batch_files += metas[id].file_count;
+                            batch.push(id);
+                        } else {
+                            next.push(id);
+                        }
+                    }
+                    st.remaining = next;
+                    batch
                 } else {
                     break;
                 };
                 if ids.is_empty() {
                     continue;
-                }
-                let is_full = ids.iter().any(|&id| metas[id].needs_full_rebuild());
-                if is_full && full_in_wave >= max_full_judges && !wave.is_empty() {
-                    st.bisect_queue.push_front(ids);
-                    break;
                 }
                 let built = if let [id] = ids[..] { Ok(patches[id].clone()) } else { together(cx.program, &patches, &ids) };
                 let patch = match built {
@@ -987,20 +1853,17 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                     Err(why) => {
                         st.commit_outcome(
                             &pool_view,
-                            BatchOutcome { ids, observed: Err(why), reg_paths: BTreeSet::new(), partial_obs: None },
+                            BatchOutcome { ids, observed: Err(why), reg_paths: BTreeMap::new(), partial_obs: None },
                         );
                         continue;
                     }
                 };
                 let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
                 if let Some(cached) = st.seen.get(&rev).cloned() {
-                    st.commit_outcome(&pool_view, BatchOutcome { ids, observed: cached, reg_paths: BTreeSet::new(), partial_obs: None });
+                    st.commit_outcome(&pool_view, BatchOutcome { ids, observed: cached, reg_paths: BTreeMap::new(), partial_obs: None });
                     continue;
                 }
                 st.dispatched += 1;
-                if is_full {
-                    full_in_wave += 1;
-                }
                 wave.push((ids, rev, patch));
             }
             if wave.is_empty() {
@@ -1020,6 +1883,13 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 st.commit_outcome(&pool_view, BatchOutcome { ids, observed: res, reg_paths, partial_obs });
             }
         }
+        #[cfg(feature = "profiling")]
+        eprintln!(
+            "{{\"stage\":\"tier3-done\",\"verified\":{},\"failed\":{},\"ms\":{}}}",
+            st.verified.len(),
+            st.failed.len(),
+            t3_start.elapsed().as_millis()
+        );
         let _ = pool_cvar;
         st
     } else {
@@ -1110,7 +1980,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                     Err(why) => {
                                         st.commit_outcome(
                                             &pool_view,
-                                            BatchOutcome { ids, observed: Err(why), reg_paths: BTreeSet::new(), partial_obs: None },
+                                            BatchOutcome { ids, observed: Err(why), reg_paths: BTreeMap::new(), partial_obs: None },
                                         );
                                         pool_cvar.notify_all();
                                         continue;
@@ -1120,7 +1990,7 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                                 if let Some(cached) = st.seen.get(&rev).cloned() {
                                     st.commit_outcome(
                                         &pool_view,
-                                        BatchOutcome { ids, observed: cached, reg_paths: BTreeSet::new(), partial_obs: None },
+                                        BatchOutcome { ids, observed: cached, reg_paths: BTreeMap::new(), partial_obs: None },
                                     );
                                     pool_cvar.notify_all();
                                     continue;
@@ -1171,8 +2041,20 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
             not_reached.insert(i);
             continue;
         }
-        let providers: Vec<Vec<_>> =
-            plan.dag.nodes[old].requirements.iter().filter_map(|term| term.iter().map(|n| index.get(n).copied()).collect()).collect();
+        let providers: Vec<Vec<_>> = plan.dag.nodes[old]
+            .requirements
+            .iter()
+            .filter_map(|term| term.iter().map(|n| index.get(n).copied()).collect::<Option<Vec<_>>>())
+            .filter(|term| {
+                // Drop terms containing a provider that already failed with a non-NoBenefit
+                // error (cannot be rescued and will be pruned below anyway).
+                term.iter().all(|p| !failed.get(p).is_some_and(|e| !matches!(e, Blocker::NoBenefit)))
+            })
+            .collect();
+        if providers.is_empty() {
+            failed.insert(i, Blocker::Unsupported("no verified prerequisite set remains".into()));
+            continue;
+        }
         let mut credit: Option<(Vec<usize>, i32)> = None;
         let mut reason = Blocker::NoBenefit;
         let mut hit_budget = false;
@@ -1186,11 +2068,48 @@ pub(super) fn finish(plan: &mut Plan, cx: &PlanCx, raw: Vec<crate::finding::Find
                 cache
                     .entry(ids.clone())
                     .or_insert_with(|| {
-                        if let [id] = ids[..] {
-                            trials.observe(&patches[id])
+                        let patch = if let [id] = ids[..] {
+                            patches[id].clone()
                         } else {
-                            together(cx.program, &patches, &ids).and_then(|p| trials.observe(&p))
+                            match together(cx.program, &patches, &ids) {
+                                Ok(p) => p,
+                                Err(why) => return Err(why),
+                            }
+                        };
+                        let rev: Revision = patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+                        if let Some(cached) = trials.seen.get(&rev) {
+                            return cached.clone();
                         }
+                        if let Some(err) = trials.judge.prefilter_parse_and_delta(&patch) {
+                            trials.seen.insert(rev, Err(err.clone()));
+                            return Err(err);
+                        }
+                        let batch_moves: Vec<&Scored> = ids.iter().map(|&id| &proposals[id]).collect();
+                        if let Some(fast) = trials
+                            .judge
+                            .try_judge_fast(&patch, &batch_moves, cx.reported)
+                            .or_else(|| trials.judge.try_judge_scoped_cone(&patch, &batch_moves, cx.reported))
+                        {
+                            let res = fast.and_then(|c| {
+                                if let Some((_, why)) = c.regressions.first() {
+                                    return Err(Blocker::Regression(why.clone()));
+                                }
+                                Ok(Observation { closed: c.closed, cycles: c.cycles_delta })
+                            });
+                            trials.seen.insert(rev, res.clone());
+                            return res;
+                        }
+                        if let Some(light) = trials.judge.try_judge_light(&patch, &batch_moves, cx.reported) {
+                            let res = light.and_then(|c| {
+                                if let Some((_, why)) = c.regressions.first() {
+                                    return Err(Blocker::Regression(why.clone()));
+                                }
+                                Ok(Observation { closed: c.closed, cycles: cyclic_files(&c.program) - trials.cycles })
+                            });
+                            trials.seen.insert(rev, res.clone());
+                            return res;
+                        }
+                        trials.observe(&patch)
                     })
                     .clone()
             };
@@ -1455,9 +2374,22 @@ fn choose(
 ) -> Option<Checked> {
     let mut exclusions = std::mem::take(&mut plan.endstate.excluded_for_regression);
     let mut choose_attempts = 0usize;
+    #[cfg(feature = "profiling")]
+    let t_choose = Instant::now();
     let checked = loop {
         choose_attempts += 1;
         let mut greedy_fallback = false;
+        // Proactive `pr-oversized` check before `compose_with` replays hundreds of moves on the
+        // Board only to discard them immediately on `exceeds_limits`.
+        if !trials.review && !after_first {
+            let probe_ids = endstate::select_with_budget(&plan.dag, &plan.moves, cx.budget).0;
+            if !probe_ids.is_empty()
+                && let Ok(probe) = together(cx.program, &plan.patches, &probe_ids)
+                && endstate::review::exceeds_limits(&probe, cx)
+            {
+                trials.review = true;
+            }
+        }
         let select = |dag: &dag::RefactorDag| {
             if trials.review {
                 endstate::review::select(dag, &plan.moves, &plan.patches, cx)
@@ -1526,6 +2458,13 @@ fn choose(
             break None;
         }
         let run_need_program = need_program && !budget_tight;
+        #[cfg(feature = "profiling")]
+        eprintln!(
+            "{{\"stage\":\"choose-attempt\",\"attempt\":{choose_attempts},\"ids\":{},\"review\":{},\"after_first\":{after_first},\"ms\":{}}}",
+            ids.len(),
+            trials.review,
+            t_choose.elapsed().as_millis()
+        );
         match check_selection(plan, cx, trials, ids, run_need_program) {
             Ok((checked, patch, evidence)) => {
                 end.findings_cured = evidence.closed.values().sum();
@@ -1537,6 +2476,13 @@ fn choose(
             }
             Err(failure) => {
                 let why = failure.reason();
+                #[cfg(feature = "profiling")]
+                eprintln!(
+                    "{{\"stage\":\"choose-fail\",\"attempt\":{choose_attempts},\"ids\":{},\"why\":{:?},\"ms\":{}}}",
+                    ids.len(),
+                    why,
+                    t_choose.elapsed().as_millis()
+                );
                 if !reviewing && matches!(failure, Blocker::Oversized(_)) {
                     // Only the active gate can turn on the review constraint.
                     // Keep all individual proofs available to the next solve.
@@ -1551,7 +2497,7 @@ fn choose(
                     plan.dag.forbidden.push(exact);
                     continue;
                 }
-                let max_choose_attempts = if cx.budget.is_limited() { 8 } else { 24 };
+                let max_choose_attempts = 8;
                 if choose_attempts >= max_choose_attempts
                     || (cx.budget.is_limited() && (cx.budget.expired() || !trials.escrow.admits_refinement(plan.moves.len(), true)))
                 {
@@ -1573,6 +2519,32 @@ fn choose(
                         };
                     }
                     break None;
+                }
+                // Narrow `dag::isolate` to moves touching the regressed path (or its direct
+                // imports) when `why` identifies a specific path, avoiding O(N) full rebuilds.
+                let reg_path = why
+                    .rsplit_once(" at ")
+                    .map(|(_, rest)| rest.split(':').next().unwrap_or(rest))
+                    .or_else(|| why.rsplit_once(" in ").map(|(_, rest)| rest.trim()))
+                    .map(RepoPath::new);
+                if let Some(rp) = reg_path
+                    && ids.len() > 2
+                {
+                    let mut p_closure = BTreeSet::from([rp.clone()]);
+                    if let Some(bf) = cx.program.file(&rp) {
+                        for (_, to, _) in cx.program.imports.of(bf) {
+                            p_closure.insert(cx.program.files[to].path.clone());
+                        }
+                    }
+                    let scoped: Vec<usize> =
+                        ids.iter().copied().filter(|&id| plan.patches[id].files.iter().any(|f| p_closure.contains(&f.path))).collect();
+                    if !scoped.is_empty() && scoped.len() < ids.len() {
+                        for &id in &scoped {
+                            exclusions.push((id, why.clone()));
+                        }
+                        plan.dag.forbid(&scoped);
+                        continue;
+                    }
                 }
                 // Match the oracle that produced `failure` directly (bypassing `trials.seen`,
                 // which already cached the full-judge error for `ids`): when a Program-level rule
@@ -1617,6 +2589,13 @@ fn choose(
     exclusions.sort();
     exclusions.dedup();
     plan.endstate.excluded_for_regression.extend(exclusions);
+    #[cfg(feature = "profiling")]
+    eprintln!(
+        "{{\"stage\":\"choose-done\",\"attempts\":{choose_attempts},\"included\":{},\"review\":{},\"ms\":{}}}",
+        plan.endstate.included.len(),
+        trials.review,
+        t_choose.elapsed().as_millis()
+    );
     checked
 }
 
@@ -2024,7 +3003,7 @@ fn prerequisites(
 }
 
 fn full_judge_limit(cx: &PlanCx) -> usize {
-    if cx.budget.is_limited() { 2 } else { rayon::current_num_threads().div_ceil(4).clamp(2, 8) }
+    if cx.budget.is_limited() { 2 } else { rayon::current_num_threads().div_ceil(8).clamp(2, 4) }
 }
 
 type Attempt = (Vec<usize>, BTreeMap<RepoPath, u128>, Vec<Edit>);
@@ -2048,10 +3027,67 @@ fn discover(
     // The prerequisite proof and final check still start from the original.
     let follow_up = trials.review.then(|| checked.follow_up(cx.policy));
     let after = &checked.program;
+    let mut changed_files: BTreeSet<RepoPath> = BTreeSet::new();
+    for (p, text) in after.snapshot.texts() {
+        if cx.program.snapshot.text(p) != Some(text) {
+            changed_files.insert(p.clone());
+        }
+    }
+    for (p, _) in cx.program.snapshot.texts() {
+        if after.snapshot.text(p).is_none() {
+            changed_files.insert(p.clone());
+        }
+    }
+    for (af, facts) in after.files.iter().enumerate() {
+        if let Some(bf) = cx.program.file(&facts.path)
+            && after.liveness.get(af) != cx.program.liveness.get(bf)
+        {
+            changed_files.insert(facts.path.clone());
+        }
+    }
+    if changed_files.is_empty() {
+        return false;
+    }
+    #[cfg(feature = "profiling")]
+    let t_disc = Instant::now();
+    // Precompute the 1-hop neighborhood of `changed_files` (files changed, their imports, and
+    // their symbol users in both `base` and `after`) so `discover()` skips 98% of unchanged-file
+    // moves BEFORE calling `materialize_lazy` or `Patch::between_lazy`.
+    let mut changed_neighborhood = changed_files.clone();
+    let mut add_neighbors = |prog: &Program| {
+        for (fid, facts) in prog.files.iter().enumerate() {
+            if changed_files.contains(&facts.path) {
+                for (_, dep, _) in prog.imports.of(fid) {
+                    changed_neighborhood.insert(prog.files[dep].path.clone());
+                }
+                for d in prog.decls_of(fid) {
+                    for &u in &prog.symbols.users[d] {
+                        changed_neighborhood.insert(prog.files[prog.symbols.decls[u].0].path.clone());
+                    }
+                }
+            } else {
+                let imports_changed = prog.imports.of(fid).any(|(_, dep, _)| changed_files.contains(&prog.files[dep].path));
+                let uses_changed = prog
+                    .decls_of(fid)
+                    .any(|d| prog.symbols.users[d].iter().any(|&u| changed_files.contains(&prog.files[prog.symbols.decls[u].0].path)));
+                if imports_changed || uses_changed {
+                    changed_neighborhood.insert(facts.path.clone());
+                }
+            }
+        }
+    };
+    add_neighbors(after);
+    add_neighbors(cx.program);
+
     let reported = diff::full_scan(after, checked.findings.clone(), cx.policy);
     let empty_targets = targets::Targets { list: Vec::new(), of: Vec::new(), health: None };
     let next = PlanCx { program: after, policy: cx.policy, reported: &reported, targets: &empty_targets, budget: cx.budget };
     let board = Board::new(after);
+    let existing_patches: BTreeSet<Vec<(RepoPath, Option<std::sync::Arc<str>>)>> =
+        plan.patches.iter().map(|p| p.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect()).collect();
+    let covered_aims: BTreeSet<usize> = plan.moves.iter().flat_map(|m| m.clears.iter().copied()).collect();
+    let known_move_keys: BTreeSet<(super::MoveKind, Vec<usize>)> =
+        plan.moves.iter().map(|m| (m.mv.kind, m.mv.aims.clone())).chain(plan.advice.iter().map(|a| (a.kind, a.aims.clone()))).collect();
     struct Candidate {
         mv: Move,
         aims: Vec<usize>,
@@ -2059,31 +3095,60 @@ fn discover(
         reads: BTreeSet<RepoPath>,
         total: Option<(Patch, Revision)>,
     }
+    let raw_moves: Vec<Move> =
+        super::GENERATORS.par_iter().flat_map_iter(|g| g.seeds(&next).into_iter().chain(g.on(&board, &next))).collect();
+    let decl_in_nh = |d: DeclId| after.symbols.decls.get(d).is_some_and(|&(f, _)| changed_neighborhood.contains(&after.files[f].path));
     let mut candidates = Vec::new();
-    for g in super::GENERATORS {
+    for mv in raw_moves {
         if !trials.escrow.admits_refinement(plan.moves.len(), true) {
             break;
         }
-        for mv in g.seeds(&next).into_iter().chain(g.on(&board, &next)) {
-            let aims: Vec<_> = mv.aims.iter().filter_map(|&i| keys.get(&reported[i].finding.key()).copied()).collect();
-            if aims.is_empty() || mv.edits.is_empty() || aims.iter().all(|i| checked.closed.contains_key(&cx.reported[*i].finding.key())) {
-                continue;
+        let aims: Vec<_> = mv.aims.iter().filter_map(|&i| keys.get(&reported[i].finding.key()).copied()).collect();
+        if aims.is_empty() || mv.edits.is_empty() || aims.iter().all(|i| checked.closed.contains_key(&cx.reported[*i].finding.key())) {
+            continue;
+        }
+        let aim_touches = aims.iter().any(|&i| changed_neighborhood.contains(&cx.reported[i].finding.path));
+        let edit_touches = mv.edits.iter().any(|e| match e {
+            Edit::Rewrite { file, .. } | Edit::CutImport { file, .. } | Edit::Unite { file, .. } => {
+                after.files.get(*file).is_some_and(|f| changed_neighborhood.contains(&f.path))
             }
-            let Ok(patch) = materialize_lazy(after, &mv.edits) else { continue };
-            if plan.patches.iter().any(|p| {
-                p.files.len() == patch.files.len()
-                    && p.files.iter().zip(&patch.files).all(|(a, b)| a.path == b.path && a.before == b.before && a.after == b.after)
-            }) || !tried.insert((aims.clone(), patch.preimage.clone(), mv.edits.clone()))
-            {
-                continue;
+            Edit::Move { decls, from, to } => {
+                after.files.get(*from).is_some_and(|f| changed_neighborhood.contains(&f.path))
+                    || after.files.get(*to).is_some_and(|f| changed_neighborhood.contains(&f.path))
+                    || decls.iter().any(|&d| decl_in_nh(d))
             }
-            let changed = |path: &RepoPath| after.snapshot.text(path) != cx.program.snapshot.text(path);
-            let mut reads = BTreeSet::new();
-            for f in &patch.files {
-                reads.insert(f.path.clone());
-                let Some(file) = after.file(&f.path) else {
-                    continue;
-                };
+            Edit::Retarget { importer, via, decls } => {
+                after.files.get(*importer).is_some_and(|f| changed_neighborhood.contains(&f.path))
+                    || after.files.get(*via).is_some_and(|f| changed_neighborhood.contains(&f.path))
+                    || decls.iter().any(|&d| decl_in_nh(d))
+            }
+            Edit::Invert { user, target } => decl_in_nh(*user) || decl_in_nh(*target),
+            Edit::Delete { decls } => decls.iter().any(|&d| decl_in_nh(d)),
+            Edit::Create { path, .. } => changed_neighborhood.contains(path),
+        });
+        if !aim_touches && !edit_touches {
+            continue;
+        }
+        let Ok(patch) = materialize_lazy(after, &mv.edits) else { continue };
+        let patch_sig: Vec<(RepoPath, Option<std::sync::Arc<str>>)> =
+            patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+        if existing_patches.contains(&patch_sig) || !tried.insert((aims.clone(), patch.preimage.clone(), mv.edits.clone())) {
+            continue;
+        }
+        // Only probe candidates that cure at least one aim not already solved by a verified move
+        // in `plan.moves` (discovering newly unlocked causes without re-probing already-solved
+        // aims), and skip unchanged-file candidates already evaluated in Phase 1.
+        if aims.iter().all(|a| covered_aims.contains(a)) {
+            continue;
+        }
+        let edits_changed = patch.files.iter().any(|f| changed_files.contains(&f.path));
+        if !edits_changed && (trials.seen.contains_key(&patch_sig) || known_move_keys.contains(&(mv.kind, aims.clone()))) {
+            continue;
+        }
+        let mut reads = BTreeSet::new();
+        for f in &patch.files {
+            reads.insert(f.path.clone());
+            if let Some(file) = after.file(&f.path) {
                 for (_, dep, _) in after.imports.of(file) {
                     reads.insert(after.files[dep].path.clone());
                 }
@@ -2093,21 +3158,39 @@ fn discover(
                     }
                 }
             }
-            // Retry a failed identical recipe only when an input changed.
-            if !reads.iter().any(changed) && plan.advice.iter().any(|a| a.aims == aims && a.edits == mv.edits) {
-                continue;
+            if let Some(file) = cx.program.file(&f.path) {
+                for (_, dep, _) in cx.program.imports.of(file) {
+                    reads.insert(cx.program.files[dep].path.clone());
+                }
+                for d in cx.program.decls_of(file) {
+                    for &u in &cx.program.symbols.users[d] {
+                        reads.insert(cx.program.files[cx.program.symbols.decls[u].0].path.clone());
+                    }
+                }
             }
-            let total = if follow_up.is_some() {
-                None
-            } else {
-                let Ok(snapshot) = patch.apply(&after.snapshot) else { continue };
-                let Ok(total_patch) = Patch::between_lazy(&cx.program.snapshot, &snapshot) else { continue };
-                let rev: Revision = total_patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
-                Some((total_patch, rev))
-            };
-            candidates.push(Candidate { mv, aims, patch, reads, total });
         }
+        // Only probe candidates whose neighborhood (own files, imports, or callers in base
+        // or after, or liveness) actually changed under the committed endstate patch.
+        if !reads.iter().any(|p| changed_files.contains(p)) {
+            continue;
+        }
+        let total = if follow_up.is_some() {
+            None
+        } else {
+            let Ok(snapshot) = patch.apply(&after.snapshot) else { continue };
+            let Ok(total_patch) = Patch::between_lazy(&cx.program.snapshot, &snapshot) else { continue };
+            let rev: Revision = total_patch.files.iter().map(|f| (f.path.clone(), f.after.clone())).collect();
+            Some((total_patch, rev))
+        };
+        candidates.push(Candidate { mv, aims, patch, reads, total });
     }
+    #[cfg(feature = "profiling")]
+    eprintln!(
+        "{{\"stage\":\"discover-candidates\",\"changed_files\":{},\"candidates\":{},\"gen_ms\":{}}}",
+        changed_files.len(),
+        candidates.len(),
+        t_disc.elapsed().as_millis()
+    );
 
     struct JudgedCandidate {
         elapsed: Option<Duration>,
@@ -2128,14 +3211,55 @@ fn discover(
             }
             if let Some(judge) = &follow_up {
                 let started = Instant::now();
-                let res = judge.judge(&cand.patch);
-                let elapsed = started.elapsed();
-                let clears = match res {
-                    Ok(candidate) if candidate.regressions.is_empty() => {
-                        cand.aims.iter().copied().filter(|&i| candidate.closed.contains_key(&cx.reported[i].finding.key())).collect()
-                    }
-                    _ => Vec::new(),
+                if judge.prefilter_parse_and_delta(&cand.patch).is_some() {
+                    return JudgedCandidate { elapsed: Some(started.elapsed()), cache_entry: None, clears: Vec::new() };
+                }
+                if matches!(
+                    cand.mv.kind,
+                    super::MoveKind::BreakCycle
+                        | super::MoveKind::SplitModule
+                        | super::MoveKind::Delete
+                        | super::MoveKind::Inline
+                        | super::MoveKind::Extract
+                ) && let Ok((reg_by_path, _)) = judge.prefilter_graph_batch(&cand.patch)
+                    && !reg_by_path.is_empty()
+                {
+                    return JudgedCandidate { elapsed: Some(started.elapsed()), cache_entry: None, clears: Vec::new() };
+                }
+                let cand_scored = Scored {
+                    mv: cand.mv.clone(),
+                    clears: Vec::new(),
+                    payoff: Default::default(),
+                    touches: vec![],
+                    carries: vec![],
+                    explanation: String::new(),
                 };
+                let clears = if let Some(fast) = judge
+                    .try_judge_fast(&cand.patch, &[&cand_scored], &reported)
+                    .or_else(|| judge.try_judge_scoped_cone(&cand.patch, &[&cand_scored], &reported))
+                {
+                    match fast {
+                        Ok(c) if c.regressions.is_empty() => {
+                            cand.aims.iter().copied().filter(|&i| c.closed.contains_key(&cx.reported[i].finding.key())).collect()
+                        }
+                        _ => Vec::new(),
+                    }
+                } else if let Some(light) = judge.try_judge_light(&cand.patch, &[&cand_scored], &reported) {
+                    match light {
+                        Ok(c) if c.regressions.is_empty() => {
+                            cand.aims.iter().copied().filter(|&i| c.closed.contains_key(&cx.reported[i].finding.key())).collect()
+                        }
+                        _ => Vec::new(),
+                    }
+                } else {
+                    match judge.judge(&cand.patch) {
+                        Ok(candidate) if candidate.regressions.is_empty() => {
+                            cand.aims.iter().copied().filter(|&i| candidate.closed.contains_key(&cx.reported[i].finding.key())).collect()
+                        }
+                        _ => Vec::new(),
+                    }
+                };
+                let elapsed = started.elapsed();
                 JudgedCandidate { elapsed: Some(elapsed), cache_entry: None, clears }
             } else {
                 let (total_patch, rev) = cand.total.as_ref().unwrap();

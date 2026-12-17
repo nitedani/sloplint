@@ -146,7 +146,7 @@ pub fn run_with_budget(
     plan
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MoveKind {
     BreakCycle,
     SplitModule,

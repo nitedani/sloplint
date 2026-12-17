@@ -1963,17 +1963,15 @@ mod participants {
         !f.machines.is_empty() || !f.names.mutated.is_empty() || f.atoms.iter().any(|s| s == "globalThis" || s == "finally")
     }
 
-    /// Files owning state machines or protocol triggers, plus their transitive importers and imports.
+    /// Files owning state machines or protocol triggers, plus their symbol-precise transitive
+    /// importers and transitive imports (bypassing unrelated sibling exports in pure barrels).
     fn relevant_paths(program: &Program, triggers: &[FileId]) -> BTreeSet<crate::model::RepoPath> {
         let mut rev: Vec<Vec<FileId>> = vec![Vec::new(); program.files.len()];
         for (from, facts) in program.files.iter().enumerate() {
-            if !included(facts) {
+            if !included(facts) || crate::program::dependencies::is_pure_barrel(facts) {
                 continue;
             }
-            for (_, to, _) in program.imports.of(from) {
-                rev[to].push(from);
-            }
-            for &(to, _) in &program.imports.globs[from] {
+            for to in crate::program::dependencies::precise_file_deps(program, from) {
                 rev[to].push(from);
             }
         }
@@ -2136,15 +2134,17 @@ mod participants {
             let mut index = typecheck::on_checker_thread(|| {
                 let region = tsrs_core::arena::Region::new_scratch(1 << 20);
                 let _entered = region.enter();
-                let texts = paths
+                let compile_paths: BTreeMap<String, FileId> =
+                    paths.iter().filter(|(_, file)| relevant.contains(&program.files[**file].path)).map(|(k, &v)| (k.clone(), v)).collect();
+                let texts = compile_paths
                     .iter()
                     .map(|(path, &file)| (path.clone(), program.snapshot.text(&program.files[file].path).unwrap().to_string()))
                     .collect();
-                let (ts, loaders) = compiler(&texts, &aliases(program, paths.values().copied()), false);
+                let (ts, loaders) = compiler(&texts, &aliases(program, compile_paths.values().copied()), false);
                 let index = {
                     let mut checker = ts.get_type_checker(&Context::default());
                     let mut graph = Graph::new(program, &mut checker);
-                    for (path, file) in paths {
+                    for (path, file) in compile_paths {
                         if let Some(source) = ts.get_source_file(&path) {
                             graph.sources.insert(source, file);
                             graph.lines.insert(file, LineIndex::new(source.text()));

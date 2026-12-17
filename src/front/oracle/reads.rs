@@ -74,6 +74,74 @@ pub(super) fn matches_snapshot(fs: &SnapshotFs, inputs: &Inputs) -> bool {
     })
 }
 
+/// Like [`matches_snapshot`], but allows `Op::Source` and `Op::Stat` reads outside `group_paths`
+/// whose resolved path is proven to have an identical exported surface (`ignored_sources`) to
+/// reuse cached downstream `tsconfig` projects without recompiling them.
+pub(super) fn matches_snapshot_ignoring(
+    fs: &SnapshotFs,
+    inputs: &Inputs,
+    ignored_sources: &std::collections::BTreeSet<String>,
+    group_paths: &std::collections::BTreeSet<String>,
+) -> bool {
+    inputs.0.iter().all(|old| match (old.op, &old.answer) {
+        (Op::Source, Answer::Source(expected)) => {
+            if fs.source_stamp(&old.path, expected) == *expected {
+                return true;
+            }
+            let (resolved, _) = fs.resolve(&old.path);
+            !group_paths.contains(resolved.as_ref()) && ignored_sources.contains(resolved.as_ref())
+        }
+        (Op::Stat, _) => {
+            if eval_non_source(fs, Op::Stat, &old.path) == old.answer {
+                return true;
+            }
+            let (resolved, _) = fs.resolve(&old.path);
+            !group_paths.contains(resolved.as_ref()) && ignored_sources.contains(resolved.as_ref())
+        }
+        (op, _) => eval_non_source(fs, op, &old.path) == old.answer,
+    })
+}
+
+#[cfg(feature = "profiling")]
+pub(super) fn first_mismatch(
+    fs: &SnapshotFs,
+    inputs: &Inputs,
+    ignored_sources: Option<&std::collections::BTreeSet<String>>,
+    group_paths: &std::collections::BTreeSet<String>,
+) -> Option<(&'static str, String)> {
+    for old in &inputs.0 {
+        let ok = match (old.op, &old.answer) {
+            (Op::Source, Answer::Source(expected)) => {
+                fs.source_stamp(&old.path, expected) == *expected
+                    || ignored_sources.is_some_and(|ig| {
+                        let (resolved, _) = fs.resolve(&old.path);
+                        !group_paths.contains(resolved.as_ref()) && ig.contains(resolved.as_ref())
+                    })
+            }
+            (Op::Stat, _) => {
+                eval_non_source(fs, Op::Stat, &old.path) == old.answer
+                    || ignored_sources.is_some_and(|ig| {
+                        let (resolved, _) = fs.resolve(&old.path);
+                        !group_paths.contains(resolved.as_ref()) && ig.contains(resolved.as_ref())
+                    })
+            }
+            (op, _) => eval_non_source(fs, op, &old.path) == old.answer,
+        };
+        if !ok {
+            let label = match old.op {
+                Op::Source => "Source",
+                Op::File => "File",
+                Op::Directory => "Directory",
+                Op::Children => "Children",
+                Op::Stat => "Stat",
+                Op::Real => "Real",
+            };
+            return Some((label, old.path.clone()));
+        }
+    }
+    None
+}
+
 impl Recorder {
     pub fn new(fs: Arc<SnapshotFs>) -> Self {
         Self { fs, log: Mutex::default() }

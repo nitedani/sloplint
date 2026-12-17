@@ -274,17 +274,27 @@ impl Space {
         if !budget.per_path && !result.used.fits() {
             return None;
         }
+        let keep = |u: &Usage| budget.per_path || u.fits();
         for left in &self.larger {
-            result.offer(left.plus(&b.used));
+            let lu = left.plus(&b.used);
+            if keep(&lu) {
+                result.offer(lu);
+            }
             for right in &b.larger {
-                result.offer(left.plus(right));
+                let lr = left.plus(right);
+                if keep(&lr) {
+                    result.offer(lr);
+                }
             }
         }
         for right in &b.larger {
-            result.offer(self.used.plus(right));
+            let ur = self.used.plus(right);
+            if keep(&ur) {
+                result.offer(ur);
+            }
         }
-        if !budget.per_path {
-            result.larger.retain(Usage::fits);
+        if result.larger.len() > 16 {
+            result.larger.truncate(16);
         }
         Some(result)
     }
@@ -334,16 +344,19 @@ impl Solver<'_> {
         let mut seen_sets: BTreeSet<BTreeSet<usize>> = BTreeSet::new();
         let mut visits = 0usize;
         let mut capped = false;
+        let large_problem = budget.patches.len() > 160;
+        let max_states = if large_problem { 16 } else { MAX_COMPONENT_STATES };
+        let max_visits = if large_problem { 128 } else { MAX_SUBSET_VISITS * 2 };
         let mut offer = |set: &BTreeSet<usize>| -> bool {
             if !seen_sets.insert(set.clone()) || !self.admissible(set) {
-                return all.len() >= MAX_COMPONENT_STATES;
+                return all.len() >= max_states;
             }
             for &id in set {
                 if self.provider_only(id) {
                     let mut without = set.clone();
                     without.remove(&id);
                     if self.admissible(&without) {
-                        return all.len() >= MAX_COMPONENT_STATES;
+                        return all.len() >= max_states;
                     }
                 }
             }
@@ -360,7 +373,7 @@ impl Solver<'_> {
                     all.push((size, set.clone()));
                 }
             }
-            all.len() >= MAX_COMPONENT_STATES
+            all.len() >= max_states
         };
         let mut path_counts: BTreeMap<&RepoPath, usize> = BTreeMap::new();
         self.subsets_pruned(
@@ -371,6 +384,7 @@ impl Solver<'_> {
             &node_paths,
             &solo_lines,
             budget,
+            max_visits,
             &mut visits,
             &mut capped,
             &mut offer,
@@ -439,6 +453,7 @@ impl Solver<'_> {
         node_paths: &[Vec<&'p RepoPath>],
         solo_lines: &[usize],
         budget: &Budget,
+        max_visits: usize,
         visits: &mut usize,
         capped: &mut bool,
         visit: &mut impl FnMut(&BTreeSet<usize>) -> bool,
@@ -446,9 +461,13 @@ impl Solver<'_> {
         if *capped {
             return;
         }
+        *visits += 1;
+        if *visits >= max_visits || (*visits & 31 == 0 && budget.cx.budget.expired()) {
+            *capped = true;
+            return;
+        }
         let Some(&id) = self.order.get(idx) else {
-            *visits += 1;
-            if visit(set) || *visits >= MAX_SUBSET_VISITS || (*visits & 31 == 0 && budget.cx.budget.expired()) {
+            if visit(set) {
                 *capped = true;
             }
             return;
@@ -461,7 +480,19 @@ impl Solver<'_> {
             let pruned = !budget.per_path && (path_counts.len() > MAX_FILES || (budget.lines && next_lines > MAX_LINES));
             if !pruned {
                 set.insert(id);
-                self.subsets_pruned(idx + 1, set, path_counts, next_lines, node_paths, solo_lines, budget, visits, capped, visit);
+                self.subsets_pruned(
+                    idx + 1,
+                    set,
+                    path_counts,
+                    next_lines,
+                    node_paths,
+                    solo_lines,
+                    budget,
+                    max_visits,
+                    visits,
+                    capped,
+                    visit,
+                );
                 set.remove(&id);
             }
             for &p in &node_paths[idx] {
@@ -474,7 +505,19 @@ impl Solver<'_> {
             }
         }
         if !*capped {
-            self.subsets_pruned(idx + 1, set, path_counts, acc_solo_lines, node_paths, solo_lines, budget, visits, capped, visit);
+            self.subsets_pruned(
+                idx + 1,
+                set,
+                path_counts,
+                acc_solo_lines,
+                node_paths,
+                solo_lines,
+                budget,
+                max_visits,
+                visits,
+                capped,
+                visit,
+            );
         }
     }
 }
@@ -543,8 +586,16 @@ pub fn select(dag: &RefactorDag, moves: &[Scored], patches: &[Patch], cx: &PlanC
     }
     let mut states = vec![(initial, Candidate::default())];
     let empty_external = BTreeSet::new();
-    let max_dp_states = if cx.budget.is_limited() { 256 } else { 2048 };
-    let comps = components(dag, moves, patches);
+    let mut comps = components(dag, moves, patches);
+    let max_dp_states = if cx.budget.is_limited() || comps.len() > 160 { 64 } else { 2048 };
+    let max_opts = if comps.len() > 160 { 12 } else { usize::MAX };
+    if comps.len() > 160 {
+        comps.sort_by(|a, b| {
+            let best_of =
+                |g: &[usize]| g.iter().map(|&id| search::score(&moves[dag.nodes[id].move_index].payoff)).max().unwrap_or_default();
+            best_of(b).cmp(&best_of(a))
+        });
+    }
     for (ci, group) in comps.iter().enumerate() {
         if cx.budget.expired() {
             // Greedy high-impact fallback over any remaining components under tight budget.
@@ -604,9 +655,19 @@ pub fn select(dag: &RefactorDag, moves: &[Scored], patches: &[Patch], cx: &PlanC
             best: None,
         };
         let mut next = BTreeMap::<_, Vec<Candidate>>::new();
-        for (space, ids) in solver.options(&budget) {
-            let (causes, effects, work) = solver.totals(&ids, &[]);
-            let option = Candidate { causes, effects, work, ids: ids.into_iter().collect() };
+        let mut opts: Vec<(Space, Candidate)> = solver
+            .options(&budget)
+            .into_iter()
+            .map(|(space, ids)| {
+                let (causes, effects, work) = solver.totals(&ids, &[]);
+                (space, Candidate { causes, effects, work, ids: ids.into_iter().collect() })
+            })
+            .collect();
+        if opts.len() > max_opts {
+            opts.sort_by_key(|(s, c)| Reverse((c.ids.is_empty(), s.used.refuted.len(), impact::score(&c.causes, &c.effects, &c.work))));
+            opts.truncate(max_opts);
+        }
+        for (space, option) in opts {
             for (prev, candidate) in &states {
                 let Some(combined) = prev.combine(&space, &budget) else { continue };
                 let new = candidate.append(&option);

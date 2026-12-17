@@ -395,14 +395,39 @@ fn diff_byte_range(before: &str, after: &str) -> (usize, usize) {
     (start, b.len().saturating_sub(tail))
 }
 
-fn touches_program_finding(change: &super::patch::FileChange, after: &str, reported: &[crate::diff::Reported]) -> bool {
-    let Some(before) = change.before.as_deref() else { return false };
-    let (diff_start, diff_end) = diff_byte_range(before, after);
+/// Exact base-file byte ranges edited by `patch` for `change.path`, avoiding the coarse bounding
+/// box across unrelated hunks (e.g., top-of-file `import`/`const` insertions + body edits).
+fn patch_op_ranges(patch: &Patch, change: &super::patch::FileChange) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = patch
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            super::patch::FileOp::Replace(p, r, _) if p == &change.path => Some((r.start, r.end)),
+            _ => None,
+        })
+        .collect();
+    if ranges.is_empty() {
+        if let (Some(b), Some(a)) = (change.before.as_deref(), change.after.as_deref()) {
+            ranges.push(diff_byte_range(b, a));
+        } else {
+            ranges.push((0, usize::MAX));
+        }
+    }
+    ranges
+}
+
+fn span_overlaps_ops(span: Span, ops: &[(usize, usize)]) -> bool {
+    let s = span.start as usize;
+    let e = span.end as usize;
+    ops.iter().any(|&(ds, de)| if ds == de { ds > s && ds < e } else { s < de && e > ds })
+}
+
+fn touches_program_finding(patch: &Patch, change: &super::patch::FileChange, reported: &[crate::diff::Reported]) -> bool {
+    let ops = patch_op_ranges(patch, change);
     reported.iter().any(|r| {
         r.finding.path == change.path
             && !matches!(r.finding.rule.rule().run, Run::Local(_) | Run::TypeAware(_))
-            && (r.finding.span.start as usize) < diff_end
-            && (r.finding.span.end as usize) > diff_start
+            && span_overlaps_ops(r.finding.span, &ops)
     })
 }
 
@@ -432,6 +457,8 @@ pub(super) struct FastChecked {
     pub cycles_delta: i32,
     pub regressions: Vec<(crate::model::RepoPath, String)>,
 }
+
+pub(super) type GraphBatchOutcome = (BTreeMap<crate::model::RepoPath, String>, BTreeMap<Key, usize>);
 
 /// Maximum number of surface-changing files handled by [`Judge::try_judge_scoped_cone`].
 pub(super) const SCOPED_CONE_MAX_TOUCHED: usize = 24;
@@ -467,6 +494,88 @@ impl<'a> Judge<'a> {
     }
 
     pub fn judge(&self, patch: &Patch) -> Result<Checked, Blocker> {
+        self.judge_impl(patch, program::RebuildMode::Full, false)
+    }
+
+    /// Like [`Self::judge`], but skips the PR-size `pr-oversized` gate when verifying an internal
+    /// multi-move verification batch (where every individual move already fits within `pr-oversized`
+    /// and the composed end-state is always certified with `judge`).
+    pub fn judge_batch(&self, patch: &Patch) -> Result<Checked, Blocker> {
+        self.judge_impl(patch, program::RebuildMode::Full, true)
+    }
+
+    /// Semantic whole-program Judge for Phase 1 batches whose aims are not `study/*` proof rules:
+    /// runs full `semantics::solve`, `MachineIndex`, `flow::report`, TypeScript, and graph rules,
+    /// while reusing cached unrelated `study/*` proof engines.
+    pub fn judge_semantic(&self, patch: &Patch, ignore_oversized: bool) -> Result<Checked, Blocker> {
+        self.judge_impl(patch, program::RebuildMode::Semantic, ignore_oversized)
+    }
+
+    /// Whether a single move + patch can be verified soundly via [`Self::try_judge_light`]
+    /// (`program::rebuild_light`), running full incremental `extract`, `link`, `oracle`,
+    /// `evolution`, `geometry`, `TypeAware`, `Delta`, and all ~65 fast `Run::Program` rules
+    /// while skipping `semantics::solve`, `MachineIndex`, `flow::report`, and heavy `study/*`
+    /// proof engines (which always run in full on the composed end-state).
+    pub fn is_light_program_move(&self, mv: &super::Scored, patch: &Patch, reported: &[crate::diff::Reported]) -> bool {
+        if patch.files.is_empty() || (mv.mv.aims.is_empty() && mv.payoff.cyclic_files >= 0) {
+            return false;
+        }
+        if !mv.mv.aims.iter().all(|&aim| reported.get(aim).is_some_and(|r| !crate::program::is_heavy_program_rule(r.finding.rule.name()))) {
+            return false;
+        }
+        let mut diff_ops: BTreeMap<FileId, Vec<(usize, usize)>> = BTreeMap::new();
+        for c in &patch.files {
+            let Some(id) = self.base.file(&c.path) else { continue };
+            diff_ops.entry(id).or_default().extend(patch_op_ranges(patch, c));
+        }
+        if diff_ops.is_empty() {
+            return true;
+        }
+        let overlaps = |file: FileId, span: Span| -> bool { diff_ops.get(&file).is_some_and(|ops| span_overlaps_ops(span, ops)) };
+        for f in &self.visible {
+            if let Some(id) = self.base.file(&f.path)
+                && crate::program::is_heavy_program_rule(f.rule.name())
+                && overlaps(id, f.span)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Lightweight whole-program Judge for non-flow/non-machine/non-study Tier 3 moves.
+    /// Returns `None` whenever preconditions fail or a single-move trial triggers a
+    /// summary-dependent TypeAware rule (`floating-promise`, `misused-promise`,
+    /// `unnecessary-condition`, `filter-first`) on a modified file so the caller falls back
+    /// cleanly to full `self.judge(patch)`.
+    pub fn try_judge_light(
+        &self,
+        patch: &Patch,
+        moves: &[&super::Scored],
+        reported: &[crate::diff::Reported],
+    ) -> Option<Result<Checked, Blocker>> {
+        if patch.files.is_empty() || moves.is_empty() {
+            return None;
+        }
+        if !moves.iter().all(|mv| self.is_light_program_move(mv, patch, reported)) {
+            return None;
+        }
+        let res = self.judge_impl(patch, program::RebuildMode::Light, moves.len() > 1);
+        if moves.len() == 1
+            && let Ok(checked) = &res
+        {
+            let changed_paths: BTreeSet<&crate::model::RepoPath> = patch.files.iter().map(|f| &f.path).collect();
+            if checked.regressions.iter().any(|(path, msg)| {
+                changed_paths.contains(path)
+                    && ["floating-promise", "misused-promise", "unnecessary-condition", "filter-first"].iter().any(|r| msg.contains(r))
+            }) {
+                return None;
+            }
+        }
+        Some(res)
+    }
+
+    fn judge_impl(&self, patch: &Patch, mode: program::RebuildMode, ignore_oversized: bool) -> Result<Checked, Blocker> {
         let mut profile = crate::program::profile::Clock::default();
         let snapshot = patch.apply(&self.base.snapshot)?;
         profile.mark("overlay");
@@ -493,7 +602,7 @@ impl<'a> Judge<'a> {
             }
             missing
         };
-        let built = program::rebuild_checked(self.base, &snapshot, self.policy, &paths, |head| {
+        let early = |head: &Program| {
             for change in &patch.files {
                 if change.after.is_none() && self.base.file(&change.path).is_some_and(|i| self.base.roots.contains(&i)) {
                     return Err(EarlyStop::Blocker(Blocker::Open(format!("removes entry point {}", change.path))));
@@ -543,7 +652,14 @@ impl<'a> Judge<'a> {
                 return Err(EarlyStop::Regressions(early_regressions));
             }
             Ok(())
-        })
+        };
+        let built = match mode {
+            program::RebuildMode::Light => program::rebuild_light(self.base, &snapshot, self.policy, &paths, early),
+            program::RebuildMode::Semantic => program::rebuild_semantic(self.base, &snapshot, self.policy, &paths, early),
+            program::RebuildMode::Full | program::RebuildMode::GraphOnly => {
+                program::rebuild_checked(self.base, &snapshot, self.policy, &paths, early)
+            }
+        }
         .map_err(Blocker::Unsupported)?;
         let (head, mut raw) = match built {
             program::RebuildOutcome::Full(head, raw) => (head, raw),
@@ -570,11 +686,14 @@ impl<'a> Judge<'a> {
             let f = r.finding;
             let reason = format!("{:?} {} at {}:{}", r.status, f.rule.name(), f.path, f.span.line);
             if f.rule.name() == crate::rules::pr_oversized::RULE.id {
+                if ignore_oversized {
+                    continue;
+                }
                 return Err(Blocker::Oversized(reason));
             }
             regressions.push((f.path, reason));
         }
-        let mut closed = BTreeMap::new();
+        let mut closed: BTreeMap<Key, usize> = BTreeMap::new();
         for c in closures {
             if c.verdict != closure::Verdict::Cured {
                 continue;
@@ -606,22 +725,9 @@ impl<'a> Judge<'a> {
     }
 
     /// Whether a single move + patch satisfies all preconditions of [`Self::try_judge_fast`]
-    /// (syntax-rewrite kind, local/type-aware aims, and unchanged module import/export surface).
+    /// (local/type-aware aims, no overlapping `Run::Program` finding, and unchanged module surface).
     pub fn is_fast_move(&self, mv: &super::Scored, patch: &Patch, reported: &[crate::diff::Reported]) -> bool {
         if !patch.mapping.is_empty() || patch.files.is_empty() || mv.payoff.cyclic_files != 0 || mv.mv.aims.is_empty() {
-            return false;
-        }
-        if !matches!(
-            mv.mv.kind,
-            super::MoveKind::RepairAsync
-                | super::MoveKind::RepairSafety
-                | super::MoveKind::RepairResource
-                | super::MoveKind::TightenTypes
-                | super::MoveKind::ProtectMutation
-                | super::MoveKind::FlattenControlFlow
-                | super::MoveKind::PruneLocal
-                | super::MoveKind::ReplaceChunk
-        ) {
             return false;
         }
         if !mv
@@ -635,7 +741,7 @@ impl<'a> Judge<'a> {
         patch.files.iter().all(|change| {
             let Some(after) = change.after.as_deref() else { return false };
             let Some(file_id) = self.base.file(&change.path) else { return false };
-            if touches_program_finding(change, after, reported) {
+            if touches_program_finding(patch, change, reported) {
                 return false;
             }
             let analysis = analyze_as(self.base, self.policy, file_id, after);
@@ -643,7 +749,7 @@ impl<'a> Judge<'a> {
         })
     }
 
-    /// Signature-stable single-file fast Judge: verifies local/type-aware syntax rewrites that
+    /// Signature-stable single-file fast Judge: verifies local/type-aware rewrites that
     /// keep every edited file's imports, exports, and exported signatures unchanged by running
     /// only `front::analyze_file` + single-project `tsrs` on the edited file(s). Returns `None`
     /// to fall back to full `self.judge(patch)` whenever cross-file or program rules may be affected.
@@ -657,22 +763,8 @@ impl<'a> Judge<'a> {
         if !patch.mapping.is_empty() || patch.files.is_empty() || moves.is_empty() {
             return None;
         }
-        // Only syntax-rewrite local/type/async/safety/expr moves with no cycle or Run::Program aims.
         for mv in moves {
-            if mv.payoff.cyclic_files != 0 {
-                return None;
-            }
-            if !matches!(
-                mv.mv.kind,
-                super::MoveKind::RepairAsync
-                    | super::MoveKind::RepairSafety
-                    | super::MoveKind::RepairResource
-                    | super::MoveKind::TightenTypes
-                    | super::MoveKind::ProtectMutation
-                    | super::MoveKind::FlattenControlFlow
-                    | super::MoveKind::PruneLocal
-                    | super::MoveKind::ReplaceChunk
-            ) {
+            if mv.payoff.cyclic_files != 0 || mv.mv.aims.is_empty() {
                 return None;
             }
             for &aim in &mv.mv.aims {
@@ -686,7 +778,7 @@ impl<'a> Judge<'a> {
         let mut analyzed: Vec<(FileId, &crate::model::RepoPath, crate::front::FileAnalysis)> = Vec::with_capacity(patch.files.len());
         for change in &patch.files {
             let after = change.after.as_deref()?;
-            if touches_program_finding(change, after, reported) {
+            if touches_program_finding(patch, change, reported) {
                 return None;
             }
             let file_id = self.base.file(&change.path)?;
@@ -761,7 +853,7 @@ impl<'a> Judge<'a> {
                 regressions.push((f.path.clone(), format!("New {} at {}:{}", f.rule.name(), f.path, f.span.line)));
             }
         }
-        let mut closed = BTreeMap::new();
+        let mut closed: BTreeMap<Key, usize> = BTreeMap::new();
         for (key, &n_before) in &before_counts {
             let n_after = after_counts.get(key).copied().unwrap_or_default();
             if n_after < n_before {
@@ -778,6 +870,712 @@ impl<'a> Judge<'a> {
             }
         }
         Some(Ok(FastChecked { closed, cycles_delta: 0, regressions }))
+    }
+
+    /// 1-shot per-file independent verifier for a wave of file-disjoint, signature-stable
+    /// single-file moves. Because every move preserves its file's exported module surface
+    /// (`same_module_surface`), running one `oracle::check_files_fast` pass over all files in the
+    /// wave yields exact, independent pass/fail verdicts per move with zero bisection.
+    pub fn judge_fast_independent(
+        &self,
+        items: &[(usize, &super::Scored, &Patch)],
+        reported: &[crate::diff::Reported],
+    ) -> Vec<(usize, Option<Result<FastChecked, Blocker>>)> {
+        let mut results: Vec<(usize, Option<Result<FastChecked, Blocker>>)> = items.iter().map(|&(id, _, _)| (id, None)).collect();
+        struct Prepared<'a> {
+            slot: usize,
+            file_id: FileId,
+            path: &'a crate::model::RepoPath,
+            after_arc: std::sync::Arc<str>,
+            analysis: FileAnalysis,
+        }
+        let mut ready: Vec<Prepared<'_>> = Vec::with_capacity(items.len());
+        let mut seen_files: BTreeSet<FileId> = BTreeSet::new();
+        for (slot, &(_, mv, patch)) in items.iter().enumerate() {
+            if !patch.mapping.is_empty() || patch.files.len() != 1 || mv.payoff.cyclic_files != 0 || mv.mv.aims.is_empty() {
+                continue;
+            }
+            if !mv
+                .mv
+                .aims
+                .iter()
+                .all(|&aim| reported.get(aim).is_some_and(|r| matches!(r.finding.rule.rule().run, Run::Local(_) | Run::TypeAware(_))))
+            {
+                continue;
+            }
+            let change = &patch.files[0];
+            let Some(after_arc) = change.after.as_ref() else { continue };
+            if touches_program_finding(patch, change, reported) {
+                continue;
+            }
+            let Some(file_id) = self.base.file(&change.path) else { continue };
+            if !seen_files.insert(file_id) {
+                continue;
+            }
+            let analysis = analyze_as(self.base, self.policy, file_id, after_arc);
+            if !analysis.facts.parsed {
+                results[slot].1 = Some(Err(Blocker::Regression(format!("cannot parse {}", change.path))));
+                continue;
+            }
+            if !same_module_surface(&self.base.files[file_id], &analysis.facts) {
+                continue;
+            }
+            ready.push(Prepared { slot, file_id, path: &change.path, after_arc: std::sync::Arc::clone(after_arc), analysis });
+        }
+        if ready.is_empty() {
+            return results;
+        }
+        let combined_ops: Vec<super::patch::FileOp> = ready
+            .iter()
+            .map(|p| {
+                let before_len = self.base.snapshot.text(p.path).map_or(0, |t| t.len());
+                super::patch::FileOp::Replace(p.path.clone(), 0..before_len, std::sync::Arc::clone(&p.after_arc))
+            })
+            .collect();
+        let Ok(merged_patch) = Patch::from_ops_lazy(&self.base.snapshot, combined_ops) else { return results };
+        let Ok(snapshot) = merged_patch.apply(&self.base.snapshot) else { return results };
+        let changed_ids: Vec<FileId> = ready.iter().map(|p| p.file_id).collect();
+        let after_facts: BTreeMap<FileId, &crate::model::FileFacts> = ready.iter().map(|p| (p.file_id, &p.analysis.facts)).collect();
+        let Ok((projects, typecheck_findings)) =
+            crate::front::oracle::check_files_fast(self.base, &snapshot, self.policy, &changed_ids, &after_facts)
+        else {
+            return results;
+        };
+        let mut tc_by_path: BTreeMap<crate::model::RepoPath, Vec<Finding>> = BTreeMap::new();
+        for f in typecheck_findings {
+            tc_by_path.entry(f.path.clone()).or_default().push(f);
+        }
+        let mut visible_by_path: BTreeMap<&crate::model::RepoPath, Vec<&Finding>> = BTreeMap::new();
+        for f in &self.visible {
+            if matches!(f.rule.rule().run, Run::Local(_) | Run::TypeAware(_)) {
+                visible_by_path.entry(&f.path).or_default().push(f);
+            }
+        }
+        let active = |rule: crate::finding::RuleId, path: &crate::model::RepoPath| {
+            self.policy.priority(rule, path, self.base.profile(path)).is_some()
+        };
+        for item in ready {
+            let mut regressions = Vec::new();
+            let prior_type_errors = self.base.checker.type_errors_for(item.path);
+            for (code, count) in projects.type_errors_for(item.path) {
+                if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
+                    regressions.push((item.path.clone(), format!("new TS{code} type error in {}", item.path)));
+                }
+            }
+            let mut raw_after: Vec<Finding> = item.analysis.findings;
+            if let Some(tc) = tc_by_path.remove(item.path) {
+                raw_after.extend(tc);
+            }
+            let raw_after_counts = counts(&raw_after);
+            raw_after.retain(|f| active(f.rule, &f.path));
+            let shadowed = crate::gate::shadow(raw_after);
+            let mut supps: BTreeMap<crate::model::RepoPath, Vec<crate::model::Suppression>> = BTreeMap::new();
+            if !item.analysis.facts.suppressions.is_empty() {
+                supps.insert(item.path.clone(), item.analysis.facts.suppressions.clone());
+            }
+            let gated_after =
+                crate::rules::suppression::apply(supps.iter().map(|(p, s)| (p, s.as_slice())), shadowed, |rule, path| active(rule, path));
+            let mut after_counts: BTreeMap<Key, usize> = BTreeMap::new();
+            let mut after_sample: BTreeMap<Key, &Finding> = BTreeMap::new();
+            for f in &gated_after {
+                let k = f.key();
+                *after_counts.entry(k.clone()).or_default() += 1;
+                after_sample.entry(k).or_insert(f);
+            }
+            let mut before_counts: BTreeMap<Key, usize> = BTreeMap::new();
+            for f in visible_by_path.get(item.path).into_iter().flatten() {
+                *before_counts.entry(f.key()).or_default() += 1;
+            }
+            for (key, &n_after) in &after_counts {
+                let n_before = before_counts.get(key).copied().unwrap_or_default();
+                if n_after > n_before
+                    && let Some(f) = after_sample.get(key)
+                {
+                    regressions.push((f.path.clone(), format!("New {} at {}:{}", f.rule.name(), f.path, f.span.line)));
+                }
+            }
+            let mut closed: BTreeMap<Key, usize> = BTreeMap::new();
+            for (key, &n_before) in &before_counts {
+                let n_after = after_counts.get(key).copied().unwrap_or_default();
+                if n_after < n_before {
+                    let delta = n_before - n_after;
+                    let base_raw = self.raw.get(key).copied().unwrap_or_default();
+                    let cur_raw = raw_after_counts.get(key).copied().unwrap_or_default();
+                    if base_raw > 0 && cur_raw >= base_raw {
+                        regressions.push((item.path.clone(), format!("newly masked {}", key.as_str())));
+                    } else {
+                        *closed.entry(key.clone()).or_default() += delta;
+                    }
+                }
+            }
+            results[item.slot].1 = Some(Ok(FastChecked { closed, cycles_delta: 0, regressions }));
+        }
+        results
+    }
+
+    /// Exact transitive cone for a modify-only patch, parsing each modified file once so moves
+    /// that keep `exported_surface_affects_importers == false` get a 1-file cone instead of
+    /// expanding all transitive importers.
+    pub fn exact_cone_files(&self, patch: &Patch) -> Option<BTreeSet<FileId>> {
+        if patch.files.is_empty() || patch.files.len() > SCOPED_CONE_MAX_TOUCHED {
+            return None;
+        }
+        let mut touched = BTreeSet::new();
+        let mut expand = BTreeSet::new();
+        for c in &patch.files {
+            let after = c.after.as_deref()?;
+            let id = self.base.file(&c.path)?;
+            if self.base.files[id].kind != FileKind::Source || self.base.templated[id] {
+                return None;
+            }
+            touched.insert(id);
+            let analysis = analyze_as(self.base, self.policy, id, after);
+            if analysis.facts.parsed && exported_surface_affects_importers(self.base, id, &analysis.facts) {
+                expand.insert(id);
+            }
+        }
+        if expand.is_empty() {
+            return Some(touched);
+        }
+        let importers = transitive_importers(self.base, &expand, &touched);
+        if importers.len() > SCOPED_CONE_MAX_IMPORTERS {
+            return None;
+        }
+        touched.extend(importers);
+        Some(touched)
+    }
+
+    /// Fast syntax-parse + exact `Run::Delta` + `god-module` / `cognitive-complexity` pre-filter
+    /// (no TypeScript invocation), rejecting parse errors, signature regressions, and worsened
+    /// file/function complexity in ~0.2ms before `tsrs` waves or full rebuilds.
+    pub fn prefilter_parse_and_delta(&self, patch: &Patch) -> Option<Blocker> {
+        let mut modified = Vec::new();
+        for c in &patch.files {
+            if let (Some(after), Some(id)) = (c.after.as_deref(), self.base.file(&c.path)) {
+                let analysis = analyze_as(self.base, self.policy, id, after);
+                if !analysis.facts.parsed {
+                    return Some(Blocker::Regression(format!("cannot parse {}", c.path)));
+                }
+                if analysis.facts.suppressions.is_empty() {
+                    let (lines, literals) = analysis.facts.lines;
+                    let top_callables = analysis.facts.functions.iter().filter(|fn_| fn_.top_level).count();
+                    let raw_lines = after.lines().count();
+                    if top_callables >= 25
+                        && raw_lines >= 600
+                        && lines >= 600
+                        && literals <= lines / 2
+                        && let Some(old_god) = self.visible.iter().find(|f| f.path == c.path && f.rule.name() == "god-module")
+                        && lines as u32 > old_god.measure
+                    {
+                        return Some(Blocker::Regression(format!("Worsened god-module at {}:1", c.path)));
+                    }
+                    let cc_active = crate::finding::RuleId::parse("cognitive-complexity")
+                        .is_some_and(|r| self.policy.priority(r, &c.path, self.base.profile(&c.path)).is_some());
+                    if cc_active {
+                        for f in &analysis.findings {
+                            if f.rule.name() != "cognitive-complexity" {
+                                continue;
+                            }
+                            let matching_old: Vec<&Finding> = self
+                                .visible
+                                .iter()
+                                .filter(|o| o.path == c.path && o.rule.name() == "cognitive-complexity" && o.anchor == f.anchor)
+                                .collect();
+                            if matching_old.len() == 1
+                                && analysis
+                                    .findings
+                                    .iter()
+                                    .filter(|n| n.rule.name() == "cognitive-complexity" && n.anchor == f.anchor)
+                                    .count()
+                                    == 1
+                                && f.measure > matching_old[0].measure
+                            {
+                                return Some(Blocker::Regression(format!("Worsened cognitive-complexity at {}:{}", c.path, f.span.line)));
+                            }
+                        }
+                    }
+                }
+                modified.push((id, analysis));
+            }
+        }
+        if modified.is_empty() {
+            return None;
+        }
+        let mod_map: BTreeMap<FileId, &FileAnalysis> = modified.iter().map(|(id, a)| (*id, a)).collect();
+        if let DeltaCheck::Regression(msg) = check_delta_safety_refs(self.base, self.policy, &mod_map, &[]) {
+            return Some(Blocker::Regression(msg));
+        }
+        None
+    }
+
+    /// Ultra-fast batched pure-graph pre-filter (~250ms per 24-move wave, zero `tsrs`, zero
+    /// `externals::load`): runs `program::rebuild_graph_only` on a merged wave of `writes`-disjoint
+    /// moves and returns `(reg_by_path, closed_keys)` so the caller can reject every isolated
+    /// pure-graph culprit (`tangle`, `hub-module`, `duplicate-code`, `unused-export`, `deps-bag`,
+    /// `unpassed-prop`, `dead-default`, `layer-inversion`, `hotspot-function`, unresolved imports)
+    /// and every pure-graph `NoBenefit` move in 1 shot before TypeScript runs.
+    pub fn prefilter_graph_batch(&self, patch: &Patch) -> Result<GraphBatchOutcome, Blocker> {
+        let snapshot = patch.apply(&self.base.snapshot)?;
+        let paths: BTreeSet<crate::model::RepoPath> = patch.files.iter().map(|f| f.path.clone()).collect();
+        let changed_paths: BTreeSet<&crate::model::RepoPath> = patch.files.iter().map(|f| &f.path).collect();
+        let missing = |p: &Program, i: FileId| {
+            let mut missing = BTreeMap::new();
+            for (j, import) in p.files[i].imports.iter().enumerate() {
+                if matches!(p.resolutions[i][j], Resolution::Unresolved) {
+                    *missing.entry(import.specifier.clone()).or_insert(0usize) += 1;
+                } else if let crate::model::Uses::Names(names) = &import.uses
+                    && p.imports.target(i, j).is_some()
+                {
+                    for name in names {
+                        if super::demand::declared(p, i, j, &name.name).is_none() {
+                            *missing.entry(format!("{} from {}", name.name, import.specifier)).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            missing
+        };
+        let early = |head: &Program| -> Result<(), BTreeMap<crate::model::RepoPath, String>> {
+            let mut errs = BTreeMap::new();
+            for change in &patch.files {
+                if change.after.is_none() && self.base.file(&change.path).is_some_and(|i| self.base.roots.contains(&i)) {
+                    errs.entry(change.path.clone()).or_insert_with(|| format!("removes entry point {}", change.path));
+                }
+                if change.after.is_some() {
+                    let Some(i) = head.file(&change.path) else {
+                        errs.entry(change.path.clone()).or_insert_with(|| format!("missing {}", change.path));
+                        continue;
+                    };
+                    if !head.files[i].parsed {
+                        errs.entry(change.path.clone()).or_insert_with(|| format!("cannot parse {}", change.path));
+                    }
+                }
+                if change.after.is_some()
+                    && let Some(old_id) = self.base.file(&change.path)
+                    && self.base.roots.contains(&old_id)
+                    && let Some(new_id) = head.file(&change.path)
+                {
+                    let public = |facts: &crate::model::FileFacts| {
+                        facts.exports.iter().map(|e| (e.name.clone(), e.type_only)).collect::<BTreeSet<_>>()
+                    };
+                    if public(&head.files[new_id]) != public(&self.base.files[old_id]) {
+                        errs.entry(change.path.clone()).or_insert_with(|| format!("changes entry point exports of {}", change.path));
+                    }
+                }
+            }
+            for f in affected_importers(self.base, head, &changed_paths) {
+                let facts = &head.files[f];
+                let prior = self.base.file(&facts.path).map(|i| missing(self.base, i)).unwrap_or_default();
+                for (name, count) in missing(head, f) {
+                    if count > prior.get(&name).copied().unwrap_or_default() {
+                        errs.entry(facts.path.clone()).or_insert_with(|| format!("new unresolved import {name} in {}", facts.path));
+                    }
+                }
+            }
+            if errs.is_empty() { Ok(()) } else { Err(errs) }
+        };
+        let built = program::rebuild_graph_only(self.base, &snapshot, self.policy, &paths, early).map_err(Blocker::Unsupported)?;
+        let (head, mut raw) = match built {
+            program::RebuildOutcome::Full(head, raw) => (head, raw),
+            program::RebuildOutcome::EarlyStop(_, errs) => return Ok((errs, BTreeMap::new())),
+        };
+        let current = counts(&raw);
+        let places = crate::correspondence::Correspondence::between(self.base, &head);
+        for rule in crate::rules::RULES {
+            if let Run::Delta(run) = rule.run {
+                run(&places, &mut raw);
+            }
+        }
+        let gated = gate::gate(&head, raw, self.policy);
+        let (delta, findings): (Vec<Finding>, Vec<Finding>) = gated.into_iter().partition(|f| matches!(f.rule.rule().run, Run::Delta(_)));
+        let changed = |p: &crate::model::RepoPath| self.base.snapshot.text(p) != snapshot.text(p);
+        let (reported, closures) = judge_against(&head, &findings, delta, &places, &self.visible, self.policy, changed);
+        const SHADOWED_BY_TYPEAWARE: &[&str] = &["type-assertion", "ignored-pure-return", "misused-promise", "unsafe-template-value"];
+        let mut reg_by_path: BTreeMap<crate::model::RepoPath, String> = BTreeMap::new();
+        for r in reported.into_iter().filter(|r| r.status != Status::Inherited) {
+            let f = r.finding;
+            let name = f.rule.name();
+            if name == crate::rules::pr_oversized::RULE.id {
+                continue;
+            }
+            if !matches!(f.rule.rule().run, Run::TypeAware(_)) && !SHADOWED_BY_TYPEAWARE.contains(&name) {
+                let reason = format!("{:?} {} at {}:{}", r.status, name, f.path, f.span.line);
+                reg_by_path.entry(f.path).or_insert(reason);
+            }
+        }
+        let mut closed: BTreeMap<Key, usize> = BTreeMap::new();
+        for c in closures {
+            if c.verdict != closure::Verdict::Cured {
+                continue;
+            }
+            let rule_name = c.key.as_str().split(':').next().unwrap_or("");
+            let is_ta = crate::finding::RuleId::parse(rule_name)
+                .is_some_and(|r| matches!(r.rule().run, Run::TypeAware(_)) || crate::program::is_heavy_program_rule(r.name()));
+            if is_ta {
+                continue;
+            }
+            if let Some(n) = self.raw.get(&c.key)
+                && current.get(&c.key).copied().unwrap_or_default() >= *n
+            {
+                reg_by_path.entry(c.path).or_insert_with(|| format!("newly masked {}", c.key.as_str()));
+            } else {
+                *closed.entry(c.key).or_default() += 1;
+            }
+        }
+        Ok((reg_by_path, closed))
+    }
+
+    /// 1-shot parallel TypeScript type-error pre-filter for a wave of cone-disjoint modify-only
+    /// Tier 3 candidates. Runs ONE `oracle::check_files_fast` pass over the merged wave and
+    /// returns `Some(Blocker::Regression("new TS..."))` for any candidate whose cone introduces a
+    /// new TypeScript error, rejecting broken candidates before they poison full-rebuild batches.
+    pub fn prefilter_type_errors(&self, items: &[(usize, &Patch, &BTreeSet<FileId>)]) -> Vec<(usize, Option<Blocker>)> {
+        let mut out: Vec<(usize, Option<Blocker>)> = items.iter().map(|&(id, _, _)| (id, None)).collect();
+        if items.is_empty() {
+            return out;
+        }
+        struct PreItem<'a> {
+            slot: usize,
+            cone_paths: Vec<&'a crate::model::RepoPath>,
+            modified: Vec<(FileId, FileAnalysis)>,
+        }
+        let mut ready: Vec<PreItem<'_>> = Vec::with_capacity(items.len());
+        let mut used: BTreeSet<FileId> = BTreeSet::new();
+        let mut combined_ops = Vec::new();
+        let mut all_cone_ids = Vec::new();
+        for (slot, &(_, patch, cone)) in items.iter().enumerate() {
+            if !cone.is_disjoint(&used) {
+                continue;
+            }
+            let mut modified = Vec::with_capacity(patch.files.len());
+            let mut parse_err = None;
+            let mut ok = true;
+            for c in &patch.files {
+                let (Some(after), Some(id)) = (c.after.as_ref(), self.base.file(&c.path)) else {
+                    ok = false;
+                    break;
+                };
+                let analysis = analyze_as(self.base, self.policy, id, after);
+                if !analysis.facts.parsed {
+                    parse_err = Some(Blocker::Regression(format!("cannot parse {}", c.path)));
+                    break;
+                }
+                modified.push((id, analysis));
+            }
+            if let Some(err) = parse_err {
+                out[slot].1 = Some(err);
+                continue;
+            }
+            if !ok {
+                continue;
+            }
+            let mod_map: BTreeMap<FileId, FileAnalysis> = modified.into_iter().collect();
+            if let DeltaCheck::Regression(msg) = check_delta_safety(self.base, self.policy, &mod_map, &[]) {
+                out[slot].1 = Some(Blocker::Regression(msg));
+                continue;
+            }
+            let modified: Vec<(FileId, FileAnalysis)> = mod_map.into_iter().collect();
+            for c in &patch.files {
+                let Some(after) = c.after.as_ref() else { continue };
+                let before_len = self.base.snapshot.text(&c.path).map_or(0, |t| t.len());
+                combined_ops.push(super::patch::FileOp::Replace(c.path.clone(), 0..before_len, std::sync::Arc::clone(after)));
+            }
+            let cone_paths: Vec<&crate::model::RepoPath> = cone.iter().map(|&id| &self.base.files[id].path).collect();
+            used.extend(cone.iter().copied());
+            all_cone_ids.extend(cone.iter().copied());
+            ready.push(PreItem { slot, cone_paths, modified });
+        }
+        if ready.is_empty() {
+            return out;
+        }
+        all_cone_ids.sort_unstable();
+        all_cone_ids.dedup();
+        let Ok(merged_patch) = Patch::from_ops_lazy(&self.base.snapshot, combined_ops) else { return out };
+        let Ok(merged_snapshot) = merged_patch.apply(&self.base.snapshot) else { return out };
+        let after_facts: BTreeMap<FileId, &crate::model::FileFacts> =
+            ready.iter().flat_map(|item| item.modified.iter().map(|(id, a)| (*id, &a.facts))).collect();
+        let Ok((projects, _)) =
+            crate::front::oracle::check_files_fast(self.base, &merged_snapshot, self.policy, &all_cone_ids, &after_facts)
+        else {
+            return out;
+        };
+        for item in ready {
+            'paths: for path in item.cone_paths {
+                let prior = self.base.checker.type_errors_for(path);
+                for (code, count) in projects.type_errors_for(path) {
+                    if count > prior.get(&code).copied().unwrap_or_default() {
+                        out[item.slot].1 = Some(Blocker::Regression(format!("new TS{code} type error in {path}")));
+                        break 'paths;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Fast single-move TypeScript error pre-filter for Tier 3 moves with large importer cones or
+    /// created files. Compiles only the `tsconfig` project(s) of the modified existing base files
+    /// against the patched snapshot and rejects immediately if any modified base file gets a new
+    /// TS error.
+    pub fn prefilter_single_type_errors(&self, patch: &Patch) -> Option<Blocker> {
+        let mut modified = Vec::new();
+        for c in &patch.files {
+            if let (Some(after), Some(id)) = (c.after.as_deref(), self.base.file(&c.path)) {
+                let analysis = analyze_as(self.base, self.policy, id, after);
+                if !analysis.facts.parsed {
+                    return Some(Blocker::Regression(format!("cannot parse {}", c.path)));
+                }
+                modified.push((id, &c.path, analysis));
+            }
+        }
+        if modified.is_empty() {
+            return None;
+        }
+        let mod_map: BTreeMap<FileId, &FileAnalysis> = modified.iter().map(|(id, _, a)| (*id, a)).collect();
+        if let DeltaCheck::Regression(msg) = check_delta_safety_refs(self.base, self.policy, &mod_map, &[]) {
+            return Some(Blocker::Regression(msg));
+        }
+        let snapshot = patch.apply(&self.base.snapshot).ok()?;
+        let changed_ids: Vec<FileId> = modified.iter().map(|(id, _, _)| *id).collect();
+        let after_facts: BTreeMap<FileId, &crate::model::FileFacts> = modified.iter().map(|(id, _, a)| (*id, &a.facts)).collect();
+        let (projects, _) = crate::front::oracle::check_files_fast(self.base, &snapshot, self.policy, &changed_ids, &after_facts).ok()?;
+        for &(_, path, _) in &modified {
+            let prior = self.base.checker.type_errors_for(path);
+            for (code, count) in projects.type_errors_for(path) {
+                if count > prior.get(&code).copied().unwrap_or_default() {
+                    return Some(Blocker::Regression(format!("new TS{code} type error in {path}")));
+                }
+            }
+        }
+        None
+    }
+
+    /// 1-shot per-cone independent verifier for a wave of cone-disjoint modify-only `ScopedCone`
+    /// moves (`created.is_empty() && deleted.is_empty()`). Each move's `GraphOverlay` runs
+    /// independently; all surviving cones share ONE `oracle::check_files_fast` pass and diff
+    /// local/type-aware findings independently per cone with zero bisection.
+    pub fn judge_scoped_cone_independent(
+        &self,
+        items: &[(usize, &super::Scored, &Patch)],
+        reported: &[crate::diff::Reported],
+    ) -> Vec<(usize, Option<Result<FastChecked, Blocker>>)> {
+        let mut results: Vec<(usize, Option<Result<FastChecked, Blocker>>)> = items.iter().map(|&(id, _, _)| (id, None)).collect();
+        if !self.delta_targets.is_empty() || items.is_empty() {
+            return results;
+        }
+        struct ConeItem<'a> {
+            slot: usize,
+            patch: &'a Patch,
+            modified: BTreeMap<FileId, FileAnalysis>,
+            importer_cone: BTreeSet<FileId>,
+            cone_paths: BTreeSet<crate::model::RepoPath>,
+            surviving_god_modules: BTreeSet<crate::model::RepoPath>,
+            cycles_delta: i32,
+            regressions: Vec<(crate::model::RepoPath, String)>,
+            closed: BTreeMap<Key, usize>,
+        }
+        let mut ready: Vec<ConeItem<'_>> = Vec::with_capacity(items.len());
+        let mut used_cone: BTreeSet<FileId> = BTreeSet::new();
+        let empty_created: Vec<(crate::model::RepoPath, FileAnalysis)> = Vec::new();
+        let empty_deleted: BTreeSet<FileId> = BTreeSet::new();
+
+        for (slot, &(_, mv, patch)) in items.iter().enumerate() {
+            if patch.files.is_empty() || patch.files.len() > SCOPED_CONE_MAX_TOUCHED {
+                continue;
+            }
+            if mv.mv.aims.is_empty() && mv.payoff.cyclic_files >= 0 {
+                continue;
+            }
+            if !mv.mv.aims.iter().all(|&aim| reported.get(aim).is_some_and(|r| is_scoped_cone_aim(r.finding.rule.rule()))) {
+                continue;
+            }
+            let mut valid_paths = true;
+            for change in &patch.files {
+                if is_manifest_path(&change.path) || !crate::workspace::is_source(&change.path) || self.policy.is_excluded(&change.path) {
+                    valid_paths = false;
+                    break;
+                }
+                if change.after.is_none()
+                    || !self
+                        .base
+                        .file(&change.path)
+                        .is_some_and(|id| self.base.files[id].kind == FileKind::Source && !self.base.templated[id])
+                {
+                    valid_paths = false;
+                    break;
+                }
+            }
+            if !valid_paths {
+                continue;
+            }
+            let Ok(item_snapshot) = patch.apply(&self.base.snapshot) else { continue };
+            let mut modified: BTreeMap<FileId, FileAnalysis> = BTreeMap::new();
+            let mut surface_changed_base: BTreeSet<FileId> = BTreeSet::new();
+            let mut early_err: Option<Blocker> = None;
+            let mut bail = false;
+            for change in &patch.files {
+                let Some(id) = self.base.file(&change.path) else {
+                    bail = true;
+                    break;
+                };
+                let Some(after) = change.after.as_deref() else {
+                    bail = true;
+                    break;
+                };
+                let analysis = analyze_as(self.base, self.policy, id, after);
+                if !analysis.facts.parsed {
+                    early_err = Some(Blocker::Regression(format!("cannot parse {}", change.path)));
+                    break;
+                }
+                if analysis.facts.kind != FileKind::Source {
+                    bail = true;
+                    break;
+                }
+                if self.base.roots.contains(&id) && public_exports(&analysis.facts) != public_exports(&self.base.files[id]) {
+                    early_err = Some(Blocker::Open(format!("changes entry point exports of {}", change.path)));
+                    break;
+                }
+                if exported_surface_affects_importers(self.base, id, &analysis.facts) {
+                    surface_changed_base.insert(id);
+                }
+                modified.insert(id, analysis);
+            }
+            if let Some(err) = early_err {
+                results[slot].1 = Some(Err(err));
+                continue;
+            }
+            if bail || surface_changed_base.len() > SCOPED_CONE_MAX_TOUCHED {
+                continue;
+            }
+            let touched_base: BTreeSet<FileId> = modified.keys().copied().collect();
+            if has_risky_semantic_state(self.base, patch, &[mv], reported, &touched_base, &self.visible, self.policy) {
+                continue;
+            }
+            match check_delta_safety(self.base, self.policy, &modified, &empty_created) {
+                DeltaCheck::Ok => {}
+                DeltaCheck::Regression(msg) => {
+                    results[slot].1 = Some(Err(Blocker::Regression(msg)));
+                    continue;
+                }
+                DeltaCheck::Ambiguous => continue,
+            }
+            let importer_cone = transitive_importers(self.base, &surface_changed_base, &touched_base);
+            if importer_cone.len() > SCOPED_CONE_MAX_IMPORTERS {
+                continue;
+            }
+            // Ensure this item's full cone is disjoint from every previously queued item in the batch.
+            if touched_base.iter().chain(&importer_cone).any(|f| used_cone.contains(f)) {
+                continue;
+            }
+            let new_bare = modified.iter().any(|(&id, a)| {
+                let old_bare: BTreeSet<&str> = self.base.files[id]
+                    .imports
+                    .iter()
+                    .map(|i| i.specifier.as_str())
+                    .filter(|s| !s.starts_with('.') && !s.starts_with('/'))
+                    .collect();
+                a.facts
+                    .imports
+                    .iter()
+                    .any(|i| !i.specifier.starts_with('.') && !i.specifier.starts_with('/') && !old_bare.contains(i.specifier.as_str()))
+            });
+            if new_bare {
+                continue;
+            }
+            let Some(overlay) =
+                GraphOverlay::build(self.base, &item_snapshot, &modified, &empty_created, &empty_deleted, &surface_changed_base)
+            else {
+                continue;
+            };
+            let mut regressions = Vec::new();
+            let mut closed: BTreeMap<Key, usize> = BTreeMap::new();
+            overlay.check_missing_imports(&mut regressions, &mut closed, &self.visible);
+            if !regressions.is_empty() {
+                results[slot].1 = Some(Ok(FastChecked { closed, cycles_delta: 0, regressions }));
+                continue;
+            }
+            let Some(cycles_delta) = overlay.check_cycles(self.policy, &self.visible, &mut regressions, &mut closed) else { continue };
+            let Some(surviving_god_modules) = overlay.check_structural_rules(self.policy, &self.visible, &mut regressions, &mut closed)
+            else {
+                continue;
+            };
+            let mut cone_paths = BTreeSet::new();
+            for &id in modified.keys().chain(&importer_cone) {
+                cone_paths.insert(self.base.files[id].path.clone());
+                used_cone.insert(id);
+            }
+            ready.push(ConeItem {
+                slot,
+                patch,
+                modified,
+                importer_cone,
+                cone_paths,
+                surviving_god_modules,
+                cycles_delta,
+                regressions,
+                closed,
+            });
+        }
+        if ready.is_empty() {
+            return results;
+        }
+        let mut combined_ops = Vec::new();
+        let mut all_cone_ids = Vec::new();
+        for item in &ready {
+            for change in &item.patch.files {
+                let Some(after) = change.after.as_ref() else { continue };
+                let before_len = self.base.snapshot.text(&change.path).map_or(0, |t| t.len());
+                combined_ops.push(super::patch::FileOp::Replace(change.path.clone(), 0..before_len, std::sync::Arc::clone(after)));
+            }
+            all_cone_ids.extend(item.modified.keys().copied());
+            all_cone_ids.extend(item.importer_cone.iter().copied());
+        }
+        all_cone_ids.sort_unstable();
+        all_cone_ids.dedup();
+        let Ok(merged_patch) = Patch::from_ops_lazy(&self.base.snapshot, combined_ops) else { return results };
+        let Ok(merged_snapshot) = merged_patch.apply(&self.base.snapshot) else { return results };
+        let after_facts: BTreeMap<FileId, &crate::model::FileFacts> =
+            ready.iter().flat_map(|item| item.modified.iter().map(|(&id, a)| (id, &a.facts))).collect();
+        let Ok((projects, typecheck_findings)) =
+            crate::front::oracle::check_files_fast(self.base, &merged_snapshot, self.policy, &all_cone_ids, &after_facts)
+        else {
+            return results;
+        };
+        let mut tc_by_path: BTreeMap<crate::model::RepoPath, Vec<Finding>> = BTreeMap::new();
+        for f in typecheck_findings {
+            tc_by_path.entry(f.path.clone()).or_default().push(f);
+        }
+        for mut item in ready {
+            for path in &item.cone_paths {
+                let prior_type_errors = self.base.checker.type_errors_for(path);
+                for (code, count) in projects.type_errors_for(path) {
+                    if count > prior_type_errors.get(&code).copied().unwrap_or_default() {
+                        item.regressions.push((path.clone(), format!("new TS{code} type error in {path}")));
+                    }
+                }
+            }
+            let mut item_tc = Vec::new();
+            for path in &item.cone_paths {
+                if let Some(tc) = tc_by_path.remove(path) {
+                    item_tc.extend(tc);
+                }
+            }
+            self.diff_cone_local_and_type_findings(
+                item.patch,
+                &item.modified,
+                &empty_created,
+                &empty_deleted,
+                &item.importer_cone,
+                &item.cone_paths,
+                item_tc,
+                &item.surviving_god_modules,
+                &mut item.regressions,
+                &mut item.closed,
+            );
+            results[item.slot].1 =
+                Some(Ok(FastChecked { closed: item.closed, cycles_delta: item.cycles_delta, regressions: item.regressions }));
+        }
+        results
     }
 
     /// Fast metadata check: whether a single move + patch can be judged by
@@ -804,7 +1602,7 @@ impl<'a> Judge<'a> {
             return false;
         }
         let touched_base: BTreeSet<FileId> = patch.files.iter().filter_map(|c| self.base.file(&c.path)).collect();
-        !has_risky_semantic_state(self.base, &touched_base, &self.visible, self.policy)
+        !has_risky_semantic_state(self.base, patch, &[mv], reported, &touched_base, &self.visible, self.policy)
     }
 
     /// Sound scoped-cone verifier for structural cross-file moves (`BreakCycle`, `SplitModule`,
@@ -899,7 +1697,7 @@ impl<'a> Judge<'a> {
                     if self.base.roots.contains(&id) && public_exports(&analysis.facts) != public_exports(&self.base.files[id]) {
                         return Some(Err(Blocker::Open(format!("changes entry point exports of {}", change.path))));
                     }
-                    if !same_module_surface(&self.base.files[id], &analysis.facts) {
+                    if exported_surface_affects_importers(self.base, id, &analysis.facts) {
                         surface_changed_base.insert(id);
                     }
                     modified.insert(id, analysis);
@@ -925,14 +1723,18 @@ impl<'a> Judge<'a> {
             return None;
         }
         let touched_base: BTreeSet<FileId> = modified.keys().copied().chain(deleted.iter().copied()).collect();
-        if (!created.is_empty() || !deleted.is_empty()) && self.base.files.iter().any(|f| !f.globs.is_empty()) {
+        if (!created.is_empty() || !deleted.is_empty())
+            && glob_could_match(self.base, created.iter().map(|(p, _)| p).chain(deleted.iter().map(|&id| &self.base.files[id].path)))
+        {
             return None;
         }
-        if has_risky_semantic_state(self.base, &touched_base, &self.visible, self.policy) {
+        if has_risky_semantic_state(self.base, patch, moves, reported, &touched_base, &self.visible, self.policy) {
             return None;
         }
-        if !delta_safety_ok(self.base, self.policy, &modified, &created) {
-            return None;
+        match check_delta_safety(self.base, self.policy, &modified, &created) {
+            DeltaCheck::Ok => {}
+            DeltaCheck::Regression(msg) => return Some(Err(Blocker::Regression(msg))),
+            DeltaCheck::Ambiguous => return None,
         }
 
         // Compute the transitive importer cone from surface-changing base files.
@@ -1219,127 +2021,263 @@ fn analyze_new_file(base: &Program, policy: &Policy, path: &crate::model::RepoPa
     front::analyze_file(path, text, &FilePolicy { kind, jsx, released, bin: base.workspace.is_bin(path), policy })
 }
 
+fn glob_could_match<'a>(base: &Program, mut paths: impl Iterator<Item = &'a crate::model::RepoPath>) -> bool {
+    let globs: Vec<(&str, &str)> = base
+        .files
+        .iter()
+        .flat_map(|f| {
+            let dir = crate::workspace::parent(f.path.as_str());
+            f.globs.iter().map(move |g| (dir, g.pattern.as_str()))
+        })
+        .collect();
+    if globs.is_empty() {
+        return false;
+    }
+    paths.any(|path| {
+        let p = path.as_str();
+        globs.iter().any(|&(dir, pattern)| {
+            let Some(joined) = crate::workspace::join(dir, pattern) else { return true };
+            let ext_ok =
+                pattern.rsplit_once('.').is_none_or(|(_, ext)| ext.contains('*') || ext.contains('{') || p.ends_with(&format!(".{ext}")));
+            if !ext_ok {
+                return false;
+            }
+            globset::GlobBuilder::new(&joined).literal_separator(false).build().map_or(true, |g| g.compile_matcher().is_match(p))
+        })
+    })
+}
+
 /// Returns true when editing `touched_base` could interact with cross-program flow, clone,
 /// `Run::Findings`, or shadowing program rules that scoped-cone verification does not re-solve.
-fn has_risky_semantic_state(base: &Program, touched_base: &BTreeSet<FileId>, visible: &[Finding], policy: &Policy) -> bool {
+/// Evaluated at diff-span granularity so unrelated functions in the same file stay fast.
+fn has_risky_semantic_state(
+    base: &Program,
+    patch: &Patch,
+    moves: &[&super::Scored],
+    reported: &[crate::diff::Reported],
+    touched_base: &BTreeSet<FileId>,
+    visible: &[Finding],
+    policy: &Policy,
+) -> bool {
     if touched_base.is_empty() {
         return false;
     }
-    if base.flow.findings.iter().any(|f| base.calls.functions.get(f.function).is_some_and(|&(file, _)| touched_base.contains(&file))) {
+    let aims_findings = moves
+        .iter()
+        .any(|mv| mv.mv.aims.iter().any(|&aim| reported.get(aim).is_some_and(|r| matches!(r.finding.rule.rule().run, Run::Findings(_)))));
+    if aims_findings {
+        return true;
+    }
+    let mut diff_ops: BTreeMap<FileId, Vec<(usize, usize)>> = BTreeMap::new();
+    for c in &patch.files {
+        let Some(id) = base.file(&c.path) else { continue };
+        diff_ops.entry(id).or_default().extend(patch_op_ranges(patch, c));
+    }
+    let overlaps = |file: FileId, span: Span| -> bool { diff_ops.get(&file).is_some_and(|ops| span_overlaps_ops(span, ops)) };
+    if base.flow.findings.iter().any(|f| {
+        base.calls
+            .functions
+            .get(f.function)
+            .is_some_and(|&(file, idx)| touched_base.contains(&file) && overlaps(file, base.files[file].functions[idx].span))
+    }) {
         return true;
     }
     let asym_active = crate::finding::RuleId::parse("asymmetric-clone-edit").is_some_and(|rule| {
         touched_base.iter().any(|&f| policy.priority(rule, &base.files[f].path, base.profile(&base.files[f].path)).is_some())
     });
     if asym_active
-        && base
-            .clones
-            .iter()
-            .any(|c| c.members.iter().any(|m| base.calls.functions.get(m.function).is_some_and(|&(file, _)| touched_base.contains(&file))))
+        && base.clones.iter().any(|c| {
+            c.members.iter().any(|m| {
+                base.calls
+                    .functions
+                    .get(m.function)
+                    .is_some_and(|&(file, idx)| touched_base.contains(&file) && overlaps(file, base.files[file].functions[idx].span))
+            })
+        })
     {
         return true;
     }
-    let touched_paths: BTreeSet<&crate::model::RepoPath> = touched_base.iter().map(|&id| &base.files[id].path).collect();
     for f in visible {
-        if !touched_paths.contains(&f.path) {
+        let Some(file) = base.file(&f.path) else { continue };
+        if !touched_base.contains(&file) {
             continue;
         }
         let rule = f.rule.rule();
-        if matches!(rule.run, Run::Findings(_)) {
-            return true;
-        }
-        if matches!(rule.run, Run::Program(_)) && !rule.shadows.is_empty() && rule.id != "god-module" {
+        if matches!(rule.run, Run::Program(_)) && !rule.shadows.is_empty() && rule.id != "god-module" && overlaps(file, f.span) {
             return true;
         }
     }
     false
 }
 
-/// Conservative check for active `Run::Delta` rules on modified/created files. Returns `false`
-/// (falling back to full `Judge::judge`) if any delta rule could possibly fire on this patch.
-fn delta_safety_ok(
+enum DeltaCheck {
+    Ok,
+    Regression(String),
+    Ambiguous,
+}
+
+/// Exact fast evaluation of active `Run::Delta` rules on modified/created files. Returns:
+/// - `DeltaCheck::Regression(msg)` when a `Run::Delta` contract rule definitely fires and is not
+///   suppressed (allowing immediate 0.1ms rejection without a full rebuild),
+/// - `DeltaCheck::Ambiguous` when a delta rule might fire and needs full `Correspondence`,
+/// - `DeltaCheck::Ok` when no active `Run::Delta` rule can fire.
+fn check_delta_safety(
     base: &Program,
     policy: &Policy,
     modified: &BTreeMap<FileId, FileAnalysis>,
     created: &[(crate::model::RepoPath, FileAnalysis)],
-) -> bool {
+) -> DeltaCheck {
+    let refs: BTreeMap<FileId, &FileAnalysis> = modified.iter().map(|(&id, a)| (id, a)).collect();
+    check_delta_safety_refs(base, policy, &refs, created)
+}
+
+fn check_delta_safety_refs(
+    base: &Program,
+    policy: &Policy,
+    modified: &BTreeMap<FileId, &FileAnalysis>,
+    created: &[(crate::model::RepoPath, FileAnalysis)],
+) -> DeltaCheck {
+    const WIDE: &[&str] = &["any", "unknown", "Function", "object", "{}", "Object", "Record<string,any>", "Record<string,unknown>"];
     let active = |id: &str, path: &crate::model::RepoPath| {
         crate::finding::RuleId::parse(id).is_some_and(|r| policy.priority(r, path, base.profile(path)).is_some())
     };
     for (path, analysis) in created {
         if !analysis.facts.suppressions.is_empty() && active("suppression-added", path) {
-            return false;
+            return DeltaCheck::Ambiguous;
         }
     }
+    let mut ambiguous = false;
     for (&id, analysis) in modified {
         let old = &base.files[id];
         let new = &analysis.facts;
         let path = &old.path;
+        let has_supps = !new.suppressions.is_empty();
         if new.suppressions.len() > old.suppressions.len() && active("suppression-added", path) {
-            return false;
+            ambiguous = true;
         }
         if active("surface-growth", path) {
             let added_exports = new.exports.iter().filter(|e| !old.exports.iter().any(|o| o.name == e.name)).count();
             if added_exports >= 3 {
-                return false;
+                ambiguous = true;
             }
             for t in new.types.iter().filter(|t| !t.exported_as.is_empty()) {
                 if let Some(ot) = old.types.iter().find(|o| o.name == t.name && !o.exported_as.is_empty()) {
                     let added_members = t.members.iter().filter(|m| !ot.members.contains(m)).count();
                     if added_members >= 3 {
-                        return false;
+                        ambiguous = true;
+                    }
+                }
+            }
+        }
+        if active("optionality-regression", path) {
+            for t in new.types.iter().filter(|t| !t.exported_as.is_empty()) {
+                if let Some(ot) = old.types.iter().find(|o| o.name == t.name && !o.exported_as.is_empty()) {
+                    for field in &t.fields {
+                        if !field.optional && ot.fields.iter().any(|f| f.name == field.name && f.optional) {
+                            if !has_supps {
+                                return DeltaCheck::Regression(format!("New optionality-regression at {path}:{}", t.span.line));
+                            }
+                            ambiguous = true;
+                        }
                     }
                 }
             }
         }
         for nf in &new.functions {
             let Some(name) = nf.name.as_deref() else { continue };
-            let Some(of) = old.functions.iter().find(|f| f.name.as_deref() == Some(name) && f.class == nf.class) else {
+            let old_matches: Vec<&crate::model::Function> =
+                old.functions.iter().filter(|f| f.name.as_deref() == Some(name) && f.class == nf.class).collect();
+            let Some(&of) = old_matches.first() else {
                 continue;
             };
+            let unique_match = old_matches.len() == 1
+                && new.functions.iter().filter(|f| f.name.as_deref() == Some(name) && f.class == nf.class).count() == 1;
             if nf.throws < of.throws
                 && (nf.warnings > of.warnings || nf.empty_returns > of.empty_returns)
                 && active("softened-failure", path)
             {
-                return false;
+                ambiguous = true;
             }
             if nf.cognitive > of.cognitive && active("complexity-regression", path) {
-                return false;
+                ambiguous = true;
             }
             if nf.params.len() > of.params.len() && active("bolted-on-parameter", path) {
-                return false;
+                ambiguous = true;
             }
             if !nf.exported_as.is_empty() && !of.exported_as.is_empty() {
                 if !of.is_async && nf.is_async && active("sync-to-async", path) {
-                    return false;
+                    if unique_match && !has_supps {
+                        return DeltaCheck::Regression(format!("New sync-to-async at {path}:{}", nf.span.line));
+                    }
+                    ambiguous = true;
                 }
-                if (active("optionality-regression", path) || active("default-changed", path) || active("type-widening-regression", path))
-                    && (nf.returns != of.returns
-                        || nf.params.len() != of.params.len()
-                        || nf.params.iter().zip(&of.params).any(|(np, op)| {
-                            (op.optional && !np.optional)
-                                || (op.default.is_some() && np.default.is_some() && op.default != np.default)
-                                || op.type_text != np.type_text
-                        }))
-                {
-                    return false;
+                let opt_active = active("optionality-regression", path);
+                let def_active = active("default-changed", path);
+                let wide_active = active("type-widening-regression", path);
+                if opt_active || def_active || wide_active {
+                    let widened = |o: Option<&String>, n: Option<&String>| {
+                        o.is_some_and(|x| !WIDE.contains(&x.as_str())) && n.is_some_and(|x| WIDE.contains(&x.as_str()))
+                    };
+                    if wide_active && widened(of.returns.as_ref(), nf.returns.as_ref()) {
+                        if unique_match && !has_supps {
+                            return DeltaCheck::Regression(format!("New type-widening-regression at {path}:{}", nf.span.line));
+                        }
+                        ambiguous = true;
+                    }
+                    for (op, np) in crate::correspondence::params(of, nf) {
+                        if opt_active && op.optional && !np.optional {
+                            if unique_match && !has_supps {
+                                return DeltaCheck::Regression(format!("New optionality-regression at {path}:{}", nf.span.line));
+                            }
+                            ambiguous = true;
+                        }
+                        if def_active
+                            && let (Some(od), Some(nd)) = (&op.default, &np.default)
+                            && od != nd
+                        {
+                            if unique_match && !has_supps {
+                                return DeltaCheck::Regression(format!("New default-changed at {path}:{}", nf.span.line));
+                            }
+                            ambiguous = true;
+                        }
+                        if wide_active && widened(op.type_text.as_ref(), np.type_text.as_ref()) {
+                            if unique_match && !has_supps {
+                                return DeltaCheck::Regression(format!("New type-widening-regression at {path}:{}", nf.span.line));
+                            }
+                            ambiguous = true;
+                        }
+                    }
                 }
             }
         }
     }
-    true
+    if ambiguous { DeltaCheck::Ambiguous } else { DeltaCheck::Ok }
 }
 
-/// All surviving base files (excluding `touched_base`) that directly or transitively import any
-/// file in `seeds`.
+/// All surviving base files (excluding `touched_base`) that directly or transitively depend on
+/// `seeds`, resolving through pure re-export barrels by imported symbol name so editing a single
+/// module behind a monorepo barrel does not fan out to hundreds of unrelated sibling consumers.
 fn transitive_importers(base: &Program, seeds: &BTreeSet<FileId>, touched_base: &BTreeSet<FileId>) -> BTreeSet<FileId> {
     if seeds.is_empty() {
         return BTreeSet::new();
     }
     let mut rev: Vec<Vec<FileId>> = vec![Vec::new(); base.files.len()];
-    for (from, edges) in base.imports.edges.iter().enumerate() {
-        for (to, _) in edges.iter().flatten() {
-            rev[*to].push(from);
+    for from in 0..base.files.len() {
+        if crate::program::dependencies::is_pure_barrel(&base.files[from]) {
+            if seeds.contains(&from) {
+                for (_, to, _) in base.imports.of(from) {
+                    rev[to].push(from);
+                }
+            }
+            continue;
+        }
+        for to in crate::program::dependencies::precise_file_deps(base, from) {
+            rev[to].push(from);
+        }
+        for (_, to, _) in base.imports.of(from) {
+            if crate::program::dependencies::is_pure_barrel(&base.files[to]) && seeds.contains(&to) {
+                rev[to].push(from);
+            }
         }
     }
     let mut visited: BTreeSet<FileId> = seeds.clone();
@@ -2228,6 +3166,7 @@ fn build_cone_program(
         installed: Default::default(),
         flow: Default::default(),
         ci_findings: std::sync::Arc::from([]),
+        program_rule_findings: Default::default(),
     }
 }
 
@@ -2284,6 +3223,81 @@ fn same_module_surface(before: &crate::model::FileFacts, after: &crate::model::F
             .collect()
     }
     exported_sigs(before) == exported_sigs(after)
+}
+
+fn has_star_consumer(base: &Program, target: FileId) -> bool {
+    for (from, edges) in base.imports.edges.iter().enumerate() {
+        for (idx, edge) in edges.iter().enumerate() {
+            if edge.is_some_and(|(to, _)| to == target) {
+                let imp = &base.files[from].imports[idx];
+                if matches!(imp.uses, crate::model::Uses::All { .. })
+                    || imp.kind == ImportKind::Dynamic
+                    || base.files[from].stars.contains(&idx)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether modifying `id` to `after` can affect any importer of `id`. Returns `false` when the
+/// module surface is unchanged OR when the only export change is removing export(s) with zero
+/// named referrers and zero star/namespace/dynamic consumers.
+fn exported_surface_affects_importers(base: &Program, id: FileId, after: &crate::model::FileFacts) -> bool {
+    let before = &base.files[id];
+    if same_module_surface(before, after) {
+        return false;
+    }
+    if has_star_consumer(base, id) {
+        return true;
+    }
+    if before.imports.len() != after.imports.len()
+        || !before
+            .imports
+            .iter()
+            .zip(&after.imports)
+            .all(|(a, b)| a.specifier == b.specifier && a.kind == b.kind && a.type_only == b.type_only && same_uses(&a.uses, &b.uses))
+    {
+        return true;
+    }
+    let after_exports: BTreeSet<(&str, bool)> = after.exports.iter().map(|e| (e.name.as_str(), e.type_only)).collect();
+    let before_exports: BTreeSet<(&str, bool)> = before.exports.iter().map(|e| (e.name.as_str(), e.type_only)).collect();
+    // Any newly added export or changed type_only flag can affect importers.
+    if !after_exports.is_subset(&before_exports) {
+        return true;
+    }
+    // Every removed export must have zero referrers in `base.referrers`.
+    for (old_idx, e) in before.exports.iter().enumerate() {
+        if !after_exports.contains(&(e.name.as_str(), e.type_only)) && base.referrers.contains_key(&(id, old_idx)) {
+            return true;
+        }
+    }
+    let surviving_names: BTreeSet<&str> = after.exports.iter().map(|e| e.name.as_str()).collect();
+    #[derive(PartialEq, Eq)]
+    struct ExportedSig<'a> {
+        name: Option<&'a str>,
+        is_async: bool,
+        is_generator: bool,
+        returns: Option<&'a str>,
+        params: Vec<Option<&'a str>>,
+    }
+    fn sigs<'a>(facts: &'a crate::model::FileFacts, surviving_names: &BTreeSet<&str>) -> Vec<ExportedSig<'a>> {
+        facts
+            .functions
+            .iter()
+            .filter(|f| f.exported_as.iter().any(|n| surviving_names.contains(n.as_str())))
+            .map(|f| ExportedSig {
+                name: f.name.as_deref(),
+                is_async: f.is_async,
+                is_generator: f.is_generator,
+                returns: f.returns.as_deref(),
+                params: f.params.iter().map(|p| p.type_text.as_deref()).collect(),
+            })
+            .collect()
+    }
+    sigs(before, &surviving_names) != sigs(after, &surviving_names)
 }
 
 /// Files whose `missing()` import diagnostics can differ between `base` and `head`: changed files,
