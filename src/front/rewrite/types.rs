@@ -1676,59 +1676,28 @@ fn fix_ts_ignore(ctx: &FileTypeContext<'_>, finding: &TypeFinding, out: &mut Vec
         ));
     }
 
-    // Variant 2 (rank 1): Upgrade `@ts-ignore` -> `@ts-expect-error` (with a reason so `ts-ignore` clears!).
+    // Variant 2 (rank 1): Upgrade `@ts-ignore <reason>` -> `@ts-expect-error <reason>`
+    // only when a real reason is already present (never synthesize boilerplate comments).
     if let Some(pos) = comment_text.find("@ts-ignore") {
         let before = &comment_text[..pos];
         let after = &comment_text[pos + "@ts-ignore".len()..];
-        let upgraded = if comment_text.starts_with("/*") {
-            let inner_after = after.strip_suffix("*/").unwrap_or(after);
-            let reason = inner_after.trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == ':' || c == '*').trim();
-            if reason.is_empty() {
-                format!("{before}@ts-expect-error -- enforced by TypeScript */")
-            } else {
-                format!("{before}@ts-expect-error{after}")
+        let reason_src = if comment_text.starts_with("/*") { after.strip_suffix("*/").unwrap_or(after) } else { after };
+        let reason = reason_src.trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == ':' || c == '*').trim();
+        if !reason.is_empty() {
+            let upgraded = format!("{before}@ts-expect-error{after}");
+            if valid_after_edits(ctx.path, ctx.text, &[(finding.start, finding.end, upgraded.as_str())]) {
+                out.push(single_file_cand(
+                    finding.index,
+                    vec![finding.index],
+                    1,
+                    true,
+                    "upgrade-ts-ignore-to-expect-error",
+                    "Upgrade `@ts-ignore` to `@ts-expect-error`".to_string(),
+                    ctx.file,
+                    vec![(finding.start, finding.end, upgraded)],
+                    false,
+                ));
             }
-        } else {
-            let reason = after.trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == ':' || c == '*').trim();
-            if reason.is_empty() {
-                format!("{before}@ts-expect-error -- enforced by TypeScript")
-            } else {
-                format!("{before}@ts-expect-error{after}")
-            }
-        };
-        if valid_after_edits(ctx.path, ctx.text, &[(finding.start, finding.end, upgraded.as_str())]) {
-            out.push(single_file_cand(
-                finding.index,
-                vec![finding.index],
-                1,
-                true,
-                "upgrade-ts-ignore-to-expect-error",
-                "Upgrade `@ts-ignore` to `@ts-expect-error`".to_string(),
-                ctx.file,
-                vec![(finding.start, finding.end, upgraded)],
-                false,
-            ));
-        }
-    } else if let Some(pos) = comment_text.find("@ts-expect-error") {
-        // Bare `@ts-expect-error` with no reason: attach reason if next line truly has a TS error (else Variant 1 wins).
-        let before = &comment_text[..pos];
-        let upgraded = if comment_text.starts_with("/*") {
-            format!("{before}@ts-expect-error -- enforced by TypeScript */")
-        } else {
-            format!("{before}@ts-expect-error -- enforced by TypeScript")
-        };
-        if valid_after_edits(ctx.path, ctx.text, &[(finding.start, finding.end, upgraded.as_str())]) {
-            out.push(single_file_cand(
-                finding.index,
-                vec![finding.index],
-                1,
-                true,
-                "annotate-ts-expect-error-reason",
-                "Add reason to `@ts-expect-error` directive".to_string(),
-                ctx.file,
-                vec![(finding.start, finding.end, upgraded)],
-                false,
-            ));
         }
     }
 }

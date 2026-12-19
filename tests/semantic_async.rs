@@ -89,13 +89,18 @@ fn floating_promise_async_tournament_and_event_handler() {
     assert!(strategies.contains(&"floating-promise-return"), "strategies: {strategies:?}");
     assert!(after.contains("await persist()") || after.contains("return persist()"), "{after}");
 
-    // Sync event handler -> attaches `.catch((err: unknown) => { console.error(err) })`
+    // Sync void event handler -> stays a reported finding; NEVER emit `void ...catch(console.error)` slop
     let handler = "declare function save(): Promise<void>\n\
         export function onClick(): void {\n\
           save()\n\
         }\n";
-    let (_, after_handler) = assert_rule_cured(&[("src/h.ts", handler)], "src/h.ts", "floating-promise");
-    assert!(after_handler.contains("void save().catch((err: unknown) => { console.error(err) })"), "{after_handler}");
+    let (_, reported_handler, plan_handler) = run_plan(&[("src/h.ts", handler)], &[]);
+    assert!(reported_handler.iter().any(|r| r.finding.rule.name() == "floating-promise"));
+    assert!(
+        !plan_handler.moves.iter().any(|m| m.mv.kind == MoveKind::RepairAsync),
+        "must not emit void/.catch(console.error) silencer: {:?}",
+        plan_handler.moves.iter().map(|m| &m.mv.steps).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -140,24 +145,35 @@ fn misused_promise_in_condition_and_void_callback() {
     let (_, after) = assert_rule_cured(&[("src/c.ts", cond)], "src/c.ts", "misused-promise");
     assert!(after.contains("if (await isReady())"), "{after}");
 
+    // Async callback with real await in void slot -> stays reported; NEVER emit `void ...catch(console.error)`
     let cb = "function send(job: () => void) { job(); }\n\
         async function work() { await fetch('/work'); }\n\
         export function start() {\n\
           send(async () => { await work(); });\n\
         }\n";
-    let (_, after_cb) = assert_rule_cured(&[("src/cb.ts", cb)], "src/cb.ts", "misused-promise");
-    assert!(after_cb.contains("void work().catch((err: unknown) => { console.error(err) })"), "{after_cb}");
+    let (_, reported_cb, plan_cb) = run_plan(&[("src/cb.ts", cb)], &[]);
+    assert!(reported_cb.iter().any(|r| r.finding.rule.name() == "misused-promise"));
+    assert!(
+        !plan_cb.moves.iter().any(|m| m.mv.kind == MoveKind::RepairAsync),
+        "must not wrap callback in void/.catch(console.error): {:?}",
+        plan_cb.moves.iter().map(|m| &m.mv.steps).collect::<Vec<_>>()
+    );
 }
 
 #[test]
-fn dropped_callback_promise_wrapped_cleanly() {
+fn dropped_callback_promise_never_emits_void_catch_slop() {
     let code = "function schedule(job: () => void) { setTimeout(() => { job(); }, 10); }\n\
         async function save() { await fetch('/save'); }\n\
         export function start() {\n\
           schedule(save);\n\
         }\n";
-    let (_, after) = assert_rule_cured(&[("src/d.ts", code)], "src/d.ts", "dropped-callback-promise");
-    assert!(after.contains("() => { void save().catch((err: unknown) => { console.error(err) }) }"), "{after}");
+    let (_, reported, plan) = run_plan(&[("src/d.ts", code)], &[]);
+    assert!(reported.iter().any(|r| r.finding.rule.name() == "dropped-callback-promise"));
+    assert!(
+        !plan.moves.iter().any(|m| m.mv.kind == MoveKind::RepairAsync),
+        "must not wrap callback in void/.catch(console.error): {:?}",
+        plan.moves.iter().map(|m| &m.mv.steps).collect::<Vec<_>>()
+    );
 }
 
 #[test]

@@ -28,7 +28,6 @@ pub struct FloatingContext {
     pub is_component_or_hook: bool,
     pub is_constructor: bool,
     pub returns_explicit_void: bool,
-    pub logs_errors: bool,
     pub can_upgrade_to_async: bool,
     /// Closed async caller call sites `(file, call_start, call_end)` to `await` if this function becomes `async`.
     pub async_caller_sites: Vec<(FileId, u32, u32)>,
@@ -88,10 +87,6 @@ fn with_nodes_semantic<R>(path: &RepoPath, text: &str, f: impl for<'a> FnOnce(&A
 
 fn is_ts_file(path: &RepoPath) -> bool {
     matches!(path.as_str().rsplit_once('.').map(|(_, ext)| ext), Some("ts" | "tsx" | "mts" | "cts"))
-}
-
-fn catch_err_param(path: &RepoPath) -> &'static str {
-    if is_ts_file(path) { "(err: unknown)" } else { "(err)" }
 }
 
 fn validate_single_file(cx: &FileRewriteCx, edits: &[TextReplacement]) -> bool {
@@ -350,19 +345,6 @@ fn format_await(text: &str, expr: &Expression) -> String {
     if needs_parens_for_await(expr) { format!("await ({raw})") } else { format!("await {raw}") }
 }
 
-/// Format `void <expr>.catch((err: unknown) => { console.error(err) })`.
-fn format_void_catch(path: &RepoPath, text: &str, expr: &Expression) -> String {
-    let raw = expr.span().source_text(text);
-    let is_ts = matches!(path.as_str().rsplit_once('.').map(|(_, ext)| ext), Some("ts" | "tsx" | "mts" | "cts"));
-    let handler = if is_ts {
-        "(err: unknown) => { console.error(err) }"
-    } else {
-        // In JS/MJS, avoid untyped `err => ...` which violates `unchecked-rejection-parameter`.
-        "console.error"
-    };
-    if needs_parens_for_member(expr) { format!("void ({raw}).catch({handler})") } else { format!("void {raw}.catch({handler})") }
-}
-
 /// Compute replacement to strip `await ` from `await_node`, dropping outer parens when safe.
 fn strip_await_replacement(file: FileId, semantic: &Semantic, text: &str, await_node: NodeId) -> Option<TextReplacement> {
     let AstKind::AwaitExpression(aw) = semantic.nodes().kind(await_node) else {
@@ -518,7 +500,6 @@ pub fn fix_floating_promise(
         let is_tail = fn_node.is_some_and(|f| is_tail_statement(semantic, f, stmt.span));
         let in_async = fn_node.is_some_and(|f| fn_is_async(semantic, f)) || fctx.is_async;
         let in_ff_cb = fn_node.is_some_and(|f| in_fire_and_forget_callback(semantic, f));
-        let fire_and_forget_evidenced = fctx.is_event_or_void_handler || fctx.returns_explicit_void || fctx.logs_errors || in_ff_cb;
 
         if let Some(fn_node) = fn_node {
             if in_async {
@@ -543,26 +524,6 @@ pub fn fix_floating_promise(
                         cx,
                         "floating-promise-return",
                         format!("return the tail promise at {}:{}", cx.path, line_num(cx.text, expr_span.start)),
-                        vec![edit],
-                        None,
-                        false,
-                    ) {
-                        out.push(c);
-                    }
-                }
-
-                // Variant 3: explicit rejection handler ONLY when fire-and-forget intent is evidenced
-                if fire_and_forget_evidenced && !is_array {
-                    let catch_text = format_void_catch(cx.path, cx.text, expr);
-                    let edit = TextReplacement { file: cx.file, start: expr_span.start, end: expr_span.end, text: catch_text };
-                    if let Some(c) = make_candidate(
-                        cx,
-                        "floating-promise-catch",
-                        format!(
-                            "handle fire-and-forget rejection with `.catch(...)` at {}:{}",
-                            cx.path,
-                            line_num(cx.text, expr_span.start)
-                        ),
                         vec![edit],
                         None,
                         false,
@@ -645,36 +606,6 @@ pub fn fix_floating_promise(
                         });
                     }
                 }
-
-                // Variant 3: explicit rejection handler `void <expr>.catch(...)`
-                if !is_array {
-                    let catch_text = format_void_catch(cx.path, cx.text, expr);
-                    let edit = TextReplacement { file: cx.file, start: expr_span.start, end: expr_span.end, text: catch_text };
-                    if let Some(c) = make_candidate(
-                        cx,
-                        "floating-promise-catch",
-                        format!("attach `.catch(...)` to handle rejections at {}:{}", cx.path, line_num(cx.text, expr_span.start)),
-                        vec![edit],
-                        None,
-                        false,
-                    ) {
-                        out.push(c);
-                    }
-                }
-            }
-        } else if !is_array {
-            // Top-level module statement: attach explicit rejection handler
-            let catch_text = format_void_catch(cx.path, cx.text, expr);
-            let edit = TextReplacement { file: cx.file, start: expr_span.start, end: expr_span.end, text: catch_text };
-            if let Some(c) = make_candidate(
-                cx,
-                "floating-promise-catch",
-                format!("attach `.catch(...)` to top-level promise at {}:{}", cx.path, line_num(cx.text, expr_span.start)),
-                vec![edit],
-                None,
-                false,
-            ) {
-                out.push(c);
             }
         }
         out
@@ -997,124 +928,19 @@ pub fn fix_async_without_await_cascade(
 // 3. misused-promise (P1) & 4. dropped-callback-promise (P2)
 // ============================================================================
 
-/// Wrap a promise-returning callback expression into a void-returning error-handled callback.
-fn wrap_void_callback(
-    cx: &FileRewriteCx,
-    semantic: &Semantic,
-    arg_expr: &Expression,
-    callee_param_count: Option<usize>,
-) -> Option<TextReplacement> {
-    let expr = arg_expr.get_inner_expression();
-    let sp = expr.span();
-    let err = catch_err_param(cx.path);
-
-    match expr {
-        Expression::ArrowFunctionExpression(arrow) => {
-            let params_text = arrow.params.span.source_text(cx.text);
-            let body_inner = match &arrow.body {
-                ArrowFunctionBody::FunctionBody(b) => {
-                    // Single statement `await x;` or `return await x;` or `return x;`
-                    if arrow.r#async {
-                        if let Some(single) = single_awaited_or_returned_expr(&b.statements) {
-                            let wrapped = format_void_catch(cx.path, cx.text, single);
-                            return Some(TextReplacement {
-                                file: cx.file,
-                                start: sp.start,
-                                end: sp.end,
-                                text: format!("{params_text} => {{ {wrapped} }}"),
-                            });
-                        }
-                        if own_awaits(semantic, arrow.node_id.get()).is_empty()
-                            && !function_returns_promise_directly(cx, semantic, arrow.node_id.get())
-                        {
-                            // Async arrow with no await and no promise return: just drop `async`
-                            let (as_s, as_e) = async_keyword_range(semantic, cx.text, arrow.node_id.get())?;
-                            return Some(TextReplacement { file: cx.file, start: as_s, end: as_e, text: String::new() });
-                        }
-                        let body_src = b.span.source_text(cx.text);
-                        format!("{params_text} => {{ void (async () => {body_src})().catch({err} => {{ console.error(err) }}) }}")
-                    } else if let [Statement::ReturnStatement(r)] = b.statements.as_slice()
-                        && let Some(arg) = &r.argument
-                    {
-                        let wrapped = format_void_catch(cx.path, cx.text, arg);
-                        format!("{params_text} => {{ {wrapped} }}")
-                    } else {
-                        return None;
-                    }
-                }
-                other => {
-                    let e = other.as_expression()?;
-                    let target = match e.get_inner_expression() {
-                        Expression::AwaitExpression(aw) => &aw.argument,
-                        other => other,
-                    };
-                    let wrapped = format_void_catch(cx.path, cx.text, target);
-                    format!("{params_text} => {{ {wrapped} }}")
-                }
-            };
-            Some(TextReplacement { file: cx.file, start: sp.start, end: sp.end, text: body_inner })
-        }
-        Expression::FunctionExpression(func) => {
-            let params_text = func.params.span.source_text(cx.text);
-            let body = func.body.as_ref()?;
-            let replaced = if func.r#async {
-                if let Some(single) = single_awaited_or_returned_expr(&body.statements) {
-                    let wrapped = format_void_catch(cx.path, cx.text, single);
-                    format!("{params_text} => {{ {wrapped} }}")
-                } else {
-                    let body_src = body.span.source_text(cx.text);
-                    format!("{params_text} => {{ void (async () => {body_src})().catch({err} => {{ console.error(err) }}) }}")
-                }
-            } else if let [Statement::ReturnStatement(r)] = body.statements.as_slice()
-                && let Some(arg) = &r.argument
-            {
-                let wrapped = format_void_catch(cx.path, cx.text, arg);
-                format!("{params_text} => {{ {wrapped} }}")
-            } else {
-                return None;
-            };
-            Some(TextReplacement { file: cx.file, start: sp.start, end: sp.end, text: replaced })
-        }
-        Expression::Identifier(id) => {
-            let fn_name = id.name.as_str();
-            let count = callee_param_count.unwrap_or(0);
-            let replaced = if count == 0 {
-                format!("() => {{ void {fn_name}().catch({err} => {{ console.error(err) }}) }}")
-            } else {
-                let names: Vec<String> = (0..count).map(|i| format!("arg{i}")).collect();
-                let list = names.join(", ");
-                format!("({list}) => {{ void {fn_name}({list}).catch({err} => {{ console.error(err) }}) }}")
-            };
-            Some(TextReplacement { file: cx.file, start: sp.start, end: sp.end, text: replaced })
-        }
-        Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
-            let raw = sp.source_text(cx.text);
-            let count = callee_param_count.unwrap_or(0);
-            let replaced = if count == 0 {
-                format!("() => {{ void {raw}().catch({err} => {{ console.error(err) }}) }}")
-            } else {
-                let names: Vec<String> = (0..count).map(|i| format!("arg{i}")).collect();
-                let list = names.join(", ");
-                format!("({list}) => {{ void {raw}({list}).catch({err} => {{ console.error(err) }}) }}")
-            };
-            Some(TextReplacement { file: cx.file, start: sp.start, end: sp.end, text: replaced })
-        }
-        _ => None,
+/// Strip a redundant `async` modifier from a void-slot callback whose body contains no `await`
+/// and does not return a promise. Never wraps callbacks in `void ...catch(console.error)`.
+fn strip_redundant_async_callback(cx: &FileRewriteCx, semantic: &Semantic, arg_expr: &Expression) -> Option<TextReplacement> {
+    let fn_node = match arg_expr.get_inner_expression() {
+        Expression::ArrowFunctionExpression(arrow) if arrow.r#async => arrow.node_id.get(),
+        Expression::FunctionExpression(func) if func.r#async => func.node_id.get(),
+        _ => return None,
+    };
+    if !own_awaits(semantic, fn_node).is_empty() || function_returns_promise_directly(cx, semantic, fn_node) {
+        return None;
     }
-}
-
-fn single_awaited_or_returned_expr<'a>(stmts: &'a [Statement<'a>]) -> Option<&'a Expression<'a>> {
-    match stmts {
-        [Statement::ExpressionStatement(s)] => match s.expression.get_inner_expression() {
-            Expression::AwaitExpression(aw) => Some(&aw.argument),
-            _ => None,
-        },
-        [Statement::ReturnStatement(r)] => r.argument.as_ref().map(|arg| match arg.get_inner_expression() {
-            Expression::AwaitExpression(aw) => &aw.argument,
-            other => other,
-        }),
-        _ => None,
-    }
+    let (as_s, as_e) = async_keyword_range(semantic, cx.text, fn_node)?;
+    Some(TextReplacement { file: cx.file, start: as_s, end: as_e, text: String::new() })
 }
 
 /// Convert `arr.forEach(async (x) => { body })` in statement position inside an `async` function.
@@ -1210,7 +1036,6 @@ pub fn fix_misused_promise(
     span: (u32, u32),
     fctx: &FloatingContext,
     extra_files: &BTreeMap<FileId, (&RepoPath, &str)>,
-    callee_param_counts: &BTreeMap<(u32, u32), usize>,
 ) -> Vec<RewriteCandidate> {
     with_nodes_semantic(cx.path, cx.text, |_, semantic| {
         let mut out = Vec::new();
@@ -1224,12 +1049,11 @@ pub fn fix_misused_promise(
             out.extend(foreach_async_rewrites(cx, semantic, call, call_id));
             if let Some(arg_expr) = call.arguments[arg_idx].as_expression() {
                 let sp = arg_expr.get_inner_expression().span();
-                let pcount = callee_param_counts.get(&(sp.start, sp.end)).copied();
-                if let Some(rep) = wrap_void_callback(cx, semantic, arg_expr, pcount)
+                if let Some(rep) = strip_redundant_async_callback(cx, semantic, arg_expr)
                     && let Some(c) = make_candidate(
                         cx,
-                        "misused-promise-void-callback",
-                        format!("wrap async callback in void error handler at {}:{}", cx.path, line_num(cx.text, sp.start)),
+                        "misused-promise-strip-async",
+                        format!("remove redundant `async` on synchronous callback at {}:{}", cx.path, line_num(cx.text, sp.start)),
                         vec![rep],
                         None,
                         false,
@@ -1243,15 +1067,14 @@ pub fn fix_misused_promise(
             }
         }
 
-        // Check JSX attribute `onClick={async () => ...}` or `onClick={handleClick}`
+        // Check JSX attribute `onClick={async () => ...}` when the callback has no `await`.
         if let Some(jsx_expr) = find_enclosing_jsx_callback(semantic, node) {
             let sp = jsx_expr.get_inner_expression().span();
-            let pcount = callee_param_counts.get(&(sp.start, sp.end)).copied();
-            if let Some(rep) = wrap_void_callback(cx, semantic, jsx_expr, pcount)
+            if let Some(rep) = strip_redundant_async_callback(cx, semantic, jsx_expr)
                 && let Some(c) = make_candidate(
                     cx,
-                    "misused-promise-jsx-handler",
-                    format!("wrap async JSX handler in void error handler at {}:{}", cx.path, line_num(cx.text, sp.start)),
+                    "misused-promise-strip-async",
+                    format!("remove redundant `async` on synchronous JSX handler at {}:{}", cx.path, line_num(cx.text, sp.start)),
                     vec![rep],
                     None,
                     false,
@@ -1424,11 +1247,7 @@ fn as_expr_ref<'a>(kind: AstKind<'a>) -> Option<&'a Expression<'a>> {
     }
 }
 
-pub fn fix_dropped_callback_promise(
-    cx: &FileRewriteCx,
-    span: (u32, u32),
-    callee_param_counts: &BTreeMap<(u32, u32), usize>,
-) -> Vec<RewriteCandidate> {
+pub fn fix_dropped_callback_promise(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<RewriteCandidate> {
     with_nodes_semantic(cx.path, cx.text, |_, semantic| {
         let mut out = Vec::new();
         let Some(node) = innermost_node(semantic, span) else {
@@ -1445,34 +1264,20 @@ pub fn fix_dropped_callback_promise(
         };
         out.extend(foreach_async_rewrites(cx, semantic, call, call_id));
 
-        // Find the callback argument (prefer inline async/promise arrow, else function reference)
-        let cb_arg = call
-            .arguments
-            .iter()
-            .filter_map(Argument::as_expression)
-            .find(|e| match e.get_inner_expression() {
-                Expression::ArrowFunctionExpression(f) => f.r#async || f.body.as_expression().is_some(),
-                Expression::FunctionExpression(f) => f.r#async,
-                _ => false,
-            })
-            .or_else(|| {
-                call.arguments.iter().rev().filter_map(Argument::as_expression).find(|e| {
-                    matches!(
-                        e.get_inner_expression(),
-                        Expression::Identifier(_) | Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
-                    )
-                })
-            });
+        let cb_arg = call.arguments.iter().filter_map(Argument::as_expression).find(|e| match e.get_inner_expression() {
+            Expression::ArrowFunctionExpression(f) => f.r#async,
+            Expression::FunctionExpression(f) => f.r#async,
+            _ => false,
+        });
         let Some(cb_arg) = cb_arg else {
             return out;
         };
         let sp = cb_arg.get_inner_expression().span();
-        let pcount = callee_param_counts.get(&(sp.start, sp.end)).copied();
-        if let Some(rep) = wrap_void_callback(cx, semantic, cb_arg, pcount)
+        if let Some(rep) = strip_redundant_async_callback(cx, semantic, cb_arg)
             && let Some(c) = make_candidate(
                 cx,
-                "dropped-callback-promise-wrap",
-                format!("catch callback promise rejections in void wrapper at {}:{}", cx.path, line_num(cx.text, sp.start)),
+                "dropped-callback-strip-async",
+                format!("remove redundant `async` on synchronous callback at {}:{}", cx.path, line_num(cx.text, sp.start)),
                 vec![rep],
                 None,
                 false,
@@ -2405,7 +2210,6 @@ pub fn fix_delayed_rejection(cx: &FileRewriteCx, span: (u32, u32), conflicts: &S
         let Some(p_sym) = p_ident.symbol_id.get() else {
             return out;
         };
-        let p_name = p_ident.name.as_str();
         let p_init_text = p_init.span().source_text(cx.text);
 
         // Variant 1: Combine adjacent `const p = load(); [const o = ] await other(); [const r = | return ] await p;` into `Promise.all`
@@ -2463,28 +2267,6 @@ pub fn fix_delayed_rejection(cx: &FileRewriteCx, span: (u32, u32), conflicts: &S
                     out.push(c);
                 }
             }
-        }
-
-        // Variant 2: Pre-attach rejection guard right after `const p = load();` with explanatory comment so `swallowed-error` stays clean
-        let indent = line_indent(cx.text, stmts[decl_idx].span().start as usize);
-        let nl = newline(cx.text);
-        let insert_at = stmts[decl_idx].span().end;
-        let guard = format!(
-            "{nl}{indent}// prevent unhandled rejection before this promise is awaited{nl}{indent}void {p_name}.catch(() => {{}});"
-        );
-        if let Some(c) = make_candidate(
-            cx,
-            "delayed-rejection-preattach-catch",
-            format!(
-                "attach rejection guard to `{p_name}` before awaiting other work at {}:{}",
-                cx.path,
-                line_num(cx.text, stmts[decl_idx].span().start)
-            ),
-            vec![TextReplacement { file: cx.file, start: insert_at, end: insert_at, text: guard }],
-            None,
-            false,
-        ) {
-            out.push(c);
         }
         out
     })
@@ -2974,12 +2756,12 @@ pub fn fix_async_promise_executor(cx: &FileRewriteCx, span: (u32, u32)) -> Vec<R
         }
 
         // Variant 2 (general, sound for all async executors):
-        // `new Promise((resolve, reject) => { void (async () => { body })().catch(reject); })`
+        // `new Promise((resolve, reject) => { (async () => { body })().catch(reject); })`
         let res_name = params.items.first().and_then(|p| p.pattern.get_binding_identifier()).map_or("_resolve", |id| id.name.as_str());
         let rej_name = params.items.get(1).and_then(|p| p.pattern.get_binding_identifier()).map_or("reject", |id| id.name.as_str());
         let has_await = !own_awaits(semantic, fn_id).is_empty();
         let inner_fn = if has_await {
-            format!("void (async () => {body_src})().catch({rej_name});")
+            format!("(async () => {body_src})().catch({rej_name});")
         } else {
             // No await inside async executor: stripping `async` suffices and avoids `async-without-await`!
             if let Some((as_s, as_e)) = async_keyword_range(semantic, cx.text, fn_id)

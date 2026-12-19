@@ -73,7 +73,7 @@ export function first(user: { name?: { first: string } }) {
 }
 
 #[test]
-fn verifies_swallowed_error_repair() {
+fn swallowed_error_does_not_inject_console_error_slop() {
     let src = "\
 export function parseSafe(raw: string): unknown {
   try {
@@ -83,7 +83,21 @@ export function parseSafe(raw: string): unknown {
   return null
 }
 ";
-    assert_verified_fix(&[("src/swallowed.ts", src)], "swallowed-error", "repair-safety");
+    let report = run_plan(&[("src/swallowed.ts", src)]);
+    let findings = report["findings"].as_array().expect("findings array");
+    assert!(findings.iter().any(|f| f["rule"].as_str() == Some("swallowed-error")), "expected swallowed-error finding");
+    let moves = report["moves"].as_array().expect("moves array");
+    assert!(
+        !moves.iter().any(|m| {
+            m["edits"].as_array().is_some_and(|edits| {
+                edits.iter().any(|e| {
+                    let t = e["text"].as_str().unwrap_or("");
+                    t.contains("console.error") || t.contains("Unhandled error in catch block")
+                })
+            })
+        }),
+        "must not inject console.error or boilerplate rethrow into swallowed catch block: {moves:?}"
+    );
 }
 
 #[test]

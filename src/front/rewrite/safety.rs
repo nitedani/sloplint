@@ -753,32 +753,9 @@ impl<'a, 's> SafetyCx<'a, 's> {
         }
     }
 
-    /// 2. `swallowed-error` (P3 Tournament)
+    /// `swallowed-error` — narrow oversized `try` blocks around the single throwing call without
+    /// injecting `console.error(...)` or boilerplate `throw new Error(...)` silencers.
     fn fix_swallowed_error(&self, target: &SafetyTarget<'_>, out: &mut Vec<RewriteCandidate>) {
-        // Case A: `.catch(() => {})` or `.then(ok, () => {})`
-        if let Some(node) = self.find_exact(target.start, target.end, |k| matches!(k, AstKind::CallExpression(_)))
-            && let AstKind::CallExpression(call) = node.kind()
-            && let Expression::StaticMemberExpression(callee) = &call.callee
-        {
-            let handler = match (callee.property.name.as_str(), call.arguments.as_slice()) {
-                ("catch", [h]) | ("then", [_, h]) => h.as_expression(),
-                _ => None,
-            };
-            if let Some(handler) = handler {
-                let err_name = self.fresh("err");
-                let param = if self.is_ts() { format!("({err_name}: unknown)") } else { format!("({err_name})") };
-                self.push_candidate(
-                    out,
-                    "log-promise-rejection",
-                    format!("log rejected error in `.{}` at {}:{}", callee.property.name, self.cx.path, target.line),
-                    vec![(handler.span().start, handler.span().end, format!("{param} => {{ console.error({err_name}); }}"))],
-                    false,
-                );
-                return;
-            }
-        }
-
-        // Case B: `CatchClause`
         let Some(catch_node) = self.find_overlapping(target.start, target.end, |k| matches!(k, AstKind::CatchClause(_))) else {
             return;
         };
@@ -835,84 +812,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
                     );
                 }
             }
-        }
-
-        // Determine catch parameter binding; synthesize `(err)` when `catch { ... }` has none.
-        let (err_name, param_edit) = match &clause.param {
-            Some(p) => match p.pattern.get_binding_identifier() {
-                Some(id) => (id.name.as_str().to_string(), None),
-                None => return,
-            },
-            None => {
-                let name = self.fresh("err");
-                // Insert ` (err)` right after `catch` keyword before `{`.
-                let catch_kw_end = clause.span.start + 5;
-                (name.clone(), Some((catch_kw_end, clause.body.span.start, format!(" ({name}) "))))
-            }
-        };
-
-        let log_stmt = format!("console.error({err_name});");
-        let wrap_throw_stmt = format!("throw new Error('Unhandled error in catch block', {{ cause: {err_name} }});");
-
-        let build_edits = |stmt_code: &str, at_start: bool| -> Vec<RawEdit> {
-            let mut edits = Vec::new();
-            if let Some(ref pe) = param_edit {
-                edits.push(pe.clone());
-            }
-            if clause.body.body.is_empty() {
-                let indent = self.stmt_indent(clause.span);
-                edits.push((
-                    clause.body.span.start,
-                    clause.body.span.end,
-                    format!("{{{}{indent}  {stmt_code}{}{indent}}}", self.nl, self.nl),
-                ));
-            } else if at_start {
-                let first = clause.body.body[0].span();
-                let open_brace_end = clause.body.span.start + 1;
-                let between = self.cx.text.get(open_brace_end as usize..first.start as usize).unwrap_or("");
-                if between.contains('\n') {
-                    edits.push(self.insert_before_stmt(first, stmt_code));
-                } else {
-                    edits.push((open_brace_end, open_brace_end, format!(" {stmt_code}")));
-                }
-            } else {
-                edits.push(self.insert_before_block_close(clause.body.span, stmt_code));
-            }
-            edits
-        };
-
-        // Rank tournament variants by `FunctionIntent.error_style`.
-        let log_first = matches!(target.function.error_style, SafetyErrorStyle::Logs) || !clause.body.body.is_empty();
-        if log_first {
-            self.push_candidate(
-                out,
-                "log-caught-error",
-                format!("log caught error `{err_name}` at {}:{}", self.cx.path, target.line),
-                build_edits(&log_stmt, !clause.body.body.is_empty()),
-                false,
-            );
-            self.push_candidate(
-                out,
-                "rethrow-with-cause",
-                format!("rethrow caught error `{err_name}` with cause at {}:{}", self.cx.path, target.line),
-                build_edits(&wrap_throw_stmt, false),
-                false,
-            );
-        } else {
-            self.push_candidate(
-                out,
-                "rethrow-with-cause",
-                format!("rethrow caught error `{err_name}` with cause at {}:{}", self.cx.path, target.line),
-                build_edits(&wrap_throw_stmt, false),
-                false,
-            );
-            self.push_candidate(
-                out,
-                "log-caught-error",
-                format!("log caught error `{err_name}` at {}:{}", self.cx.path, target.line),
-                build_edits(&log_stmt, false),
-                false,
-            );
         }
     }
 
@@ -3179,18 +3078,10 @@ impl<'a, 's> SafetyCx<'a, 's> {
         let cancelled_name = self.fresh("cancelled");
         let mut setter_edits: Vec<RawEdit> = Vec::new();
         let mut fetch_calls: Vec<&'s CallExpression<'s>> = Vec::new();
-        let mut floating_chain_starts: Vec<u32> = Vec::new();
 
         for node in self.nodes() {
             if !body_span.contains_inclusive(node.span()) {
                 continue;
-            }
-            if let AstKind::ExpressionStatement(es) = node.kind()
-                && self.enclosing_function(node.id()) == Some(effect_fn_id)
-                && let Expression::CallExpression(top_call) = es.expression.get_inner_expression()
-                && callee_name(&top_call.callee) == Some("then")
-            {
-                floating_chain_starts.push(top_call.span.start);
             }
             let AstKind::CallExpression(c) = node.kind() else { continue };
             if callee_name(&c.callee) == Some("fetch") {
@@ -3209,11 +3100,6 @@ impl<'a, 's> SafetyCx<'a, 's> {
                     setter_edits.push((c.span.start, c.span.end, format!("{{ if (!{cancelled_name}) {call_txt}; }}")));
                 }
             }
-        }
-        // Mark bare floating `.then(...)` chains with `void` so shifting/editing the callback
-        // never triggers a new `floating-promise` or `then-chain` regression.
-        for start_pos in floating_chain_starts {
-            setter_edits.push((start_pos, start_pos, "void ".to_string()));
         }
 
         // Strategy A: AbortController + cancelled flag when `fetch(...)` is inside the effect.
@@ -4089,8 +3975,8 @@ impl<'a, 's> SafetyCx<'a, 's> {
 
         let release_stmt = match method {
             "getReader" => format!("{name}.releaseLock();"),
-            "tee" => format!("void {name}.cancel();"),
-            "clone" => format!("void {name}.body?.cancel();"),
+            "tee" if target.function.is_async => format!("await {name}.cancel();"),
+            "clone" if target.function.is_async => format!("await {name}.body?.cancel();"),
             _ => return,
         };
         if let Some(edits) = self.wrap_following_in_try_finally(stmt_id, stmt_span, None, &release_stmt) {

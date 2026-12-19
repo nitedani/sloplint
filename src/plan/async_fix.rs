@@ -4,7 +4,7 @@
 //! `crate::front::rewrite::async_ops` to synthesize ranked, intention-aware `Move`s verified
 //! end-to-end by `Judge::judge`.
 
-use super::intent::{ErrorStyle, FunctionRole, IntentMap};
+use super::intent::{FunctionRole, IntentMap};
 use super::{Generator, Move, MoveKind, PlanCx, semantic_move};
 use crate::front::rewrite::FileRewriteCx;
 use crate::front::rewrite::async_ops::{
@@ -101,7 +101,6 @@ impl Generator for RepairAsync {
                 }
                 "misused-promise" => {
                     let (fctx, extra_files) = floating_context(program, &intent, file, rep.finding.span);
-                    let pcounts = callback_param_counts(program, file);
                     let mut aims = vec![aim];
                     if let Some(dropped_aims) = dropped_by_line.get(&(file, rep.finding.span.line)) {
                         for &d in dropped_aims {
@@ -111,7 +110,7 @@ impl Generator for RepairAsync {
                             }
                         }
                     }
-                    for cand in async_ops::fix_misused_promise(&fcx, span, &fctx, &extra_files, &pcounts) {
+                    for cand in async_ops::fix_misused_promise(&fcx, span, &fctx, &extra_files) {
                         if let Some(mv) = semantic_move(program, MoveKind::RepairAsync, aims.clone(), cand) {
                             moves.push(mv);
                         }
@@ -121,8 +120,7 @@ impl Generator for RepairAsync {
                     if handled_dropped.contains(&aim) {
                         continue;
                     }
-                    let pcounts = callback_param_counts(program, file);
-                    for cand in async_ops::fix_dropped_callback_promise(&fcx, span, &pcounts) {
+                    for cand in async_ops::fix_dropped_callback_promise(&fcx, span) {
                         if let Some(mv) = semantic_move(program, MoveKind::RepairAsync, vec![aim], cand) {
                             moves.push(mv);
                         }
@@ -299,7 +297,6 @@ fn floating_context<'a>(
         is_component_or_hook: matches!(fi.role, FunctionRole::ReactComponent | FunctionRole::ReactHook),
         is_constructor: matches!(fi.role, FunctionRole::Constructor),
         returns_explicit_void: func.returns.as_deref() == Some("void"),
-        logs_errors: matches!(fi.error_style, ErrorStyle::Logs),
         can_upgrade_to_async: fi.closed
             && !func.used_as_value
             && func.exported_as.is_empty()
@@ -375,64 +372,6 @@ fn collect_cascade_aims(
         }
     }
     aims
-}
-
-/// Resolve parameter counts for function references passed as callbacks inside `file`.
-fn callback_param_counts(program: &Program, file: FileId) -> BTreeMap<(u32, u32), usize> {
-    let mut counts = BTreeMap::new();
-    let facts = &program.files[file];
-    let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
-    for f in &facts.functions {
-        if let Some(name) = f.name.as_deref() {
-            by_name.insert(name, f.params.len());
-        }
-    }
-    // Also map imported functions via `program.resolutions`
-    for (imp_idx, imp) in facts.imports.iter().enumerate() {
-        if let Some(crate::model::Resolution::File(target_path)) = program.resolutions[file].get(imp_idx)
-            && let Some(target_file) = program.file(target_path)
-            && let crate::model::Uses::Names(names) = &imp.uses
-        {
-            let target_facts = &program.files[target_file];
-            for nu in names {
-                if let Some(tf) = target_facts
-                    .functions
-                    .iter()
-                    .find(|f| f.exported_as.iter().any(|e| e == &nu.name) || f.name.as_deref() == Some(nu.name.as_str()))
-                {
-                    by_name.insert(nu.name.as_str(), tf.params.len());
-                }
-            }
-        }
-    }
-    // Associate known function spans and call-arg identifier spans via source lookup
-    let Some(text) = program.snapshot.text(&facts.path) else {
-        return counts;
-    };
-    for fn_id in program.functions_of(file) {
-        let func = program.function(fn_id);
-        for call in &func.calls {
-            let Some(slice) = text.get(call.span.start as usize..call.span.end as usize) else { continue };
-            for (name, &arity) in &by_name {
-                for (rel, _) in slice.match_indices(name) {
-                    let abs_start = call.span.start as usize + rel;
-                    let abs_end = abs_start + name.len();
-                    let left_ok = abs_start == 0
-                        || !text.as_bytes()[abs_start - 1].is_ascii_alphanumeric()
-                            && text.as_bytes()[abs_start - 1] != b'_'
-                            && text.as_bytes()[abs_start - 1] != b'$';
-                    let right_ok = abs_end == text.len()
-                        || !text.as_bytes()[abs_end].is_ascii_alphanumeric()
-                            && text.as_bytes()[abs_end] != b'_'
-                            && text.as_bytes()[abs_end] != b'$';
-                    if left_ok && right_ok {
-                        counts.insert((abs_start as u32, abs_end as u32), arity);
-                    }
-                }
-            }
-        }
-    }
-    counts
 }
 
 fn sequential_conflicts(program: &Program, file: FileId, span: crate::finding::Span) -> SequentialConflict {

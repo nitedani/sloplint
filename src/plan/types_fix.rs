@@ -288,23 +288,27 @@ export function loadBearing(x: unknown): number {
     }
 
     #[test]
-    fn upgrades_stale_and_active_ts_ignore_via_tournament() {
+    fn upgrades_stale_and_reasoned_ts_ignore_without_fabricating_reason() {
         let code = "\
 export function clean(): number {
   // @ts-ignore
   return 42
 }
-export function realError(): number {
-  // @ts-ignore
+export function realErrorWithReason(): number {
+  // @ts-ignore legacy shim returns string
   return 'not-a-number'
+}
+export function bareRealError(): number {
+  // @ts-ignore
+  return 'still-not-a-number'
 }
 ";
         let (_, reported, result) = run_plan(&[("src/a.ts", code)], &["ts-ignore"]);
-        assert_eq!(reported.len(), 2);
-        assert_eq!(result.moves.len(), 2);
+        assert_eq!(reported.len(), 3);
+        assert_eq!(result.moves.len(), 2, "stale + reasoned should fix; bare active must not invent a fake reason");
         let combined = result.endstate.patch.files[0].after.as_deref().unwrap();
-        assert!(!combined.contains("@ts-ignore"), "got:\n{combined}");
-        assert!(combined.contains("@ts-expect-error"), "active suppression should upgrade to @ts-expect-error:\n{combined}");
+        assert!(combined.contains("@ts-expect-error legacy shim returns string"), "got:\n{combined}");
+        assert!(!combined.contains("enforced by TypeScript"), "must not fabricate boilerplate reason:\n{combined}");
     }
 
     #[test]

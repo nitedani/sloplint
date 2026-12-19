@@ -391,6 +391,15 @@ fn s6_param_mutation_respects_runtime_es2023_and_node18_fallback() {
         "{moves18:?}"
     );
     assert!(moves18.iter().all(|m| !all_edit_texts(m).contains("toSorted")), "{moves18:?}");
+
+    // Out-parameter void mutator -> NEVER clone on entry (cloning would discard the caller's mutation!)
+    let out_param = "export function markLoaded(state: { loaded: boolean; value: number }): void {\n\
+                       state.loaded = true\n\
+                       state.value = 42\n\
+                     }\n";
+    let report_out = run_plan(&[APP_PKG, TSCONFIG, ("src/out.ts", out_param)]);
+    let moves_out = verified_moves(&report_out, "protect-mutation");
+    assert!(moves_out.is_empty(), "must not clone out-parameter into a dead local copy: {moves_out:?}");
 }
 
 #[test]

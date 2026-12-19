@@ -1541,6 +1541,76 @@ pub fn fix_param_mutation(
         if refs.is_empty() {
             return Some(results);
         }
+        // Skip copy-on-entry when the parameter is an out-parameter whose mutated value is never
+        // returned or read after the final mutation (cloning would turn the writes into dead stores).
+        let is_write_ref = |rid: NodeId| -> bool {
+            let mut cur = rid;
+            for _ in 0..4 {
+                let p = nodes.parent_id(cur);
+                match nodes.kind(p) {
+                    AstKind::StaticMemberExpression(m) => {
+                        let prop = m.property.name.as_str();
+                        if matches!(
+                            prop,
+                            "push"
+                                | "pop"
+                                | "shift"
+                                | "unshift"
+                                | "splice"
+                                | "sort"
+                                | "reverse"
+                                | "fill"
+                                | "set"
+                                | "add"
+                                | "delete"
+                                | "clear"
+                        ) && matches!(nodes.kind(nodes.parent_id(p)), AstKind::CallExpression(_))
+                        {
+                            return true;
+                        }
+                        cur = p;
+                    }
+                    AstKind::ComputedMemberExpression(_) => cur = p,
+                    AstKind::UpdateExpression(_) => return true,
+                    AstKind::AssignmentExpression(a) if a.left.span().contains_inclusive(nodes.kind(cur).span()) => return true,
+                    AstKind::UnaryExpression(u) if u.operator == oxc_syntax::operator::UnaryOperator::Delete => return true,
+                    AstKind::CallExpression(c) => {
+                        // Treat helper calls like `Object.assign(param, ...)` or passing an out-param into
+                        // an array/object mutator call as non-consuming unless `param` is returned.
+                        if let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression()
+                            && matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name == "Object")
+                            && m.property.name == "assign"
+                            && c.arguments.first().is_some_and(|a| a.span().contains_inclusive(nodes.kind(cur).span()))
+                        {
+                            return true;
+                        }
+                        return false;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        };
+        let is_in_assert_call = |rid: NodeId| -> bool {
+            nodes.ancestor_ids(rid).take(6).any(|aid| {
+                let AstKind::CallExpression(c) = nodes.kind(aid) else { return false };
+                matches!(
+                    c.callee.get_inner_expression(),
+                    Expression::Identifier(id) if id.name.starts_with("assert") || id.name == "invariant"
+                )
+            })
+        };
+        let is_in_return = |rid: NodeId| -> bool {
+            nodes.ancestor_ids(rid).take_while(|&aid| aid != node_id).any(|aid| matches!(nodes.kind(aid), AstKind::ReturnStatement(_)))
+        };
+        let max_write_end =
+            refs.iter().filter(|&&rid| is_write_ref(rid)).map(|&rid| nodes.kind(rid).span().end).max().unwrap_or(mutation_span.1);
+        let has_post_mutation_consumption = refs.iter().any(|&rid| {
+            !is_write_ref(rid) && !is_in_assert_call(rid) && (is_in_return(rid) || nodes.kind(rid).span().start >= max_write_end)
+        });
+        if !has_post_mutation_consumption {
+            return Some(results);
+        }
         // Check what kind of mutation happens to `sym`: array method, shallow property write, or nested mutation.
         let mut is_array =
             param_type_hint.as_deref().is_some_and(|t| t.ends_with("[]") || t.starts_with("Array<") || t.starts_with("readonly "));
